@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import os
 import uuid
+from collections.abc import Mapping
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -16,15 +17,11 @@ from typing import TYPE_CHECKING, Literal
 
 import anyio
 
-from daydream import clock
+from daydream import clock, review_planning, run_spec
+from daydream.artifacts import storage
 from daydream.artifacts.session import HostedOutputDir, PublicCheckoutTarget, open_artifact_session
-from daydream.artifacts.storage import (
-    ArtifactVisibilityError,
-    operational_worktree_root,
-    resolve_private_workspace_owner,
-)
-from daydream.backends import BackendExecutionInput, PiSettings
-from daydream.backends.pi_hosted import HOSTED_PI_TOOLS, UnsupportedHostedPolicy
+from daydream.backends import BackendExecutionInput, create_backend, pi_hosted
+from daydream.backends.pi_hosted import HOSTED_PI_TOOLS, HostedPhase, HostedPhaseOverride, UnsupportedHostedPolicy
 from daydream.committed_review_model import CommittedReviewResult, SealedReview
 from daydream.committed_review_prompts import bounded_author_description, validate_operator_instructions
 from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamRunFlow, partial_document_path
@@ -33,43 +30,22 @@ from daydream.git.snapshot import capture_source, prepare_immutable_source
 from daydream.json_utils import canonical_json
 from daydream.observability.config import resolve_observability_config
 from daydream.observability.spans import trace_run
-from daydream.repo_config import RepoConfig, load_repo_config
+from daydream.repo_config import PhaseSettings, RepoConfig, load_repo_config
 from daydream.review_enrichments import RequestedOutputs
 from daydream.review_output import build_review_summary, write_committed_review_output
-from daydream.review_planning import (
-    REVIEW_PHASES,
-    bind_native_context,
-    bind_optional_fast_backends,
-    host_tools_refusal,
-    plan_review,
-    remove_capture,
-    review_settings,
-    validate_hosted,
-)
 from daydream.review_profile import ResolvedProfile, resolve_profile
 from daydream.review_result import ImmutableReviewInput, analyzed_subject
 from daydream.review_scheduler import ReviewChange, ReviewPlan
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_run_context
 from daydream.run_session import GitHubTarget, resolve_backend
-from daydream.run_spec import (
-    DumpBundle,
-    EvidenceOptions,
-    LocalReviewMode,
-    ModelChoice,
-    ModelPolicy,
-    PinnedRepo,
-    PRCommentMode,
-    RunSpec,
-    RunTelemetryIdentity,
-)
+from daydream.run_spec import ModelChoice, ModelPolicy, RunSpec, RunTelemetryIdentity
 from daydream.workspace import WorkContext, WorkspaceRequest, open_workspace
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from daydream.artifacts.session import ArtifactSession, ArtifactTreeSnapshot
     from daydream.artifacts.storage import PrivateWorkspaceOwner
     from daydream.backends import Backend
+    from daydream.backends.pi_hosted import ResolvedHostedPhase
     from daydream.committed_review_model import Settings
     from daydream.committed_review_prompts import OperatorInstructions
     from daydream.evidence.recorder import EvidenceRecorder
@@ -79,11 +55,19 @@ if TYPE_CHECKING:
     from daydream.run_artifacts import RunWriteCapture
     from daydream.run_session import RunSession
 
-__all__ = ["CommittedReviewRequest", "HostedReviewPolicy", "run_committed_review"]
+__all__ = ["CommittedReviewRequest", "HostedPhase", "HostedPhaseOverride", "HostedReviewPolicy", "run_committed_review"]
 
 
 @dataclass(frozen=True, kw_only=True)
-class HostedReviewPolicy:
+class _HostedPolicyOverrides:
+    """Optional hosted default thinking effort and per-phase Pi selection overrides."""
+
+    thinking: str | None = None
+    phases: Mapping[HostedPhase, HostedPhaseOverride] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, kw_only=True)
+class HostedReviewPolicy(_HostedPolicyOverrides):
     """Trusted operator Pi authority: isolated ``agent_dir`` config and the complete child ``environment``."""
 
     agent_dir: Path
@@ -99,40 +83,23 @@ class HostedReviewPolicy:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "environment", MappingProxyType(dict(self.environment)))
+        if isinstance(self.phases, Mapping):
+            object.__setattr__(self, "phases", MappingProxyType(dict(self.phases)))
 
-    def execution_input(self, source: Path) -> BackendExecutionInput:
-        """Validate authority before source preparation and freeze native dispatch inputs."""
-        roots = (source, self.agent_dir, self.output_dir, self.private_base)
-        identity: tuple[object, ...] = (self.provider, self.model)
-        checks = (
-            (self.trusted_prepared_source is not True,
-             "Hosted review requires trusted_prepared_source=True: the operator must prepare and audit source staging "
-             "before invoking this API. Legacy requests additionally require audited Git configuration, checkout "
-             "hooks and filters; immutable requests use the inert Git owner."),
-            (self.backend != "pi",
-             "Hosted review supports only Pi; select the supported operator policy without switching harnesses."),
-            (any(not isinstance(value, str) or not value.strip() for value in identity),
-             "Hosted review requires nonblank operator-selected provider and model strings"),
-            (any(not path.is_absolute() or path.resolve() != path for path in roots),
-             "Hosted source/configuration/output/private roots must be canonical absolute paths"),
-            (any(a.is_relative_to(b) or b.is_relative_to(a) for i, a in enumerate(roots) for b in roots[i + 1:]),
-             "Hosted source, configuration, output and private roots must be disjoint"),
-            (not self.agent_dir.is_dir(), "Hosted agent_dir must be an existing directory; prepare isolated operator "
-             "configuration before review"),
-            (self.output_dir.exists() or self.output_dir.is_symlink(),
-             "Hosted output_dir must be initially absent; select a unique run destination"),
-            (not isinstance(self.profile, ResolvedProfile),
-             "Hosted review requires an explicitly resolved operator profile"),
-            (not isinstance(self.telemetry, RunTelemetryIdentity | None),
-             "Hosted review telemetry must be a RunTelemetryIdentity or None"),
-        )
-        if (refusal := next((message for failed, message in checks if failed), None)) is not None:
-            raise UnsupportedHostedPolicy(refusal)
-        environment = {**self.environment, "HOME": str(self.agent_dir), "PI_CODING_AGENT_DIR": str(self.agent_dir),
-                       "PI_PROVIDER": self.provider}
-        execution = BackendExecutionInput.from_environment(environment, backend="pi")
-        assert isinstance(execution.settings, PiSettings)
-        return replace(execution, settings=replace(execution.settings, hosted_read_only=True))
+    def resolve(self, source: Path) -> tuple[str, dict[HostedPhase, ResolvedHostedPhase]]:
+        """Validate authority, roots, phase overrides and registry before source preparation."""
+        pi_hosted.validate_hosted_policy(
+            trusted_prepared_source=self.trusted_prepared_source, backend=self.backend,
+            profile_valid=isinstance(self.profile, ResolvedProfile),
+            telemetry_valid=isinstance(self.telemetry, RunTelemetryIdentity | None),
+            roots=(source, self.agent_dir, self.output_dir, self.private_base))
+        thinking = pi_hosted.resolve_hosted_thinking(self.thinking, self.environment)
+        resolved = pi_hosted.resolve_hosted_phases(
+            provider=self.provider, model=self.model, thinking=thinking, overrides=self.phases)
+        pi_hosted.check_hosted_registry(
+            self.agent_dir,
+            ((self.provider, self.model), *((spec.provider, spec.model) for spec in resolved.values())))
+        return thinking, resolved
 
 
 @dataclass(frozen=True)
@@ -180,13 +147,13 @@ async def _review_request(request: CommittedReviewRequest, *, started: float,
     if hosted is None:
         raise UnsupportedHostedPolicy("immutable review requires explicit HostedReviewPolicy authority")
     source = request.source.resolve(strict=True)
-    hosted.execution_input(source)  # Authority admission precedes all source preparation and native work.
+    hosted_resolved = hosted.resolve(source)  # Authority admission precedes all source preparation and native work.
     if request.base != immutable.to_dict()["materialization"]["requested_base_sha"]:
         raise ValueError("immutable request base differs from materialized requested base")
     # With a bundle, only Git storage is written here and the materialized source is reviewed in place.
     with prepare_immutable_source(source, immutable, hosted.private_base / "immutable-inputs" / str(uuid.uuid4()),
                                   bundle=request.immutable_bundle, environment=hosted.environment) as prepared:
-        return await _Run(request, started, operator, prepared).review()
+        return await _Run(request, started, operator, prepared, hosted_resolved).review()
 
 
 @dataclass
@@ -225,11 +192,13 @@ class _Run:
     """One committed review on its own workspace, artifact session, recorder and backends."""
 
     def __init__(self, request: CommittedReviewRequest, started: float, operator: OperatorInstructions | None,
-                 prepared: IsolatedRepo | None = None) -> None:
+                 prepared: IsolatedRepo | None = None,
+                 hosted_resolved: tuple[str, dict[HostedPhase, ResolvedHostedPhase]] | None = None) -> None:
         self.request, self.started, self.operator, self.prepared = request, started, operator, prepared
         self.hosted = request.hosted_policy
         self.source = request.source.resolve(strict=True)
-        self.hosted_input = None if self.hosted is None else self.hosted.execution_input(self.source)
+        self._hosted_resolved = (hosted_resolved if hosted_resolved is not None
+                                 else None if self.hosted is None else self.hosted.resolve(self.source))
         self.backends: dict[str, Backend] = {}
         self.inputs: dict[str, BackendExecutionInput] = {}
         # The cancellation or hosted-policy refusal that ended dispatch, raised once output is finalized.
@@ -245,36 +214,54 @@ class _Run:
                 repo_path=repo.review_profile, repo_root=self.source)
             _refuse_external_routes(spec)
             return repo, spec, profile
-        assert self.hosted_input is not None
+        assert self._hosted_resolved is not None
         if None not in (hosted.telemetry, spec.evidence.telemetry) and hosted.telemetry != spec.evidence.telemetry:
             raise ValueError("conflicting telemetry identities on hosted_policy and spec.evidence")
-        settings = self.hosted_input.settings
-        thinking = (settings.thinking if isinstance(settings, PiSettings) else None) or "high"
-        spec = RunSpec(models=ModelChoice(backend=hosted.backend, model=hosted.model, reasoning_effort=thinking),
-                       evidence=EvidenceOptions(telemetry=hosted.telemetry or spec.evidence.telemetry))
-        return RepoConfig(), spec, ResolvedProfile(deepcopy(hosted.profile.profile), "operator")
+        thinking, resolved = self._hosted_resolved
+        discovery, challenge = resolved["discovery"], resolved["challenge"]
+        repo = RepoConfig(
+            backend=hosted.backend, model=hosted.model, reasoning_effort=thinking,
+            phases={"review": PhaseSettings(model=discovery.model, reasoning_effort=discovery.thinking),
+                    "arbiter": PhaseSettings(model=challenge.model, reasoning_effort=challenge.thinking)})
+        spec = RunSpec(models=ModelChoice(backend=hosted.backend),
+                       evidence=run_spec.EvidenceOptions(telemetry=hosted.telemetry or spec.evidence.telemetry))
+        return repo, spec, ResolvedProfile(deepcopy(hosted.profile.profile), "operator")
+
+    async def _bind_hosted(self, hosted: HostedReviewPolicy, settings: Settings) -> None:
+        assert self._hosted_resolved is not None
+        thinking, resolved = self._hosted_resolved
+        settings["hosted_policy"] = pi_hosted.hosted_policy_settings(
+            backend=hosted.backend, provider=hosted.provider, model=hosted.model, thinking=thinking, resolved=resolved)
+        for kind, spec in resolved.items():
+            execution = self.inputs[kind] = pi_hosted.hosted_phase_execution_input(
+                hosted.environment, hosted.agent_dir, spec)
+            backend = create_backend(hosted.backend, spec.model, reasoning_effort=spec.thinking,
+                                     execution_input=execution, cwd=self.source)
+            review_planning.bind_native_context(settings, kind, pi_hosted.HOSTED_PHASE_LABELS.get(kind, kind),
+                                                hosted.backend, backend, self.source)
+            self.backends[kind] = backend
+            await review_planning.validate_hosted(backend)
 
     async def _bind(self, models: ModelPolicy, settings: Settings) -> None:
         hosted = self.hosted
         if hosted is not None:
-            settings["hosted_policy"] = {"name": "pi-read-only-v2", "backend": hosted.backend,
-                                         "provider": hosted.provider, "model": hosted.model,
-                                         "tools": [*sorted(HOSTED_PI_TOOLS)], "trusted_prepared_source": True}
-        for kind, phase in REVIEW_PHASES:
+            await self._bind_hosted(hosted, settings)
+        else:
+            await self._bind_standard(models, settings)
+        await review_planning.bind_optional_fast_backends(
+            models, settings, self.backends, self.source, env=None if hosted is None else hosted.environment,
+            hosted_inputs=None if hosted is None else self.inputs)
+
+    async def _bind_standard(self, models: ModelPolicy, settings: Settings) -> None:
+        for kind, phase in review_planning.REVIEW_PHASES:
             name = models.backend(phase)
             try:
-                self.inputs[kind] = self.hosted_input or BackendExecutionInput.from_environment(
-                    dict(os.environ), backend=name)
+                self.inputs[kind] = BackendExecutionInput.from_environment(dict(os.environ), backend=name)
             except ValueError:
-                raise ValueError(host_tools_refusal(kind, name)) from None
+                raise ValueError(review_planning.host_tools_refusal(kind, name)) from None
             backend = resolve_backend(models, phase, cwd=self.source, execution_input=self.inputs[kind])
-            bind_native_context(settings, kind, phase, name, backend, self.source)
+            review_planning.bind_native_context(settings, kind, phase, name, backend, self.source)
             self.backends[kind] = backend
-            if hosted is not None:
-                await validate_hosted(backend)
-        await bind_optional_fast_backends(models, settings, self.backends, self.source,
-                                          env=None if hosted is None else hosted.environment,
-                                          hosted_input=self.hosted_input)
 
     async def _work(self, lifetime: AsyncExitStack, spec: RunSpec, owner: PrivateWorkspaceOwner, run_id: str,
                     historical: dict[str, str] | None) -> tuple[WorkContext, WorkContext, dict[str, str] | None]:
@@ -293,10 +280,10 @@ class _Run:
         author = spec.review.author  # Bounded before any source preparation.
         if author is not None and author.for_head(original.head_sha).strip():
             historical = {"context": author.description}  # Opaque author text, with no title/body split invented.
-        root = operational_worktree_root(owner) / run_id
+        root = storage.operational_worktree_root(owner) / run_id
         captured = capture_source(self.source, root, base_sha=original.base_sha, head_sha=original.head_sha,
                                   local=self.request.local, exclude=list(spec.review.ignore_paths))
-        lifetime.callback(remove_capture, captured)
+        lifetime.callback(review_planning.remove_capture, captured)
         return original, replace(original, repo=root, run_id=run_id, captured_source=captured), historical
 
     async def review(self) -> CommittedReviewResult:
@@ -304,7 +291,7 @@ class _Run:
         repo, spec, profile = self._configuration()
         models = self.models = ModelPolicy(spec.models, repo)
         bounded_author_description(spec.review.author)
-        settings = review_settings(profile)
+        settings = review_planning.review_settings(profile)
         await self._bind(models, settings)
         async with AsyncExitStack() as lifetime:
             staged = await self._stage(lifetime, repo, spec, profile, settings)
@@ -331,9 +318,10 @@ class _Run:
 
         request, hosted = self.request, self.hosted
         target, historical = self._provenance(spec)
-        owner = resolve_private_workspace_owner(self.source if self.prepared is None else self.prepared.root,
-                                                base=None if hosted is None else hosted.private_base,
-                                                git=None if self.prepared is None else self.prepared.git)
+        owner = storage.resolve_private_workspace_owner(
+            self.source if self.prepared is None else self.prepared.root,
+            base=None if hosted is None else hosted.private_base,
+            git=None if self.prepared is None else self.prepared.git)
         run_id = str(uuid.uuid4())
         original, work, historical = await self._work(lifetime, spec, owner, run_id, historical)
         lifetime.enter_context(bind_run_context(RunContext(
@@ -350,7 +338,7 @@ class _Run:
         captured = work.captured_source
         assert captured is not None
         diff_path = session.write_review_input(work.repo, Path("committed/diff.patch"), captured.diff)
-        program = await plan_review(profile, work, self.backends, settings, ReviewPlan(
+        program = await review_planning.plan_review(profile, work, self.backends, settings, ReviewPlan(
             run_id=run_id, subject=self._subject(original, captured),
             change=ReviewChange(diff_path, list(captured.files)),
             started=self.started, historical_context=historical, immutable_input=request.immutable_input,
@@ -367,7 +355,7 @@ class _Run:
 
     def _provenance(self, spec: RunSpec) -> tuple[GitHubTarget, dict[str, str] | None]:
         if self.request.immutable_input is None:
-            pinned = spec.github.slug if isinstance(spec.github, PinnedRepo) else None
+            pinned = spec.github.slug if isinstance(spec.github, run_spec.PinnedRepo) else None
             return GitHubTarget(repo=pinned, pr_number=spec.pinned_pr), None
         provenance = self.request.immutable_input.to_dict()["provenance"]
         return (GitHubTarget(repo=provenance["repository"], pr_number=provenance["pr_number"]),
@@ -431,7 +419,7 @@ class _Run:
             return session.freeze_unproduced()
         try:
             return session.freeze(selected)
-        except ArtifactVisibilityError:
+        except storage.ArtifactVisibilityError:
             if not run.is_partial:
                 raise
             return session.freeze_unproduced()
@@ -443,8 +431,8 @@ def _require_allowance(program: ReviewProgram, step: str) -> None:
 
 
 def _refuse_external_routes(spec: RunSpec) -> None:
-    if not isinstance(spec.mode, LocalReviewMode | PRCommentMode):
+    if not isinstance(spec.mode, run_spec.LocalReviewMode | run_spec.PRCommentMode):
         raise ValueError("committed review requires a review-only mode")  # noqa: TRY004 -- public contract
     evidence = spec.evidence
-    if evidence.capture or evidence.trajectory_path or isinstance(spec.archive, DumpBundle):
+    if evidence.capture or evidence.trajectory_path or isinstance(spec.archive, run_spec.DumpBundle):
         raise ValueError("committed review owns its bundle; external export routes belong to entry integration")

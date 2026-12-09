@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Per-phase `(provider, model, thinking)` overrides on `HostedReviewPolicy`:** Added optional `thinking` and
+  `phases: Mapping[HostedPhase, HostedPhaseOverride]` (`discovery`, `discovery_fast`, `cross_assignment`, `challenge`,
+  `challenge_fast`, `change_summary`, `diagram`) on `daydream.committed_review.HostedReviewPolicy`. Every configured
+  phase is strictly validated (nonblank exact provider/model strings, valid Pi thinking level, exact verbatim presence
+  in `agent_dir/models.json` when present) before source preparation, and every bound phase passes `validate_hosted()`
+  before model work. Decoupled `change_summary`, `diagram`, and `cross_assignment` from `discovery` when overridden
+  while preserving backward-compatible single-model fallback when omitted, and recorded resolved per-phase provider,
+  model, and reasoning effort in sealed `settings["hosted_policy"]["phases"]` and `review-summary.json`
+  (`phases.*.provider` and `hosted_phases`) ([docs/runtime.md](docs/runtime.md#hosted-operator-policy),
+  [#2112](https://github.com/existential-birds/daydream/issues/2112)).
 - **Reviewed pricing for `deepseek/deepseek-v4.1-flash-1017`:** Added the official DeepSeek standard rate
   (`$0.30` input, `$0.006` cached input, `$1.20` output per 1M tokens) to `daydream.pricing.MODEL_PRICES` so cost
   synthesis prices `deepseek/deepseek-v4.1-flash-1017` runs when provider USD usage is absent

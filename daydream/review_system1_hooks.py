@@ -207,10 +207,12 @@ class System1Hooks:
                                                     has_fast_backend=has_fast)
 
     def route(self, attempt: Attempt, backends: Mapping[str, Backend]) -> tuple[str, Backend]:
-        """The fast tier only for a group every target or claim of which qualifies; else the configured one."""
+        """Route to a dedicated cross-assignment or fast-tier backend when configured; else the default."""
         if attempt.kind == "challenge":
             base, fast = "challenge", self.challenge is not None and self.challenge.is_fast_challenge_group(
                 attempt.claims)
+        elif attempt.kind == "cross_assignment" and "cross_assignment" in backends:
+            base, fast = "cross_assignment", False
         else:
             base, fast = "discovery", attempt.kind != "cross_assignment" and self.hints is not None and (
                 self.hints.is_fast_tier_group(attempt.targets))
