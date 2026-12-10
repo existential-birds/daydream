@@ -9,6 +9,7 @@ and 1-hop frozen-blob neighborhood digests match. Any error or ambiguity fails c
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal
 
@@ -20,13 +21,13 @@ from daydream.diff_parser import diff_old_paths
 from daydream.git.models import BinarySource, GitError, MissingSource, TextSource, TooLargeSource
 from daydream.json_utils import canonical_json
 from daydream.repo_config import StrictModel
-from daydream.repository_paths import RepoPath, path_is_hard_denied
+from daydream.repository_paths import REPOSITORY_FILE_PATH_MAX_LENGTH, RepoPath, path_is_hard_denied
 from daydream.review_result import Sha256
 from daydream.review_stage_inputs import SourceResolver, _UnfrozenWorktree
 from daydream.tree_sitter_index import direct_import_paths_for_source
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+    from collections.abc import Collection, Mapping, Sequence
     from pathlib import Path
 
     from daydream.committed_review_model import ReviewTarget, Side, SourceRef
@@ -35,10 +36,15 @@ if TYPE_CHECKING:
     from daydream.review_stage_inputs import StageInputs
 
 
+# Target identifier: either a whole-file RepoPath or a hunk-split `part:NNNNNN` identifier.
+type TargetId = Annotated[str, Field(min_length=1, max_length=REPOSITORY_FILE_PATH_MAX_LENGTH)]
+_PART_TARGET_ID = re.compile(r"part:[0-9]{6}")
+
+
 class PriorTargetDecision(StrictModel):
     """One covered target's verified cache digests from an earlier sealed review."""
 
-    target_id: RepoPath
+    target_id: TargetId
     file: RepoPath
     target_diff_sha256: Sha256
     neighborhood_sha256: Sha256
@@ -53,7 +59,7 @@ class PriorReviewDecisions(StrictModel):
     operator_instructions_sha256: Sha256 | None = None
     targets: Annotated[tuple[PriorTargetDecision, ...], Field(max_length=4096)] = ()
     open_claim_files: Annotated[frozenset[RepoPath], Field(max_length=4096)] = frozenset()
-    open_claim_targets: Annotated[frozenset[RepoPath], Field(max_length=4096)] = frozenset()
+    open_claim_targets: Annotated[frozenset[TargetId], Field(max_length=4096)] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -213,6 +219,18 @@ def _file_neighborhood_sha256(
     return _sha256(canonical_json(payload))
 
 
+def build_import_graph(files: Sequence[str], repo: Path) -> tuple[dict[str, set[str]], bool]:
+    """Build a changed-file import graph with completeness status; fail closed as ``({}, False)`` on error."""
+    if not files:
+        return {}, True
+    try:
+        from daydream.tree_sitter_index import build_import_graph_with_status  # noqa: PLC0415
+
+        return build_import_graph_with_status(list(files), repo)
+    except Exception:  # noqa: BLE001 -- an unknown graph fails closed for batching and cache precision
+        return {}, False
+
+
 def compute_target_cache_keys(
     inputs: StageInputs,
     graph: Mapping[str, set[str]],
@@ -269,6 +287,7 @@ def _open_neighbor_files(prior: PriorReviewDecisions, inputs: StageInputs) -> fr
         prior.open_claim_files
         | prior.open_claim_targets
         | {target.file for target in inputs.targets if target.target_id in prior.open_claim_targets}
+        | {entry.file for entry in prior.targets if entry.target_id in prior.open_claim_targets}
     )
 
 
@@ -322,6 +341,14 @@ def _match_prior_decision(
     )
 
 
+def _has_unresolved_part_open_claim(prior: PriorReviewDecisions) -> bool:
+    known_prior_ids = {entry.target_id for entry in prior.targets}
+    return any(
+        _PART_TARGET_ID.fullmatch(target_id) and target_id not in known_prior_ids
+        for target_id in prior.open_claim_targets
+    )
+
+
 def _global_rejection_reason(
     prior: PriorReviewDecisions,
     *,
@@ -335,6 +362,8 @@ def _global_rejection_reason(
         return "profile_digest_mismatch"
     if prior.operator_instructions_sha256 != operator_sha256:
         return "operator_instructions_mismatch"
+    if _has_unresolved_part_open_claim(prior):
+        return "unresolved_open_claim_target"
     return None
 
 

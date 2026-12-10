@@ -128,7 +128,8 @@ def _is_block_sequence(value: object) -> TypeIs[Sequence[object]]:
     return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
 
 
-def _validate_one_block(index: int, item: object) -> PrecompiledContextBlock:
+def validate_precompiled_block(item: object, *, index: int = 0) -> PrecompiledContextBlock:
+    """Validate and normalize one precompiled context block."""
     match item:
         case PrecompiledContextBlock():
             block = item
@@ -156,10 +157,10 @@ def validate_precompiled_blocks(
         raise ValueError("precompiled_context must be a sequence of PrecompiledContextBlock")
     if len(raw) > PRECOMPILED_CONTEXT_MAX_BLOCKS:
         raise ValueError(f"precompiled_context exceeds {PRECOMPILED_CONTEXT_MAX_BLOCKS} blocks: {len(raw)}")
-    return tuple(_validate_one_block(index, item) for index, item in enumerate(raw))
+    return tuple(validate_precompiled_block(item, index=index) for index, item in enumerate(raw))
 
 
-def _file_lines(text: str) -> list[str]:
+def file_lines(text: str) -> list[str]:
     """Split on LF only (matching ``SourceResolver.line_count`` and Git line numbers) with optional CR stripped."""
     if not text:
         return []
@@ -188,7 +189,7 @@ def _read_cached_lines(
     key = (side, path)
     if key not in cache:
         text = resolver.read_utf8(side, path)
-        cache[key] = None if text is None else _file_lines(text)
+        cache[key] = None if text is None else file_lines(text)
     return cache[key]
 
 
@@ -216,7 +217,7 @@ def prepare_precompiled_context(
     dropped = max(0, len(blocks) - PRECOMPILED_CONTEXT_MAX_BLOCKS)
     for index, block in enumerate(capped):
         try:
-            normalized = _validate_one_block(index, block)
+            normalized = validate_precompiled_block(block, index=index)
         except ValueError:
             dropped += 1
             continue

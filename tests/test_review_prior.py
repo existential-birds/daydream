@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Literal
 
 import pytest
 
-from daydream import review_stage_inputs
+from daydream import review_stage_inputs, tree_sitter_index
 from daydream.committed_review_model import MAX_REFS, HostCachedUnchangedDecision
 from daydream.git.models import CapturedFile, GitError, TooLargeSource
 from daydream.git.snapshot import IsolatedRepo, capture_source
@@ -16,13 +16,13 @@ from daydream.review_prior import (
     PriorReviewDecisions,
     PriorTargetDecision,
     TargetCacheKey,
+    build_import_graph,
     compute_target_cache_keys,
     validate_prior_decisions,
     verify_prior_decisions,
 )
 from daydream.review_result import AnalyzedSubject, analyzed_subject
 from daydream.review_stage_inputs import SourceResolver, StageInputs
-from daydream.tree_sitter_index import build_import_graph_with_status
 from tests.harness.git_helpers import commit, git, init_repo, seed_feature_branch, write_and_stage
 
 if TYPE_CHECKING:
@@ -49,7 +49,7 @@ def _capture(repo: Path, dest: Path, *, base_sha: str, head_sha: str) -> _Captur
     diff_path = dest.parent / f"{dest.name}.patch"
     diff_path.write_text(captured.diff, encoding="utf-8")
     inputs = StageInputs.capture(diff_path, list(captured.files), captured)
-    graph, complete = build_import_graph_with_status(list(captured.files), captured.root)
+    graph, complete = build_import_graph(list(captured.files), captured.root)
     diff_key = hashlib.sha256(captured.diff.encode()).hexdigest()
     subject = analyzed_subject("committed", head_sha, base_sha, diff_key)
     return _CapturedSnapshot(captured, inputs, graph, complete, subject)
@@ -322,12 +322,20 @@ def test_base_branch_rebase_outside_diff_and_mode_change_fail_closed(tmp_path: P
     assert (result.admitted, result.submitted, result.rejected) == ({}, 2, 2)
 
 
-def test_global_fail_closed_gates(tmp_path: Path) -> None:
-    """Incomplete graph, profile mismatch, and operator-instruction mismatch fail closed globally."""
+def test_global_fail_closed_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Incomplete graph, profile mismatch, operator-instruction mismatch, and graph errors fail closed globally."""
     repo = tmp_path / "repo"
     head = seed_feature_branch(repo, base={"a.py": "X = 1\n"}, feature={"a.py": "X = 2\n"})
     base_sha = git(repo, "rev-parse", "main")
     snap = _capture(repo, tmp_path / "cap", base_sha=base_sha, head_sha=head)
+    assert build_import_graph([], snap.captured.root) == ({}, True)
+    monkeypatch.setattr(
+        tree_sitter_index,
+        "build_import_graph_with_status",
+        lambda _files, _root: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    assert build_import_graph(["a.py"], snap.captured.root) == ({}, False)
+    monkeypatch.undo()
     keys = compute_target_cache_keys(
         snap.inputs, snap.graph, graph_complete=True, root=snap.captured.root, subject=snap.subject,
     )
@@ -395,15 +403,20 @@ def test_open_claims_block_target_file_and_one_hop_neighbors(
     )
     split_ids = sorted(tid for tid, key in keys.items() if key.file == "split.py")
     assert len(split_ids) == 2
+    assert all(tid.startswith("part:") for tid in split_ids)
     assert {"mid.py", "caller.py", "other.py", "split_caller.py"} <= set(keys)
 
     def _verify(
-        *, open_files: frozenset[str] = frozenset(), open_targets: frozenset[str] = frozenset(),
+        *,
+        target_snap: _CapturedSnapshot = snap,
+        open_files: frozenset[str] = frozenset(),
+        open_targets: frozenset[str] = frozenset(),
     ) -> set[str]:
         return set(verify_prior_decisions(
             _prior_from_keys(keys, open_claim_files=open_files, open_claim_targets=open_targets),
-            snap.inputs, snap.graph, graph_complete=snap.graph_complete, profile_digest=_PROFILE_A,
-            operator_sha256=None, root=snap.captured.root, subject=snap.subject,
+            target_snap.inputs, target_snap.graph, graph_complete=target_snap.graph_complete,
+            profile_digest=_PROFILE_A, operator_sha256=None, root=target_snap.captured.root,
+            subject=target_snap.subject,
         ).admitted)
 
     # 1. Open claim on one HunkTarget ID (open_claim_targets only) blocks that hunk AND its 1-hop importer.
@@ -425,6 +438,26 @@ def test_open_claims_block_target_file_and_one_hop_neighbors(
     admitted_imp = _verify(open_files=frozenset({"caller.py"}))
     assert not ({"caller.py", "mid.py"} & admitted_imp)
     assert "other.py" in admitted_imp
+
+    # 5. Adding an earlier split file shifts split.py's part:NNNNNN IDs; prior open_claim_targets still blocks
+    #    split_caller.py via prior.targets while unrelated whole-file targets stay reusable.
+    write_and_stage(repo, "aaa_split.py", f"TOP = 2\n{middle}BOT = 2\n")
+    snap_shifted = _capture(repo, tmp_path / "cap_shifted", base_sha=base_sha, head_sha=commit(repo, "add aaa_split"))
+    shifted_split_ids = sorted(t.target_id for t in snap_shifted.inputs.targets if t.file == "split.py")
+    assert shifted_split_ids != split_ids
+    admitted_shifted = _verify(target_snap=snap_shifted, open_targets=frozenset({split_ids[0]}))
+    assert not ({*shifted_split_ids, "split_caller.py"} & admitted_shifted)
+    assert {"mid.py", "caller.py", "other.py"} <= admitted_shifted
+
+    # 6. An unresolvable hunk-split part:NNNNNN ID in open_claim_targets (absent from prior.targets) fails closed.
+    without_split_part = {tid: key for tid, key in keys.items() if tid != split_ids[0]}
+    unresolved = verify_prior_decisions(
+        _prior_from_keys(without_split_part, open_claim_targets=frozenset({split_ids[0]})),
+        snap_shifted.inputs, snap_shifted.graph, graph_complete=snap_shifted.graph_complete,
+        profile_digest=_PROFILE_A, operator_sha256=None, root=snap_shifted.captured.root,
+        subject=snap_shifted.subject,
+    )
+    assert (unresolved.admitted, unresolved.reason) == ({}, "unresolved_open_claim_target")
 
 
 def test_hard_denied_paths_fail_closed_even_with_exact_hashes(tmp_path: Path) -> None:

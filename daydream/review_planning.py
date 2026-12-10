@@ -35,6 +35,7 @@ from daydream.review_budget import ReasonCode, StopRecord, review_scale_for_diff
 from daydream.review_diagram import UnavailableDiagram
 from daydream.review_engine import SUBMISSION_MAX_BYTES, Review
 from daydream.review_oneshot import prepare_review_acceleration
+from daydream.review_prior import build_import_graph
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_publish import placement
 from daydream.review_result import PhaseOutcome, TerminalResult
@@ -267,7 +268,7 @@ async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dic
     """Plan the complete target population, its allowances and its schedule before any model work."""
     pipeline, change = profile.profile.pipeline, plan.change
     graph, graph_complete = (change.import_graph if change.import_graph is not None
-                             else await anyio.to_thread.run_sync(_import_graph, change.files, work.repo))
+                             else await anyio.to_thread.run_sync(build_import_graph, change.files, work.repo))
     # Full captured-source checks run off-loop so host-tool timers are never starved.
     inputs = await anyio.to_thread.run_sync(StageInputs.capture, change.diff_path, change.files, work.captured_source)
     non_behavioral = await anyio.to_thread.run_sync(
@@ -302,17 +303,6 @@ async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dic
                         Window(plan.started, finish - FINALIZATION_S, tool_calls, batches))
     immutable: JsonObject | None = None if plan.immutable_input is None else json.loads(plan.immutable_input.json_text)
     return ReviewProgram(review, schedule, settings, backends, finish, immutable)
-
-
-def _import_graph(files: list[str], repo: Path) -> tuple[dict[str, set[str]], bool]:
-    if not files:
-        return {}, True
-    try:
-        from daydream.tree_sitter_index import build_import_graph_with_status  # noqa: PLC0415
-
-        return build_import_graph_with_status(list(files), repo)
-    except Exception:  # noqa: BLE001 -- an unknown graph only loses batching precision
-        return {}, False
 
 
 def _outcome(*, complete: bool, stops: list[StopRecord]) -> PhaseOutcome:
