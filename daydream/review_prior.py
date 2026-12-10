@@ -9,6 +9,7 @@ and 1-hop frozen-blob neighborhood digests match. Any error or ambiguity fails c
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal
 
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
 
 # Target identifier: either a whole-file RepoPath or a hunk-split `part:NNNNNN` identifier.
 type TargetId = Annotated[str, Field(min_length=1, max_length=REPOSITORY_FILE_PATH_MAX_LENGTH)]
+_PART_TARGET_ID = re.compile(r"part:[0-9]{6}")
 
 
 class PriorTargetDecision(StrictModel):
@@ -339,6 +341,14 @@ def _match_prior_decision(
     )
 
 
+def _has_unresolved_part_open_claim(prior: PriorReviewDecisions) -> bool:
+    known_prior_ids = {entry.target_id for entry in prior.targets}
+    return any(
+        _PART_TARGET_ID.fullmatch(target_id) and target_id not in known_prior_ids
+        for target_id in prior.open_claim_targets
+    )
+
+
 def _global_rejection_reason(
     prior: PriorReviewDecisions,
     *,
@@ -352,6 +362,8 @@ def _global_rejection_reason(
         return "profile_digest_mismatch"
     if prior.operator_instructions_sha256 != operator_sha256:
         return "operator_instructions_mismatch"
+    if _has_unresolved_part_open_claim(prior):
+        return "unresolved_open_claim_target"
     return None
 
 

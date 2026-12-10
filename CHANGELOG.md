@@ -17,10 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Hunk-split (`part:NNNNNN`) open-claim neighbor invalidation in `daydream/review_prior.py`:** Clarified `TargetId`
-  annotations on `PriorTargetDecision.target_id` and `PriorReviewDecisions.open_claim_targets`, and mapped
+  annotations on `PriorTargetDecision.target_id` and `PriorReviewDecisions.open_claim_targets`, mapped
   `open_claim_targets` through `prior.targets` in addition to current `inputs.targets` so 1-hop neighbors of a
-  hunk-split file with an open claim still fail closed when an earlier file causes `part:NNNNNN` IDs to renumber across
-  pushes.
+  hunk-split file with an open claim still fail closed when `part:NNNNNN` IDs renumber across pushes, and failed closed
+  globally (`unresolved_open_claim_target`) when a `part:NNNNNN` entry in `open_claim_targets` is absent from
+  `prior.targets`.
 
 ## [0.49.0] - 2026-12-09
 

@@ -449,6 +449,16 @@ def test_open_claims_block_target_file_and_one_hop_neighbors(
     assert not ({*shifted_split_ids, "split_caller.py"} & admitted_shifted)
     assert {"mid.py", "caller.py", "other.py"} <= admitted_shifted
 
+    # 6. An unresolvable hunk-split part:NNNNNN ID in open_claim_targets (absent from prior.targets) fails closed.
+    without_split_part = {tid: key for tid, key in keys.items() if tid != split_ids[0]}
+    unresolved = verify_prior_decisions(
+        _prior_from_keys(without_split_part, open_claim_targets=frozenset({split_ids[0]})),
+        snap_shifted.inputs, snap_shifted.graph, graph_complete=snap_shifted.graph_complete,
+        profile_digest=_PROFILE_A, operator_sha256=None, root=snap_shifted.captured.root,
+        subject=snap_shifted.subject,
+    )
+    assert (unresolved.admitted, unresolved.reason) == ({}, "unresolved_open_claim_target")
+
 
 def test_hard_denied_paths_fail_closed_even_with_exact_hashes(tmp_path: Path) -> None:
     """Security-critical paths like auth/login.py and auth.py never admit from prior cache."""
