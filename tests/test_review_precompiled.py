@@ -23,8 +23,10 @@ from daydream.review_precompiled import (
     PrecompiledContextBlock,
     PrecompiledContextKind,
     VerifiedPrecompiledContext,
+    file_lines,
     prepare_precompiled_context,
     render_precompiled_blocks,
+    validate_precompiled_block,
     validate_precompiled_blocks,
 )
 from daydream.review_result import analyzed_subject
@@ -83,6 +85,12 @@ def test_validate_precompiled_blocks_accepts_and_normalizes_valid_inputs() -> No
     exact_max = validate_precompiled_blocks([_block(label=f"b{i}") for i in range(PRECOMPILED_CONTEXT_MAX_BLOCKS)])
     assert len(exact_max) == PRECOMPILED_CONTEXT_MAX_BLOCKS
     assert PRECOMPILED_CONTEXT_LABEL.endswith(":")
+
+    single = validate_precompiled_block(_block(path="./src/one.py", target_id="part:000007"), index=3)
+    assert (single.path, single.target_id) == ("src/one.py", "part:000007")
+    assert file_lines("") == []
+    assert file_lines("a\r\nb\n") == ["a", "b"]
+    assert file_lines("a\nb") == ["a", "b"]
 
 
 @pytest.mark.parametrize(

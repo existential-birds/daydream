@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Public embedder helpers for prior target caching and precompiled context:** Promoted `build_import_graph` in
+  `daydream/review_prior.py` (replacing internal `review_planning._import_graph`) and `file_lines` and
+  `validate_precompiled_block` in `daydream/review_precompiled.py` to public APIs so embedders do not import private
+  underscore helpers.
+
+### Fixed
+
+- **Hunk-split (`part:NNNNNN`) open-claim neighbor invalidation in `daydream/review_prior.py`:** Clarified `TargetId`
+  annotations on `PriorTargetDecision.target_id` and `PriorReviewDecisions.open_claim_targets`, and mapped
+  `open_claim_targets` through `prior.targets` in addition to current `inputs.targets` so 1-hop neighbors of a
+  hunk-split file with an open claim still fail closed when an earlier file causes `part:NNNNNN` IDs to renumber across
+  pushes.
+
 ## [0.49.0] - 2026-12-09
 
 ### Added
