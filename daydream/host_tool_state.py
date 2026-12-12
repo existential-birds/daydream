@@ -22,7 +22,8 @@ type JsonObject = dict[str, JsonValue]
 MAX_REJECTION_BYTES = 1024
 # Conservative byte/token ratio for preflight only; providers tokenize differently.
 BYTES_PER_TOKEN_ESTIMATE = 3
-# Pi 1.6.0 compaction defaults (dist/core/compaction) when native settings omit them.
+PI_VERSION = "1.10.0"
+# Pi compaction defaults (dist/core/compaction) when native settings omit them.
 PI_DEFAULT_COMPACTION = {"reserve_tokens": 16384, "keep_recent_tokens": 20000}
 
 
@@ -153,7 +154,7 @@ def native_capacity(reported: object, requirement: NativeCapacityRequirement | N
     for key, default in PI_DEFAULT_COMPACTION.items():
         value = _positive(_field(settings, key))
         evidence[key] = reserved = default if value is None else value
-        evidence[f"{key}_source"] = "pi_1.6.0_default" if value is None else "native_settings"
+        evidence[f"{key}_source"] = f"pi_{PI_VERSION}_default" if value is None else "native_settings"
         reserve += reserved
     if requirement is None:
         return evidence, None

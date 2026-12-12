@@ -201,7 +201,7 @@ one typed decision: an admitted `reviewed` or `not_reviewed` decision, a host
 `host_non_behavioral`, `host_cached_unchanged`, or `system1_skipped` decision (below).
 
 Before provider work the native extension reports the selected model's
-`contextWindow`/`maxTokens` and compaction settings (Pi 1.6.0 defaults when unset, labelled
+`contextWindow`/`maxTokens` and compaction settings (Pi 1.10.0 defaults when unset, labelled
 as such). The host requires the instructions and prompt, the largest single tool result
 (64 KiB), one recommended 32 KiB batch, the compaction reserve and kept context to fit,
 estimated at three bytes per token, and requires output for that batch; otherwise it fails
@@ -812,7 +812,7 @@ environment cannot supply hosted authority.
 |---|---|
 | Backend | Native Pi |
 | Provider / model / thinking | Operator-selected nonblank strings supported by the isolated native configuration; optional default `thinking` (defaulting to `PI_THINKING` or `"high"`) and per-phase `phases` overrides (`HostedPhaseOverride(provider=..., model=..., thinking=...)`) for `discovery`, `discovery_fast`, `cross_assignment`, `challenge`, `challenge_fast`, `change_summary`, and `diagram` |
-| Native baseline | Official Pi 1.6.0 / Node 24.18.1 |
+| Native baseline | Official Pi 1.10.0 / Node 24.18.1 |
 | Model tools | Three exact read-only grants (policy `pi-read-only-v2`): incremental-batch review work uses `HOSTED_PI_TOOLS` (stock `read`, `find`, `ls`, `grep`; charged host `review_source` lookup and `review_admit` batches; bounded `structured_output` admission); single-batch review work uses `HOSTED_PI_SINGLE_BATCH_TOOLS` (without `review_admit`); and host-tool-less submissions such as opt-in [change summaries](#change-summary) and [diagrams](#sequence-diagram) use `HOSTED_PI_SUBMISSION_TOOLS` (without `review_source` or `review_admit`). Hosted Pi enforces an exact match for each mode. |
 | Source preparation | Explicit `trusted_prepared_source=True` operator attestation |
 
