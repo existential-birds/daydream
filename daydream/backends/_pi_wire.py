@@ -125,7 +125,7 @@ class Usage(Wire):
     cost: Annotated[Cost, Obj] = Cost()
 
     def tokens(self) -> TokenUsage:
-        """Pi 1.6.0 ``usage.reasoning``, else the first valid provider spelling; input includes cache reads/writes."""
+        """Pi ``usage.reasoning``, else the first valid provider spelling; input includes cache reads/writes."""
         spellings = (self.reasoning, self.reasoningTokens, self.reasoning_tokens,
                      self.completion_tokens_details.reasoning_tokens)
         reasoning = next((count for count in spellings if count is not None), None)

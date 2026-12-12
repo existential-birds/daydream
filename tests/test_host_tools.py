@@ -361,7 +361,7 @@ async def test_http_readiness_refuses_native_limits_or_host_schemas_before_provi
             assert binding.native_limits is not None
             # 41,000 prompt/result/submission tokens plus Pi's default compaction allowances.
             assert (binding.native_limits["keep_recent_tokens_source"],
-                    binding.native_limits["required_context_tokens"]) == ("pi_1.6.0_default", 41_000 + 16_384 + 20_000)
+                    binding.native_limits["required_context_tokens"]) == ("pi_1.10.0_default", 41_000 + 16_384 + 20_000)
         admitted = await _post(client, "/admit", {"id": "late", "name": "read"})
         assert (admitted["outcome"], binding.authority_open, binding.calls) == ("fatal", False, 0)
 

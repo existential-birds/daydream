@@ -382,7 +382,7 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProces
 
     async def fake_exec(*argv: str, env: dict[str, str], **_kwargs: object) -> FakeCliProcess:
         assert argv[0] == "pi"
-        version = "1.5.0" if case == "old-version" else "1.6.0"
+        version = "1.6.0" if case == "old-version" else "1.10.0"
         proc = FakeCliProcess([version] if "--version" in argv else [], hang="--version" not in argv)
         procs.append(proc)
         if "--version" not in argv:

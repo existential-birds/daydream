@@ -36,6 +36,7 @@ from daydream.backends import (
 from daydream.backends._pi_wire import HEADERS, LABEL, ROUTING_HEADERS, Event, Message, StreamMeta, Usage
 from daydream.backends.driver import ExitStatus, SpawnSpec, StreamStalledError, current_lifecycle, process_exit_message
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
+from daydream.host_tool_state import PI_VERSION
 from daydream.redaction import redact_structured_text, scrub_literals
 from daydream.retry import decode_retry_seconds, message_category
 from daydream.review_budget import BudgetExhausted
@@ -226,7 +227,7 @@ class PiStream:
         if self.plan.hosted:
             raise UnsupportedHostedPolicy(
                 "Hosted Pi native readiness failed; required stock tools and packaged helpers must be supported by "
-                "official Pi 1.6.0 / Node 24.18.1")
+                f"official Pi {PI_VERSION} / Node 24.18.1")
         raise PiError("Required native binding is unavailable", category="HOST_TOOLS")
 
     def _observe(self, message: Message) -> None:

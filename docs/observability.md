@@ -148,7 +148,7 @@ headers (`after_provider_response`, never auth/cookie/credential headers), passi
 (`provider_stream_event` + `message_end` → `daydream_provider_stream_meta` bounded under 4 MiB only
 when `upstream_provider`, `prompt_token_ids`, `token_ids`, or `logprobs` without raw `bytes` appear),
 first-token latency (`ttft_ns` from monotonic `message_start` to first non-empty `message_update`
-delta, omitted without streaming deltas), Pi 1.6.0 `usage.reasoning` (with fallbacks) and
+delta, omitted without streaming deltas), Pi `usage.reasoning` (with fallbacks) and
 `cacheWrite`, and assembled wire system prompts via the `agent_start` hook (`daydream_system_prompt`).
 Pi tool observations unwrap `AgentToolResult.content` to the exact model-visible text blocks
 (newline-joined, or serialized `content` for non-text blocks), forward validated native `durationMs`

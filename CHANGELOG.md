@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `validate_precompiled_block` in `daydream/review_precompiled.py` to public APIs so embedders do not import private
   underscore helpers.
 
+### Changed
+
+- Pi host tools now require Pi `1.10.0`. Upgrade from `1.6.0` before running bound reviews.
+  Hosted reviews still require Node `24.18.1`.
+
 ### Fixed
 
 - **Hunk-split (`part:NNNNNN`) open-claim neighbor invalidation in `daydream/review_prior.py`:** Clarified `TargetId`
