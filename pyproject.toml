@@ -45,7 +45,7 @@ dev = [
     "vulture>=2.13",
     "complexipy>=9.0.0",
     "import-linter>=2.0",
-    "types-psutil>=7.2.2.20261111,<8",
+    "types-psutil>=7.2.2.20261206,<8",
     "actionlint-py==1.7.12.25",
     # Exact pin: the ATIF export contract test validates against this Harbor release's own validator and usage reader.
     "harbor==0.28.0",
