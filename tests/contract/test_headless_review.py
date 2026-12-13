@@ -95,10 +95,14 @@ def _sealed_evidence(repo: Path, result: ReviewResult, atif: Path) -> list[dict[
 
 
 def test_pinned_local_review_is_offline_and_reports_what_it_analysed(
-    tiny_diff_target: Path, tmp_path: Path, offline: StubBackend,
+    tiny_diff_target: Path, tmp_path: Path, offline: StubBackend, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The committed head is reviewed against the pinned base, never the checkout's uncommitted edits."""
+    """The committed head is reviewed against the pinned base, never the checkout's uncommitted edits; a
+    credential quoted in a finding is redacted in the result file as in evidence."""
     stub = offline
+    monkeypatch.setenv("REVIEW_SERVICE_TOKEN", "env-credential-4711")
+    stub.review_claims = [{"title": "Sample issue", "file": "App.tsx", "line": None,
+                           "claim": "Logs env-credential-4711 to stdout."}]
     repo = tiny_diff_target
     head, base, merge_base = (git(repo, "rev-parse", "HEAD"), git(repo, "rev-parse", "main"),
                               git(repo, "merge-base", "main", "HEAD"))
@@ -121,6 +125,8 @@ def test_pinned_local_review_is_offline_and_reports_what_it_analysed(
         "diff_key": hashlib.sha256(expected.read_bytes()).hexdigest(), "source_id": None}
     assert (tmp_path / "bundle" / "diff.patch").read_bytes() == expected.read_bytes()
     assert [finding["description"] for finding in result.findings] == ["Sample issue"]
+    assert "env-credential-4711" not in (tmp_path / "out" / "result.json").read_text()
+    assert "[REDACTED" in str(result.findings[0]["rationale"])
     # Only host-tool review turns ran: no fix, verify or test turn, and each reviewer read the frozen description.
     assert all(call["review_instructions"] is not None for call in stub.calls)
     assert [call["historical_context"] for call in stub.calls if "historical_context" in call] == [

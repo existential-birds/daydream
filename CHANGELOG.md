@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **The headless result file is redacted ([docs/headless.md](docs/headless.md#result-file)):** `--result-out`'s
+  `findings` pass the redaction policy evidence records do, so a credential or the value of a secret-named
+  environment variable quoted in a finding no longer reaches the file in clear text.
+
 ## [0.50.0] - 2026-12-13
 
 ### Added
