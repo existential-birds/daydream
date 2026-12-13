@@ -21,6 +21,7 @@ from daydream.diagnostics import format_verbose_exception, sanitize_verbose_mess
 from daydream.evidence.recorder import flush_active_signal_recorders
 from daydream.git.models import WrongBranchError
 from daydream.run_context import active_backends
+from daydream.run_result import EXIT_CANCELLED
 from daydream.run_spec import RunSpec
 from daydream.runner import run
 from daydream.ui import print_error, print_warning
@@ -89,7 +90,7 @@ def _run(spec: RunSpec) -> int:
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Run the verb-first CLI: each verb owns its exit code; 130 on interrupt, 1 on a fatal error.
+    """Run the verb-first CLI: each verb owns its exit code; ``EXIT_CANCELLED`` on interrupt, 1 on a fatal error.
 
     Only an exact bare ``--verbose`` before any ``--`` adds redacted diagnostics, read before configuration.
     """
@@ -105,7 +106,7 @@ def main(argv: list[str] | None = None) -> None:
             request = _request(argv)
             sys.exit(_run(request) if isinstance(request, RunSpec) else request)
         except KeyboardInterrupt:
-            sys.exit(130)
+            sys.exit(EXIT_CANCELLED)
         except WrongBranchError as exc:
             # The runner re-raises so this entry point owns the base-branch refusal's rendering.
             console.print()

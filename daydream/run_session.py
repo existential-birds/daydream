@@ -22,6 +22,7 @@ from daydream.run_spec import (
     FindingsExportMode,
     FixLoopMode,
     FlowMode,
+    LocalRepo,
     LocalReviewMode,
     ModelPolicy,
     PinnedRepo,
@@ -119,8 +120,11 @@ def resolve_github_session(
     if execution is not None:
         login = github_app.resolve_user_identity(execution.auth)
         return github_app.ResolvedGitHubSession(identity=github_app.GitHubIdentity(login), execution=execution)
+    posting = posts_to_github(spec, repo)
+    if isinstance(spec.github, LocalRepo) and not posting:
+        return github_app.ResolvedGitHubSession(github_app.GitHubIdentity("unknown"), github_app.GitHubExecutionInput())
     pinned = spec.github.slug if isinstance(spec.github, PinnedRepo) else None
-    return github_app.resolve_run_identity(target_dir, pinned, is_posting=posts_to_github(spec, repo))
+    return github_app.resolve_run_identity(target_dir, pinned, is_posting=posting)
 
 
 def resolve_github_target(target_dir: Path, spec: RunSpec, session: github_app.ResolvedGitHubSession) -> GitHubTarget:

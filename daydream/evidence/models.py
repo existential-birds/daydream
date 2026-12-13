@@ -98,9 +98,11 @@ class _Record(BaseModel):
 
 
 class OpenRecord(_Record):
-    """Run, document and backend identity; always the first record."""
+    """Run, document and backend identity; always the first record, carrying the document format version
+    (docs/observability.md#local-evidence)."""
 
     kind: Literal["open"] = "open"
+    schema_version: Literal["daydream.evidence.v1"] = "daydream.evidence.v1"
     session_id: str
     trajectory_id: str
     descriptor: str = ""

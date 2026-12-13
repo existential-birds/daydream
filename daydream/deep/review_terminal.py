@@ -296,13 +296,16 @@ def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | Non
                                   summary_path=dd / "review-summary.json")  # fmt: skip
     ctx.review.terminal = TerminalReview(result=result, items=items, confidence=sealed.confidence, risk=sealed.risk,
                                          change_summary=sealed.change_summary)  # fmt: skip
-    # Embedded evaluation consumes the same validated result as publication, before optional rendering.
+    # The run outcome records every sealed state; embedded evaluation consumes the same validated result as
+    # publication, before optional rendering.
     context = current_run_context()
-    if handed_over and context is not None and context.review_result_handler is not None:
-        validate_terminal_result(result)
+    if context is not None:
         usage = {} if (ledger := root_usage()) is None else ledger.usage()
-        context.review_result_handler(FinalizedReview(copy.deepcopy(result), copy.deepcopy(items), usage,
-                                                      summary.model_dump(mode="json")))  # fmt: skip
+        finalized = FinalizedReview(result, items, usage, summary.model_dump(mode="json"))
+        context.outcome.review = copy.deepcopy(finalized)
+        if handed_over and context.review_result_handler is not None:
+            validate_terminal_result(result)
+            context.review_result_handler(copy.deepcopy(finalized))
     try:
         ctx.review.report_context = refresh_review_report(ctx, no_diff=not program.review.targets)
     except (OSError, ValueError, TypeError, RecursionError, ArtifactSourceUnavailableError) as exc:

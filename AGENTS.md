@@ -216,6 +216,7 @@ rules in these owners rather than expanding this file with defaults and inventor
 | Change | Required reference |
 |--------|--------------------|
 | Run modes, step order, hooks, configuration | [Customization and flow contract](docs/extensions.md), [repository policy](daydream/repo_config.py); defaults in `config.py`, precedence in `run_spec.ModelPolicy` |
+| Headless review options, result file, exit codes, format versions | [Headless review](docs/headless.md); `run_result.py` owns the result file |
 | Review program, host tools, budgets/retries | [Committed review](docs/runtime.md#committed-review-requestresult), [review assignments](daydream/review_stage_inputs.py), [budget ledger](docs/runtime.md#budget-ledger), [retry policy](daydream/retry.py) |
 | Finding identity | [Finding identity](docs/extensions.md#finding-identity), [built-in flow steps](docs/extensions.md#built-in-flows-and-steps); `review_result.py` owns item identity |
 | Fix, verify, test, commit, remote CI | [Flow gates](docs/extensions.md#built-in-flows-and-steps), [validation contracts](docs/runtime.md#validation-and-repair), [repair turns](docs/extensions.md#repair-turns-test-step) |

@@ -708,8 +708,9 @@ described under [review confidence](#review-confidence) and [review risk](#revie
 [`git.snapshot.capture_source`](../daydream/git/snapshot.py) owns accepted
 before/after contents, eligible population, scope, full target inventory and native
 materialization. Ordinary review mode uses this same owner; comment and commit-bound
-`--findings-out` select an independently pinned committed PR subject instead, with a
-visible exclusion notice when the checkout is dirty. Improve retains its separate
+`--findings-out` select an independently pinned committed PR subject instead, and a
+[headless review](headless.md) pinned with `--approved-head-sha` selects the committed
+`HEAD`, each with a visible exclusion notice when the checkout is dirty. Improve retains its separate
 audit-workspace population policy.
 
 Fixing reviews the checkout as is, including its tracked working-tree edits. When such

@@ -14,6 +14,7 @@ from daydream import config
 from daydream.github_app import GitHubIdentity
 from daydream.hooks import Hooks
 from daydream.retry import OutageCircuit
+from daydream.run_result import RunOutcome
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
@@ -40,15 +41,16 @@ _current_context: ContextVar[RunContext | None] = ContextVar("daydream_run_conte
 
 
 class RunContext:
-    """One run's immutable policy, hooks, active backends and shared retry-outage circuit."""
+    """One run's immutable policy, hooks, active backends, shared retry-outage circuit and recorded outcome."""
 
     def __init__(
         self, policy: InteractionPolicy, *, github_identity: GitHubIdentity | None = None,
         review_result_handler: Callable[[FinalizedReview], None] | None = None,
-        hooks: Hooks | None = None,
+        hooks: Hooks | None = None, outcome: RunOutcome | None = None,
     ) -> None:
         self.policy = policy
         self.hooks = hooks or Hooks()
+        self.outcome = outcome or RunOutcome()
         self.github_identity = github_identity or GitHubIdentity("unknown")
         self.review_result_handler = review_result_handler
         self.outage_circuit = OutageCircuit(failure_threshold=config.RETRY_CIRCUIT_FAILURE_THRESHOLD,

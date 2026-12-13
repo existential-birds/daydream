@@ -14,7 +14,9 @@ from daydream.backends import (
     InputTransport,
     ResultEvent,
     TextEvent,
+    TokenUsage,
     ToolStartEvent,
+    UsageEvent,
 )
 from daydream.host_tools import HostToolBinding, HostToolEndpoint
 from tests.harness.backend import harness_capabilities
@@ -93,6 +95,8 @@ class StubBackend:
         self.review_failure: BaseException | None = None
         # Called with the assignment kind after acceptance and before native settlement.
         self.review_after_acceptance: Callable[[str], None] | None = None
+        # Reported as the total usage of every host-tool turn (reviewers and judges).
+        self.hosted_usage: TokenUsage | None = None
         self.fanout_concurrency: int = 4
         self.calls: list[dict[str, Any]] = []
         # Fail this file's batched fix turn; its per-finding fallback turns succeed.
@@ -198,6 +202,8 @@ class StubBackend:
             value = judge_answer(*judged) if judged is not None else self._scripted_review(prompt, host_tools)
             host_tools.admit("terminal", "structured_output", value, terminal=True)
             accepted = host_tools.submit("terminal", value)
+            if self.hosted_usage is not None:
+                yield UsageEvent(scope="total", usage=self.hosted_usage, model_name=self.model)
             if judged is None and self.review_after_acceptance is not None:
                 self.review_after_acceptance("challenge" if "verdicts" in value else "discovery")
             host_tools.native_settled = True
