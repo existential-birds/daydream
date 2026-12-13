@@ -96,13 +96,14 @@ def export_views(views: Sequence[DocumentView]) -> AtifExport:
     (root,) = roots
     if any(view.session_id != root.session_id for view in views):
         raise EvidenceError("evidence document belongs to another run")
-    forks = [view for view in views if view is not root]
+    forks = sorted((view for view in views if view is not root), key=lambda view: view.trajectory_id)
     files = {view.trajectory_id: subagent_file(view.trajectory_id, root.session_id) for view in forks}
     if len(files) != len(forks):
         raise EvidenceError("evidence documents need unique trajectory ids")
-    by_parent: dict[str | None, list[DocumentView]] = {}
-    for view in forks:
-        by_parent.setdefault(view.parent_trajectory_id, []).append(view)
+    by_parent: dict[str, list[DocumentView]] = {}
+    for view in forks:  # a fork whose parent kept no document is embedded under the root, so it is metered once
+        parent = view.parent_trajectory_id
+        by_parent.setdefault(parent if parent in files else root.trajectory_id, []).append(view)
 
     def embedded(trajectory_id: str) -> list[JsonValue]:
         return [_trajectory(child, files, embedded(child.trajectory_id)) for child in by_parent.get(trajectory_id, [])]
@@ -121,9 +122,12 @@ def export_path(path: Path) -> AtifExport:
 
 
 def write_export(export: AtifExport, out_dir: Path) -> Path:
-    """Write the root and flat subagent files, refusing to replace an existing one; return the root path."""
+    """Write the root and flat subagent files, refusing before writing any if one exists; return the root path."""
+    files = {out_dir / name: trajectory for name, trajectory in ((ROOT_FILE, export.root), *export.subagents.items())}
+    if existing := sorted(path.name for path in files if path.exists()):
+        raise FileExistsError(f"refusing to replace {', '.join(existing)} in {out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
-    for name, trajectory in ((ROOT_FILE, export.root), *export.subagents.items()):
-        with (out_dir / name).open("x", encoding="utf-8") as handle:
+    for path, trajectory in files.items():
+        with path.open("x", encoding="utf-8") as handle:
             handle.write(json.dumps(trajectory, indent=2) + "\n")
     return out_dir / ROOT_FILE

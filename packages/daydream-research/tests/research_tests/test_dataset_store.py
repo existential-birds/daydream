@@ -703,8 +703,9 @@ async def test_multi_fork_dedup_reduces_shard_size_and_preserves_legacy_compatib
         assert parse_run(reversed_record)["run_id"] == run_id
         exported = export_path(record_path)
         assert len(exported.subagents) == 7
-        assert all(TrajectoryValidator().validate(trajectory) for trajectory in (exported.root,
-                                                                                   *exported.subagents.values()))
+        for trajectory in (exported.root, *exported.subagents.values()):
+            validator = TrajectoryValidator()
+            assert validator.validate(trajectory), validator.get_errors()
 
     # Conflicting fork wrapper fields are still rejected across both new and legacy shards.
     bad_root = copy.deepcopy(root_view)

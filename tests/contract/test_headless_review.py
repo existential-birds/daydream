@@ -85,6 +85,8 @@ def _sealed_evidence(repo: Path, result: ReviewResult, atif: Path) -> list[dict[
     for path in atif.glob("trajectory*.json"):
         validator = TrajectoryValidator()
         assert validator.validate(path), validator.get_errors()
+    exported = json.loads((atif / "trajectory.json").read_text())
+    assert exported["extra"].get("partial", False) is (result.state != "complete")  # an unfinished run is partial
     usage = load_model_usage_from_trajectory(atif / "trajectory.json")
     assert usage is not None
     assert {key: sum(getattr(model, field) for model in usage.values()) for key, field in _HARBOR_USAGE.items()} == {

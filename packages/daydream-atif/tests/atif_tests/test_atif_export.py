@@ -6,6 +6,7 @@ damaged documents and signal snapshots. A change to the evidence format that bre
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -43,7 +44,8 @@ def _fail_text_policy(_text: str, _literals: object = ()) -> str:
 
 
 async def _forked_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A finished run with a redacted fork, an empty fork and a nested challenge fork."""
+    """A finished run with a redacted fork, a nested challenge fork, and an orphan whose step-less parent fork
+    kept no document."""
     run_dir = tmp_path / "runs" / "run"
     recorder = make_recorder(tmp_path, path=run_document_path(run_dir), session_id="run", artifact_run_dir=run_dir)
     async with recorder, dispatch_scope(recorder, phase=DaydreamPhase.REVIEW, descriptors=["a"]) as dispatch, \
@@ -58,8 +60,9 @@ async def _forked_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             with monkeypatch.context() as patcher:
                 patcher.setattr("daydream.redaction._redact_plain", _fail_text_policy)
                 observe_text_and_result(invocation, "failed step sk-harbor-fail-secret")
-        async with fork_scope(child, "nested"):
-            pass  # A fork that records no step keeps no document.
+        async with fork_scope(child, "nested") as empty, fork_scope(empty, "orphan") as orphan, \
+                orphan.invocation(phase=DaydreamPhase.CHALLENGE) as invocation:
+            observe_text_and_result(invocation, "orphaned leaf")  # Its step-less parent keeps no document.
         async with fork_scope(child, "challenge") as nested, \
                 nested.invocation(phase=DaydreamPhase.CHALLENGE) as invocation:
             observe_text_and_result(invocation, "nested challenge")
@@ -67,18 +70,20 @@ async def _forked_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 async def test_export_embeds_forks_once_and_writes_flat_subagent_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Forks nest under their parents for usage and exist once as flat files for traces; the run's run record
-    exports the same trajectories, and an export never replaces an earlier one's files."""
+    """Forks nest under their parents (an orphan under the root) for usage and exist once as flat files for
+    traces; both run-record forms export the same trajectories, and an export never replaces earlier files."""
     run_dir = await _forked_run(tmp_path, monkeypatch)
     root, subagents = _validated_export(run_dir, tmp_path / "export")
+    assert capsys.readouterr().out == f"{tmp_path / 'export' / 'trajectory.json'}\n"
     assert "sk-harbor-" not in json.dumps(root) + json.dumps(subagents)
     assert [step["llm_call_count"] for step in root["steps"]] == [0]
-    (fork,) = root["subagent_trajectories"]
+    fork, orphan = root["subagent_trajectories"]
+    assert (fork["trajectory_id"], orphan["trajectory_id"]) == ("run:dispatch:1:fork:1", "run:orphan")
     assert [nested["trajectory_id"] for nested in fork["subagent_trajectories"]] == ["run:challenge"]
     assert sorted(document["trajectory_id"] for document in subagents.values()) == [
-        "run:challenge", "run:dispatch:1:fork:1"]
+        "run:challenge", "run:dispatch:1:fork:1", "run:orphan"]
     # The dispatch step's reference resolves to the flat file a trace viewer discovers.
     (ref,) = root["steps"][0]["observation"]["results"][0]["subagent_trajectory_ref"]
     flat_fork = subagents[ref["trajectory_path"]]
@@ -102,7 +107,20 @@ async def test_export_embeds_forks_once_and_writes_flat_subagent_files(
 
     record = write_run_record(tmp_path / "run-record.jsonl", "run", run_dir_documents(run_dir))
     assert _validated_export(record, tmp_path / "export-record") == (root, subagents)
-    assert main(["export", str(run_dir), str(tmp_path / "export")]) == 1
+    envelope, *documents = (json.loads(line) for line in record.read_text().splitlines())
+    envelope["trajectories"]["value"]["documents"] = documents[::-1]  # the embedded form, in any order
+    embedded = tmp_path / "run-record.json"
+    embedded.write_text(json.dumps(envelope))
+    assert _validated_export(embedded, tmp_path / "export-embedded") == (root, subagents)
+    for field, forged in (("sha256", "0" * 64), ("trajectory_id", "run:other")):  # bytes, then identity
+        envelope["trajectories"]["value"]["documents"] = [{**documents[0], field: forged}, *documents[1:]]
+        embedded.write_text(json.dumps(envelope))
+        assert main(["export", str(embedded), str(tmp_path / f"export-{field}")]) == 1
+    earlier = tmp_path / "export-earlier"
+    earlier.mkdir()
+    (earlier / next(iter(subagents))).write_text("earlier\n")
+    assert main(["export", str(run_dir), str(earlier)]) == 1
+    assert [path.name for path in earlier.iterdir()] == [next(iter(subagents))]  # nothing written beside it
 
 
 @pytest.mark.parametrize("damage", ["truncated", "resequenced", "appended", "resealed"])
@@ -118,14 +136,18 @@ async def test_damaged_evidence_exports_as_partial_never_complete(
         lines[-1] = lines[-1].rstrip(b"\n")
     elif damage == "resequenced":
         del lines[1]
-    elif damage == "appended":
-        lines.append(lines[-1])
+    elif damage == "appended":  # a second seal, valid for every byte before it
+        seal = {**json.loads(lines[-1]), "seq": len(lines), "record_count": len(lines),
+                "sha256": hashlib.sha256(b"".join(lines)).hexdigest()}
+        lines.append(json.dumps(seal).encode() + b"\n")
     else:
         lines[-1] = lines[-1].replace(b'"sha256":"', b'"sha256":"0')
     document.write_bytes(b"".join(lines))
     root, _subagents = _validated_export(run_dir, tmp_path / "export")
     assert root["extra"]["partial"] is True
     assert "run_ended_at" not in root["extra"]
+    if damage == "resequenced":  # nothing after the gap is read: the dispatch step is lost with it
+        assert [step["source"] for step in root["steps"]] == ["system"]
 
 
 async def test_a_signal_snapshot_exports_its_in_flight_work_as_partial(tmp_path: Path) -> None:
