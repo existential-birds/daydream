@@ -19,6 +19,7 @@ import pytest
 from daydream import cli
 from daydream.backends import TokenUsage
 from daydream.evidence.journal import verify_run_evidence
+from daydream.evidence.recorder import EvidenceRecorder
 from daydream.github_app import APP_ID_ENV
 from daydream.run_result import EXIT_CANCELLED, ReviewResult
 from tests.harness.fake_clock import FakeClock
@@ -52,7 +53,9 @@ def _headless(repo: Path, out: Path, *extra: str, head: str | None = None) -> tu
             *extra]
     with pytest.raises(SystemExit) as exc:
         cli.main(argv)
-    return exc.value.code, ReviewResult.model_validate_json((out / "result.json").read_text())
+    result = ReviewResult.model_validate_json((out / "result.json").read_text())
+    assert result.exit_code == exc.value.code  # the result file reports the process exit code
+    return exc.value.code, result
 
 
 def _usage(turns: int) -> dict[str, int]:
@@ -146,3 +149,21 @@ def test_an_unfinished_review_seals_its_evidence_and_reports_why(
     assert result.reason_codes
     assert result.usage == _usage(len(stub.calls))
     _sealed_evidence(tiny_diff_target, result)
+
+
+def test_a_requested_evidence_output_that_cannot_be_written_reports_exit_code_2(
+    tiny_diff_target: Path, tmp_path: Path, offline: StubBackend, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``--trajectory`` file that cannot be written when the run ends fails it with exit code 2, and the result
+    file reports that code rather than a generic failure."""
+    write_final = EvidenceRecorder.write_final
+
+    def fail_root_write(recorder: EvidenceRecorder) -> None:
+        if recorder.parent is None:
+            raise OSError("disk full")
+        write_final(recorder)
+
+    monkeypatch.setattr(EvidenceRecorder, "write_final", fail_root_write)
+    code, result = _headless(tiny_diff_target, tmp_path / "out", "--trajectory", str(tmp_path / "evidence.jsonl"))
+    assert (code, result.state) == (2, "failed")
+    assert offline.calls

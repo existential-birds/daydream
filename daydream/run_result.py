@@ -61,10 +61,14 @@ class ReviewResult(StrictModel):
     usage: dict[str, JsonValue]
 
 
-def interrupted(exc: BaseException) -> bool:
-    """Whether a run ended by interruption: a signal's ``KeyboardInterrupt`` or cancellation, even grouped."""
+def exit_status(exc: BaseException) -> int:
+    """The process exit code of a run that raised *exc*: a ``SystemExit``'s own code, ``EXIT_CANCELLED`` for a
+    signal's ``KeyboardInterrupt`` or cancellation (even grouped), otherwise ``EXIT_FAILED``."""
+    if isinstance(exc, SystemExit):
+        return exc.code if isinstance(exc.code, int) else 0 if exc.code is None else EXIT_FAILED
     kinds = (KeyboardInterrupt, anyio.get_cancelled_exc_class())
-    return exc.split(kinds)[1] is None if isinstance(exc, BaseExceptionGroup) else isinstance(exc, kinds)
+    grouped = isinstance(exc, BaseExceptionGroup) and exc.split(kinds)[1] is None
+    return EXIT_CANCELLED if grouped or isinstance(exc, kinds) else EXIT_FAILED
 
 
 @dataclass

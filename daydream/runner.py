@@ -39,7 +39,7 @@ from daydream.review_planning import capture_review_workspace
 from daydream.review_profile import ProfileError, ResolvedProfile, resolve_profile
 from daydream.run_artifacts import RunArtifacts, RunWriteCapture, finalize_run_artifacts
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_gate, resolve_run_context
-from daydream.run_result import EXIT_CANCELLED, EXIT_FAILED, RunOutcome, interrupted
+from daydream.run_result import EXIT_FAILED, RunOutcome, exit_status
 from daydream.run_session import BackendInputs, BackendPool, RunSession, resolve_github_session, resolve_github_target
 from daydream.run_spec import (
     DumpBundle,
@@ -150,7 +150,7 @@ async def run(
     try:
         code = await _run(spec, outcome, private_base, execution, review_result_handler, hooks or Hooks())
     except BaseException as exc:
-        _write_result(spec, outcome, EXIT_CANCELLED if interrupted(exc) else EXIT_FAILED)
+        _write_result(spec, outcome, exit_status(exc))
         raise
     return _write_result(spec, outcome, code)
 
