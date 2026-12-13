@@ -4,12 +4,12 @@ version = "0.50.1"
 description = "Automated code review and fix loop using Claude"
 requires-python = ">=3.14"
 dependencies = [
-    "claude-agent-sdk==0.2.190",
+    "claude-agent-sdk==0.2.191",
     # Claude and Codex host tools serve lowlevel MCP 2.x Server constructor handlers (`on_list_tools`/`on_call_tool`)
     # and read per-call `params.meta` for Claude tool-call correlation.
     "mcp>=2.3.0,<3",
     # Codex host tools serve that SDK's streamable HTTP transport on loopback; the floor is the SDK's own.
-    "uvicorn>=0.55.0,<1",
+    "uvicorn>=0.56.0,<1",
     "anyio>=4.16.0",
     "rich>=15.0.0",
     "pydantic>=2.14.4",
@@ -37,7 +37,7 @@ dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-xdist>=3.6",
-    "ruff>=0.17.6",
+    "ruff>=0.17.7",
     "pyyaml>=6.0.4",  # workflow-template tests parse YAML; runtime YAML lives in daydream-improve
     "types-pyyaml>=6.0.12.20261113",
     "types-protobuf>=7.35.1.20261122",
