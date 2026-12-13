@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Install the shipped wheel with its locked dependencies, without the checkout's environment.
+# Install the shipped wheels (core and the lockstep daydream-atif) with locked dependencies,
+# without the checkout's environment.
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -8,6 +9,8 @@ trap 'rm -rf "$work_dir"' EXIT
 
 uv build --wheel --out-dir "$work_dir" "$repo_root"
 wheel=("$work_dir"/*.whl)
+uv build --wheel --package daydream-atif --out-dir "$work_dir/atif" "$repo_root"
+atif_wheel=("$work_dir"/atif/*.whl)
 python="$(uv python find 3.14)"
 "$python" - "${wheel[0]}" "$repo_root" <<'PY'
 import sys
@@ -29,6 +32,16 @@ uv export --project "$repo_root" --frozen --no-dev --no-emit-project --format re
 cd "$work_dir"
 uv venv --python "$python" runtime
 uv pip install --python runtime/bin/python --require-hashes -r runtime.lock
-uv pip install --python runtime/bin/python --no-deps "${wheel[0]}"
+uv pip install --python runtime/bin/python --no-deps "${wheel[0]}" "${atif_wheel[0]}"
 uv pip check --python runtime/bin/python
 runtime/bin/python -I -c 'from daydream.cli import main'
+# daydream-atif is released in lockstep: its version is core's, and `uv pip check` proved its core pin.
+runtime/bin/python -I - <<'PY'
+import sys
+from importlib.metadata import version
+
+core, atif = version('daydream'), version('daydream-atif')
+if atif != core:
+    sys.exit(f'daydream-atif {atif} is not released with daydream {core}')
+PY
+runtime/bin/daydream-atif export --help > /dev/null

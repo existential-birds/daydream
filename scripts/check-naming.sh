@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # #1093 naming gate: fails nonzero when a project-owned versioned identifier
 # reappears anywhere in tracked files. External tool-protocol version strings
-# (Anthropic hook API, vendored ATIF, HoneyHive/OTel API versions, ...) name
+# (Anthropic hook API, HoneyHive/OTel API versions, ...) name
 # external contracts, not project corpus generations, and are allowlisted
 # inline below — each entry carries a one-line comment naming that contract.
 set -euo pipefail
@@ -23,10 +23,9 @@ EXCLUDED_PATHS=(
 # ``grep -vE`` drops allowlisted hits before the report loop. Each alternative
 # names the external contract it covers — keep these narrow so a project-owned
 # versioned name can never hide behind one:
-#   ATIF              Harbor ATIF trajectory format (vendored, externally versioned)
 #   honeyhive\.ai/v2  HoneyHive SaaS API version in the URL
 #   opentelemetry.*v1 OpenTelemetry protobuf/API v1 versions
-ALLOWLIST_RE='ATIF|honeyhive\.ai/v2|opentelemetry.*v1'
+ALLOWLIST_RE='honeyhive\.ai/v2|opentelemetry.*v1'
 
 # One git grep over the tracked tree, excluding the out-of-scope paths above and
 # dropping allowlisted lines before formatting the report. ``|| true`` keeps the

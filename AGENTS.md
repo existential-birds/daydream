@@ -149,9 +149,10 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
   Preserve genuine user turns and the native assistant/tool conversation history.
 - Record evidence only through `evidence/` ([local evidence](docs/observability.md#local-evidence)); observability
   projects it one way and `evidence/` never imports `observability/`.
-  ATIF export lives outside the package in `tools/harbor_export/`, using the vendored models
-  without adding Harbor as a dependency; `daydream` never imports it. Follow
-  [the vendoring policy](tools/harbor_export/atif/NOTICE): re-vendor wholesale, no local patches.
+  ATIF export is the `daydream-atif` workspace package, released in lockstep with core: it reads
+  only [the documented format](docs/observability.md#local-evidence), never imports `daydream`,
+  and core never imports it (import-linter enforced). Harbor is a test-only dependency of its
+  [export contract](docs/headless.md#export-as-atif).
 - Resolve the private artifact owner once and pass the same owner/session through
   workspace, recorder, and orchestrators. Route generated files through that session;
   join writers before freezing evidence, then bundle/capture/publish. Refuse a

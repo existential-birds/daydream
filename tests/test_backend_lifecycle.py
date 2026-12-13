@@ -44,8 +44,8 @@ assert not any(name == "daydream" or name.startswith("daydream.") for name in sy
 sys.modules["claude_agent_sdk"] = None
 # The host endpoint serves MCP only for an invocation that carries host tools.
 sys.modules["mcp"] = sys.modules["uvicorn"] = None
-# ATIF export is benchmark-only: recording and every evidence consumer must run without it.
-sys.modules["tools.harbor_export"] = sys.modules["harbor"] = None
+# ATIF export is the separate daydream-atif package: recording and every evidence consumer run without it.
+sys.modules["daydream_atif"] = sys.modules["harbor"] = None
 MODULES = {"antigravity": "daydream_backend_antigravity", **{name: f"daydream.backends.{name}"
                                                              for name in ("claude", "codex", "pi")}}
 ADAPTERS = set(MODULES.values())

@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import anyio
 import pytest
+from harbor.models.trajectories import Step
 
 from daydream import redaction as redaction_mod
 from daydream.agent import run_agent
@@ -38,7 +39,6 @@ from daydream.redaction import FAILED, RedactOutcome
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_clock import sequential_iso_clock
 from tests.harness.trajectory import make_recorder, observe_text_and_result, read_trajectory
-from tools.harbor_export.harbor import export_views
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -73,7 +73,8 @@ async def test_diagnostics_are_json_safe_redacted_and_fail_closed(tmp_path: Path
         UsageEvent("turn", TokenUsage(5, 3, 0), cost_usd=0.001, message_id="m1"), TurnEndEvent(message_id="m1"),
         DiagnosticEvent(code="post_turn_lifecycle", message="cleanup", metadata={"calls": 0}),
         _END, UsageEvent("turn", TokenUsage(2, 1, 0), cost_usd=0.002, message_id="m-late"))
-    export_views(read_trajectory(cast("EvidenceRecorder", inv.recorder).path), ())
+    for step in read_trajectory(cast("EvidenceRecorder", inv.recorder).path)["steps"]:
+        Step.model_validate(step)  # each recorded step is a valid ATIF step
     first, late = steps
     assert (first["llm_call_count"], first["metrics"]["prompt_tokens"], first["metrics"]["completion_tokens"]) == (
         1, 7, 4)

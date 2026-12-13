@@ -47,6 +47,9 @@ dev = [
     "import-linter>=2.0",
     "types-psutil>=7.2.2.20261111,<8",
     "actionlint-py==1.7.12.25",
+    # Exact pin: the ATIF export contract test validates against this Harbor release's own validator and usage reader.
+    "harbor==0.28.0",
+    "daydream-atif",
     "daydream-backend-antigravity",
     "daydream-improve",
     "daydream-research[hub]",
@@ -56,6 +59,7 @@ dev = [
 members = ["packages/*"]
 
 [tool.uv.sources]
+daydream-atif = { workspace = true }
 daydream-backend-antigravity = { workspace = true }
 daydream-improve = { workspace = true }
 daydream-research = { workspace = true }
@@ -92,6 +96,8 @@ enable_error_code = [
 namespace_packages = true
 explicit_package_bases = true
 mypy_path = [
+    "packages/daydream-atif/src",
+    "packages/daydream-atif/tests",
     "packages/daydream-backend-antigravity/src",
     "packages/daydream-backend-antigravity/tests",
     "packages/daydream-improve/src",
@@ -113,6 +119,11 @@ disallow_any_explicit = true
 [[tool.mypy.overrides]]
 # No types-huggingface_hub exists on PyPI (verified); boundary stays Any-typed.
 module = ["huggingface_hub", "huggingface_hub.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# Harbor ships no py.typed marker; it is a test-only dependency of the ATIF export contract.
+module = ["harbor", "harbor.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
@@ -171,7 +182,7 @@ quiet = false
 failed = true
 
 [tool.importlinter]
-root_packages = ["daydream", "daydream_improve", "daydream_research"]
+root_packages = ["daydream", "daydream_atif", "daydream_improve", "daydream_research"]
 
 [[tool.importlinter.contracts]]
 name = "core never imports the Improve plugin"
@@ -186,6 +197,12 @@ type = "forbidden"
 source_modules = ["daydream"]
 forbidden_modules = ["daydream_research"]
 broken_contract_guidance = "daydream_research depends on daydream one way; core owns only the run-record wire format (daydream.run_record)."
+
+[[tool.importlinter.contracts]]
+name = "core and the ATIF export package never import each other"
+type = "independence"
+modules = ["daydream", "daydream_atif"]
+broken_contract_guidance = "ATIF is a derived view: daydream_atif reads evidence documents and run records only as docs/observability.md specifies, and core never reaches it."
 
 [[tool.importlinter.contracts]]
 name = "leaf packages do not import orchestration layers"
@@ -272,7 +289,7 @@ min_confidence = 80
 [tool.coverage.run]
 branch = true
 relative_files = true
-source = ["daydream", "daydream_backend_antigravity", "daydream_improve", "daydream_research"]
+source = ["daydream", "daydream_atif", "daydream_backend_antigravity", "daydream_improve", "daydream_research"]
 
 [tool.coverage.report]
 # measured 93.40% at db9512a5 on 2026-12-08 (linux, CPython 3.14.10, make test); ratchet via docs/coverage.md

@@ -65,7 +65,9 @@ imports observability; [import-linter](../pyproject.toml) enforces the one-way d
   `token_ids`, `logprobs` without raw `bytes`;
   diagnostic-only agent steps with no model text, reasoning, tool calls, or usage emit
   `llm_call_count: 0`),
-  `model`, `phase_event` (including host planner/scheduler `review_plan`, `work_round`,
+  `model` (the native model name; agent steps recorded under a generic backend label —
+  `antigravity`, `claude`, `codex`, `osprey`, `pi-native`, `unknown` or empty — take it),
+  `phase_event` (including host planner/scheduler `review_plan`, `work_round`,
   `work_dispatch` with `queue_wait_ns`, and first-class `compaction` events), `subtrajectory`
   (invocation and fork summaries, including request controls and backend lifecycle),
   `request_context`, `profile`, `snapshot` (a signal flush's in-flight work) and
@@ -100,9 +102,8 @@ imports observability; [import-linter](../pyproject.toml) enforces the one-way d
   interrupted, cancelled, or partial) with the envelope on line 1 and the root plus
   every `forks/` document on subsequent lines; `daydream evidence unpack RUN_RECORD OUT_DIR`
   materializes and verifies that run directory, and
-  [`tools/harbor_export/harbor.py`](../tools/harbor_export/harbor.py), outside the package,
-  accepts either a run directory or a `run-record.jsonl` / `.partial` file directly when
-  exporting Harbor-compatible ATIF for benchmarks.
+  [`daydream-atif export`](headless.md#export-as-atif) reads either form, or a run directory,
+  from this format alone to derive Harbor-compatible ATIF.
 
 Backends report usage as one `UsageEvent` type: `scope: "turn"` for one turn's usage and
 `scope: "total"` for the invocation's authoritative total, with `cost_source` telling
