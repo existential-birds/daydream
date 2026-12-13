@@ -31,7 +31,7 @@ When `--approved-head-sha` pins a local review of a checkout in place (no `--bra
 - **Frozen author description.** `--author-description-file` binds the file's UTF-8 text to
   the approved head; the reviewer receives it as untrusted author context.
 - **Sealed evidence on interruption.** SIGTERM and SIGINT flush in-flight work, seal every
-  evidence document, write a `cancelled` result file and exit with code 130.
+  evidence document, write a `cancelled` result file (with `--result-out`) and exit with code 130.
 
 ## Options
 
@@ -93,7 +93,7 @@ diff from an earlier run's `diff.patch`.
 |------|-------|
 | 0 | `complete`, or `incomplete` (findings retained; `reason_codes` say what did not finish). |
 | 1 | `failed`: a refused comparison or author description, a configuration or backend failure, or a failed review. A result file that cannot be written also turns 0 into 1. |
-| 2 | Invalid options or an unreadable `--expected-diff` / `--author-description-file`; no run starts and no result file is written. |
+| 2 | Invalid options or an unreadable `--expected-diff` / `--author-description-file`: no run starts and no result file is written. A run whose `--trajectory PATH` cannot be written when it ends also exits 2, with a `failed` result file. |
 | 130 | `cancelled` by SIGINT or SIGTERM. |
 
 ## Versioning
