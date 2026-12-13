@@ -10,6 +10,7 @@ codes and the headless contract they belong to are documented in docs/headless.m
 from __future__ import annotations
 
 import hashlib
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -18,6 +19,7 @@ from pydantic import JsonValue
 
 import daydream
 from daydream.git.models import GitError
+from daydream.redaction import environment_secrets, redact
 from daydream.repo_config import StrictModel
 from daydream.review_result import validate_terminal_result
 
@@ -47,7 +49,7 @@ class AnalyzedComparison(StrictModel):
 
 
 class ReviewResult(StrictModel):
-    """One run's result file."""
+    """One run's result file; its findings pass the redaction policy evidence records do."""
 
     schema_version: Literal["daydream.review-result.v1"] = "daydream.review-result.v1"
     state: State
@@ -100,4 +102,5 @@ class RunOutcome:
             state=state, exit_code=exit_code, daydream_version=daydream.__version__, session_id=self.session_id,
             evidence=self.evidence, analyzed=self.analyzed,
             reason_codes=[] if terminal is None else [str(code) for code in terminal.reason_codes],
-            findings=[] if review is None else review.items, usage={} if review is None else review.usage)
+            findings=[] if review is None else redact(review.items, literals=environment_secrets(os.environ)).value,
+            usage={} if review is None else review.usage)

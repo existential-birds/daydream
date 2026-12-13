@@ -84,7 +84,7 @@ diff from an earlier run's `diff.patch`.
 | `evidence` | `complete` or `partial` capture, or `null` when none was recorded. |
 | `analyzed` | `{base_sha, head_sha, merge_base_sha, diff_key, source_id}` for the captured comparison, or `null` before capture. `base_sha` is the requested base commit, `diff_key` the SHA-256 of the analysed diff and `source_id` `null` for a committed head. |
 | `reason_codes` | The sealed review's reason codes (why it is incomplete or failed). |
-| `findings` | The retained findings, each with its stable `item_uid` ([finding identity](extensions.md#finding-identity)). |
+| `findings` | The retained findings, each with its stable `item_uid` ([finding identity](extensions.md#finding-identity)), redacted as evidence is ([local evidence](observability.md#local-evidence)): credentials and the values of secret-named environment variables become markers. |
 | `usage` | The sealed review's `prompt_tokens`, `completion_tokens`, `cached_tokens`, `total_tokens` and `cost_usd`, each present when known and equal to the root evidence seal's totals; `{}` when no review was sealed. |
 
 ## Exit codes
