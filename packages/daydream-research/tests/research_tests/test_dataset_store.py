@@ -9,8 +9,10 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NamedTuple, Unpack, cast
 
 import pytest
+from daydream_atif.export import export_path
 from daydream_research.observation import reply_evidence_digest, semantic_evidence_digest
 from daydream_research.store import LocalRecordStore
+from harbor.utils.trajectory_validator import TrajectoryValidator
 
 from daydream.backends import (
     RequestControls,
@@ -35,7 +37,6 @@ from daydream.run_spec import EvidenceOptions, RunSpec
 from research_tests.harness.dataset import observation, read_records
 from tests.harness.dataset import run_record
 from tests.harness.trajectory import make_recorder, observe_text_and_result, portable_document, write_evidence
-from tools.harbor_export.harbor import export_run_record
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -700,9 +701,10 @@ async def test_multi_fork_dedup_reduces_shard_size_and_preserves_legacy_compatib
             "status": "available", "value": {**traj_value, "documents": list(reversed(docs))},
         })
         assert parse_run(reversed_record)["run_id"] == run_id
-        exported = export_run_record(record_path)
-        assert exported.root.schema_version == "ATIF-v1.7"
+        exported = export_path(record_path)
         assert len(exported.subagents) == 7
+        assert all(TrajectoryValidator().validate(trajectory) for trajectory in (exported.root,
+                                                                                   *exported.subagents.values()))
 
     # Conflicting fork wrapper fields are still rejected across both new and legacy shards.
     bad_root = copy.deepcopy(root_view)

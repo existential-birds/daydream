@@ -66,6 +66,7 @@ diff from an earlier run's `diff.patch`.
 | Review report | `TARGET/.review-output.md`. |
 | Run bundle | `--dump-artifacts DIR`: the evidence documents, `diff.patch` (the analysed diff), `review-output.md` and `deep/` review artifacts. |
 | Run record | With `--capture-data`: `daydream.run.v6` in the local store; `daydream evidence unpack` materializes its documents. |
+| ATIF trajectories | Derived after the run with [`daydream-atif export`](#export-as-atif); never written during it. |
 
 `daydream evidence verify TARGET/.daydream/runs/<session_id>` checks every document's seal.
 
@@ -107,3 +108,33 @@ Within a version, records may gain optional fields; readers ignore fields they d
 know. Removing or renaming a field or record kind, changing a field's meaning, adding a
 record kind or changing the framing or seal rule ships a new version string with a
 breaking changelog entry.
+
+## Export as ATIF
+
+Evaluation frameworks such as [Harbor](https://github.com/harbor-framework/harbor) read
+[ATIF](https://www.harborframework.com/docs/agents/trajectory-format) trajectories. The
+[`daydream-atif`](../packages/daydream-atif) workspace package converts a finished run
+directory, or a `daydream.run.v6` run record (`run-record.jsonl` or `.partial`), reading
+only the [documented evidence format](observability.md#local-evidence):
+
+```bash
+uv tool install "git+https://github.com/existential-birds/daydream@v<version>#subdirectory=packages/daydream-atif"
+daydream-atif export TARGET/.daydream/runs/<session_id> OUT_DIR
+```
+
+Install it with uv, at the tag of the Daydream release that wrote the evidence: each
+`daydream-atif` release has Daydream's version and pins it, and uv takes that core from the
+same tag. `OUT_DIR` receives `ATIF-v1.7` files:
+
+- `trajectory.json`: the root document, with every fork embedded under
+  `subagent_trajectories` by fork parentage, so a reader that totals per-step usage, such as
+  Harbor's, counts each model turn once;
+- `trajectory.subagent-<id>.json`: each fork as a flat file, where `<id>` is the fork's
+  trajectory id made file-safe plus a 16-character digest of the full id. Subagent
+  references in the root point at these files.
+
+An export never replaces a file already in `OUT_DIR`. It exits 0 and prints the root
+path, 1 when the input is not readable evidence or an output file exists, and 2 on a usage
+error. Daydream's CI exports an offline review and checks every file with Harbor's
+trajectory validator and Harbor's usage reader, so an evidence change that breaks the
+export fails in its own pull request.

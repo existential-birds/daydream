@@ -4,6 +4,7 @@ A pinned local review runs on the stub backend at the backend boundary while the
 GitHub request or ``gh`` run: it needs no credentials, makes no GitHub call, posts and fixes nothing and
 leaves the checkout's tracked state alone. Daydream checks the pinned comparison itself, writes the
 versioned result file after sealing evidence, and ends each terminal state with its documented exit code.
+Every sealed run exports as ATIF (``daydream-atif export``) that Harbor validates and meters at the reported usage.
 """
 
 from __future__ import annotations
@@ -15,6 +16,9 @@ import subprocess
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from daydream_atif.cli import main as atif_main
+from harbor.utils.trajectory_utils import load_model_usage_from_trajectory
+from harbor.utils.trajectory_validator import TrajectoryValidator
 
 from daydream import cli
 from daydream.backends import TokenUsage
@@ -61,15 +65,27 @@ def _usage(turns: int) -> dict[str, int]:
             "total_tokens": prompt + completion}
 
 
-def _sealed_evidence(repo: Path, result: ReviewResult) -> list[dict[str, Any]]:
-    """The published run's verified root document records, whose sealed totals are the reported usage."""
+_HARBOR_USAGE = {"prompt_tokens": "n_input_tokens", "completion_tokens": "n_output_tokens",
+                 "cached_tokens": "n_cache_tokens"}
+
+
+def _sealed_evidence(repo: Path, result: ReviewResult, atif: Path) -> list[dict[str, Any]]:
+    """The published run's verified root document records, whose sealed totals are the reported usage. The run
+    exports as ATIF that Harbor's own validator accepts and whose usage Harbor reads back unchanged."""
     assert result.session_id is not None
     run_dir = repo / ".daydream" / "runs" / result.session_id
     assert verify_run_evidence(run_dir)["complete"]
     records = [json.loads(line) for line in (run_dir / "evidence.jsonl").read_text().splitlines()]
     metrics = records[-1]["final_metrics"]
-    assert {key: metrics[f"total_{key}"] for key in ("prompt_tokens", "completion_tokens", "cached_tokens")} == {
-        key: result.usage[key] for key in ("prompt_tokens", "completion_tokens", "cached_tokens")}
+    assert {key: metrics[f"total_{key}"] for key in _HARBOR_USAGE} == {key: result.usage[key] for key in _HARBOR_USAGE}
+    assert atif_main(["export", str(run_dir), str(atif)]) == 0
+    for path in atif.glob("trajectory*.json"):
+        validator = TrajectoryValidator()
+        assert validator.validate(path), validator.get_errors()
+    usage = load_model_usage_from_trajectory(atif / "trajectory.json")
+    assert usage is not None
+    assert {key: sum(getattr(model, field) for model in usage.values()) for key, field in _HARBOR_USAGE.items()} == {
+        key: result.usage[key] for key in _HARBOR_USAGE}
     return records
 
 
@@ -105,7 +121,7 @@ def test_pinned_local_review_is_offline_and_reports_what_it_analysed(
     assert [call["historical_context"] for call in stub.calls if "historical_context" in call] == [
         {"context": "Adds a greeting.\n"}] * 2
     assert result.usage == _usage(len(stub.calls))
-    assert _sealed_evidence(repo, result)[0]["schema_version"] == "daydream.evidence.v1"
+    assert _sealed_evidence(repo, result, tmp_path / "atif")[0]["schema_version"] == "daydream.evidence.v1"
     # Only the documented outputs join the checkout's own edits; HEAD and the index are untouched.
     status = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, check=True)
     assert (git(repo, "rev-parse", "HEAD"), status.stdout.splitlines()) == (
@@ -145,4 +161,4 @@ def test_an_unfinished_review_seals_its_evidence_and_reports_why(
     assert (code, result.state, result.exit_code, result.evidence) == (exit_code, state, exit_code, "complete")
     assert result.reason_codes
     assert result.usage == _usage(len(stub.calls))
-    _sealed_evidence(tiny_diff_target, result)
+    _sealed_evidence(tiny_diff_target, result, tmp_path / "atif")

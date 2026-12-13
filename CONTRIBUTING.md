@@ -127,9 +127,6 @@ select the operator's dataset or credentials. Production defaults are unchanged.
 ## Conventions
 
 - **Ruff, complexity, boundaries & AST ratchets** — rules, complexity caps, and import contracts live in [pyproject.toml](pyproject.toml) and `scripts/check_architecture.py`. Every ratchet is at zero debt: no Ruff per-file ignores, no complexipy snapshot, no import-linter `ignore_imports`, no explicit `Any` in `daydream/`, and an empty `scripts/architecture_baseline.json`. Fix a violation instead of allowlisting it.
-  `tools/harbor_export/atif/**` is vendored Harbor code outside the lint and type-check paths (see
-  [tools/harbor_export/atif/NOTICE](tools/harbor_export/atif/NOTICE)); make only mechanical edits
-  there.
 - **mypy** — configured in `[tool.mypy]` in [pyproject.toml](pyproject.toml), run over the `make typecheck` paths.
 - **Dependencies** — declared in `pyproject.toml`; keep `uv.lock` in sync (`uv
   lock`) or `make check` fails at its first step (`lockcheck`).
@@ -169,7 +166,9 @@ versioned section with an ISO date (`YYYY-MM-DD`), newest release first, and
 update comparison links. If a PR has no notable change, explain why the changelog
 checklist item is N/A.
 
-A release is one PR that sets the version and dates its CHANGELOG section. Merging
+A release is one PR that sets the version and dates its CHANGELOG section. The
+`daydream-atif` package is released in lockstep: the same PR sets its `version` and its
+`daydream==` pin to the new version (`make package-check` fails otherwise). Merging
 it publishes the release: [release.yml](.github/workflows/release.yml) runs
 `scripts/release.py`, which tags the merge commit `v<version>` and publishes that
 section as the GitHub release. Don't push release tags or create releases by hand.

@@ -1,0 +1,20 @@
+[project]
+name = "daydream-atif"
+# Released in lockstep with daydream: this version and the daydream pin always equal the core version.
+version = "0.49.0"
+description = "Export Daydream run evidence as Harbor-compatible ATIF trajectories"
+requires-python = ">=3.14"
+dependencies = ["daydream==0.49.0", "pydantic>=2.14.4"]
+
+[project.scripts]
+daydream-atif = "daydream_atif.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/daydream_atif"]
+
+[tool.uv.sources]
+daydream = { workspace = true }

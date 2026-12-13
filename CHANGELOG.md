@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `open` record (earlier documents read as the same format), and the `daydream.run.v6` run record and the
   compatibility rule for all three formats are documented.
 
+- **ATIF export package ([docs/headless.md](docs/headless.md#export-as-atif),
+  [#2123](https://github.com/existential-birds/daydream/issues/2123)):** `daydream-atif export RUN_DIR OUT_DIR`, a
+  workspace package released with core, writes a run directory or a `daydream.run.v6` run record as
+  Harbor-compatible `ATIF-v1.7` from the documented evidence format alone. CI checks every export of an offline
+  review with Harbor's own validator and usage reader.
+
 - **Public embedder helpers for prior target caching and precompiled context:** Promoted `build_import_graph` in
   `daydream/review_prior.py` (replacing internal `review_planning._import_graph`) and `file_lines` and
   `validate_precompiled_block` in `daydream/review_precompiled.py` to public APIs so embedders do not import private
@@ -32,6 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   previously reviewed them with the commits); run in place, it no longer resolves a GitHub identity, validates App
   credentials or discovers the branch's open PR. Migration: commit the edits you want reviewed before pinning, or
   drop `--approved-head-sha` to review the working tree; pass `--pr-number` for a review bound to a pull request.
+- **BREAKING — ATIF export moved to `daydream-atif`:** The unpackaged `tools/harbor_export/` script and its vendored
+  copy of Harbor's models are gone. Subagent files are named from the fork's trajectory id for either input, not from
+  the fork document's file name, and an export refuses to replace an existing file. Migration: install the package
+  at the matching release tag ([docs](docs/headless.md#export-as-atif)) and run `daydream-atif export INPUT OUT_DIR`
+  instead of `python -m tools.harbor_export.harbor INPUT OUT_DIR`, into a directory without earlier trajectory files.
 - Pi host tools now require Pi `1.10.0`. Upgrade from `1.6.0` before running bound reviews.
   Hosted reviews still require Node `24.18.1`.
 
