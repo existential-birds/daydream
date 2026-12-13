@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Supported headless review contract ([docs/headless.md](docs/headless.md),
+  [#2122](https://github.com/existential-birds/daydream/issues/2122)):** A local `--review` pinned with
+  `--approved-head-sha` in place (without `--branch`, `--pr-number` or `--worktree`) runs offline from GitHub (no API request, `gh` run or credentials) and has no post, fix or
+  commit side effects. New flags: `--expected-diff PATH` refuses a diff that is not byte-identical to the expected
+  one, `--author-description-file PATH` supplies the frozen author description, and `--result-out PATH` writes the
+  versioned `daydream.review-result.v1` result file (state, analysed base/head/merge base/diff key, reason codes,
+  retained findings, usage, exit code) after evidence is sealed. SIGINT and SIGTERM seal evidence, write a
+  `cancelled` result and exit 130. Evidence documents now carry `schema_version: "daydream.evidence.v1"` in their
+  `open` record (earlier documents read as the same format), and the `daydream.run.v6` run record and the
+  compatibility rule for all three formats are documented.
+
 - **Public embedder helpers for prior target caching and precompiled context:** Promoted `build_import_graph` in
   `daydream/review_prior.py` (replacing internal `review_planning._import_graph`) and `file_lines` and
   `validate_precompiled_block` in `daydream/review_precompiled.py` to public APIs so embedders do not import private
@@ -16,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING — pinned local reviews review the committed head offline:** `--review --approved-head-sha SHA` on a
+  checkout now reviews the committed `HEAD` against the base and excludes uncommitted and untracked edits (it
+  previously reviewed them with the commits); run in place, it no longer resolves a GitHub identity, validates App
+  credentials or discovers the branch's open PR. Migration: commit the edits you want reviewed before pinning, or
+  drop `--approved-head-sha` to review the working tree; pass `--pr-number` for a review bound to a pull request.
 - Pi host tools now require Pi `1.10.0`. Upgrade from `1.6.0` before running bound reviews.
   Hosted reviews still require Node `24.18.1`.
 

@@ -57,6 +57,8 @@ including nonignored untracked files. PR comments exclude local edits and use a
 [pinned committed subject](docs/runtime.md#captured-local-source).
 Wait for finalization before reading artifacts. Incomplete reviews retain findings
 and are labeled incomplete. `daydream setup` installs a self-hosted GitHub bot.
+For unattended automation, a [headless review](docs/headless.md) pins the head, runs
+offline from GitHub and writes a versioned result file with documented exit codes.
 
 One checkout runs one active review at a time because its
 [artifact workspace lock](docs/runtime.md#artifacts-and-recovery) covers the whole session.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -16,9 +17,11 @@ from daydream.run_spec import (
     EvidenceOptions,
     FindingsExportMode,
     FixLoopMode,
+    FrozenAuthorDescription,
     GitTarget,
     Interactive,
     LocalCheckout,
+    LocalRepo,
     LocalReviewMode,
     ModelChoice,
     NoArchive,
@@ -108,24 +111,27 @@ def _resolve_cli_observability(parser: argparse.ArgumentParser, args: argparse.N
 
 def spec_from_args(
     parser: argparse.ArgumentParser, args: argparse.Namespace, mode: RunMode, *,
-    git: GitTarget | None = None, review: ReviewOptions | None = None,
+    git: GitTarget | None = None, review: ReviewOptions | None = None, result_path: Path | None = None,
 ) -> RunSpec:
     """Build the run request from shared flags; repository policy loads in the runner after target resolution."""
     capture = not args.dataset_capture_disabled and (args.dataset_capture or args.dataset_store_path is not None)
+    git, review = git or LocalCheckout(), review or ReviewOptions()
+    pinned = (isinstance(mode, LocalReviewMode) and isinstance(git, LocalCheckout) and not git.worktree
+              and review.approved_head_sha)
     return RunSpec(
         mode=mode,
         target=Path(args.target) if args.target else None,
-        git=git or LocalCheckout(),
+        git=git,
         interaction=Unattended(args.assume) if args.non_interactive else Interactive(args.assume),
         models=ModelChoice(backend=args.backend, model=args.model, reasoning_effort=args.reasoning_effort),
-        review=replace(review or ReviewOptions(), profile_path=(
+        review=replace(review, profile_path=(
             Path(args.review_profile_path) if args.review_profile_path else None)),
         evidence=EvidenceOptions(observability=_resolve_cli_observability(parser, args),
-                                 trajectory_path=args.trajectory_path, capture=capture,
-                                 store_path=args.dataset_store_path),
+                                 trajectory_path=args.trajectory_path, result_path=result_path,
+                                 capture=capture, store_path=args.dataset_store_path),
         archive=DumpBundle(Path(args.dump_artifacts)) if args.dump_artifacts else NoArchive(),
         presentation=Presentation(log_mode=args.log_mode, cleanup=getattr(args, "cleanup", None)),
-        github=DiscoverRepo(),
+        github=LocalRepo() if pinned else DiscoverRepo(),
     )
 
 
@@ -182,7 +188,14 @@ def _add_review_modifiers(parser: argparse.ArgumentParser, advanced: Helper) -> 
     parser.add_argument("--pr-number", type=int, metavar="N", help=advanced(
         "Pin the target PR number (trajectory metadata and the --findings-out artifact target; "
         "default: auto-detect from the current branch)."))
-    parser.add_argument("--approved-head-sha", help=advanced("Pin the maintainer-approved PR head SHA."))
+    parser.add_argument("--approved-head-sha", help=advanced(
+        "Pin the head commit to review; a local review then reviews that commit offline (docs/headless.md)."))
+    parser.add_argument("--author-description-file", metavar="PATH", type=Path, help=advanced(
+        "Frozen author description for the pinned head (UTF-8 text; requires --approved-head-sha)."))
+    parser.add_argument("--expected-diff", metavar="PATH", type=Path, help=advanced(
+        "Refuse to review unless the analysed diff is byte-identical to this file (requires --approved-head-sha)."))
+    parser.add_argument("--result-out", metavar="PATH", type=Path, help=advanced(
+        "Write the versioned local review result file (daydream.review-result.v1; see docs/headless.md)."))
     for name, dest, on_help, off_help in (
         ("summary", "change_summary", "Generate a bounded change summary in the sealed review and report (opt-in; "
          "also settable via [tool.daydream] change_summary).",
@@ -230,6 +243,19 @@ def _refuse_conflicts(parser: argparse.ArgumentParser, args: argparse.Namespace)
         parser.error("--fix --non-interactive cannot confirm the fix gate; add --yes")
     if args.findings_out is not None and (args.fix or args.comment):
         parser.error("--findings-out exports review findings; it cannot follow --comment or --fix")
+    _refuse_unpinned(parser, args)
+
+
+def _refuse_unpinned(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Headless inputs describe a local review; the diff and author description bind to a pinned head."""
+    local = [flag for flag, value in (("--result-out", args.result_out), ("--expected-diff", args.expected_diff))
+             if value is not None]
+    if local and (args.fix or args.comment or args.findings_out is not None):
+        parser.error(f"{local[0]} applies to a local review; it cannot follow --comment, --fix or --findings-out")
+    pinned = [flag for flag, value in (("--author-description-file", args.author_description_file),
+                                       ("--expected-diff", args.expected_diff)) if value is not None]
+    if pinned and args.approved_head_sha is None:
+        parser.error(f"{pinned[0]} is bound to a pinned head; add --approved-head-sha")
 
 
 def parse_args(argv: list[str]) -> RunSpec:
@@ -240,8 +266,23 @@ def parse_args(argv: list[str]) -> RunSpec:
     parser = _build_main_parser()
     args = parser.parse_args(argv[1:] if argv[:1] == ["review"] else argv)
     _refuse_conflicts(parser, args)
+    approved = args.approved_head_sha
     review = ReviewOptions(
-        ignore_paths=tuple(args.ignore_paths), approved_head_sha=args.approved_head_sha,
+        ignore_paths=tuple(args.ignore_paths), approved_head_sha=approved,
+        expected_diff_key=_read(parser, args.expected_diff, lambda data: hashlib.sha256(data).hexdigest()),
+        author=_read(parser, args.author_description_file,
+                     lambda data: FrozenAuthorDescription(approved, data.decode("utf-8"))),
         change_summary=args.change_summary, risk=args.risk, approve_on_clean=args.approve_on_clean,
     )
-    return spec_from_args(parser, args, _review_mode(args), git=_git_target(args), review=review)
+    return spec_from_args(parser, args, _review_mode(args), git=_git_target(args), review=review,
+                          result_path=args.result_out)
+
+
+def _read[T](parser: argparse.ArgumentParser, path: Path | None, convert: Callable[[bytes], T]) -> T | None:
+    """Read a pinned input once at parse time, so the run reviews exactly what was supplied."""
+    if path is None:
+        return None
+    try:
+        return convert(path.read_bytes())
+    except (OSError, UnicodeDecodeError) as exc:
+        parser.error(f"cannot read {path}: {exc}")

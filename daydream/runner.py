@@ -31,6 +31,7 @@ from daydream.config import BUDGET_CLEANUP_GRACE_S
 from daydream.deep.orchestrator import run_review
 from daydream.git.models import GitError, WrongBranchError
 from daydream.hooks import Hooks, RuleBasedToolSupervisor
+from daydream.json_utils import atomic_write_json
 from daydream.observability.config import ObservabilityError, resolve_observability_config
 from daydream.observability.spans import step_scope, trace_run
 from daydream.repo_config import RepoConfig, load_repo_config
@@ -38,6 +39,7 @@ from daydream.review_planning import capture_review_workspace
 from daydream.review_profile import ProfileError, ResolvedProfile, resolve_profile
 from daydream.run_artifacts import RunArtifacts, RunWriteCapture, finalize_run_artifacts
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_gate, resolve_run_context
+from daydream.run_result import EXIT_CANCELLED, EXIT_FAILED, RunOutcome, interrupted
 from daydream.run_session import BackendInputs, BackendPool, RunSession, resolve_github_session, resolve_github_target
 from daydream.run_spec import (
     DumpBundle,
@@ -144,7 +146,32 @@ async def run(
 
     Missing delivery is unavailable analysis; callback errors fail the run. Return the exit code.
     """
-    spec, hooks = spec or RunSpec(), hooks or Hooks()
+    spec, outcome = spec or RunSpec(), RunOutcome()
+    try:
+        code = await _run(spec, outcome, private_base, execution, review_result_handler, hooks or Hooks())
+    except BaseException as exc:
+        _write_result(spec, outcome, EXIT_CANCELLED if interrupted(exc) else EXIT_FAILED)
+        raise
+    return _write_result(spec, outcome, code)
+
+
+def _write_result(spec: RunSpec, outcome: RunOutcome, exit_code: int) -> int:
+    """Write the requested result file last; one that cannot be written fails a run that would otherwise succeed."""
+    path = _absolute(spec.evidence.result_path)
+    if path is None:
+        return exit_code
+    try:
+        atomic_write_json(path, outcome.result(exit_code).model_dump(mode="json"), trailing_newline=True)
+    except (OSError, ValueError) as exc:
+        print_error(console, "Result File", f"The result file could not be written ({type(exc).__name__}).")
+        return exit_code or EXIT_FAILED
+    return exit_code
+
+
+async def _run(
+    spec: RunSpec, outcome: RunOutcome, private_base: Path | None, execution: RunnerExecutionInput | None,
+    review_result_handler: Callable[[FinalizedReview], None] | None, hooks: Hooks,
+) -> int:
     interactive = _interactive(spec)
     if (refusal := _refusal(spec, interactive=interactive)) is not None:
         print_error(console, *refusal)
@@ -163,7 +190,7 @@ async def run(
     # Codex shell output is the signal, so a run with any Codex phase is never quiet.
     if any(resolved.models.backend(phase) == "codex" for phase in ("review", "fix", "test")):
         policy = replace(policy, quiet=False)
-    context = RunContext(policy, review_result_handler=review_result_handler, hooks=hooks)
+    context = RunContext(policy, review_result_handler=review_result_handler, hooks=hooks, outcome=outcome)
     with bind_run_context(context):
         try:
             return await _reported(_traced(resolved, private_base))
@@ -269,6 +296,9 @@ async def _run_and_finalize(session: RunSession, run_artifacts: RunArtifacts) ->
         primary = exc
     capture = run_artifacts.capture
     failure = capture.validation_error
+    outcome = resolve_run_context().outcome
+    outcome.session_id, outcome.evidence = run_artifacts.session.session_id, (
+        None if capture.selected is None else capture.selected.status)
     if capture.selected is not None or session.spec.evidence.capture or failure is not None:
         await _finalize(session, run_artifacts, primary, successful=primary is None and result == 0 and not failure)
     usage_exit = isinstance(primary, SystemExit) and primary.code == 2

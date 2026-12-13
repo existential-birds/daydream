@@ -99,7 +99,11 @@ class DiscoverRepo:
 
 @dataclass(frozen=True)
 class LocalRepo:
-    """Resolve provenance from the local checkout only, without remote discovery (embedders)."""
+    """Resolve provenance from the local checkout only, without remote discovery.
+
+    Embedders choose it; the CLI chooses it for a pinned local review. A run that does not post resolves no
+    GitHub identity either, so it needs no credentials and makes no GitHub call.
+    """
 
 
 @dataclass(frozen=True)
@@ -178,10 +182,14 @@ class ModelChoice:
 
 @dataclass(frozen=True, kw_only=True)
 class ReviewOptions:
-    """Review modifiers; ``None`` switches defer to repository policy."""
+    """Review modifiers; ``None`` switches defer to repository policy.
+
+    ``expected_diff_key`` is the SHA-256 of the diff a pinned local review must analyse.
+    """
 
     ignore_paths: tuple[str, ...] = ()
     approved_head_sha: str | None = None
+    expected_diff_key: str | None = None
     author: FrozenAuthorDescription | None = None
     profile_path: Path | None = None
     profile: ResolvedProfile | None = None
@@ -229,10 +237,14 @@ class RunTelemetryIdentity(BaseModel):
 
 @dataclass(frozen=True, kw_only=True)
 class EvidenceOptions:
-    """Operator evidence routes; ``capture`` commits the run record to the local store at ``store_path``."""
+    """Operator evidence routes; ``capture`` commits the run record to the local store at ``store_path``.
+
+    ``result_path`` receives the result file (``run_result.ReviewResult``).
+    """
 
     observability: ObservabilityConfig | None = None
     trajectory_path: Path | None = None
+    result_path: Path | None = None
     capture: bool = False
     store_path: Path | None = None
     telemetry: RunTelemetryIdentity | None = None

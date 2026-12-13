@@ -45,6 +45,8 @@ document view; [the attempt accumulator](../daydream/evidence/accumulator.py) re
 events once and projects them to the optional `TraceSink` that tracing supplies. Evidence never
 imports observability; [import-linter](../pyproject.toml) enforces the one-way dependency.
 
+- **Format version.** Every document's `open` record carries `schema_version`
+  `daydream.evidence.v1`; [headless review](headless.md#versioning) owns the compatibility rule.
 - **Records.** `open` (run, document and backend identity, including
   `DaydreamRunFlow.COMMITTED_REVIEW` = `"committed-review"`, populated `agent_model_name`
   when configured/known — with configured aliases and `"pi-native"` upgrading to the first
@@ -84,8 +86,11 @@ imports observability; [import-linter](../pyproject.toml) enforces the one-way d
   are recorded only as their size-and-digest marker.
 - **Consumers.** The `--dump-artifacts` bundle, `daydream summarize`, PR run info and dataset
   capture read documents through one checked read that reduces them to a view.
-  Dataset run records (`daydream.run.v6`) embed each document's exact lines with their
-  source SHA-256, carry validated `RunTelemetryIdentity` fields (`provenance.producer`
+  Dataset run records (`daydream.run.v6`, typed by [`RunRecord`](../daydream/run_record/model.py))
+  are one JSON envelope whose evidence sections are each `{status, value, reason}`;
+  `trajectories.value.documents` embeds each evidence document's exact lines with their source
+  SHA-256, and the streamed form puts the envelope on line 1 and one document per later line.
+  Run records carry validated `RunTelemetryIdentity` fields (`provenance.producer`
   with overrides, `attempt_id`, `job_id`, `external_trace_id`, and fallback top-level
   `trace_id`), and for hosted committed reviews project `findings.value.candidate_claims`
   (every proposed claim with originating `trajectory_id`/`invocation_id`, `challenge_verdicts`,

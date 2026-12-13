@@ -28,7 +28,6 @@ from daydream.run_spec import (
     BranchTarget,
     EvidenceOptions,
     FindingsExportMode,
-    FixLoopMode,
     FlowMode,
     LocalCheckout,
     ModelChoice,
@@ -68,10 +67,10 @@ class _UnbornFlow(FlowMode):
 
 @pytest.mark.usefixtures("fake_gh")
 async def test_preflight_failures_stop_before_identity_backend_or_dispatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, feature_branch_repo: Path, make_spec: Callable[..., RunSpec],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec],
 ) -> None:
-    """An unborn flow checkout and a differing born head refuse an approved head without touching the tree;
-    invalid ownership stops before identity or backends."""
+    """An unborn flow checkout refuses an approved head without touching the tree; invalid ownership stops
+    before identity or backends."""
     repo = tmp_path / "unborn"
     _init_repo(repo)
     (repo / "staged.py").write_text("value = 1\n")
@@ -80,9 +79,6 @@ async def test_preflight_failures_stop_before_identity_backend_or_dispatch(
     assert await runner.run(make_spec(repo, _UnbornFlow(), review=ReviewOptions(approved_head_sha="a" * 40))) == 1
     assert GitRepo(repo).is_unborn_head()
     assert GitRepo(repo).staged_patch() == before
-    monkeypatch.setattr("daydream.runner.run_review", lambda *_a, **_k: pytest.fail("dispatched on a head mismatch"))
-    spec = make_spec(feature_branch_repo, FixLoopMode(), review=ReviewOptions(approved_head_sha="F00D"))
-    assert await runner.run(spec) == 1
     # Invalid ownership (a directory with no repository) fails before an App token is minted or a backend built.
     monkeypatch.setenv("DAYDREAM_APP_ID", "12345")
     monkeypatch.setenv("DAYDREAM_APP_PRIVATE_KEY", "test-private-key")

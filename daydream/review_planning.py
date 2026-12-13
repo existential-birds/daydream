@@ -1,9 +1,9 @@
 """Freeze, plan and seal one review on caller-owned backends.
 
-A local review captures the working tree; a PR comment or findings export captures the committed PR head
-against its pinned merge base, held through artifact finalization. Planning computes the complete target
-population and its schedule before any model work; sealing records every target's decision once, the phase
-outcomes, the terminal result and the enrichments.
+A local review captures the working tree, or its committed head when the head is pinned; a PR comment or
+findings export captures the committed PR head against its pinned merge base, held through artifact
+finalization. Planning computes the complete target population and its schedule before any model work;
+sealing records every target's decision once, the phase outcomes, the terminal result and the enrichments.
 """
 from __future__ import annotations
 
@@ -42,6 +42,7 @@ from daydream.review_result import PhaseOutcome, TerminalResult
 from daydream.review_scheduler import FINALIZATION_S, ReviewPlan, Schedule, Window
 from daydream.review_stage_inputs import StageInputs
 from daydream.review_system1_hooks import triage_skips
+from daydream.run_context import resolve_run_context
 from daydream.run_spec import FindingsExportMode, FixLoopMode, LocalReviewMode, PRCommentMode, RunSpec
 from daydream.ui import print_info, print_warning
 
@@ -98,17 +99,19 @@ async def capture_review_workspace(
         return
     assert work.head_sha is not None
     pr = None if isinstance(mode, LocalReviewMode) else pinned_pr(work, spec, github, target)
-    if pr is None:
-        head, base = work.head_sha, GitRepo(work.repo).resolve_diff_merge_base(work.base_branch, work.head_sha)
-    else:
-        head, base = pr.head_sha, pr.base_sha
-        if GitRepo(work.source).status_porcelain().strip():
-            print_info(console, "Committed PR review excludes local tracked and untracked edits.")
+    git, committed = GitRepo(work.repo), pr is not None or spec.review.approved_head_sha is not None
+    head, base = (work.head_sha, git.resolve_diff_merge_base(work.base_branch, work.head_sha)) if pr is None else (
+        pr.head_sha, pr.base_sha)
+    if committed and GitRepo(work.source).status_porcelain().strip():
+        print_info(console, "Committed review excludes local tracked and untracked edits.")
     destination = operational_worktree_root(owner) / f"review-capture-{uuid.uuid4().hex}"
-    captured = capture_source(work.repo, destination, base_sha=base, head_sha=head, local=pr is None,
+    captured = capture_source(work.repo, destination, base_sha=base, head_sha=head, local=not committed,
                               exclude=list(spec.review.ignore_paths))
     try:
         captured.validate()
+        if isinstance(mode, LocalReviewMode):
+            resolve_run_context().outcome.accept_comparison(
+                captured, git.sha(git.preferred_base(work.base_branch)) or base, spec.review.expected_diff_key)
         yield replace(work, repo=captured.root, captured_source=captured, review_pr=pr,
                       head_sha=head, base_sha=base, base_branch=base)
     finally:

@@ -108,6 +108,11 @@ def test_incompatible_cli_flags_are_rejected_with_the_offending_flag(
         (["--comment", "--yes", "/tmp/repo"], "it does not apply to --comment"),
         (["--fix", "--non-interactive", "/tmp/repo"], "cannot confirm the fix gate; add --yes"),
         (["--fix", "--yes", "--findings-out", "f.json", "/tmp/repo"], "--findings-out exports"),
+        (["--comment", "--result-out", "r.json", "/tmp/repo"], "--result-out applies to a local review"),
+        (["--expected-diff", "d.patch", "/tmp/repo"], "--expected-diff is bound to a pinned head"),
+        (["--author-description-file", "a.txt", "/tmp/repo"], "--author-description-file is bound to a pinned head"),
+        (["--approved-head-sha", "a" * 40, "--expected-diff", str(tmp_path / "missing.patch"), "/tmp/repo"],
+         "cannot read"),
         # Per-phase flags of earlier releases are ordinary unknown options, and no current option extends one.
         *(([f"{flag}=x", str(tmp_path)], f"unrecognized arguments: {flag}=x") for flag in (
             "--review-backend", "--fix-backend", "--test-backend", "--exploration-model", "--review-model",
