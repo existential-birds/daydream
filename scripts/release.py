@@ -12,6 +12,7 @@ CHANGELOG, so a dispatch on main retries a failed publish even after later merge
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import tomllib
@@ -41,6 +42,13 @@ def release_notes(changelog: str, version: str) -> str:
     return notes + "\n"
 
 
+def _write_github_output(tag: str, *, created: bool) -> None:
+    """Append ``tag`` and ``created`` outputs when running in GitHub Actions."""
+    if output_path := os.environ.get("GITHUB_OUTPUT"):
+        with Path(output_path).open("a", encoding="utf-8") as handle:
+            handle.write(f"tag={tag}\ncreated={'true' if created else 'false'}\n")
+
+
 def main() -> None:
     version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
     tag, head = f"v{version}", git("rev-parse", "HEAD")
@@ -48,6 +56,7 @@ def main() -> None:
         tagged = git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}")
     except subprocess.CalledProcessError:
         tagged = None
+    tag_created = tagged is None
     notes = ""
     if tagged is None:
         declared = _INIT_VERSION.search(Path("daydream/__init__.py").read_text())
@@ -59,13 +68,14 @@ def main() -> None:
         print(f"Tagged {tag} at {head}.")
     if gh("release", "view", tag, "--json", "tagName").returncode == 0:
         print(f"Release {tag} already exists.")
-        return
-    if tagged is not None:
-        notes = release_notes(git("show", f"{tagged}:CHANGELOG.md"), version)
-    created = gh("release", "create", tag, "--verify-tag", "--title", tag, "--notes-file", "-", stdin=notes)
-    if created.returncode:
-        raise SystemExit(f"gh release create {tag} failed: {created.stderr.strip()}")
-    print(f"Published release {tag}.")
+    else:
+        if tagged is not None:
+            notes = release_notes(git("show", f"{tagged}:CHANGELOG.md"), version)
+        created = gh("release", "create", tag, "--verify-tag", "--title", tag, "--notes-file", "-", stdin=notes)
+        if created.returncode:
+            raise SystemExit(f"gh release create {tag} failed: {created.stderr.strip()}")
+        print(f"Published release {tag}.")
+    _write_github_output(tag, created=tag_created)
 
 
 if __name__ == "__main__":

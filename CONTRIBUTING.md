@@ -83,7 +83,7 @@ The focused targets, all run from the repo root:
 | `make coverage-report` | checks that `coverage.xml` exists after `make test`; the measurement + ratchet procedure is in [docs/coverage.md](docs/coverage.md) |
 | `make actionlint` | actionlint over `.github/workflows/*.yml` plus the packaged workflow templates |
 | `make lockcheck` | `uv lock --check` — fails if `uv.lock` is out of sync with `pyproject.toml` |
-| `make package-check` | Build the wheel and check it ships its packaged resources |
+| `make package-check` | Build wheel and sdist, verify sdist-to-wheel parity and `twine check --strict`, and install packaged runtimes in a clean venv |
 | `make check-naming` | naming-convention check over the repo (`scripts/check-naming.sh`) |
 
 The required gate:
@@ -168,11 +168,13 @@ checklist item is N/A.
 
 A release is one PR that sets the version and dates its CHANGELOG section. The
 `daydream-atif` package is released in lockstep: the same PR sets its `version` and its
-`daydream==` pin to the new version (`make package-check` fails otherwise). Merging
+`daydream-review==` pin to the new version (`make package-check` fails otherwise). Merging
 it publishes the release: [release.yml](.github/workflows/release.yml) runs
 `scripts/release.py`, which tags the merge commit `v<version>` and publishes that
-section as the GitHub release. Don't push release tags or create releases by hand.
-If publishing fails, dispatch the workflow on `main` to retry.
+section as the GitHub release, then builds the core distribution and queues a PyPI
+publish that waits for approval in the `pypi` environment. Don't push release tags,
+create releases, or upload to PyPI by hand. If publishing fails, dispatch the workflow
+on `main` to retry.
 
 ## Pull request requirements
 

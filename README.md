@@ -1,6 +1,6 @@
 # daydream
 
-[![DOI](https://zenodo.org/badge/1147075973.svg)](https://doi.org/10.5281/zenodo.21614348) [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/existential-birds/daydream)
+[![DOI](https://zenodo.org/badge/1147075973.svg)](https://doi.org/10.5281/zenodo.21614348) [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/existential-birds/daydream/blob/main/LICENSE) [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/existential-birds/daydream)
 
 ```text
 Set up https://github.com/existential-birds/daydream for this repository.
@@ -23,15 +23,28 @@ AACR-Bench and ReviewBench in
 
 ## Quick start
 
-Requires [uv](https://docs.astral.sh/uv/), Python 3.14+, and an authenticated
-[Claude Code](https://claude.ai/code) CLI (default backend), or Codex or Pi.
-PR comments also require authenticated [gh](https://cli.github.com/).
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.14+. The PyPI distribution is
+`daydream-review`, which installs the `daydream` command:
+
+```bash
+uv tool install daydream-review
+# If daydream is missing from PATH: uv tool update-shell, then restart your shell.
+```
+
+Backends:
+
+- **Claude** (default): installed via `claude-agent-sdk`, which uses its bundled
+  [Claude Code](https://claude.ai/code) CLI when available for your platform and falls
+  back to a `claude` binary on `PATH`. Authenticate Claude Code or set `ANTHROPIC_API_KEY`.
+- **Codex** / **Pi**: separate CLIs (`codex` or `pi`) that you install and sign into yourself.
+- **PR comments (`--comment`)**: require an authenticated [gh](https://cli.github.com/) CLI.
+
+### From source
 
 ```bash
 git clone https://github.com/existential-birds/daydream.git
 cd daydream
 uv tool install --editable .
-# If daydream is missing from PATH: uv tool update-shell, then restart your shell.
 # Optional: add the repository audit and handoff-plan command (`daydream improve`).
 uv tool install --editable . --with-editable packages/daydream-improve
 ```
@@ -46,25 +59,25 @@ daydream review --fix /path/to/project       # review, offer fixes, test, commit
 daydream review --backend codex --base main /path/to/project
 ```
 
-A review ends with findings; only `--fix` [selects fixing](docs/runtime.md#validation-and-repair),
+A review ends with findings; only `--fix` [selects fixing](https://github.com/existential-birds/daydream/blob/main/docs/runtime.md#validation-and-repair),
 and `--yes` answers its gates. One reviewer covers the whole change and challenges
 every finding in a fresh context before reporting it; it needs a backend with native
 host tools (Pi, Claude or Codex). `daydream --help` lists the commands and common options;
 `--help-all` adds configuration and advanced flags.
-Reports land in `.review-output.md`; evidence for the [newest runs](docs/runtime.md#artifacts-and-recovery) in
+Reports land in `.review-output.md`; evidence for the [newest runs](https://github.com/existential-birds/daydream/blob/main/docs/runtime.md#artifacts-and-recovery) in
 `.daydream/runs/<id>/` (`daydream evidence verify` checks it).
 Report-only local review uses the captured net base-to-final-working change,
 including nonignored untracked files. PR comments exclude local edits and use a
-[pinned committed subject](docs/runtime.md#captured-local-source).
+[pinned committed subject](https://github.com/existential-birds/daydream/blob/main/docs/runtime.md#captured-local-source).
 Wait for finalization before reading artifacts. Incomplete reviews retain findings
 and are labeled incomplete. `daydream setup` installs a self-hosted GitHub bot.
-For unattended automation, a [headless review](docs/headless.md) pins the head, runs
+For unattended automation, a [headless review](https://github.com/existential-birds/daydream/blob/main/docs/headless.md) pins the head, runs
 offline from GitHub and writes a versioned result file with documented exit codes;
-[`daydream-atif export`](docs/headless.md#export-as-atif) turns a finished run into ATIF
+[`daydream-atif export`](https://github.com/existential-birds/daydream/blob/main/docs/headless.md#export-as-atif) turns a finished run into ATIF
 trajectories for Harbor and other evaluation frameworks.
 
 One checkout runs one active review at a time because its
-[artifact workspace lock](docs/runtime.md#artifacts-and-recovery) covers the whole session.
+[artifact workspace lock](https://github.com/existential-birds/daydream/blob/main/docs/runtime.md#artifacts-and-recovery) covers the whole session.
 Wait for the active review to finish, or run concurrent reviews or backends on the same
 branch from a separate `git worktree`:
 
@@ -83,5 +96,5 @@ Add `--capture-data` to retain immutable run records locally. Capture is opt-in;
 records contain raw evidence. Publication to an explicitly selected private Hugging Face
 dataset, harvest, adjudication, corpus projection and System 1 calibration run offline
 through the `daydream-research` command from the
-[daydream-research](packages/daydream-research) workspace package.
-For agents working on data or experiments: [dataset workflow](docs/runbooks/record-dataset.md).
+[daydream-research](https://github.com/existential-birds/daydream/tree/main/packages/daydream-research) workspace package.
+For agents working on data or experiments: [dataset workflow](https://github.com/existential-birds/daydream/blob/main/docs/runbooks/record-dataset.md).

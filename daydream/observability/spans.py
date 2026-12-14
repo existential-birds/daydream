@@ -10,7 +10,6 @@ import re
 from contextlib import AbstractContextManager, asynccontextmanager
 from contextvars import ContextVar, Token
 from dataclasses import asdict
-from importlib.metadata import version
 from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
@@ -19,6 +18,7 @@ from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.trace import SpanKind, Status, StatusCode
 
+import daydream
 from daydream.diagnostics import exception_text, has_unicode_controls
 from daydream.evidence.lifecycle import TRACE_EVENT
 from daydream.evidence.models import JsonObject, TraceSink
@@ -147,7 +147,7 @@ class SpanScope:
                            "traceloop.entity.path": session.policy.text(f"daydream.agent.{phase}") if phase else name})
         elif self.kind == "run":
             common.update({"traceloop.workflow.name": name, "traceloop.entity.path": name,
-                           "traceloop.entity.version": version("daydream")})
+                           "traceloop.entity.version": daydream.__version__})
         self.attrs({**common, "daydream.span.kind": self.kind, "traceloop.entity.name": self.name,
                     "traceloop.span.kind": _SPAN_KINDS.get(self.kind, "task")})
 

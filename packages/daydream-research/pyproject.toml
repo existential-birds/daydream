@@ -3,7 +3,7 @@ name = "daydream-research"
 version = "0.1.0"
 description = "Offline record store, Hub publication, harvest, adjudication, corpus projection and System 1 calibration for daydream"
 requires-python = ">=3.14"
-dependencies = ["daydream"]
+dependencies = ["daydream-review"]
 
 [project.optional-dependencies]
 hub = ["huggingface_hub>=2.7.0"]
@@ -19,4 +19,4 @@ build-backend = "hatchling.build"
 packages = ["src/daydream_research"]
 
 [tool.uv.sources]
-daydream = { workspace = true }
+daydream-review = { workspace = true }

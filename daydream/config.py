@@ -12,6 +12,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+# Installed distribution name (PyPI project name; import package and CLI stay `daydream`).
+DISTRIBUTION_NAME = "daydream-review"
+
 # Default model ids, resolved by ``create_backend`` only when no override is supplied.
 DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
 DEFAULT_CODEX_MODEL = "gpt-6.1-sol"

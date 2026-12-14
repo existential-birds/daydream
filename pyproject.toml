@@ -1,7 +1,29 @@
 [project]
-name = "daydream"
+name = "daydream-review"
 version = "0.53.0"
-description = "Automated code review and fix loop using Claude"
+description = "Agentic AI code review CLI for Git changes (Claude, Codex, Pi) that challenges each finding before reporting it"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Kevin Anderson" }]
+keywords = [
+    "ai",
+    "claude",
+    "code-review",
+    "codex",
+    "developer-tools",
+    "git",
+    "pi",
+    "pull-request",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Quality Assurance",
+]
 requires-python = ">=3.14"
 dependencies = [
     "claude-agent-sdk==0.2.191",
@@ -47,6 +69,7 @@ dev = [
     "import-linter>=2.0",
     "types-psutil>=7.2.2.20261206,<8",
     "actionlint-py==1.7.12.25",
+    "twine==7.0.0",
     # Exact pin: the ATIF export contract test validates against this Harbor release's own validator and usage reader.
     "harbor==0.28.0",
     "daydream-atif",
@@ -64,12 +87,28 @@ daydream-backend-antigravity = { workspace = true }
 daydream-improve = { workspace = true }
 daydream-research = { workspace = true }
 
+[project.urls]
+Homepage = "https://daydream.tools"
+Documentation = "https://daydream.tools/docs"
+Source = "https://github.com/existential-birds/daydream"
+Issues = "https://github.com/existential-birds/daydream/issues"
+Changelog = "https://github.com/existential-birds/daydream/blob/main/CHANGELOG.md"
+
 [project.scripts]
 daydream = "daydream.cli:main"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/daydream/**",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+    "/pyproject.toml",
+]
 
 [tool.hatch.build.targets.wheel]
 # Explicitly declare the source package and all non-Python package data so the

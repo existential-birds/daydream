@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import tomllib
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -10,6 +12,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 import daydream
 from daydream.committed_review_model import SealedReview
+from daydream.config import DISTRIBUTION_NAME
 from daydream.deep import review_terminal
 from daydream.evidence.journal import RunWriteSnapshot
 from daydream.git.models import GitError
@@ -29,8 +32,6 @@ from tests.harness.specs import make_session, make_spec
 from tests.harness.stub_backend import install_stub_backend, silence
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from daydream.deep.review_state import DeepRun
     from daydream.review_budget import StopRecord
 
@@ -105,7 +106,11 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
 
 
 def test_producer_provenance_reports_unknowns_validates_labels_and_redacts(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fallible producer fields report ``unknown``; telemetry labels validate and every emitted copy is redacted."""
+    """Distribution metadata resolves in dev, fallible producer fields report ``unknown``, and labels redact."""
+    pyproject = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["name"] == DISTRIBUTION_NAME
+    assert capture.capture_producer_provenance()["install_source"] != "unknown"
+
     def fail(_name: object) -> None:
         raise GitError("synthetic git failure")
     monkeypatch.delenv("DAYDREAM_IMAGE_DIGEST", raising=False)
