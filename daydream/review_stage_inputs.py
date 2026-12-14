@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass
 from itertools import count
@@ -35,7 +36,7 @@ from daydream.repository_paths import git_observed_path_is_confined
 from daydream.review_result import LocalSubject, WorktreeSubject, source_revision
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from daydream.committed_review_model import Side
@@ -260,13 +261,13 @@ class SourceResolver:
         except (_UnfrozenWorktree, FrozenSourceRejected, PathAbsentError, UnicodeDecodeError, GitError, OSError):
             return None
 
-    def read_captured(self, side: str, path: str) -> CapturedFile:
-        """Read one frozen source blob without live fallback; raises ``_UnfrozenWorktree`` or ``GitError``."""
+    def pinned(self, side: str) -> tuple[GitRepo, str]:
+        """Storage and revision of one side's frozen blobs; raises ``_UnfrozenWorktree`` or ``GitError``."""
         subject = self.subject
         if self.captured is not None:
             if self.captured.revision_for(side) != source_revision(subject, side):
                 raise GitError("captured source differs from analyzed revision")
-            return self.captured.read(side, path)
+            return self.captured.git, self.captured.base_sha if side == "old" else self.captured.revision
         if isinstance(subject, LocalSubject):
             raise GitError("captured working source is unavailable; restart review")
         revision = source_revision(subject, side)
@@ -275,7 +276,23 @@ class SourceResolver:
             if self.worktree_snapshot is None:
                 raise _UnfrozenWorktree
             revision = self.worktree_snapshot
-        return read_blob(GitRepo(self.root), revision, path)
+        return GitRepo(self.root), revision
+
+    def read_captured(self, side: str, path: str) -> CapturedFile:
+        """Read one frozen source blob without live fallback; raises ``_UnfrozenWorktree`` or ``GitError``."""
+        return read_blob(*self.pinned(side), path)
+
+    def files_with_all(self, side: str, words: Sequence[str]) -> list[str]:
+        """Text blobs at the side's pinned revision holding every word (case-insensitive); [] when unavailable."""
+        try:
+            git, revision = self.pinned(side)
+        except (_UnfrozenWorktree, GitError):
+            return []
+        patterns = [arg for word in words for arg in ("-e", word)]
+        found = git.run("grep", "-l", "-z", "-I", "-i", "-w", "-F", "--all-match", *patterns, revision, "--",
+                        timeout=60)
+        return [os.fsdecode(item).removeprefix(f"{revision}:") for item in found.stdout.split(b"\0")
+                if item and found.returncode == 0]
 
     def _contents(self, side: str, path: str) -> bytes:
         return blob_bytes(self.read_captured(side, path))[1]

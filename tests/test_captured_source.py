@@ -70,6 +70,37 @@ def test_capture_of_a_shallow_clone_stays_copyable(source: tuple[Path, str, str]
     assert (copy.repo / "subject.py").read_text() == "value = 2\n"
 
 
+def test_capture_reads_an_object_store_that_maintenance_repacks_mid_copy(
+    source: tuple[Path, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Git's transient files are skipped, and a repack that removes listed files makes the walk repeat (#2048)."""
+    repo, base, head = source
+    git(repo, "commit-graph", "write", "--reachable")
+    (repo / ".git/objects/maintenance.lock").write_text("")
+    (repo / ".git/objects/pack/tmp_pack_x").write_text("")
+    link, run, events = os.link, GitRepo.run, []
+
+    def repacking_link(source_file: str, destination: str, **flags: bool) -> None:
+        if "repack" not in events:
+            events.append("repack")
+            git(repo, "repack", "-a", "-d", "-q")
+            git(repo, "prune-packed")
+        link(source_file, destination, **flags)
+
+    def counting_run(self: GitRepo, *args: str, input: bytes | None = None, timeout: float | None = 30,
+                     retries: int = 0, check: str | None = None) -> subprocess.CompletedProcess[bytes]:
+        events.extend(args[:1] if args[0] == "init" else ())
+        return run(self, *args, input=input, timeout=timeout, retries=retries, check=check)
+
+    monkeypatch.setattr(os, "link", repacking_link)
+    monkeypatch.setattr(GitRepo, "run", counting_run)
+    captured = capture_source(repo, tmp_path / "captured", base_sha=base, head_sha=head, local=False)
+    copied = {path.name for path in (captured.root / ".git/objects").rglob("*")}
+    # One capture attempt: the object walk itself recovered, not the whole-capture retry.
+    assert ("+value = 1\n" in captured.diff, events, {"maintenance.lock", "tmp_pack_x", "commit-graph"} & copied
+            ) == (True, ["init", "repack"], set())
+
+
 @pytest.mark.parametrize("persistent", [False, True])
 def test_capture_retries_working_tree_instability(
     source: tuple[Path, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, persistent: bool,

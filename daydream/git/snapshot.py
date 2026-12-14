@@ -30,6 +30,7 @@ from daydream.git.models import (
     source_git_dir,
     source_head,
 )
+from daydream.git.object_store import RERUN, SourceUnstable, copy_object_store
 from daydream.git.repo import GitRepo, decode_diff, is_runtime_artifact, literal, require_confined
 
 if TYPE_CHECKING:
@@ -41,7 +42,6 @@ MAX_BLOB_BYTES = 8 * 1024 * 1024
 _MAX_SOURCE_BYTES = 256 * 1024 * 1024
 _MAX_OBJECT_BYTES = 2 * 1024 * 1024 * 1024
 _MAX_FILES = 100_000
-_RERUN = "source changed during capture; stop concurrent writers and rerun the review"
 _REGULAR = frozenset({"100644", "100755"})
 _DIFF = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/")
 _EXCLUDES = ("--", ".", ":(exclude).daydream", ":(exclude).review-output.md")
@@ -49,10 +49,6 @@ _EMPTY_TREE = {40: "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
                64: "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"}
 _SYNTHETIC = {f"GIT_{who}_{key}": value for who in ("AUTHOR", "COMMITTER")
               for key, value in (("NAME", "Daydream"), ("EMAIL", "source@daydream.invalid"), ("DATE", "@0 +0000"))}
-
-
-class _Unstable(GitError):
-    pass
 
 
 def inert_env(home: Path, *, base: Mapping[str, str] | None = None, git_dir: Path | None = None,
@@ -77,22 +73,6 @@ def _init(root: Path, sha: str, base: Mapping[str, str] | None = None) -> GitRep
     (root / ".git" / "info").mkdir()
     (root / ".git" / "info" / "exclude").write_text(".daydream/\n.review-output.md\n")
     return git
-
-
-def _copy_objects(common: Path, git_dir: Path) -> None:
-    """Copy a bounded object store (and shallow boundary); alternates and symlinks are refused."""
-    objects = common / "objects"
-    if (objects / "info" / "alternates").exists() and (objects / "info" / "alternates").read_bytes().strip():
-        raise GitError("source object alternates are unsupported")
-    paths = [Path(directory) / name for directory, dirs, files in os.walk(objects) for name in (*dirs, *files)]
-    if any(path.is_symlink() or not (path.is_dir() or path.is_file()) for path in paths):
-        raise GitError("source object storage must hold only directories and bounded regular files")
-    files = [path for path in paths if path.is_file()]
-    if len(files) > _MAX_FILES or sum(path.lstat().st_size for path in files) > _MAX_OBJECT_BYTES:
-        raise SourceTooLargeError("source object population exceeds the supported size")
-    shutil.copytree(objects, git_dir / "objects", dirs_exist_ok=True)
-    if (common / "shallow").exists():
-        shutil.copyfile(common / "shallow", git_dir / "shallow")
 
 
 def _inventory(git: GitRepo, revision: str, max_blob: int = _MAX_SOURCE_BYTES) -> list[tuple[str, str, str]]:
@@ -266,7 +246,7 @@ def _local_revision(git: GitRepo, source: Path, head_sha: str) -> str:
     """Commit the stable working tree (raw bytes, no filters) as a deterministic child of HEAD."""
     user = GitRepo(source)
     if user.head_sha() != head_sha:
-        raise _Unstable(_RERUN)
+        raise SourceUnstable(RERUN)
     population, gitlinks = _population(user)
     before = {path: _fingerprint(source / path) for path in population}
     if sum((source / p).lstat().st_size for p, fp in before.items() if fp and stat.S_ISREG(fp[0])) > _MAX_SOURCE_BYTES:
@@ -278,7 +258,7 @@ def _local_revision(git: GitRepo, source: Path, head_sha: str) -> str:
             lines.append(f"{entry[0]} {entry[1]}\t{path}".encode("utf-8", "surrogateescape") + b"\0")
     if _population(user)[0] != population or user.head_sha() != head_sha or any(
             _fingerprint(source / path) != fingerprint for path, fingerprint in before.items()):
-        raise _Unstable(_RERUN)
+        raise SourceUnstable(RERUN)
     index = _storage(git) / "capture-index"
     staged = GitRepo(git.root, {**(git.env or {}), "GIT_INDEX_FILE": str(index)})
     staged.run("update-index", "-z", "--index-info", input=b"".join(lines), check="captured index failed")
@@ -297,7 +277,8 @@ def _refuse_tracked_artifacts(git: GitRepo, *revisions: str) -> None:
 def _capture_once(source: Path, destination: Path, base_sha: str, head_sha: str, scope: Sequence[str], *,
                   local: bool) -> IsolatedRepo:
     git = _init(destination, head_sha)
-    _copy_objects(source_git_dir(source)[1], destination / ".git")
+    copy_object_store(source_git_dir(source)[1], destination / ".git", max_files=_MAX_FILES,
+                      max_bytes=_MAX_OBJECT_BYTES)
     _require_commits(git, base_sha, head_sha)
     _refuse_tracked_artifacts(git, base_sha, head_sha)
     revision = _local_revision(git, source, head_sha) if local else head_sha
@@ -316,10 +297,10 @@ def capture_source(source: Path, destination: Path, *, base_sha: str, head_sha: 
     for attempt in range(3):
         try:
             return _capture_once(source, destination, base_sha, head_sha, scope, local=local)
-        except _Unstable as exc:
+        except SourceUnstable as exc:
             shutil.rmtree(destination)
             if attempt == 2:
-                raise SnapshotPreparationError(_RERUN) from exc
+                raise SnapshotPreparationError(RERUN) from exc
         except BaseException:
             shutil.rmtree(destination, ignore_errors=True)
             raise
@@ -400,7 +381,7 @@ def prepare_immutable_source(source: Path, identity: ImmutableReviewInput, desti
         git = GitRepo(work_tree, env)
         if bundle is None:
             git_dir, common = source_git_dir(source)
-            _copy_objects(common, destination / ".git")
+            copy_object_store(common, destination / ".git", max_files=_MAX_FILES, max_bytes=_MAX_OBJECT_BYTES)
             if source_head(git_dir, common) != head:
                 raise GitError("immutable source checkout HEAD differs from requested local head")
         _restore_identity(git, local, data)

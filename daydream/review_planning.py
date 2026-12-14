@@ -40,7 +40,8 @@ from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_publish import placement
 from daydream.review_result import PhaseOutcome, TerminalResult
 from daydream.review_scheduler import FINALIZATION_S, ReviewPlan, Schedule, Window
-from daydream.review_stage_inputs import StageInputs
+from daydream.review_sql_locks import migration_lock_context
+from daydream.review_stage_inputs import SourceResolver, StageInputs
 from daydream.review_system1_hooks import triage_skips
 from daydream.run_context import resolve_run_context
 from daydream.run_spec import FindingsExportMode, FixLoopMode, LocalReviewMode, PRCommentMode, RunSpec
@@ -281,10 +282,13 @@ async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dic
     operator, rules = plan.guidance.operator, plan.guidance.repository_rules
     operator_sha = None if operator is None else str(operator.descriptor["sha256"])
     rules_sha = None if rules is None else rules.sha256
+    host_blocks = await anyio.to_thread.run_sync(migration_lock_context, inputs.targets, SourceResolver(
+        plan.subject, work.repo, {}, captured=inputs.captured, worktree_snapshot=change.worktree_snapshot))
     cached, prepared = await anyio.to_thread.run_sync(lambda: prepare_review_acceleration(
         plan.acceleration, inputs=inputs, graph=graph, graph_complete=graph_complete, profile_digest=profile.digest,
         operator_sha256=operator_sha, repository_rules_sha256=rules_sha, root=work.repo, subject=plan.subject,
-        worktree_snapshot=change.worktree_snapshot, already_decided=non_behavioral.keys(), settings=settings))
+        worktree_snapshot=change.worktree_snapshot, already_decided=non_behavioral.keys(), settings=settings,
+        host_blocks=host_blocks))
     system1 = await triage_skips(
         inputs, plan.system1_env, plan.run_id, settings, already_decided=non_behavioral.keys() | cached.keys())
     system1.import_graph, system1.graph_complete = graph, graph_complete

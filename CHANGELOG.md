@@ -20,6 +20,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `10` (ordinary) and `11` (immutable) with `rule_id` (`null` when absent) on every entry while keeping schemas `8`
   and `9` readable and leaving prompts, digests, and exports byte-identical when `repository_rules` is absent or empty
   ([docs/runtime.md](docs/runtime.md#repository-rules)).
+- **Migration lock analysis for committed reviews ([#2137](https://github.com/existential-birds/daydream/issues/2137)):**
+  each changed `.sql` migration is split into the transactions PostgreSQL runs, and a transaction that takes ACCESS
+  EXCLUSIVE on more than one table, or rewrites rows while holding one, reaches its reviewer as a host-verified
+  diagnostic, together with any repository SQL (code string literals included) that takes the same tables in the
+  reverse order ([docs/runtime.md](docs/runtime.md#committed-review-requestresult)).
+
+### Fixed
+
+- **Source capture survives Git's background maintenance ([#2048](https://github.com/existential-birds/daydream/issues/2048)):**
+  the object-store copy reads only loose objects and pack pairs (never `maintenance.lock`, temporary files or derived
+  indexes), hard-links them where the filesystem allows, and repeats its walk when a concurrent repack or prune
+  removes a listed file, so a review started right after a commit no longer fails with a layout error. The test
+  suite turns background maintenance off.
 
 ## [0.54.0] - 2026-12-14
 
