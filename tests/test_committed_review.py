@@ -118,13 +118,18 @@ def evidence_holds(repo: Path, needle: str) -> bool:
 def _summarize_after_rejections(rejections: list[str]) -> Callable[[HostToolBinding, dict[str, Any], int],
                                                                    dict[str, Any]]:
     def summarize(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
-        for bad in ({**value, "files": [{"path": "invented.py", "description": "No."}, *value["files"][1:]]},
-                    {**value, "overview": "Breaks <!-- end --> block."}):
+        for bad in (
+            {**value, "overview": "é" * 601, "key_changes": ["ok", *(["b" * 241] * 7)],
+             "files": [{**value["files"][0], "description": "d" * 201}] * 12},
+            {**value, "overview": "Breaks <!-- end --> block.", "key_changes": ["   "],
+             "files": [{"path": "invented.py", "description": "bad\u202ebidi"},
+                       value["files"][1], value["files"][1]]},
+        ):
             binding.admit(f"bad-{len(rejections)}", "structured_output", bad, terminal=True)
             with pytest.raises(HostToolRejected) as rejected:
                 binding.submit(f"bad-{len(rejections)}", bad)
             rejections.append(str(rejected.value))
-        return {**value, "overview": "Sets zero (sk-secret1234567890abcdef)."}
+        return {**value, "overview": "Sets zero (sk-secret1234567890abcdef) " + "é" * 500}
     return summarize
 
 
@@ -180,8 +185,21 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     assert (value["risk"]["level"], value["change_summary"]["total_files"]) == ("low", 3)
     # Two root-module files are below the diagram's eligibility thresholds: no diagram call runs.
     assert value["diagram"] == {"kind": "unavailable", "reason": "not_eligible"}
-    assert "sk-secret" not in value["change_summary"]["overview"]
-    assert ("by its exact path" in rejections[0], "HTML tags/comments" in rejections[1]) == (True, True)
+    assert ("sk-secret" not in value["change_summary"]["overview"],
+            value["change_summary"]["overview"].endswith("é" * 500),
+            len({f["path"] for f in value["change_summary"]["files"]}) == len(value["change_summary"]["files"]) == 3
+            ) == (True, True, True)
+    summary_instructions = next(c["review_system_instructions"] for c in reviewer.calls if c["kind"] == "summary")
+    assert all(token in summary_instructions for token in ("<= 350", "600", "1-8", "<= 150", "240", "<= 120", "200"))
+    assert all(token in rejections[0] for token in ("overview:", "600", "key_changes[1]:", "240",
+                                                    "files[0].description:", "200", " more"))
+    assert len(rejections[0].encode("utf-8")) <= 1024
+    assert all(leaked not in rejections[0] for leaked in ("é", "bbbb", "dddd"))
+    assert all(token in rejections[1] for token in ("overview:", "HTML tags/comments", "key_changes[0]:", "blank",
+                                                    "files[0].description:", "control or bidi", "files[0].path:",
+                                                    "unexpected path", "files[2].path:", "duplicate path",
+                                                    "by its exact path"))
+    assert all(leaked not in rejections[1] for leaked in ("invented.py", "<!--", "\u202e"))
     # Outputs: the sealed result, its report and the summary the result offers.
     assert json.loads((repo / ".daydream/committed-review.json").read_text()) == value
     summary = json.loads((repo / ".daydream/review-summary.json").read_text())

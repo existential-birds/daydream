@@ -10,10 +10,14 @@ from daydream.repo_config import StrictModel
 from daydream.repository_paths import RepoPath
 
 CHANGE_SUMMARY_MAX_FILES = 25
+CHANGE_SUMMARY_MAX_OVERVIEW = 600
+CHANGE_SUMMARY_MAX_BULLETS = 8
+CHANGE_SUMMARY_MAX_BULLET = 240
+CHANGE_SUMMARY_MAX_FILE_DESCRIPTION = 200
 type RiskLevel = Literal["low", "medium", "high", "critical"]
-type Description = Annotated[str, Field(min_length=1, max_length=200)]
-type Bullet = Annotated[str, Field(min_length=1, max_length=240)]
-type Overview = Annotated[str, Field(min_length=1, max_length=600)]
+type Description = Annotated[str, Field(min_length=1, max_length=CHANGE_SUMMARY_MAX_FILE_DESCRIPTION)]
+type Bullet = Annotated[str, Field(min_length=1, max_length=CHANGE_SUMMARY_MAX_BULLET)]
+type Overview = Annotated[str, Field(min_length=1, max_length=CHANGE_SUMMARY_MAX_OVERVIEW)]
 
 
 class Scorer(StrictModel):
@@ -58,7 +62,7 @@ class SummaryFile(StrictModel):
 class BuiltChangeSummary(StrictModel):
     kind: Literal["built"] = "built"
     overview: Overview
-    key_changes: Annotated[list[Bullet], Field(min_length=1, max_length=8)]
+    key_changes: Annotated[list[Bullet], Field(min_length=1, max_length=CHANGE_SUMMARY_MAX_BULLETS)]
     files: Annotated[list[SummaryFile], Field(min_length=1, max_length=CHANGE_SUMMARY_MAX_FILES)]
     total_files: Annotated[int, Field(ge=1)]
     generator: Scorer

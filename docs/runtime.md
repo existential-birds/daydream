@@ -394,12 +394,14 @@ mode-only files), ranks files by descending churn and selects the top 25
 (`[phases.review]`) backend, on a carved ledger of four calls and 120 s, reads a
 token-framed packet of those files' diff excerpts (24 KiB water-filled, never PR
 title/body/context) and answers through `structured_output`: `overview` (1–600
-characters), `key_changes` (1–8 bullets of 1–240) and one `description` (1–200) per
-selected file, describing what the change does neutrally. Hosted Pi uses its
+characters, target <= 350), `key_changes` (1–8 bullets of 1–240, target <= 150) and one
+`description` (1–200, target <= 120) per selected file, describing what the change does
+neutrally. Hosted Pi uses its
 [submission grant](#hosted-operator-policy). The host strips, redacts and validates every
 string as single-line plain text (no control or bidi characters, HTML/XML tags or
 comments, code fences, or Markdown links/images) and requires each selected file exactly
-once, as correctable rejections; `generator` records `{"id": "model", "version": 1,
+once, returning compact field- and index-identified rejections without echoing submitted
+content; `generator` records `{"id": "model", "version": 1,
 "model"}`. A non-cancelled review whose source integrity is intact gets its requested
 summary even when coverage is incomplete. Unavailable reasons take precedence in order:
 `not_requested`, `incomplete_review` (cancellation or a source-integrity failure),
