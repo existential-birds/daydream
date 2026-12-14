@@ -7,11 +7,12 @@ import hashlib
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
+import anyio
 import pytest
 from pydantic import ValidationError
 
 from daydream import clock, first_message_context, review_engine, review_stage_inputs
-from daydream.backends import BackendCapabilities
+from daydream.backends import Backend, BackendCapabilities
 from daydream.committed_review_model import HostNonBehavioralDecision
 from daydream.git.models import TextSource
 from daydream.git.snapshot import capture_source
@@ -19,6 +20,7 @@ from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal
 from daydream.non_behavioral import detect_non_behavioral_targets, is_ast_equivalent
 from daydream.repo_config import RepoConfig
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord, reason_for_exception
+from daydream.review_capacity import CapacityGate
 from daydream.review_engine import Review
 from daydream.review_enrichment_models import BuiltChangeSummary, Scorer, SummaryFile
 from daydream.review_enrichments import scored_confidence
@@ -48,6 +50,7 @@ from tests.harness.review_result import terminal_result
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
+    from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
     from daydream.committed_review_model import Claim, Settings, Side
@@ -760,3 +763,194 @@ async def test_all_host_non_behavioral_review_seals_complete_v3_and_renders(
     summary = build_review_summary(sealed, models=ModelPolicy(ModelChoice(backend="pi"), RepoConfig()),
                                    recorder=None, delivered=0)
     assert summary.result_schema_version == 3
+
+
+class _CapBackend:
+    """Minimal backend stub with configurable fanout concurrency for ``CapacityGate`` tests."""
+
+    def __init__(self, fanout_concurrency: int) -> None:
+        self.capabilities = BackendCapabilities(fanout_concurrency=fanout_concurrency)
+
+
+async def _advance_fanout_barriers(
+    order: int, total: int, wave_cap: int, hold: int,
+    barriers: tuple[anyio.Event, anyio.Event, anyio.Event],
+) -> None:
+    first_wave, last_wave, summary_entered = barriers
+    if order == wave_cap:
+        first_wave.set()
+    elif order < wave_cap:
+        await first_wave.wait()
+    if order == total:
+        last_wave.set()
+    if order > total - hold:
+        await summary_entered.wait()
+    elif order > total - wave_cap:
+        await last_wave.wait()
+        await anyio.lowlevel.checkpoint()
+
+
+async def _run_distinct_gate_fanout(
+    ceiling: int, discovery_fanout: int, summary_fanout: int, discovery_count: int,
+) -> tuple[int, int, int, int]:
+    gate = CapacityGate(ceiling)
+    discovery, summary = cast("Backend", _CapBackend(discovery_fanout)), cast("Backend", _CapBackend(summary_fanout))
+    wave_cap, hold = gate.limit(discovery), min(gate.limit(discovery), gate.limit(summary)) - 1
+    ready, first_wave, last_wave, summary_entered = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event()
+    barriers = (first_wave, last_wave, summary_entered)
+    active = peak = started = finished = summary_started_at = summary_finished_at = active_with_summary = 0
+
+    async def run_discovery(batch_slot: Callable[[], AbstractAsyncContextManager[None]]) -> None:
+        nonlocal active, peak, started, finished
+        async with batch_slot():
+            active += 1
+            peak = max(peak, active)
+            started += 1
+            await _advance_fanout_barriers(started, discovery_count, wave_cap, hold, barriers)
+            finished += 1
+            active -= 1
+
+    async def run_summary() -> None:
+        nonlocal active, peak, summary_started_at, summary_finished_at, active_with_summary
+        await gate.acquire_spare(summary, ready)
+        try:
+            active += 1
+            peak = max(peak, active)
+            summary_started_at, summary_finished_at, active_with_summary = started, finished, active
+            summary_entered.set()
+        finally:
+            active -= 1
+            gate.release_spare(summary)
+
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as outer:
+            outer.start_soon(run_summary)
+            with gate.priority_batch(discovery, discovery_count) as batch:
+                ready.set()
+                async with anyio.create_task_group() as group:
+                    for _ in range(discovery_count):
+                        group.start_soon(run_discovery, batch.slot)
+    return peak, active_with_summary, summary_started_at, summary_finished_at
+
+
+async def _assert_gate_challenge_overlap() -> None:
+    gate = CapacityGate(10)
+    summary, challenge = cast("Backend", _CapBackend(2)), cast("Backend", _CapBackend(2))
+    ready = anyio.Event()
+    ready.set()
+
+    # A distinct challenge backend starting while summary holds a spare slot stays within aggregate cap 2.
+    await gate.acquire_spare(summary, ready)
+    active = peak = 1
+    first_entered, release_summary = anyio.Event(), anyio.Event()
+
+    async def run_challenge(batch_slot: Callable[[], AbstractAsyncContextManager[None]]) -> None:
+        nonlocal active, peak
+        async with batch_slot():
+            active += 1
+            peak = max(peak, active)
+            if not first_entered.is_set():
+                first_entered.set()
+                await release_summary.wait()
+            active -= 1
+
+    async def release_after_first() -> None:
+        nonlocal active
+        await first_entered.wait()
+        await anyio.lowlevel.checkpoint()
+        active -= 1
+        gate.release_spare(summary)
+        release_summary.set()
+
+    with anyio.fail_after(2), gate.priority_batch(challenge, 2) as batch:
+        async with anyio.create_task_group() as group:
+            group.start_soon(run_challenge, batch.slot)
+            group.start_soon(run_challenge, batch.slot)
+            group.start_soon(release_after_first)
+    assert peak == 2
+
+
+async def _assert_gate_saturated_waiter_cancellation(
+    gate: CapacityGate, primary: Backend, challenge: Backend, summary: Backend, ready: anyio.Event,
+) -> None:
+    held = 0
+    both_held, release_hold, waiter_started = anyio.Event(), anyio.Event(), anyio.Event()
+
+    async def hold_slot() -> None:
+        nonlocal held
+        async with gate.priority_slot(primary):
+            held += 1
+            if held == 2:
+                both_held.set()
+            await release_hold.wait()
+
+    async def waiting_priority(scope: anyio.CancelScope) -> None:
+        with scope:
+            waiter_started.set()
+            async with gate.priority_slot(challenge):
+                raise AssertionError("cancelled waiter must not acquire")
+
+    async def waiting_spare(scope: anyio.CancelScope) -> None:
+        with scope:
+            await gate.acquire_spare(summary, ready)
+            raise AssertionError("cancelled spare waiter must not acquire")
+
+    async def cancel_waiters(group: anyio.abc.TaskGroup) -> None:
+        p_scope, s_scope = anyio.CancelScope(), anyio.CancelScope()
+        await both_held.wait()
+        group.start_soon(waiting_priority, p_scope)
+        group.start_soon(waiting_spare, s_scope)
+        await waiter_started.wait()
+        await anyio.lowlevel.checkpoint()
+        p_scope.cancel()
+        s_scope.cancel()
+        release_hold.set()
+
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as group:
+            group.start_soon(hold_slot)
+            group.start_soon(hold_slot)
+            group.start_soon(cancel_waiters, group)
+
+
+async def _assert_gate_cancellation() -> None:
+    gate = CapacityGate(10)
+    primary, summary, challenge = (cast("Backend", _CapBackend(2)) for _ in range(3))
+    ready, spare_entered = anyio.Event(), anyio.Event()
+    ready.set()
+
+    with anyio.CancelScope() as cancelled:
+        cancelled.cancel()
+        async with gate.priority_slot(primary):
+            raise AssertionError("pre-cancelled priority_slot must not enter")
+    with anyio.CancelScope() as cancelled:
+        cancelled.cancel()
+        await gate.acquire_spare(summary, ready)
+        raise AssertionError("pre-cancelled acquire_spare must not acquire")
+    with gate.priority_batch(primary, 3):
+        pass
+    await _assert_gate_saturated_waiter_cancellation(gate, primary, challenge, summary, ready)
+
+    # Zero leaked active or waiting counts: 1 priority + 1 spare immediately overlap at cap 2.
+    async def verify_spare() -> None:
+        await gate.acquire_spare(summary, ready)
+        spare_entered.set()
+        gate.release_spare(summary)
+
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as group, gate.priority_slot(primary):
+            group.start_soon(verify_spare)
+            await spare_entered.wait()
+
+
+async def test_capacity_gate_enforces_aggregate_cap_priority_and_cancellation() -> None:
+    """Distinct backends share review-wide cap and priority without leaking counts on cancellation."""
+    assert await _run_distinct_gate_fanout(10, 2, 2, 5) == (2, 2, 5, 4)
+    assert await _run_distinct_gate_fanout(10, 10, 10, 16) == (10, 10, 16, 7)
+    assert await _run_distinct_gate_fanout(10, 2, 10, 5) == (2, 2, 5, 4)
+    assert await _run_distinct_gate_fanout(10, 10, 2, 12) == (10, 2, 12, 11)
+    assert CapacityGate(10).can_share(cast("Backend", _CapBackend(2)), cast("Backend", _CapBackend(2))) is True
+    assert CapacityGate(10).can_share(cast("Backend", _CapBackend(10)), cast("Backend", _CapBackend(1))) is False
+    assert CapacityGate(1).can_share(cast("Backend", _CapBackend(4))) is False
+    await _assert_gate_challenge_overlap()
+    await _assert_gate_cancellation()

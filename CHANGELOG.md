@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Review-wide aggregate concurrency and priority across distinct phase backends ([#2133](https://github.com/existential-birds/daydream/issues/2133)):**
+  `CapacityGate` now enforces aggregate concurrency limits and discovery/challenge slot priority across all backends
+  bound to a review rather than per backend instance, preventing concurrent `change_summary` runs on a distinct phase
+  backend from starting while priority batches are queued or exceeding the active fan-out limit.
+
 ## [0.52.0] - 2026-12-14
 
 ### Changed
