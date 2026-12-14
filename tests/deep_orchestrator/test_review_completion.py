@@ -261,7 +261,7 @@ async def test_moved_pr_head_stays_pinned_and_posts_only_for_its_event(
     review.backend.review_claims, review.backend.review_script = claims, _restate_first_challenge()
     assert await review.run(change_summary=True, risk=True) == 0
     assert [judged[0] for call in review.backend.calls
-            if (judged := judge_packet(call['prompt'])) is not None] == ['confidence', 'risk', 'summary']
+            if (judged := judge_packet(call['prompt'])) is not None] == ['summary', 'confidence', 'risk']
     assert collapse_panel_text(capsys).count('Review complete: 3 confirmed findings. Confidence: 3/5. Risk: low.') == 1
     assert all(line in review.report() for line in ('Confidence: 3/5. Implementation issues: ',
                                                     'Risk: low. Low risk: ', '## Change summary'))

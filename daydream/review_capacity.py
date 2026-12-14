@@ -1,0 +1,244 @@
+"""Priority-aware backend capacity gating and concurrent change-summary lifecycle for review scheduling."""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+import anyio
+
+from daydream.backends import effective_fanout_concurrency
+from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE
+from daydream.evidence.lifecycle import maybe_fork
+from daydream.evidence.models import DaydreamPhase
+from daydream.review_budget import BudgetLedger
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Iterator, Mapping
+
+    from daydream.backends import Backend
+    from daydream.evidence.recorder import EvidenceRecorder
+    from daydream.review_enrichment_models import BuiltChangeSummary
+    from daydream.review_enrichments import Enrichments, SummaryTask
+    from daydream.review_result import JsonObject
+
+logger = logging.getLogger(__name__)
+MIN_WORK_CALLS = 2
+FINALIZATION_S = 120
+type Reserves = Mapping[str, float]
+
+
+@dataclass(frozen=True)
+class ScheduleBudgets:
+    """Cumulative review ledger carved into investigation, local, cross-assignment, and challenge reserves."""
+
+    ledger: BudgetLedger
+    investigation: BudgetLedger
+    local: BudgetLedger
+    span: float
+    cross_calls: int
+    decompose: bool
+    cross_reserves: Reserves
+    local_reserves: Reserves
+    limits_section: dict[str, float | int]
+
+    @classmethod
+    def carve(cls, *, started: float, deadline: float, tool_calls: int, batch_count: int) -> ScheduleBudgets:
+        ledger = BudgetLedger("committed", deadline=deadline, limit=tool_calls, start_floor=1)
+        investigation_calls = tool_calls // 2
+        cross_calls = max(MIN_WORK_CALLS, investigation_calls // 4)
+        decompose = batch_count > REVIEWER_BATCHES_PER_ALLOWANCE and (
+            investigation_calls - cross_calls >= MIN_WORK_CALLS * batch_count)
+        span = deadline - started
+        cross_deadline = started + span / 2
+        local_deadline = started + span * (3 / 8 if decompose else 1 / 2)
+        investigation = ledger.carve("committed:investigation", limit=investigation_calls, deadline=cross_deadline)
+        local = investigation.carve("committed:local", deadline=local_deadline,
+                                    limit=investigation_calls - (cross_calls if decompose else 0))
+        cross_reserves: Reserves = {"challenge_tool_calls": tool_calls - investigation_calls,
+                                    "challenge_s": round(deadline - cross_deadline, 3),
+                                    "finalization_s": FINALIZATION_S}
+        local_reserves: Reserves = ({"cross_assignment_tool_calls": cross_calls,
+                                     "cross_assignment_s": round(cross_deadline - local_deadline, 3),
+                                     **cross_reserves} if decompose else cross_reserves)
+        limits = {"effective_investigation_s": span, "protected_finalization_s": FINALIZATION_S,
+                  "protected_challenge_s": deadline - cross_deadline,
+                  "protected_challenge_tool_calls": tool_calls - investigation_calls}
+        return cls(ledger=ledger, investigation=investigation, local=local, span=span, cross_calls=cross_calls,
+                   decompose=decompose, cross_reserves=cross_reserves, local_reserves=local_reserves,
+                   limits_section=limits)
+
+
+def split_calls(total: int, count: int) -> list[int]:
+    """Divide *total* tool calls evenly across *count* slots, putting remainders first."""
+    base, extra = divmod(total, count)
+    return [base + (index < extra) for index in range(count)]
+
+
+def remaining_calls(ledger: BudgetLedger) -> int:
+    """Remaining tool calls on a bounded ledger."""
+    calls = ledger.remaining_tool_calls
+    assert calls is not None
+    return calls
+
+
+def round_seconds(value: float | None) -> float | None:
+    return None if value is None else round(value, 3)
+
+
+def emit_schedule_event(recorder: EvidenceRecorder | None, kind: str, name: str, metadata: JsonObject) -> None:
+    """Emit one planner/scheduler event (``review_plan``, ``work_round``, ``work_dispatch``) on the root document."""
+    while recorder is not None and recorder.parent is not None:
+        recorder = recorder.parent
+    if recorder is not None:
+        recorder.emit_phase_event(DaydreamPhase.CHALLENGE if kind == "challenge" else DaydreamPhase.REVIEW, name,
+                                  metadata=metadata)
+
+
+class CapacityGate:
+    """Per-backend capacity limiters where discovery and challenge take priority over optional background work."""
+
+    def __init__(self, ceiling: int) -> None:
+        self._ceiling = ceiling
+        self._limiters: dict[int, anyio.CapacityLimiter] = {}
+        self._waiting: dict[int, int] = {}
+        self._events: dict[int, anyio.Event] = {}
+
+    def limiter(self, backend: Backend) -> anyio.CapacityLimiter:
+        key = id(backend)
+        if key not in self._limiters:
+            self._limiters[key] = anyio.CapacityLimiter(effective_fanout_concurrency(self._ceiling, backend))
+        return self._limiters[key]
+
+    def can_share(self, *backends: Backend) -> bool:
+        """Whether every backend allows at least two concurrent invocations within this gate's ceiling."""
+        return all(effective_fanout_concurrency(self._ceiling, backend) >= 2 for backend in backends)
+
+    def _notify(self, key: int) -> None:
+        if (event := self._events.pop(key, None)) is not None:
+            event.set()
+
+    def _reserve_waiting(self, backend: Backend, count: int) -> None:
+        key = id(backend)
+        self._waiting[key] = self._waiting.get(key, 0) + count
+
+    def _release_waiting(self, backend: Backend, count: int) -> None:
+        key = id(backend)
+        self._waiting[key] -= count
+        if self._waiting[key] == 0:
+            self._notify(key)
+
+    @asynccontextmanager
+    async def priority_slot(self, backend: Backend, *, pre_reserved: bool = False) -> AsyncIterator[None]:
+        limiter = self.limiter(backend)
+        if not pre_reserved:
+            self._reserve_waiting(backend, 1)
+        try:
+            await limiter.acquire()
+        finally:
+            self._release_waiting(backend, 1)
+        try:
+            yield
+        finally:
+            limiter.release()
+            self._notify(id(backend))
+
+    @contextmanager
+    def priority_batch(self, backend: Backend, count: int) -> Iterator[PriorityBatch]:
+        """Pre-reserve waiting slots for one fan-out round so cancellation never leaks counts."""
+        batch = PriorityBatch(self, backend, count)
+        try:
+            yield batch
+        finally:
+            batch.close()
+
+    async def acquire_spare(self, backend: Backend, ready: anyio.Event) -> None:
+        """Acquire a token on *backend* once *ready* is set, no priority work is waiting, and a slot is free."""
+        key, limiter = id(backend), self.limiter(backend)
+        await ready.wait()
+        while self._waiting.get(key, 0) > 0 or limiter.available_tokens < 1:
+            await self._events.setdefault(key, anyio.Event()).wait()
+        await anyio.lowlevel.checkpoint_if_cancelled()
+        limiter.acquire_nowait()
+
+    def release_spare(self, backend: Backend) -> None:
+        self.limiter(backend).release()
+        self._notify(id(backend))
+
+
+class PriorityBatch:
+    """One fan-out round's pre-reserved priority slots on a ``CapacityGate``."""
+
+    def __init__(self, gate: CapacityGate, backend: Backend, count: int) -> None:
+        self._gate, self._backend, self._unentered = gate, backend, count
+        gate._reserve_waiting(backend, count)  # noqa: SLF001 -- owned friend helper of CapacityGate
+
+    @asynccontextmanager
+    async def slot(self) -> AsyncIterator[None]:
+        self._unentered -= 1
+        async with self._gate.priority_slot(self._backend, pre_reserved=True):
+            yield
+
+    def close(self) -> None:
+        if self._unentered:
+            self._gate._release_waiting(self._backend, self._unentered)  # noqa: SLF001 -- owned friend helper
+            self._unentered = 0
+
+
+@dataclass
+class _PendingSummary:
+    """State of one concurrent change-summary task joined before sealing."""
+
+    outcome: tuple[BuiltChangeSummary | None, int] | None = None
+    done: anyio.Event = field(default_factory=anyio.Event)
+    wait_scope: anyio.CancelScope = field(default_factory=anyio.CancelScope)
+
+    async def resolve(self) -> tuple[BuiltChangeSummary | None, int] | None:
+        self.wait_scope.cancel()
+        await self.done.wait()
+        return self.outcome
+
+
+async def _run_background_summary(
+    gate: CapacityGate, backend: Backend, ready: anyio.Event, enrichments: Enrichments,
+    recorder: EvidenceRecorder | None, pending: _PendingSummary,
+) -> None:
+    try:
+        with pending.wait_scope:
+            await gate.acquire_spare(backend, ready)
+            pending.outcome = (None, 0)
+        if pending.outcome is None:
+            return
+        async with maybe_fork(recorder, "committed-summary"):
+            pending.outcome = await enrichments.run_summary_isolated()
+    except Exception as exc:  # noqa: BLE001 -- an enrichment never fails the review
+        logger.warning("Concurrent review summary failed (%s): %s", type(exc).__name__, exc)
+    finally:
+        if pending.outcome is not None:
+            gate.release_spare(backend)
+        pending.done.set()
+
+
+@asynccontextmanager
+async def concurrent_summary(
+    gate: CapacityGate, backend: Backend, ready: anyio.Event, enrichments: Enrichments,
+    recorder: EvidenceRecorder | None, *, enabled: bool,
+) -> AsyncIterator[SummaryTask | None]:
+    """Run one background change summary in a task group that joins or cancels cleanly before exit."""
+    if not enabled:
+        yield None
+        return
+    pending = _PendingSummary()
+    raised: Exception | None = None
+    async with anyio.create_task_group() as group:
+        group.start_soon(_run_background_summary, gate, backend, ready, enrichments, recorder, pending)
+        try:
+            yield pending.resolve
+            pending.wait_scope.cancel()
+        except Exception as exc:  # noqa: BLE001 -- unwrap body error after joining background summary
+            raised = exc
+            group.cancel_scope.cancel()
+    if raised is not None:
+        raise raised

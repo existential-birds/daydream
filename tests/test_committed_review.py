@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
+import anyio
 import httpx
 import pytest
 from rich.console import Console
@@ -174,8 +175,10 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     result = await run_committed_review(request_for(repo, author=description, change_summary=True, risk=True,
                                                     diagram=True, operator_instructions=GUIDANCE))
     value = sealed_of(result)
-    assert (result.complete, result.capture_state, reviewer.kinds(), value["decisions"]["logo.bin"]["status"]) == (
-        True, "complete", ["discovery", "challenge", "confidence", "risk", "summary"], "host_binary")
+    assert (result.complete, result.capture_state, value["decisions"]["logo.bin"]["status"]) == (
+        True, "complete", "host_binary")
+    assert ([k for k in reviewer.kinds() if k != "summary"], reviewer.kinds().count("summary")) == (
+        ["discovery", "challenge", "confidence", "risk"], 1)
     assert [outcome(e) for e in value["attempts"]] == [("discovery", True, None), ("challenge", True, None)]
     (finding,) = value["findings"]
     assert (finding["title"], finding["disposition"], finding["item_uid"]) == (
@@ -207,12 +210,131 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     report = (repo / ".review-output.md").read_text()
     assert all(text in report for text in ("### 1. Zero in api.py", "## Change summary", "Risk: low."))
     _assert_guidance_withheld(reviewer, value, repo)
-    assert "\u2028" not in reviewer.calls[0]["prompt"]  # line separators reach the model only JSON-escaped
+    discovery = next(call for call in reviewer.calls if call["kind"] == "discovery")
+    assert "\u2028" not in discovery["prompt"]  # line separators reach the model only JSON-escaped
     # The challenge sees only the claim it judges, in its own dispatch, with the whole protected reserve.
-    challenge = reviewer.calls[1]
+    challenge = next(call for call in reviewer.calls if call["kind"] == "challenge")
     assert (challenge["budget"].limit, [c["uid"] for c in challenge["work"]["claims"]],
             challenge["prompt"].count(SUPPLIED)) == (
         value["settings"]["limits"]["protected_challenge_tool_calls"], [finding["uid"]], 0)
+
+
+async def _assert_summary_order(repo: Path, monkeypatch: pytest.MonkeyPatch, order: str) -> None:
+    summary_started, summary_done, risk_done = anyio.Event(), anyio.Event(), anyio.Event()
+    events: list[str] = []
+
+    async def discover(_b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
+        events.append("discovery:start")
+        await (summary_done.wait() if order == "summary-first" else summary_started.wait())
+        events.append("discovery:end")
+        return val
+
+    async def summarize(_b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
+        events.append("summary:start")
+        summary_started.set()
+        if order == "discovery-first":
+            await risk_done.wait()
+        events.append("summary:end")
+        summary_done.set()
+        return val
+
+    def finish_risk(_b: HostToolBinding) -> None:
+        risk_done.set()
+
+    reviewer = Reviewer(hooks={"discovery": discover, "summary": summarize}, after={"risk": finish_risk})
+    install(monkeypatch, reviewer)
+    res = await run_committed_review(request_for(repo, change_summary=True, risk=True))
+    sealed = sealed_of(res)
+    assert (res.complete, len(sealed["findings"]), sealed["change_summary"]["kind"],
+            reviewer.kinds().count("summary")) == (True, 1, "built", 1)
+    assert events.index("summary:start") < events.index("discovery:end")
+    assert (events.index("summary:end") < events.index("discovery:end")) is (order == "summary-first")
+    assert [k for k in reviewer.kinds() if k != "summary"] == ["discovery", "challenge", "confidence", "risk"]
+
+
+async def _assert_saturated_summary_priority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DAYDREAM_FANOUT_CONCURRENCY", "2")
+    split_repo = tmp_path / "split"
+    modules = {f"m{i:02d}.py": "VALUE = 1\n" for i in range(17)}
+    seed_feature_branch(split_repo, base=modules, feature=dict.fromkeys(modules, "VALUE = 0\n"))
+    active = peak = discoveries_started = discoveries_finished = 0
+    finished_when_summary_started = -1
+    first_wave, summary_entered = anyio.Event(), anyio.Event()
+
+    async def track(kind: str, val: dict[str, Any]) -> dict[str, Any]:
+        nonlocal active, peak, discoveries_started, discoveries_finished, finished_when_summary_started
+        active += 1
+        peak = max(peak, active)
+        if kind == "discovery":
+            discoveries_started += 1
+            if discoveries_started == 2:
+                first_wave.set()
+            elif discoveries_started == 1:
+                await first_wave.wait()
+            elif discoveries_started == 5:
+                await summary_entered.wait()
+            discoveries_finished += 1
+        else:
+            finished_when_summary_started = discoveries_finished
+            summary_entered.set()
+        active -= 1
+        return val
+
+    split_reviewer = Reviewer(
+        claimed=lambda _: False,
+        hooks={"discovery": lambda _b, v, _i: track("discovery", v),
+               "summary": lambda _b, v, _i: track("summary", v)},
+    )
+    install(monkeypatch, split_reviewer)
+    split_res = await run_committed_review(request_for(split_repo, change_summary=True))
+    assert (split_res.complete, sealed_of(split_res)["change_summary"]["kind"], peak,
+            finished_when_summary_started, split_reviewer.kinds().count("summary")) == (True, "built", 2, 4, 1)
+
+
+async def test_concurrent_change_summary_orders_cancellation_priority_and_serial_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent summary proves both completion orders, cancellation cleanup, slot priority and serial fallback."""
+    repo = subject_repo(tmp_path)
+    for order in ("summary-first", "discovery-first"):
+        await _assert_summary_order(repo, monkeypatch, order)
+
+    both_running, summary_cancelled = anyio.Event(), False
+    running_task: list[asyncio.Task[CommittedReviewResult]] = []
+
+    async def block_discovery(_b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
+        await both_running.wait()
+        running_task[0].cancel("stop both")
+        await anyio.sleep_forever()
+        return val
+
+    async def block_summary(_b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
+        nonlocal summary_cancelled
+        both_running.set()
+        try:
+            await anyio.sleep_forever()
+        except asyncio.CancelledError:
+            summary_cancelled = True
+            raise
+        return val
+
+    install(monkeypatch, Reviewer(hooks={"discovery": block_discovery, "summary": block_summary}))
+    running_task.append(asyncio.create_task(run_committed_review(request_for(repo, change_summary=True))))
+    with pytest.raises(asyncio.CancelledError, match="stop both"):
+        await running_task[0]
+    cancelled_sealed = json.loads((repo / ".daydream/committed-review.json").read_text())
+    assert (summary_cancelled, cancelled_sealed["terminal_result"]["pipeline_state"],
+            cancelled_sealed["change_summary"]) == (True, "cancelled",
+                                                    {"kind": "unavailable", "reason": "incomplete_review"})
+
+    monkeypatch.setenv("DAYDREAM_FANOUT_CONCURRENCY", "1")
+    serial_reviewer = Reviewer()
+    install(monkeypatch, serial_reviewer)
+    serial_res = await run_committed_review(request_for(repo, change_summary=True, risk=True))
+    assert (serial_res.complete, serial_reviewer.kinds()) == (
+        True, ["discovery", "challenge", "confidence", "risk", "summary"])
+
+    await _assert_saturated_summary_priority(tmp_path, monkeypatch)
 
 
 async def test_spent_wall_clock_refuses_challenge_at_the_host_ledger(

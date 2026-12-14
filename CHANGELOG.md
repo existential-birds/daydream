@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Concurrent change-summary generation during discovery ([#2133](https://github.com/existential-birds/daydream/issues/2133)):**
+  When a review requests a change summary and both discovery and summary backends allow concurrency (`>= 2`), the
+  scheduler starts the summary in a forked trajectory as soon as a spare slot opens during discovery while giving
+  discovery and fresh challenge strict slot priority, preserving serial fallback, budget bounds, cancellation/join
+  semantics, and single-owner sealing.
 - **Clearer change-summary writing targets and field-indexed rejections ([#2132](https://github.com/existential-birds/daydream/issues/2132)):**
   The change-summary prompt now gives explicit character targets with headroom under the schema limits (<= 350 / 600
   for `overview`, 1–8 `key_changes` bullets of <= 150 / 240, and <= 120 / 200 per file description) derived from the
