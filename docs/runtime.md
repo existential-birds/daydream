@@ -531,9 +531,10 @@ split  <=>  B > 4  and  I - X >= 2 * B
 allowances defined below. Otherwise one discovery attempt holds every target. A change of
 only host-decided targets plans no attempt. No setting selects another rule; a profile
 that still sets `[pipeline] assignment_policy` is refused before any review work. Split
-attempts run concurrently under one
-`anyio.CapacityLimiter(effective_fanout_concurrency(10, backend))` per backend (by
-default ten at a time on Pi, eight on Claude and Codex and two on Antigravity;
+attempts and optional background enrichments share one review-wide `CapacityGate` bounded by
+`effective_fanout_concurrency(10, backend)` across active backends so priority work always
+precedes background work and aggregate concurrency stays within the active fan-out envelope
+(by default ten at a time on Pi, eight on Claude and Codex and two on Antigravity;
 `DAYDREAM_FANOUT_CONCURRENCY` sets a hint up to ten), each in a forked trajectory.
 `settings.assignment_policy` records `name` (`broad`), `decomposed`,
 `planned_assignments` and `cross_assignment` (`required` or `not_applicable`).

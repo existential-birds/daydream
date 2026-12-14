@@ -179,7 +179,7 @@ class Schedule:
         b, discovery = self._budgets, self.backends["discovery"]
         cap.emit_schedule_event(recorder, "discovery", "review_plan", {
             "decomposed": b.decompose, "batch_count": len(self.batches), "total_targets": len(self.review.targets),
-            "concurrency_limit": int(self._gate.limiter(discovery).total_tokens),
+            "concurrency_limit": self._gate.limit(discovery),
             "budgets": {"investigation_s": round(b.span, 3), "finalization_s": FINALIZATION_S,
                         "tool_calls": b.ledger.limit, "local_calls": b.local.limit,
                         "cross_calls": b.cross_calls if b.decompose else 0},
@@ -308,7 +308,7 @@ class Schedule:
         unsupported: list[UnsupportedHostedPolicy] = []
         cap.emit_schedule_event(recorder, kind, "work_round", {
             "kind": kind, "attempt_ids": list(attempt_ids), "allocations": list(allocations),
-            "concurrency_limit": int(self._gate.limiter(backend).total_tokens),
+            "concurrency_limit": self._gate.limit(backend),
             "wall_remaining_s": cap.round_seconds(parent.remaining_s())})
 
         async def slot(batch: cap.PriorityBatch, attempt_id: str, allocation: int) -> None:
