@@ -121,7 +121,8 @@ def test_incompatible_cli_flags_are_rejected_with_the_offending_flag(
         # Removed flags of earlier releases are ordinary unknown options, and no current option extends one.
         *(([f"{flag}=x", str(tmp_path)], f"unrecognized arguments: {flag}=x") for flag in (
             "--review-backend", "--fix-backend", "--test-backend", "--exploration-model", "--review-model",
-            "--arbiter-model", "--fix-model", "--test-model", "--trace-content", "--copy", "--worktree")),
+            "--arbiter-model", "--fix-model", "--test-model", "--trace-content", "--copy", "--worktree",
+            "--cleanup", "--no-cleanup")),
     ]
     for argv, expected in rejected:
         with pytest.raises(SystemExit) as exc_info:
