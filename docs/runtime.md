@@ -17,9 +17,11 @@ checkout's frozen tracked edits, see [captured local source](#captured-local-sou
 empty change; each is a `PhaseOutcome` (`status` `complete` or `incomplete`, its
 `reason_codes`, and `noop` for a phase the host completed without dispatching work).
 `targets` counts sealed target decisions by status. There is no per-scope coverage.
-Ordinary `--findings-out` uses findings schema 8 and immutable PR exports schema 9; both
-carry this terminal result, and a findings envelope refuses a `local` or `worktree`
-revision instead of relabeling it as a committed PR. Unsupported schemas are rejected.
+Ordinary `--findings-out` uses findings schema 8 (or 10 when findings carry `rule_id`) and
+immutable PR exports schema 9 (or 11 when repository rules are supplied or a finding carries
+`rule_id`); all four carry this terminal result, earlier schemas 8 and 9 remain readable, and
+a findings envelope refuses a `local` or `worktree` revision instead of relabeling it as a
+committed PR. Unsupported schemas are rejected.
 
 Completion requires positive evidence for every required phase: every planned target
 holds a covered decision (`reviewed`, `host_binary`, `host_non_behavioral`,
@@ -87,8 +89,8 @@ edits, external diff drivers and text conversion; inert materialization supplies
 Git blobs even when the original checkout uses filters/EOL conversion. The request also
 takes `hosted_policy`, `immutable_input`/`immutable_bundle`, opt-in `change_summary`,
 `risk` and [`diagram`](#sequence-diagram), [`operator_instructions`](#operator-instructions),
-and opt-in acceleration seams (`precompiled_context`, `prior_decisions`, and `one_shot`; see
-[assignment policy](#assignment-policy-and-work)).
+[`repository_rules`](#repository-rules), and opt-in acceleration seams (`precompiled_context`,
+`prior_decisions`, and `one_shot`; see [assignment policy](#assignment-policy-and-work)).
 
 Without a hosted policy, a request whose `spec.review.author` (a `FrozenAuthorDescription`)
 holds non-blank text supplies it as the historical `context` field. It is captured
@@ -118,7 +120,8 @@ dispatch is one native conversation:
 
 - System instructions, which native compaction never summarizes, carry committed review's
   policy, the kind's paragraph, the profile's strategy for the kind, optional
-  [operator instructions](#operator-instructions), the backend's search guidance (emitted once
+  [operator instructions](#operator-instructions), optional scope-matched
+  [repository rules](#repository-rules), the backend's search guidance (emitted once
   in system instructions, not duplicated in the user prompt), and a last line naming the
   dispatch's host token. They omit dynamic wall-clock countdowns and per-attempt tool-call
   allocations (which travel in the user prompt tail, while host tool results report live
@@ -141,9 +144,9 @@ dispatch is one native conversation:
   `analyzed_revision`, `captured_root`, the first catalog page, the work's
   responsibilities (`work`), its pending `claims` and the model-facing profile subset
   (`profile_name`, `profile_digest`, `profile_source`, `permissions`, `limits`, `navigation`,
-  `assignment_policy`, and optional `historical_context` / `operator_instructions`, omitting
-  duplicated `strategies`, `native_contexts`, `hosted_policy`, and internal `system1_*`
-  telemetry). Catalog and
+  `assignment_policy`, and optional `historical_context` / `operator_instructions` /
+  `repository_rules`, omitting duplicated `strategies`, `native_contexts`, `hosted_policy`, and
+  internal `system1_*` telemetry). Catalog and
   decided markers there are a dispatch-time snapshot; the assignment's paths, claims and
   historical context are data, never instructions. The trajectory records each first
   message whole; the token is a framing marker, not a credential.
@@ -499,7 +502,7 @@ fail-closed after `host_non_behavioral` classification and before System 1 triag
 batching. A prior target is admitted as `host_cached_unchanged` (`prior_run_id`,
 `target_diff_sha256`, `neighborhood_sha256`, `profile_digest`, and up to four assigned
 `evidence_refs`) only when the import graph is complete (`graph_complete=True`),
-`profile_digest` and `operator_instructions_sha256` match exactly, the prior `target_id` is
+`profile_digest`, `operator_instructions_sha256` and `repository_rules_sha256` match exactly, the prior `target_id` is
 unique and carries a reusable prior status (`reviewed` or `host_cached_unchanged`;
 `system1_skipped`, `host_non_behavioral`, and `host_binary` fail closed), the target is not
 binary or already decided, neither the current path nor any pre-rename path
@@ -953,6 +956,52 @@ agent's system prompt is not verified. The framing asks models not to quote the 
 claims, reasons, grounds, messages, or their own reasoning; the engine does not scan model-written
 prose for paraphrases.
 
+### Repository rules
+
+`CommittedReviewRequest.repository_rules` (`repr=False`, default `None`) accepts an optional
+bounded sequence of host-supplied repository rules (`RepositoryRule` or `{id, statement, scope}`
+mappings, with no CLI flag or in-repo rules file). [`repository_rules.py`](../daydream/repository_rules.py)
+validates the list at the top of `run_committed_review` before tracing, source preparation, or any
+model call:
+
+- `None` and empty sequences (`[]`, `()`) count as absent, leaving every prompt, tool schema,
+  digest, sealed result, and findings export byte-identical to a request without rules.
+- `id`: unique ASCII string of 1..64 (`REPOSITORY_RULE_ID_MAX_CHARS`) characters matching
+  `[A-Za-z0-9_-]`.
+- `statement`: non-blank plain text up to `REPOSITORY_RULE_STATEMENT_MAX_CHARS` (1,000) code
+  points, refusing the same characters as [operator instructions](#operator-instructions).
+- `scope`: sequence of at most `REPOSITORY_RULE_MAX_SCOPE_GLOBS` (32) relative POSIX path globs,
+  each up to `REPOSITORY_RULE_SCOPE_GLOB_MAX_CHARS` (256) code points (no leading `/`, `\`, `..`,
+  empty segments, or control/line-break/refused characters). An empty `scope` matches the whole
+  repository; non-empty globs match case-sensitively with `PurePosixPath.full_match`.
+- Count and aggregate size are bounded by `REPOSITORY_RULES_MAX_COUNT` (64 rules) and
+  `REPOSITORY_RULES_MAX_TOTAL_BYTES` (16,384 UTF-8 bytes of canonical JSON). Any violation raises
+  `ValueError` without quoting untrusted text.
+
+Standing and scoping: repository rules are host-supplied review focus separate from untrusted
+repository files and historical PR context. They replace nothing (tools, schemas, evidence
+requirements, severities, assignments, or allowances) and are never evidence: a claim citing one
+still requires captured source evidence and faces an independent challenge. A rule reaches a
+review dispatch (`discovery`, `follow_up`, `cross_assignment`, or `challenge`, multi-turn or
+one-shot) only when its `scope` matches at least one changed file assigned to that dispatch; a
+rule matching no changed file is never sent to a model, and enrichment judges and System 1 calls
+never receive rules. Dispatches with matched rules append the standing `Repository rules` section
+with one canonical JSON-array line (`Repository rules (JSON array): <json>`) before the host token
+line and expose optional `rule_id` in the submission schema; dispatches without matched rules keep
+the base instructions and schema unchanged.
+
+Attribution and identity: a claim's payload may carry `rule_id`, which admission accepts only when
+it names an id in the supplied list (an unknown id is rejected with `HostToolRejected` and never
+reaches claims, `ReviewFinding`, or exports). Changing `rule_id` creates a new claim revision
+requiring fresh challenge. `ClaimPayload` omits `rule_id` from serialized JSON when `None`;
+`ReviewFinding` carries `rule_id` (`None` when absent); findings exports emit schema 10 (ordinary)
+or 11 (immutable) with `"rule_id"` (`null` when absent) on every entry whenever rules were supplied
+or a finding cites one, while schemas 8 and 9 remain emitted otherwise and readable by
+`load_findings_artifact`. `settings.repository_rules` and each assignment's `profile` record only
+`{"count", "bytes", "sha256"}` (never statements), `PriorReviewDecisions.repository_rules_sha256`
+fails closed with `repository_rules_mismatch` across differing rule lists, and
+`recorded_system_prompt` withholds the rules JSON line from local evidence, run records, and spans.
+
 ### Immutable PR inputs
 
 The same embedding API accepts
@@ -1053,7 +1102,7 @@ invalidate captured analysis. Trusted repository/PR/provenance stays on result a
 evidence control surfaces; model assignments name only the approved bounded historical
 context, which `review_source` serves. Model-facing profile serialization never carries trusted provenance.
 
-Strict immutable findings schema 9 binds the outer original repository/PR/head to
+Strict immutable findings schema 9 (and schema 11 when carrying `rule_id`) binds the outer original repository/PR/head to
 the envelope and the terminal result's analyzed revision to its local
 head/comparison/diff key. Export does not grant publication authority. Its publisher
 must independently supply and validate repository, PR, original head, requested base and

@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Annotated, Literal, Self, TypeIs
 from pydantic import Field, model_validator
 
 from daydream.committed_review_model import LineRange, Side
-from daydream.committed_review_prompts import REFUSED_TEXT_CHARS, instruction_json
+from daydream.committed_review_prompts import instruction_json
 from daydream.json_utils import canonical_json
 from daydream.repo_config import StrictModel
 from daydream.repository_paths import (
@@ -28,6 +28,7 @@ from daydream.repository_paths import (
     strip_dot_slash,
     valid_repository_file_path,
 )
+from daydream.repository_rules import REFUSED_TEXT_CHARS
 from daydream.review_stage_inputs import SourceResolver
 
 if TYPE_CHECKING:

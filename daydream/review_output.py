@@ -121,6 +121,7 @@ def _claim_lines(claim: Claim) -> list[str]:
     payload = claim.payload
     location = ":".join(_code(value) for value in (payload.file, payload.line) if value is not None)
     lines = [f"### {claim.id}. {claim.title}", "", f"Location: {location}.", "", f"**Severity:** {payload.severity}",
+             *([] if payload.rule_id is None else ["", f"**Rule:** {_code(payload.rule_id)}"]),
              "", payload.claim, "", f"**Trigger:** {payload.trigger}", "", f"**Consequence:** {payload.consequence}",
              "", f"**Supporting grounds:** {payload.grounds}"]
     for verdict in claim.verdicts:

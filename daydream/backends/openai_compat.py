@@ -7,7 +7,6 @@ Strictly lazy: ``daydream/backends/__init__.py`` never imports it and ``httpx`` 
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import time
@@ -16,22 +15,26 @@ from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit, urlunsplit
 
 import anyio
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from daydream import backends as core, clock
+from daydream.backends._openai_wire import (
+    ONE_SHOT_RULE_SCHEMAS,
+    ONE_SHOT_SCHEMAS,
+    ContextNeed,
+    OneShotChallengeSubmission,
+    OneShotDiscoverySubmission,
+    parse_one_shot_submission,
+)
 from daydream.backends.driver import current_lifecycle
-from daydream.committed_review_model import ChallengeSubmission, DiscoverySubmission, Identifier
 from daydream.host_tools import NATIVE_SUBMIT, HostToolBinding, HostToolEndpoint, HostToolFatal, HostToolRejected
 from daydream.json_utils import canonical_json
-from daydream.output_schema import strict_model_schema
 from daydream.pricing import compute_cost_from_totals, effective_prices
 from daydream.redaction import is_sensitive_key, redact_text, scrub_literals
-from daydream.repo_config import StrictModel
-from daydream.repository_paths import RepoPath
 from daydream.retry import RetryPolicy
 
 if TYPE_CHECKING:
@@ -43,8 +46,8 @@ if TYPE_CHECKING:
     from daydream.host_tool_state import JsonObject
 
 __all__ = [
-    "ONE_SHOT_MAX_RESPONSE_BYTES", "ONE_SHOT_SCHEMAS", "ONE_SHOT_SEARCH_GUIDANCE", "ContextNeed",
-    "OneShotChallengeSubmission", "OneShotConfig", "OneShotDiscoverySubmission", "OneShotHttpBackend",
+    "ONE_SHOT_MAX_RESPONSE_BYTES", "ONE_SHOT_RULE_SCHEMAS", "ONE_SHOT_SCHEMAS", "ONE_SHOT_SEARCH_GUIDANCE",
+    "ContextNeed", "OneShotChallengeSubmission", "OneShotConfig", "OneShotDiscoverySubmission", "OneShotHttpBackend",
 ]
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -152,37 +155,12 @@ class OneShotConfig(_OneShotTransport):
                 "model": self.model, "provider": self.provider}
 
 
-class ContextNeed(StrictModel):
-    """Structured escalation signal emitted when one-shot context is insufficient to decide safely."""
-    reason: Annotated[str, Field(min_length=1, max_length=1024)]
-    paths: Annotated[list[RepoPath], Field(max_length=16)] = Field(default_factory=list)
-    symbols: Annotated[list[Identifier], Field(max_length=16)] = Field(default_factory=list)
-
-
-class OneShotDiscoverySubmission(DiscoverySubmission):
-    need_more_context: ContextNeed | None = None
-
-
-class OneShotChallengeSubmission(ChallengeSubmission):
-    need_more_context: ContextNeed | None = None
-
-
-ONE_SHOT_SCHEMAS: dict[Literal["discovery", "challenge"], JsonObject] = {
-    "discovery": strict_model_schema(OneShotDiscoverySubmission),
-    "challenge": strict_model_schema(OneShotChallengeSubmission),
-}
-
-
 def _nonneg_int(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
 def _nested_int(mapping: dict[str, object], outer: str, inner: str) -> int | None:
     return _nonneg_int(sub.get(inner)) if isinstance(sub := mapping.get(outer), dict) else None
-
-
-def _reject_json_constant(token: str) -> object:
-    raise ValueError(f"non-finite JSON constant: {token}")
 
 
 def _extract_choice(payload: dict[str, object]) -> tuple[str | None, str | None]:
@@ -193,14 +171,6 @@ def _extract_choice(payload: dict[str, object]) -> tuple[str | None, str | None]
     content = message.get("content") if isinstance(message, dict) else None
     finish = raw_finish if isinstance(raw_finish, str) and raw_finish else None
     return (content if isinstance(content, str) else None), finish
-
-
-def _parse_submission(content: str, schema: JsonObject) -> OneShotDiscoverySubmission | OneShotChallengeSubmission:
-    if not isinstance(json.loads(content, parse_constant=_reject_json_constant), dict):
-        raise TypeError("one-shot structured response must be a JSON object")
-    props = schema.get("properties")
-    cls = OneShotChallengeSubmission if isinstance(props, dict) and "verdicts" in props else OneShotDiscoverySubmission
-    return cls.model_validate_json(content)
 
 
 def _estimate_cost(model: str, response_model: object, usage: core.TokenUsage,
@@ -398,7 +368,7 @@ class OneShotHttpBackend:
             return None, core.DiagnosticEvent(code="one_shot_http_error",
                                               message="Missing choices[0].message.content"), "error"
         try:
-            parsed = _parse_submission(content, schema)
+            parsed = parse_one_shot_submission(content, schema)
         except (TypeError, ValueError, ValidationError) as exc:
             return None, core.DiagnosticEvent(code="one_shot_invalid_output",
                                               message=self._safe_error(str(exc), api_key)), finish_reason

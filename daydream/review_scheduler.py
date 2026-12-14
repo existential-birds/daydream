@@ -20,7 +20,7 @@ import anyio
 from daydream import agent, review_capacity as cap, review_oneshot as oneshot
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review_model import AttemptRecord, section
-from daydream.committed_review_prompts import instruction_json
+from daydream.committed_review_prompts import ReviewGuidance, instruction_json
 from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE
 from daydream.evidence.lifecycle import maybe_fork, phase_scope
 from daydream.evidence.models import DaydreamPhase
@@ -41,7 +41,6 @@ if TYPE_CHECKING:
 
     from daydream.backends import Backend
     from daydream.committed_review_model import Settings
-    from daydream.committed_review_prompts import OperatorInstructions
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.review_admission import Attempt
     from daydream.review_result import AnalyzedSubject, ImmutableReviewInput, JsonObject
@@ -92,7 +91,7 @@ class ReviewPlan(_ReviewPlanAcceleration):
     historical_context: Mapping[str, str] | None = None
     system1_env: Mapping[str, str] | None = None
     requested: frozenset[str] = frozenset()
-    operator: OperatorInstructions | None = None
+    guidance: ReviewGuidance = field(default_factory=ReviewGuidance)
 
 
 class Schedule:
@@ -353,7 +352,7 @@ class Schedule:
             attempt, token, supply=supply, incremental=False, one_shot=True, preinlined=preinlined)
         outcome = await oneshot.run_one_shot_attempt(
             cfg, review, attempt, instructions=instructions, prompt=prompt, budget=budget, reserves=reserves,
-            recorded_system_prompt=self._recorded, env=self.plan.system1_env)
+            recorded_system_prompt=self._recorded(attempt), env=self.plan.system1_env)
         oneshot.record_one_shot_settings(self.settings, cfg, outcome, attempt.kind)
         if (fallback_id := oneshot.plan_one_shot_fallback(review, attempt, outcome)) is not None:
             self._escalated_to[attempt.attempt_id] = fallback_id
@@ -388,7 +387,8 @@ class Schedule:
                 stop = agent.stop_of(await agent.run_agent(
                     backend, review.root, prompt, phase=phase, output_schema=schema, read_only=True,
                     persist_session=False, budget=budget, review_system_instructions=instructions,
-                    review_stage_scope_id=attempt_id, host_tools=binding, recorded_system_prompt=self._recorded))
+                    review_stage_scope_id=attempt_id, host_tools=binding,
+                    recorded_system_prompt=self._recorded(attempt)))
             settled = stop is None and binding.native_settled
             stop = stop or (None if binding.accepted else budget.stop(ReasonCode.MISSING_OUTPUT))
         except asyncio.CancelledError:
@@ -401,9 +401,8 @@ class Schedule:
         finally:
             self._settle(attempt_id, budget, stop, settled=settled, cleaned=binding.cleanup_complete, route=route)
 
-    @property
-    def _recorded(self) -> Callable[[str], str] | None:
-        return None if self.plan.operator is None else self.plan.operator.recorded
+    def _recorded(self, attempt: Attempt) -> Callable[[str], str] | None:
+        return self.plan.guidance.recorded_for(attempt.repository_rules)
 
     def _announce(self, attempt: Attempt, route: str, budget: BudgetLedger, *, supply: bool) -> bool:
         """Emit the dispatch event; review_admit is exposed when one batch may not hold the work, or without supply."""
@@ -434,4 +433,4 @@ class Schedule:
         return await compose_first_message(
             self.review, self.settings, self.system1, attempt, token, self.diff_by_file, supply=supply,
             incremental=incremental, one_shot=one_shot, precompiled=self.plan.prepared.precompiled,
-            operator=self.plan.operator, preinlined=preinlined)
+            operator=self.plan.guidance.operator, preinlined=preinlined)
