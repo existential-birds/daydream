@@ -57,7 +57,7 @@ FEATURE: dict[str, str | bytes] = {
     "api.py": "VALUE = 0\nOTHER = 1\n",
     "caller.py": "TOTAL = 10 / 0\n",
 }
-_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 
 
 @pytest.fixture(autouse=True)
@@ -346,8 +346,8 @@ def _assert_discovery_evidence(
     metrics = agent_step["metrics"]
     assert (metrics["prompt_tokens"], metrics["completion_tokens"], metrics["cached_tokens"]) == (1000, 200, 400)
     assert metrics["extra"]["reasoning_tokens"] == 40
-    # 600 uncached @ $0.30/1M + 400 cached @ $0.006/1M + 200 output @ $1.20/1M = $0.0004224
-    assert metrics["cost_usd"] == pytest.approx(0.0004224)
+    # 1000 input (cached falls back to input) @ $0.10/1M + 200 output @ $0.40/1M = $0.00018
+    assert metrics["cost_usd"] == pytest.approx(0.00018)
 
 
 async def test_discovery_one_shot_direct_admission_records_evidence_and_provenance(tmp_path: Path) -> None:

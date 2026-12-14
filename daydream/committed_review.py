@@ -82,7 +82,7 @@ class HostedReviewPolicy(_HostedPolicyOverrides):
     trusted_prepared_source: bool = False
     backend: str = "pi"
     provider: str = "nous"
-    model: str = "deepseek/deepseek-v4.1-flash-1017"
+    model: str = "deepseek/deepseek-v4.1-flash-1214"
     telemetry: RunTelemetryIdentity | None = None
 
     def __post_init__(self) -> None:
