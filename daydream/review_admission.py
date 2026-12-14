@@ -210,12 +210,6 @@ class _Validation:
         return payload.model_copy(update={"rule_id": existing.payload.rule_id})
 
 
-def _claims_of(submission: AnyReviewSubmission) -> Sequence[AnyClaimSubmission]:
-    if isinstance(submission, DiscoverySubmission | ChallengeSubmission):
-        return submission.claims
-    return submission.claims
-
-
 def validate(review: ReviewTables, attempt: Attempt, submission: AnyReviewSubmission,
              sources: SourceResolver) -> Batch:
     """Check every item of a submission against current review state and the frozen sources."""
@@ -230,7 +224,8 @@ def validate(review: ReviewTables, attempt: Attempt, submission: AnyReviewSubmis
                 batch.check(verdict.uid, partial(run.judge, verdict))
         case _:
             assert_never(submission)
-    for index, claim in enumerate(_claims_of(submission)):
+    claims: Sequence[AnyClaimSubmission] = submission.claims
+    for index, claim in enumerate(claims):
         batch.check(claim.uid or f"claims[{index}]", partial(run.claim, claim))
     batch.raise_refused()
     return batch
