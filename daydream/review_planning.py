@@ -278,16 +278,18 @@ async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dic
         detect_non_behavioral_targets, inputs, work.repo, plan.subject, change.worktree_snapshot)
     if non_behavioral:
         settings["host_non_behavioral"] = {tid: dec.category for tid, dec in non_behavioral.items()}
-    operator_sha = None if plan.operator is None else str(plan.operator.descriptor["sha256"])
+    operator, rules = plan.guidance.operator, plan.guidance.repository_rules
+    operator_sha = None if operator is None else str(operator.descriptor["sha256"])
+    rules_sha = None if rules is None else rules.sha256
     cached, prepared = await anyio.to_thread.run_sync(lambda: prepare_review_acceleration(
         plan.acceleration, inputs=inputs, graph=graph, graph_complete=graph_complete, profile_digest=profile.digest,
-        operator_sha256=operator_sha, root=work.repo, subject=plan.subject,
+        operator_sha256=operator_sha, repository_rules_sha256=rules_sha, root=work.repo, subject=plan.subject,
         worktree_snapshot=change.worktree_snapshot, already_decided=non_behavioral.keys(), settings=settings))
     system1 = await triage_skips(
         inputs, plan.system1_env, plan.run_id, settings, already_decided=non_behavioral.keys() | cached.keys())
     system1.import_graph, system1.graph_complete = graph, graph_complete
     review = Review(inputs, plan.run_id, plan.subject, root=work.repo, historical=plan.historical_context,
-                    non_behavioral=non_behavioral, cached=cached, skipped=system1.skipped)
+                    non_behavioral=non_behavioral, cached=cached, skipped=system1.skipped, repository_rules=rules)
     review.allowed_tools, review.worktree_snapshot = plan.allowed_tools, change.worktree_snapshot
     undecided = review.undecided()
     batches = inputs.batches(undecided, graph)
@@ -300,8 +302,10 @@ async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dic
                                 pipeline.review_wall_budget_s * (tier if profile.source_kind == "default" else 1))
     if review.navigator.descriptor is not None:
         settings["historical_context"] = review.navigator.descriptor
-    if plan.operator is not None:
-        settings["operator_instructions"] = dict(plan.operator.descriptor)
+    if operator is not None:
+        settings["operator_instructions"] = dict(operator.descriptor)
+    if rules is not None:
+        settings["repository_rules"] = dict(rules.descriptor)
     schedule = Schedule(review, backends, settings, replace(plan, prepared=prepared), system1,
                         Window(plan.started, finish - FINALIZATION_S, tool_calls, batches))
     immutable: JsonObject | None = None if plan.immutable_input is None else json.loads(plan.immutable_input.json_text)

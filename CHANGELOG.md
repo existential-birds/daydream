@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Host-supplied `repository_rules` and `rule_id` citations on committed reviews ([#2147](https://github.com/existential-birds/daydream/issues/2147)):**
+  `CommittedReviewRequest.repository_rules` accepts a validated, bounded list of `{id, statement, scope}` repository
+  rules (`daydream/repository_rules.py`, validated before source capture or any model call). Matching rules are
+  injected per dispatch into standing review instructions only where their glob `scope` matches an assigned changed
+  file (and withheld from recorded evidence/spans via `recorded_system_prompt`), with a content-free `{count, bytes,
+  sha256}` descriptor recorded in `settings["repository_rules"]`, `assignment.profile`, and
+  `PriorReviewDecisions.repository_rules_sha256`. Claims may cite a supplied `rule_id` (unknown ids are rejected at
+  admission and never published), carried onto `ClaimPayload`, `Claim`, `ReviewFinding`, and findings export schemas
+  `10` (ordinary) and `11` (immutable) with `rule_id` (`null` when absent) on every entry while keeping schemas `8`
+  and `9` readable and leaving prompts, digests, and exports byte-identical when `repository_rules` is absent or empty
+  ([docs/runtime.md](docs/runtime.md#repository-rules)).
+
 ## [0.54.0] - 2026-12-14
 
 ### Changed

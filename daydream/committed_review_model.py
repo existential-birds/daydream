@@ -14,6 +14,7 @@ from pydantic import Field, JsonValue
 
 from daydream.repo_config import StrictModel
 from daydream.repository_paths import RepoPath
+from daydream.repository_rules import RuleId
 from daydream.review_budget import StopRecord
 from daydream.review_diagram import DiagramResult
 from daydream.review_enrichment_models import ChangeSummaryResult, ConfidenceResult, RiskResult
@@ -219,13 +220,25 @@ class _Payload(StrictModel):
     severity: Literal["high", "medium", "low"]
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
 class PayloadSubmission(_Payload):
     evidence_refs: Annotated[Selectors, Field(min_length=1, description=(
         f"Required non-empty (1 to 4 selectors): {_REFS_RULE}"))]
 
 
+class RulePayloadSubmission(PayloadSubmission):
+    rule_id: RuleId | None = Field(
+        default=None,
+        description="Exact id of a supplied repository rule this claim violates, or null if none applies.",
+    )
+
+
 class ClaimPayload(_Payload):
     evidence_refs: Annotated[Refs, Field(min_length=1)]
+    rule_id: RuleId | None = Field(default=None, exclude_if=_is_none)
 
 
 class ClaimSubmission(StrictModel):
@@ -235,6 +248,15 @@ class ClaimSubmission(StrictModel):
     revision: Annotated[int, Field(ge=0)]
     title: Text
     payload: PayloadSubmission
+
+
+class RuleClaimSubmission(StrictModel):
+    """A claim submission when matched repository rules are active for this dispatch."""
+
+    uid: Identifier
+    revision: Annotated[int, Field(ge=0)]
+    title: Text
+    payload: RulePayloadSubmission
 
 
 type Verdict = Literal["confirmed", "rejected", "duplicate", "unresolved"]
@@ -296,6 +318,10 @@ class Claim(StrictModel):
     revised_by: str
     verdicts: list[ChallengeVerdict] = Field(default_factory=list)
 
+    @property
+    def rule_id(self) -> str | None:
+        return self.payload.rule_id
+
     def judged_fresh(self) -> bool:
         """A current-revision verdict matching the disposition, from a context that did not author it."""
         return any(v.revision == self.revision and v.verdict == self.disposition and v.attempt_id != self.revised_by
@@ -313,6 +339,16 @@ class DiscoverySubmission(StrictModel):
 class ChallengeSubmission(StrictModel):
     verdicts: Annotated[list[VerdictSubmission], Field(max_length=MAX_BATCH_ITEMS)]
     claims: Annotated[list[ClaimSubmission], Field(max_length=MAX_BATCH_ITEMS)]
+
+
+class RuleDiscoverySubmission(StrictModel):
+    targets: Annotated[list[TargetSubmission], Field(max_length=MAX_BATCH_ITEMS)]
+    claims: Annotated[list[RuleClaimSubmission], Field(max_length=MAX_BATCH_ITEMS)]
+
+
+class RuleChallengeSubmission(StrictModel):
+    verdicts: Annotated[list[VerdictSubmission], Field(max_length=MAX_BATCH_ITEMS)]
+    claims: Annotated[list[RuleClaimSubmission], Field(max_length=MAX_BATCH_ITEMS)]
 
 
 class LookupRequest(StrictModel):

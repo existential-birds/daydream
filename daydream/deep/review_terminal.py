@@ -106,6 +106,7 @@ class CanonicalItem(TypedDict):
     severity: NotRequired[Literal["high", "medium", "low"]]
     related_files: NotRequired[list[Annotated[str, AfterValidator(_model_path)]] | None]
     source_uids: NotRequired[list[str] | None]
+    rule_id: NotRequired[str | None]
 
 
 @with_config(ConfigDict(strict=True, extra="allow"))

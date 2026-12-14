@@ -13,10 +13,12 @@ from typing import TYPE_CHECKING
 from daydream.committed_review_model import (
     ADMIT_TOOL,
     COVERED_STATUSES,
+    HOST_STATUSES,
     HOST_SYSTEM1_ATTEMPT,
     INVESTIGATION_KINDS,
     LOOKUP_TOOL,
     MAX_REFS,
+    AssignedRef,
     AttemptKind,
     AttemptRecord,
     ChallengeSubmission,
@@ -27,6 +29,8 @@ from daydream.committed_review_model import (
     HostStop,
     LookupRequest,
     RejectedVerdict,
+    RuleChallengeSubmission,
+    RuleDiscoverySubmission,
     SourceRef,
     System1SkippedDecision,
     TargetDecision,
@@ -52,6 +56,7 @@ if TYPE_CHECKING:
         SealedReview,
         Side,
     )
+    from daydream.repository_rules import RepositoryRules
     from daydream.review_admission import EvidenceContext
     from daydream.review_budget import BudgetLedger, StopRecord
     from daydream.review_diagram import DiagramResult
@@ -62,6 +67,8 @@ if TYPE_CHECKING:
 
 SCHEMAS = {kind: strict_model_schema(model) for kind, model in (("discovery", DiscoverySubmission),
                                                                  ("challenge", ChallengeSubmission))}
+RULE_SCHEMAS = {kind: strict_model_schema(model) for kind, model in (("discovery", RuleDiscoverySubmission),
+                                                                     ("challenge", RuleChallengeSubmission))}
 SUBMISSION_MAX_BYTES = 128 * 1024
 CLAIMS_MAX_BYTES = 512 * 1024
 LARGEST_TOOL_RESULT_BYTES = 64 * 1024
@@ -133,9 +140,12 @@ class Review(ReviewTables):
         non_behavioral: Mapping[str, HostNonBehavioralDecision] | None = None,
         cached: Mapping[str, HostCachedUnchangedDecision] | None = None,
         skipped: Mapping[str, FastPath] | None = None,
+        repository_rules: RepositoryRules | None = None,
     ) -> None:
         self.inputs, self.run_id, self.subject, self.root = inputs, run_id, subject, root
         self.worktree_snapshot: str | None = None
+        self.repository_rules = repository_rules
+        self.allowed_rule_ids = frozenset() if repository_rules is None else repository_rules.ids
         self.targets = {target.target_id: target for target in inputs.targets}
         self.files = {target.file for target in inputs.targets}
         self.decisions: dict[str, TargetDecision] = {}
@@ -235,13 +245,33 @@ class Review(ReviewTables):
             raise ValueError("cross_assignment can be skipped only after every local target is decided")
         self.cross_noop = meta
 
+    def attempt_rules(self, attempt: Attempt) -> RepositoryRules | None:
+        """Repository rules whose scope matches at least one changed file assigned to *attempt*."""
+        if self.repository_rules is None:
+            return None
+        if attempt.kind == "challenge":
+            claims = [self.claims[uid] for uid in attempt.claims if uid in self.claims]
+            files = {c.payload.file for c in claims} | {
+                ref.path for c in claims for ref in c.payload.evidence_refs if isinstance(ref, AssignedRef)
+            }
+        else:
+            files = {self.targets[t].file for t in attempt.targets}
+            if attempt.kind == "cross_assignment":
+                files |= {
+                    target.file
+                    for tid, target in self.targets.items()
+                    if (decision := self.decisions.get(tid)) is None or decision.status not in HOST_STATUSES
+                }
+        return self.repository_rules.for_files(files)
+
     def open(self, attempt_id: str, *, budget: BudgetLedger, reserves: Mapping[str, float] | None,
              incremental: bool) -> tuple[HostToolBinding, JsonObject]:
         """The single native capability of one planned attempt, with charged host navigation."""
         attempt = self.attempts[attempt_id]
         if self.sealed or attempt.binding is not None:
             raise ValueError("Review is sealed or this attempt already opened")
-        schema = SCHEMAS["challenge" if attempt.kind == "challenge" else "discovery"]
+        schemas = RULE_SCHEMAS if self.attempt_rules(attempt) is not None else SCHEMAS
+        schema = schemas["challenge" if attempt.kind == "challenge" else "discovery"]
         tools = {LOOKUP_TOOL: HostTool(strict_model_schema(LookupRequest), self.navigator.lookup)}
         allowed = self.allowed_tools
         if incremental:
@@ -264,7 +294,9 @@ class Review(ReviewTables):
                       if ADMIT_TOOL in binding.host_tools
                       else "reduce optional prose or selectors so structured_output fits")
             raise HostToolRejected(f"submission exceeds {SUBMISSION_MAX_BYTES} UTF-8 bytes; {remedy}")
-        model = ChallengeSubmission if attempt.kind == "challenge" else DiscoverySubmission
+        has_rules = self.attempt_rules(attempt) is not None
+        model = ((RuleChallengeSubmission if has_rules else ChallengeSubmission) if attempt.kind == "challenge"
+                 else (RuleDiscoverySubmission if has_rules else DiscoverySubmission))
         sources = SourceResolver(self.subject, self.root, self.inputs.options(), captured=self.inputs.captured,
                                  worktree_snapshot=self.worktree_snapshot)
         batch = validate(self, attempt, model.model_validate(value, strict=False), sources)

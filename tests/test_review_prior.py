@@ -345,23 +345,34 @@ def test_global_fail_closed_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
     prior_none = _prior_from_keys(keys, profile_digest=_PROFILE_A, operator_sha256=None)
     prior_op_a = _prior_from_keys(keys, profile_digest=_PROFILE_A, operator_sha256=_OP_A)
+    rules_a, rules_b = "5" * 64, "6" * 64
+    prior_rules_a = prior_none.model_copy(update={"repository_rules_sha256": rules_a})
 
     cases = [
-        (prior_none, False, _PROFILE_A, None, "graph_incomplete"),
-        (prior_none, True, _PROFILE_B, None, "profile_digest_mismatch"),
-        (prior_none, True, _PROFILE_A, _OP_A, "operator_instructions_mismatch"),
-        (prior_op_a, True, _PROFILE_A, None, "operator_instructions_mismatch"),
-        (prior_op_a, True, _PROFILE_A, _OP_B, "operator_instructions_mismatch"),
+        (prior_none, False, _PROFILE_A, None, None, "graph_incomplete"),
+        (prior_none, True, _PROFILE_B, None, None, "profile_digest_mismatch"),
+        (prior_none, True, _PROFILE_A, _OP_A, None, "operator_instructions_mismatch"),
+        (prior_op_a, True, _PROFILE_A, None, None, "operator_instructions_mismatch"),
+        (prior_op_a, True, _PROFILE_A, _OP_B, None, "operator_instructions_mismatch"),
+        (prior_none, True, _PROFILE_A, None, rules_a, "repository_rules_mismatch"),
+        (prior_rules_a, True, _PROFILE_A, None, None, "repository_rules_mismatch"),
+        (prior_rules_a, True, _PROFILE_A, None, rules_b, "repository_rules_mismatch"),
     ]
-    for prior, complete, digest, op_sha, expected_reason in cases:
+    for prior, complete, digest, op_sha, rules_sha, expected_reason in cases:
         res = verify_prior_decisions(
             prior, snap.inputs, snap.graph, graph_complete=complete, profile_digest=digest,
-            operator_sha256=op_sha, root=snap.captured.root, subject=snap.subject,
+            operator_sha256=op_sha, repository_rules_sha256=rules_sha, root=snap.captured.root, subject=snap.subject,
         )
         assert (res.admitted, res.submitted, res.rejected, res.reason) == ({}, 1, 1, expected_reason)
         assert res.descriptor == {
             "prior_run_id": prior.prior_run_id, "submitted": 1, "admitted": 0, "rejected": 1, "reason": expected_reason,
         }
+
+    matched_rules = verify_prior_decisions(
+        prior_rules_a, snap.inputs, snap.graph, graph_complete=True, profile_digest=_PROFILE_A,
+        operator_sha256=None, repository_rules_sha256=rules_a, root=snap.captured.root, subject=snap.subject,
+    )
+    assert (set(matched_rules.admitted), matched_rules.rejected, matched_rules.reason) == ({"a.py"}, 0, None)
 
     empty_prior = PriorReviewDecisions(prior_run_id="run-empty", profile_digest=_PROFILE_A)
     empty_res = verify_prior_decisions(

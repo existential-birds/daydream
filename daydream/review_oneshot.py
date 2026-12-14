@@ -105,6 +105,7 @@ def prepare_review_acceleration(  # noqa: PLR0913 -- coordinates frozen precompi
     graph_complete: bool,
     profile_digest: str,
     operator_sha256: str | None,
+    repository_rules_sha256: str | None = None,
     root: Path,
     subject: AnalyzedSubject,
     worktree_snapshot: str | None,
@@ -116,7 +117,8 @@ def prepare_review_acceleration(  # noqa: PLR0913 -- coordinates frozen precompi
     if acceleration.prior is not None:
         verified_prior = verify_prior_decisions(
             acceleration.prior, inputs, graph, graph_complete=graph_complete,
-            profile_digest=profile_digest, operator_sha256=operator_sha256, root=root,
+            profile_digest=profile_digest, operator_sha256=operator_sha256,
+            repository_rules_sha256=repository_rules_sha256, root=root,
             subject=subject, worktree_snapshot=worktree_snapshot, already_decided=already_decided,
         )
         cached = verified_prior.admitted
@@ -269,14 +271,15 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
 ) -> OneShotOutcome:
     """Execute one planned attempt through the stateless one-shot HTTP backend."""
     from daydream import agent  # noqa: PLC0415 -- keep agent/httpx lazy until one-shot runs
-    from daydream.backends.openai_compat import ONE_SHOT_SCHEMAS, OneShotHttpBackend  # noqa: PLC0415
+    from daydream.backends.openai_compat import ONE_SHOT_RULE_SCHEMAS, ONE_SHOT_SCHEMAS, OneShotHttpBackend  # noqa: PLC0415
     from daydream.evidence.lifecycle import phase_scope  # noqa: PLC0415
     from daydream.evidence.models import DaydreamPhase  # noqa: PLC0415
     from daydream.evidence.recorder import get_current_recorder  # noqa: PLC0415
     from daydream.prompt_budget import SanctionedInputUnavailable  # noqa: PLC0415
 
     backend = OneShotHttpBackend(config, env=env)
-    schema = ONE_SHOT_SCHEMAS["challenge" if attempt.kind == "challenge" else "discovery"]
+    schemas = ONE_SHOT_RULE_SCHEMAS if review.attempt_rules(attempt) is not None else ONE_SHOT_SCHEMAS
+    schema = schemas["challenge" if attempt.kind == "challenge" else "discovery"]
     if (recorder := get_current_recorder()) is not None:
         attempt.origin = lambda: (recorder.trajectory_id, recorder.active_invocation_id)
     binding, _ = review.open(attempt.attempt_id, budget=budget, reserves=reserves, incremental=False)

@@ -3,18 +3,26 @@
 import copy
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
 from daydream.findings import (
+    FINDINGS_SCHEMA_VERSION,
     IMMUTABLE_FINDINGS_SCHEMA_VERSION,
+    IMMUTABLE_RULES_FINDINGS_SCHEMA_VERSION,
     MAX_ARTIFACT_BYTES,
+    RULES_FINDINGS_SCHEMA_VERSION,
     FindingsValidationError,
+    Handoff,
+    build_findings_artifact,
     load_findings_artifact,
     write_findings_artifact,
 )
 from daydream.fix.models import ExecutionKey, PackageFacts, TestPassed
+from daydream.git.repo import GitRepo
+from daydream.review_publish.models import PRInfo, ReviewFinding
+from tests.harness.git_helpers import git, seed_feature_branch
 from tests.harness.review_result import findings_artifact, terminal_result
 
 if TYPE_CHECKING:
@@ -174,3 +182,74 @@ def test_optional_context_fits_remaining_budget_without_changing_findings(
     write_findings_artifact(path, warned | {"review_context": context})
     assert json.loads(path.read_text()) == core
     assert "Optional review context, review warnings omitted" in caplog.text
+
+
+def test_rule_id_schemas_and_earlier_schema_versions_load_cleanly(tmp_path: Path) -> None:
+    """Earlier schemas 8/9 still load without rule_id; schemas 10/11 require rule_id (null when absent)."""
+    # Earlier schemas 8 and 9 load cleanly with rule_id=None and reject unexpected rule_id fields.
+    v8_path = tmp_path / "v8.json"
+    write_findings_artifact(v8_path, findings_artifact([_FINDING], schema_version=FINDINGS_SCHEMA_VERSION))
+    v8_loaded = _load(v8_path)
+    assert (v8_loaded.schema_version, v8_loaded.findings[0].finding.rule_id) == (8, None)
+
+    v9_path = tmp_path / "v9.json"
+    write_findings_artifact(v9_path, immutable_findings_artifact([_FINDING]))
+    v9_loaded = load_findings_artifact(
+        v9_path, expected_repo="o/r", expected_pr_number=7, expected_head_sha="a" * 40,
+        expected_base_sha="b" * 40, expected_comparison_sha="c" * 40,
+    )
+    assert (v9_loaded.schema_version, v9_loaded.findings[0].finding.rule_id) == (9, None)
+
+    # Schema 8/9 reject entries that carry rule_id.
+    for bad_legacy in (
+        findings_artifact([{**_FINDING, "rule_id": "r1"}], schema_version=FINDINGS_SCHEMA_VERSION),
+        immutable_findings_artifact([{**_FINDING, "rule_id": None}]),
+    ):
+        with pytest.raises(FindingsValidationError):
+            write_findings_artifact(tmp_path / "bad_legacy.json", bad_legacy)
+
+    # Schemas 10 (ordinary) and 11 (immutable) carry rule_id (null when absent) and reject missing/malformed ids.
+    cited = {**_FINDING, "rule_id": "no-raw-sql"}
+    uncited = {**_FINDING, "fingerprint": "e" * 64, "rule_id": None}
+    v10_path = tmp_path / "v10.json"
+    write_findings_artifact(v10_path, findings_artifact([cited, uncited], schema_version=RULES_FINDINGS_SCHEMA_VERSION))
+    v10_loaded = _load(v10_path)
+    assert (v10_loaded.schema_version, [p.finding.rule_id for p in v10_loaded.findings]) == (10, ["no-raw-sql", None])
+
+    v11_doc = immutable_findings_artifact([cited, uncited]) | {
+        "schema_version": IMMUTABLE_RULES_FINDINGS_SCHEMA_VERSION,
+    }
+    v11_path = tmp_path / "v11.json"
+    write_findings_artifact(v11_path, v11_doc)
+    v11_loaded = load_findings_artifact(
+        v11_path, expected_repo="o/r", expected_pr_number=7, expected_head_sha="a" * 40,
+        expected_base_sha="b" * 40, expected_comparison_sha="c" * 40,
+    )
+    assert (v11_loaded.schema_version, [p.finding.rule_id for p in v11_loaded.findings]) == (11, ["no-raw-sql", None])
+
+    for bad_rules_entry in (
+        findings_artifact([_FINDING], schema_version=RULES_FINDINGS_SCHEMA_VERSION),
+        findings_artifact([{**_FINDING, "rule_id": "bad id!"}], schema_version=RULES_FINDINGS_SCHEMA_VERSION),
+        findings_artifact([{**_FINDING, "rule_id": ""}], schema_version=RULES_FINDINGS_SCHEMA_VERSION),
+        findings_artifact([{**_FINDING, "rule_id": "r" * 65}], schema_version=RULES_FINDINGS_SCHEMA_VERSION),
+    ):
+        with pytest.raises(FindingsValidationError):
+            write_findings_artifact(tmp_path / "bad_v10.json", bad_rules_entry)
+
+    # build_findings_artifact emits schema 8 when no finding has rule_id, and schema 10 when one does.
+    repo = tmp_path / "repo"
+    head = seed_feature_branch(repo, base={"a.py": "X = 1\n"}, feature={"a.py": "X = 2\n"})
+    base_sha = git(repo, "rev-parse", "main")
+    diff = git(repo, "diff", f"{base_sha}..{head}")
+    pr = PRInfo(7, head, base_sha, "main", "feature", "o", "r", "")
+    plain = ReviewFinding(path="a.py", line=1, title="Plain", body="Body", fingerprint="1" * 64)
+    cited_f = ReviewFinding(path="a.py", line=1, title="Rule", body="Body", fingerprint="2" * 64, rule_id="rule_1")
+    handoff = Handoff(terminal_result(head_sha=head), diff)
+
+    plain_artifact = build_findings_artifact(GitRepo(repo), pr, [plain], handoff)
+    plain_entries = cast("list[dict[str, Any]]", plain_artifact["findings"])
+    assert (plain_artifact["schema_version"], "rule_id" in plain_entries[0]) == (8, False)
+
+    rules_artifact = build_findings_artifact(GitRepo(repo), pr, [cited_f, plain], handoff)
+    rule_entries = cast("list[dict[str, Any]]", rules_artifact["findings"])
+    assert (rules_artifact["schema_version"], [entry["rule_id"] for entry in rule_entries]) == (10, ["rule_1", None])

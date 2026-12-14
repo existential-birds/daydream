@@ -14,12 +14,13 @@ import logging
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 
-from pydantic import BeforeValidator, Field, JsonValue, TypeAdapter, ValidationError, model_validator
+from pydantic import Field, JsonValue, TypeAdapter, ValidationError, model_validator
 
 from daydream.committed_review_model import head_line
 from daydream.git.models import RepoId
 from daydream.json_utils import atomic_write_bytes
 from daydream.repo_config import StrictModel
+from daydream.repository_rules import RuleId
 from daydream.review_output import ReviewContext
 from daydream.review_publish.models import (
     FindingPlacement,
@@ -40,6 +41,16 @@ if TYPE_CHECKING:
 
 FINDINGS_SCHEMA_VERSION = 8
 IMMUTABLE_FINDINGS_SCHEMA_VERSION = 9
+RULES_FINDINGS_SCHEMA_VERSION = 10
+IMMUTABLE_RULES_FINDINGS_SCHEMA_VERSION = 11
+_IMMUTABLE_VERSIONS = frozenset({IMMUTABLE_FINDINGS_SCHEMA_VERSION, IMMUTABLE_RULES_FINDINGS_SCHEMA_VERSION})
+_RULES_VERSIONS = frozenset({RULES_FINDINGS_SCHEMA_VERSION, IMMUTABLE_RULES_FINDINGS_SCHEMA_VERSION})
+_SUPPORTED_VERSIONS = frozenset({
+    FINDINGS_SCHEMA_VERSION,
+    IMMUTABLE_FINDINGS_SCHEMA_VERSION,
+    RULES_FINDINGS_SCHEMA_VERSION,
+    IMMUTABLE_RULES_FINDINGS_SCHEMA_VERSION,
+})
 MAX_ARTIFACT_BYTES = 1_048_576
 # Verification artifacts dropped first to fit the cap; the test verdict goes last.
 _KEEP_PRIORITY = {"test-verdict.json": 2, "remote-ci-verdict.json": 1}
@@ -64,7 +75,12 @@ class _Entry(StrictModel):
     confidence: str | None
 
 
+class _RuleEntry(_Entry):
+    rule_id: RuleId | None
+
+
 _ENTRIES = TypeAdapter(list[_Entry])
+_RULE_ENTRIES = TypeAdapter(list[_RuleEntry])
 
 
 class FindingsArtifact(StrictModel):
@@ -72,20 +88,33 @@ class FindingsArtifact(StrictModel):
 
     review_warnings block approval/stale resolution but permit surviving findings. The terminal
     result and review context are typed by their owners; immutable input is required exactly
-    by schema 9 and binds captured provenance apart from the locally analyzed revision.
+    by immutable schema versions (9 and 11) and binds captured provenance apart from the locally
+    analyzed revision. Schema versions 10 and 11 add ``rule_id`` (``null`` when absent) to every
+    finding entry; earlier versions 8 and 9 remain readable.
     """
 
-    schema_version: Literal[8, 9]
+    schema_version: Literal[8, 9, 10, 11]
     repo: str
     pr_number: int
     head_sha: str
     run_info: str | None
     review_warnings: Annotated[tuple[str, ...], Field(strict=False)]
-    findings: Annotated[tuple[FindingPlacement, ...], BeforeValidator(
-        lambda entries: tuple(placement_from_entry(entry.model_dump()) for entry in _ENTRIES.validate_python(entries)))]
+    findings: tuple[FindingPlacement, ...]
     terminal_result: JsonObject
     review_context: JsonObject | None = None
     immutable_input: JsonObject | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _parse_findings(cls, data: object) -> object:
+        if not isinstance(data, dict) or "findings" not in data:
+            return data
+        version = data.get("schema_version")
+        if type(version) is not int or version not in _SUPPORTED_VERSIONS:
+            return data
+        adapter = _RULE_ENTRIES if version in _RULES_VERSIONS else _ENTRIES
+        parsed = tuple(placement_from_entry(entry.model_dump()) for entry in adapter.validate_python(data["findings"]))
+        return {**data, "findings": parsed}
 
     @property
     def terminal(self) -> TerminalResult:
@@ -103,7 +132,7 @@ class FindingsArtifact(StrictModel):
 
     @model_validator(mode="after")
     def _coverage_semantics(self) -> Self:
-        immutable = self.schema_version == IMMUTABLE_FINDINGS_SCHEMA_VERSION
+        immutable = self.schema_version in _IMMUTABLE_VERSIONS
         terminal = validate_terminal_result(self.terminal_result,
                                             expected_head_sha=None if immutable else self.head_sha)
         if terminal.analyzed_revision.kind in {"local", "worktree"}:
@@ -140,11 +169,12 @@ class Handoff:
     review_context: JsonObject | None = None
     immutable_input: JsonObject | None = None
     frozen_only: bool = False
+    include_rule_id: bool = False
 
 
 def _validate_artifact(data: object) -> FindingsArtifact:
     version = data.get("schema_version") if isinstance(data, dict) else None
-    if type(version) is not int or version not in (FINDINGS_SCHEMA_VERSION, IMMUTABLE_FINDINGS_SCHEMA_VERSION):
+    if type(version) is not int or version not in _SUPPORTED_VERSIONS:
         raise FindingsValidationError(f"artifact failed schema validation: unsupported schema version {version!r}")
     try:
         return FindingsArtifact.model_validate(data)
@@ -152,6 +182,12 @@ def _validate_artifact(data: object) -> FindingsArtifact:
         error = exc.errors()[0]
         location = ".".join(str(part) for part in error["loc"])
         raise FindingsValidationError(f"artifact failed schema validation: {location}: {error['msg']}") from exc
+
+
+def _artifact_version(*, immutable: bool, has_rules: bool) -> int:
+    if immutable:
+        return IMMUTABLE_RULES_FINDINGS_SCHEMA_VERSION if has_rules else IMMUTABLE_FINDINGS_SCHEMA_VERSION
+    return RULES_FINDINGS_SCHEMA_VERSION if has_rules else FINDINGS_SCHEMA_VERSION
 
 
 def build_findings_artifact(git: GitRepo, pr: PRInfo, findings: Sequence[ReviewFinding], handoff: Handoff) -> Artifact:
@@ -165,17 +201,19 @@ def build_findings_artifact(git: GitRepo, pr: PRInfo, findings: Sequence[ReviewF
     if handoff.frozen_only and diff_key != validate_terminal_result(handoff.terminal_result).analyzed_revision.diff_key:
         raise FindingsValidationError("frozen findings placement requires the bound snapshot diff")
     immutable = handoff.immutable_input
-    version = FINDINGS_SCHEMA_VERSION if immutable is None else IMMUTABLE_FINDINGS_SCHEMA_VERSION
+    has_rules = handoff.include_rule_id or any(finding.rule_id is not None for finding in findings)
+    version = _artifact_version(immutable=immutable is not None, has_rules=has_rules)
     artifact: Artifact = {"schema_version": version, "repo": pr.slug, "pr_number": pr.number, "head_sha": pr.head_sha}
     # asdict deep-copies; optional context and immutable input appear only when present.
-    copied = {key: value for key, value in asdict(handoff).items() if key not in {"snapshot_diff", "frozen_only"}}
+    excluded = {"snapshot_diff", "frozen_only", "include_rule_id"}
+    copied = {key: value for key, value in asdict(handoff).items() if key not in excluded}
     artifact |= {key: value for key, value in copied.items() if value is not None or key == "run_info"}
     head_sha = pr.head_sha
     if immutable is not None:
         _validate_artifact(artifact | {"findings": []})
         head_sha = validate_immutable_input(immutable)["materialization"]["head_sha"]
     placements = place_findings(git, head_sha, findings, diff=handoff.snapshot_diff, frozen_only=handoff.frozen_only)
-    artifact["findings"] = [placement_entry(placement) for placement in _ordered(placements)]
+    artifact["findings"] = [placement_entry(placement, include_rule_id=has_rules) for placement in _ordered(placements)]
     return artifact
 
 
@@ -190,9 +228,18 @@ def committed_finding_item(claim: Claim) -> dict[str, object]:
     payload = claim.payload
     rationale = (f"{payload.claim}\n\n**Trigger:** {payload.trigger}\n\n**Consequence:** {payload.consequence}"
                  f"\n\n**Supporting grounds:** {payload.grounds}")
-    return {"id": claim.id, "uid": claim.uid, "item_uid": claim.item_uid, "source_uids": [claim.uid],
-            "file": payload.file, "line": head_line(claim), "description": claim.title, "rationale": rationale,
-            "severity": payload.severity}
+    item: dict[str, object] = {
+        "id": claim.id, "uid": claim.uid, "item_uid": claim.item_uid, "source_uids": [claim.uid],
+        "file": payload.file, "line": head_line(claim), "description": claim.title, "rationale": rationale,
+        "severity": payload.severity,
+    }
+    if claim.rule_id is not None:
+        item["rule_id"] = claim.rule_id
+    return item
+
+
+def _sealed_has_rules(sealed: SealedReview) -> bool:
+    return "repository_rules" in sealed.settings or any(claim.rule_id is not None for claim in sealed.findings)
 
 
 def _committed_findings(sealed: SealedReview) -> list[ReviewFinding]:
@@ -215,15 +262,19 @@ def build_committed_findings_artifact(git: GitRepo, sealed: SealedReview, *, sna
     pr = PRInfo(original["pr_number"], original["head_sha"], original["comparison_base_sha"], "", "",
                 repo.owner, repo.name, "")  # fmt: skip
     terminal = sealed.terminal_result.model_dump(mode="json")
-    handoff = Handoff(terminal, snapshot_diff, run_info=f"Committed review {sealed.run_id}", immutable_input=immutable)
+    handoff = Handoff(
+        terminal, snapshot_diff, run_info=f"Committed review {sealed.run_id}", immutable_input=immutable,
+        include_rule_id=_sealed_has_rules(sealed),
+    )
     return build_findings_artifact(git, pr, _committed_findings(sealed), handoff)
 
 
 def classify_committed_findings(git: GitRepo, sealed: SealedReview, *, snapshot_diff: str) -> list[Artifact]:
     """Project confirmed committed findings onto placed canonical items in ``git``'s analyzed head."""
+    has_rules = _sealed_has_rules(sealed)
     placements = place_findings(git, sealed.subject.head_sha, _committed_findings(sealed), diff=snapshot_diff)
-    return [{"item_uid": p.finding.item_uid, "source_uids": list(p.finding.source_uids), **placement_entry(p)}
-            for p in _ordered(placements)]
+    return [{"item_uid": p.finding.item_uid, "source_uids": list(p.finding.source_uids),
+             **placement_entry(p, include_rule_id=has_rules)} for p in _ordered(placements)]
 
 
 def _payload(artifact: object) -> bytes:

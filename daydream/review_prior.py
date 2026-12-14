@@ -16,12 +16,12 @@ from typing import TYPE_CHECKING, Annotated, Literal
 from pydantic import Field
 
 from daydream.committed_review_model import MAX_REFS, HostCachedUnchangedDecision
-from daydream.committed_review_prompts import REFUSED_TEXT_CHARS
 from daydream.diff_parser import diff_old_paths
 from daydream.git.models import BinarySource, GitError, MissingSource, TextSource, TooLargeSource
 from daydream.json_utils import canonical_json
 from daydream.repo_config import StrictModel
 from daydream.repository_paths import REPOSITORY_FILE_PATH_MAX_LENGTH, RepoPath, path_is_hard_denied
+from daydream.repository_rules import REFUSED_TEXT_CHARS
 from daydream.review_result import Sha256
 from daydream.review_stage_inputs import SourceResolver, _UnfrozenWorktree
 from daydream.tree_sitter_index import direct_import_paths_for_source
@@ -57,6 +57,7 @@ class PriorReviewDecisions(StrictModel):
     prior_run_id: Annotated[str, Field(min_length=1, max_length=512)]
     profile_digest: Sha256
     operator_instructions_sha256: Sha256 | None = None
+    repository_rules_sha256: Sha256 | None = None
     targets: Annotated[tuple[PriorTargetDecision, ...], Field(max_length=4096)] = ()
     open_claim_files: Annotated[frozenset[RepoPath], Field(max_length=4096)] = frozenset()
     open_claim_targets: Annotated[frozenset[TargetId], Field(max_length=4096)] = frozenset()
@@ -355,16 +356,16 @@ def _global_rejection_reason(
     graph_complete: bool,
     profile_digest: str,
     operator_sha256: str | None,
+    repository_rules_sha256: str | None = None,
 ) -> str | None:
-    if not graph_complete:
-        return "graph_incomplete"
-    if prior.profile_digest != profile_digest:
-        return "profile_digest_mismatch"
-    if prior.operator_instructions_sha256 != operator_sha256:
-        return "operator_instructions_mismatch"
-    if _has_unresolved_part_open_claim(prior):
-        return "unresolved_open_claim_target"
-    return None
+    checks = (
+        (not graph_complete, "graph_incomplete"),
+        (prior.profile_digest != profile_digest, "profile_digest_mismatch"),
+        (prior.operator_instructions_sha256 != operator_sha256, "operator_instructions_mismatch"),
+        (prior.repository_rules_sha256 != repository_rules_sha256, "repository_rules_mismatch"),
+        (_has_unresolved_part_open_claim(prior), "unresolved_open_claim_target"),
+    )
+    return next((reason for rejected, reason in checks if rejected), None)
 
 
 def verify_prior_decisions(  # noqa: PLR0913 -- explicit keyword-only verification context
@@ -375,6 +376,7 @@ def verify_prior_decisions(  # noqa: PLR0913 -- explicit keyword-only verificati
     graph_complete: bool,
     profile_digest: str,
     operator_sha256: str | None,
+    repository_rules_sha256: str | None = None,
     root: Path,
     subject: AnalyzedSubject,
     worktree_snapshot: str | None = None,
@@ -385,6 +387,7 @@ def verify_prior_decisions(  # noqa: PLR0913 -- explicit keyword-only verificati
     if (
         reason := _global_rejection_reason(
             prior, graph_complete=graph_complete, profile_digest=profile_digest, operator_sha256=operator_sha256,
+            repository_rules_sha256=repository_rules_sha256,
         )
     ) is not None:
         return PriorVerificationResult({}, submitted, submitted, prior.prior_run_id, reason=reason)

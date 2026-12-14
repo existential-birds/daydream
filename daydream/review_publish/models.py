@@ -19,6 +19,7 @@ from daydream.clock import parse_iso_timestamp
 from daydream.evidence.models import UsageLedger
 from daydream.pricing import ModelPrice, compute_cost_from_totals
 from daydream.repo_config import StrictModel
+from daydream.repository_rules import RuleId, valid_rule_id
 from daydream.severity import Severity, normalize_severity
 
 if TYPE_CHECKING:
@@ -98,6 +99,7 @@ class ReviewFinding(StrictModel):
     fingerprint: str
     item_uid: str | None = None
     source_uids: tuple[str, ...] = ()
+    rule_id: RuleId | None = None
 
     @classmethod
     def from_item(cls, item: Mapping[str, object]) -> ReviewFinding | None:
@@ -108,13 +110,16 @@ class ReviewFinding(StrictModel):
         description, rationale = (str(item.get(key, "")).strip() for key in ("description", "rationale"))
         severity = normalize_severity(item.get("severity"))
         confidence = str(item.get("confidence", "")).strip().upper() or None
+        raw_rule_id = item.get("rule_id")
+        rule_id = raw_rule_id if isinstance(raw_rule_id, str) and valid_rule_id(raw_rule_id) else None
         body = [f"**Severity:** {severity}" if severity else "", f"**Confidence:** {confidence}" if confidence else "",
                 rationale if rationale != description else ""]
         return cls(path=path, line=line if type(line) is int else None, title=description,
                    body="\n\n".join(filter(None, body)), severity=severity, confidence=confidence,
                    fingerprint=compute_fingerprint(path, description, rationale),
                    item_uid=uid if isinstance(uid, str) else None,
-                   source_uids=tuple(s for s in sources if isinstance(s, str)) if isinstance(sources, list) else ())
+                   source_uids=tuple(s for s in sources if isinstance(s, str)) if isinstance(sources, list) else (),
+                   rule_id=rule_id)
 
     @property
     def blocks_approval(self) -> bool:
@@ -166,20 +171,34 @@ class PlacementEntry(StrictModel):
     line: int | None
 
 
-def placement_entry(placement: FindingPlacement) -> dict[str, JsonValue]:
+class RulePlacementEntry(PlacementEntry):
+    """A findings-artifact entry carrying optional repository-rule attribution (schemas 10 and 11)."""
+    rule_id: RuleId | None
+
+
+def placement_entry(placement: FindingPlacement, *, include_rule_id: bool = False) -> dict[str, JsonValue]:
     finding = placement.finding
-    return PlacementEntry(
+    base = PlacementEntry(
         fingerprint=finding.fingerprint, path=finding.path, title=finding.title, body=placed_body(placement),
         severity=None if finding.severity is None else finding.severity.value, confidence=finding.confidence,
         placement=placement.kind, line=placement.posted_line if isinstance(placement, InlineComment) else None,
-    ).model_dump()
+    )
+    if include_rule_id:
+        return RulePlacementEntry.model_validate({**base.model_dump(), "rule_id": finding.rule_id}).model_dump()
+    return base.model_dump()
 
 
 def placement_from_entry(entry: Mapping[str, object]) -> FindingPlacement:
     """Rebuild an artifact entry; its body already carries any relocation note."""
-    e = PlacementEntry.model_validate(entry)
+    if "rule_id" in entry:
+        re = RulePlacementEntry.model_validate(entry)
+        e: PlacementEntry = re
+        rule_id = re.rule_id
+    else:
+        e = PlacementEntry.model_validate(entry)
+        rule_id = None
     finding = ReviewFinding(path=e.path, line=e.line, title=e.title, body=e.body, fingerprint=e.fingerprint,
-                            severity=normalize_severity(e.severity), confidence=e.confidence)
+                            severity=normalize_severity(e.severity), confidence=e.confidence, rule_id=rule_id)
     if e.placement == "inline" and e.line is not None:
         return InlineComment(finding=finding, posted_line=e.line)
     return FileComment(finding=finding) if e.placement == "file" else SummaryOnly(finding=finding)
