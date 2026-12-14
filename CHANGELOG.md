@@ -34,7 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Review report cleanup:** the end-of-run "Cleanup review output after completion?" prompt and the
   `--cleanup` / `--no-cleanup` flags are gone. Daydream never deletes `.review-output.md`; remove it
-  yourself when you no longer need it. Scripts that pass either flag must drop it.
+  yourself when you no longer need it. Scripts that pass either flag must drop it; embedders lose
+  `Presentation.cleanup`.
 - **`--trace-content`:** set `DAYDREAM_TRACE_CONTENT=metadata` (or `full`) instead.
 - **`--copy PATH`:** list ignored support files under `[workspace] copy` in the repository config instead.
   Embedders lose `FixLoopMode.copy` for the same reason.

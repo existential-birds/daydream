@@ -128,7 +128,7 @@
   "durations": {
     "tests/deep_orchestrator/test_deterministic_verification.py::test_legacy_green_check_needs_regression_classification": 0.106353,
     "tests/deep_orchestrator/test_findings_artifacts.py::test_intent_artifact_survives_wonder_failure": 2.79056,
-    "tests/deep_orchestrator/test_fix_gate_cleanup_and_precision.py::test_deep_run_reports_persistent_git_timeout_distinctly": 0.321978,
+    "tests/deep_orchestrator/test_fix_gate_and_precision.py::test_deep_run_reports_persistent_git_timeout_distinctly": 0.321978,
     "tests/deep_orchestrator/test_fix_guards_and_scope.py::test_test_healing_guard_reverts_generated_migration_edit": 6.988831,
     "tests/deep_orchestrator/test_fix_isolation.py::test_round_accepts_owner_deletion_of_a_tracked_directory": 0.228658,
     "tests/deep_orchestrator/test_pipeline_intent_and_resume.py::test_pr_body_reaches_intent_prompt": 5.859398,

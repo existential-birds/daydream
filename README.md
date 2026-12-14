@@ -6,7 +6,7 @@
 Set up https://github.com/existential-birds/daydream for this repository.
 Read its README and CLI help, install Daydream with uv and Python 3.14+,
 and help me authenticate a supported backend (Claude by default, or Codex
-or Pi). Run a report-only review with --review against the
+or Pi). Run a report-only review with daydream review against the
 intended base branch. Show me the findings and where the run evidence was saved.
 ```
 

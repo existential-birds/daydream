@@ -114,7 +114,7 @@ For example, deleting a helper-call assertion about declining fixes requires a
 keeper that enters the real runner, declines the gate, and observes unchanged
 Git/files plus correct recorded state. A test that mocks the entire fix gate
 cannot be that keeper. The real-path exemplars are in
-`tests/deep_orchestrator/test_fix_gate_cleanup_and_precision.py`.
+`tests/deep_orchestrator/test_fix_gate_and_precision.py`.
 
 ## Edit shape
 
