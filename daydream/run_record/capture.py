@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 import daydream
 from daydream.artifacts.storage import ArtifactVisibilityError
 from daydream.clock import now_iso_utc
+from daydream.config import DISTRIBUTION_NAME
 from daydream.diff_parser import changed_files
 from daydream.evidence.models import plain_json
 from daydream.git.models import GitError, RepoProvenance
@@ -44,7 +45,7 @@ if TYPE_CHECKING:
 
 def _install_source() -> str:  # editable, git, package or unknown; never raises
     try:
-        direct_url = distribution("daydream").read_text("direct_url.json")
+        direct_url = distribution(DISTRIBUTION_NAME).read_text("direct_url.json")
         if direct_url is None:
             return "package"
         info = json.loads(direct_url)

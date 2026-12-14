@@ -1,17 +1,20 @@
 name: Release
 
 # A merged release PR changes pyproject.toml's version; scripts/release.py then tags that
-# commit v<version> and publishes its CHANGELOG section as the GitHub release. Every other
-# push that touches pyproject.toml finds the version already released and does nothing.
-# Dispatch re-runs it for main's current version, such as after a failed publish.
+# commit v<version> and publishes its CHANGELOG section as the GitHub release. When a new
+# tag is created (or on manual dispatch from main to retry a failed upload), the build job
+# checks out the tag without cache, builds and validates the core daydream-review sdist and
+# wheel, and hands the dist artifact to the publish job. Publish waits for maintainer
+# approval in the `pypi` environment and uploads via PyPI OIDC Trusted Publishing with
+# attestations enabled. Every other push to main that touches pyproject.toml finds the
+# version already tagged and skips build and publish.
 on:
   push:
     branches: [main]
     paths: [pyproject.toml]
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: release
@@ -22,14 +25,100 @@ jobs:
     # A dispatch from another branch must not tag that branch's commit.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      created: ${{ steps.release.outputs.created }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Tag and publish the release
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
           GIT_COMMITTER_NAME: github-actions[bot]
           GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
         run: python3 scripts/release.py
+
+  build:
+    needs: release
+    if: github.ref == 'refs/heads/main' && (needs.release.outputs.created == 'true' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.release.outputs.tag }}
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Build core distribution
+        run: uv build
+      - name: Verify built distribution matches release tag
+        env:
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import email
+          import os
+          import sys
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          expected = tag.removeprefix("v")
+          wheels = sorted(Path("dist").glob("*.whl"))
+          sdists = sorted(Path("dist").glob("*.tar.gz"))
+          if len(wheels) != 1 or len(sdists) != 1:
+              sys.exit(f"Expected 1 wheel and 1 sdist in dist/, found {wheels} and {sdists}")
+          with zipfile.ZipFile(wheels[0]) as whl:
+              meta = next(name for name in whl.namelist()
+                          if name.count("/") == 1 and name.endswith(".dist-info/METADATA"))
+              wheel_msg = email.message_from_bytes(whl.read(meta))
+          with tarfile.open(sdists[0]) as tar:
+              pkg = next(member for member in tar.getmembers()
+                         if member.name.count("/") == 1 and member.name.endswith("/PKG-INFO"))
+              pkg_file = tar.extractfile(pkg)
+              if pkg_file is None:
+                  sys.exit("Could not extract PKG-INFO from sdist")
+              sdist_msg = email.message_from_bytes(pkg_file.read())
+          for kind, msg in (("wheel", wheel_msg), ("sdist", sdist_msg)):
+              if msg["Name"] != "daydream-review" or msg["Version"] != expected:
+                  sys.exit(f"{kind} metadata {msg['Name']}=={msg['Version']} does not match tag {tag}")
+          PY
+      - name: Validate distribution metadata
+        run: uv run --locked --only-group dev --no-install-workspace twine check --strict dist/*
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/p/daydream-review
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+          skip-existing: true

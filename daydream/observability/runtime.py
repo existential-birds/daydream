@@ -24,6 +24,7 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
 
+import daydream
 from daydream.observability.config import ObservabilityConfig, ObservabilityError, TraceExporterFactory, has_controls
 from daydream.redaction import environment_secrets, redact
 
@@ -277,7 +278,7 @@ class TraceSession:
                             max_attribute_length=SpanLimits.UNSET, max_span_attribute_length=SpanLimits.UNSET,
                             max_event_attributes=128)
         self.provider = TracerProvider(resource=self._resource(config), shutdown_on_exit=False, span_limits=limits)
-        self.tracer = self.provider.get_tracer("daydream", version("daydream"))
+        self.tracer = self.provider.get_tracer("daydream", daydream.__version__)
 
     def _resource(self, config: ObservabilityConfig) -> Resource:
         """Declared sources only (no ambient detectors); application identity wins reserved keys except
@@ -289,7 +290,7 @@ class TraceSession:
             except ValueError:  # UnicodeDecodeError included
                 _logger.warning(_RESOURCE_DIAGNOSTIC)
         return Resource({**attributes, "service.name": self.policy.text(config.service_name),
-                         "service.version": version("daydream"), "telemetry.sdk.name": "opentelemetry",
+                         "service.version": daydream.__version__, "telemetry.sdk.name": "opentelemetry",
                          "telemetry.sdk.language": "python", "telemetry.sdk.version": version("opentelemetry-sdk"),
                          "daydream.observability.contract.version": CONTRACT_VERSION})
 

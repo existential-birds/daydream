@@ -3,7 +3,7 @@ name = "daydream-backend-antigravity"
 version = "0.1.0"
 description = "Antigravity CLI (agy) backend for daydream"
 requires-python = ">=3.14"
-dependencies = ["daydream"]
+dependencies = ["daydream-review"]
 
 [project.entry-points."daydream.backends"]
 antigravity = "daydream_backend_antigravity:AntigravityBackend"
@@ -16,4 +16,4 @@ build-backend = "hatchling.build"
 packages = ["src/daydream_backend_antigravity"]
 
 [tool.uv.sources]
-daydream = { workspace = true }
+daydream-review = { workspace = true }

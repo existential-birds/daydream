@@ -66,7 +66,25 @@ merge path. This workflow never writes repository settings.
 `release.yml` tags and publishes a release when its release PR merges; the rule
 lives in [CONTRIBUTING](../../CONTRIBUTING.md#versioning-and-changelog). It runs
 only on `main` pushes that change `pyproject.toml`, and on manual dispatch from
-`main`. Its token has `contents: write` and nothing else.
+`main`. Permissions are scoped per job: `release` holds `contents: write`,
+`build` holds `contents: read`, and `publish` holds `id-token: write` only.
+
+### PyPI publishing
+
+`release.yml` builds and publishes the core `daydream-review` distribution to PyPI
+using OIDC Trusted Publishing (no API tokens or secrets):
+
+- **Gating:** `build` runs only when `release` creates a new tag or on a manual
+  `workflow_dispatch` from `main` (PRs never trigger `build` or `publish`), checks
+  out `refs/tags/<tag>` with caches disabled, validates the version and
+  `twine check --strict`, and hands the `dist` artifact to `publish`. `publish`
+  waits for a maintainer's approval in the `pypi` GitHub environment (which allows
+  `main` only) and uploads with PEP 740 attestations enabled.
+- **Retries:** To retry a failed upload, dispatch `release.yml` on `main`.
+  `skip-existing: true` makes retries safe if one file already uploaded.
+- **No manual uploads:** Never upload distributions to PyPI by hand.
+- **Scope:** Only the core `daydream-review` distribution is built and published;
+  `daydream-atif` and the other workspace packages are not published to PyPI yet.
 
 ## Dependabot dependency updates
 

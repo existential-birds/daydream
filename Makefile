@@ -48,6 +48,7 @@ test:
 # Part of the gate's parallel `static` step; CI runs it in its static job.
 test-scripts:
 	uv run python -m unittest discover -s .agents/skills/daydream-trace-analysis/scripts -p 'test_*.py'
+	uv run pytest tests/test_release.py
 
 # Machine-readable coverage report for humans who want the XML locally; the
 # terminal term-missing report + coverage floor enforcement already happen inside

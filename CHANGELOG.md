@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Distribution renamed from `daydream` to `daydream-review` for PyPI publication:** The Python import package
+  (`daydream`) and CLI command (`daydream`) are unchanged; `0.54.0` is the first release published to PyPI as
+  `daydream-review`. Because `uv tool` names tools after their distribution, existing `daydream` tool installs
+  will clash on the `daydream` command—migrate by uninstalling the old tool and installing `daydream-review`:
+
+  ```bash
+  uv tool uninstall daydream
+  uv tool install daydream-review
+  ```
+
 ## [0.53.0] - 2026-12-14
 
 ### Changed
