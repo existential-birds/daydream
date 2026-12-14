@@ -49,6 +49,8 @@ class ModelPrice:
 _GPT_SOL = ModelPrice(input=5.00, cached_input=0.50, output=30.00, long_context_threshold=272_000)
 _GPT_6_1_SOL = ModelPrice(input=2.00, cached_input=0.10, output=10.00, long_context_threshold=272_000)
 _DEEPSEEK_V4_1_FLASH = ModelPrice(input=0.30, cached_input=0.006, output=1.20)
+# Cached input is unpublished for the 1214 checkpoint; it falls back to the input price.
+_DEEPSEEK_V4_1_FLASH_1214 = ModelPrice(input=0.10, cached_input=0.10, output=0.40)
 
 # Per 1M tokens, USD. May 2026 snapshot; users override per model via ~/.daydream/prices.toml.
 # Lookup is exact-match: aliases and provider-qualified ids carry their own entries.
@@ -77,6 +79,8 @@ MODEL_PRICES: dict[str, ModelPrice] = {
     # https://api-docs.deepseek.com/quick_start/pricing (reviewed 2026-12-09; standard/peak rate).
     "deepseek/deepseek-v4.1-flash-1017": _DEEPSEEK_V4_1_FLASH,
     "deepseek-v4.1-flash-1017": _DEEPSEEK_V4_1_FLASH,
+    "deepseek/deepseek-v4.1-flash-1214": _DEEPSEEK_V4_1_FLASH_1214,
+    "deepseek-v4.1-flash-1214": _DEEPSEEK_V4_1_FLASH_1214,
 }
 
 
