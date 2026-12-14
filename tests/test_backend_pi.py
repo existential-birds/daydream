@@ -457,7 +457,7 @@ _SECRET_HEADERS = {"Authorization": "Bearer auth-canary", "Cookie": "session=coo
                    "Set-Cookie": "sid=setcookie-canary", "X-Api-Key": "apikey-canary"}
 _SAFE_HEADERS = {"x-request-id": "req-wire-1", "x-openrouter-provider": "HeaderFallbackProvider",
                  "openai-processing-ms": "142", "x-ratelimit-remaining-requests": "99"}
-_MODEL = {"model": "deepseek/deepseek-v4.1-flash-1017", "provider": "openrouter"}
+_MODEL = {"model": "deepseek/deepseek-v4.1-flash-1214", "provider": "openrouter"}
 _SAMPLING = {"temperature": 0.25, "top_p": 0.9, "max_tokens": 2048, "seed": 7, "logprobs": True, "top_logprobs": 2}
 
 

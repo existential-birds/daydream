@@ -845,7 +845,7 @@ Explicitly configured `discovery_fast` and `challenge_fast` overrides take prece
 System 1 fast-tier environment variables; env-configured hosted fast tiers inherit their
 base phase's provider and are likewise validated against `models.json` (when present)
 before model work. The hosted defaults and preferred example are `nous` /
-`deepseek/deepseek-v4.1-flash-1017`; these are configurable choices, not an allowlist, and
+`deepseek/deepseek-v4.1-flash-1214`; these are configurable choices, not an allowlist, and
 ordinary Pi defaults are unchanged. Every bound hosted phase passes `validate_hosted()`
 before model work (and before Git capture on non-immutable requests), and resolved
 per-phase settings are recorded in sealed `settings["hosted_policy"]["phases"]` and

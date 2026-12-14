@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Hosted committed reviews default to `deepseek/deepseek-v4.1-flash-1214`:** `CommittedReviewRequest.model` now
+  defaults to the new DeepSeek V4.1 Flash checkpoint, and `daydream.pricing.MODEL_PRICES` prices it at `$0.10`
+  input and `$0.40` output per 1M tokens (cached input falls back to the input price). `1017` pricing is retained
+  for existing runs.
+
 ### Fixed
 
 - **Bounded host-tool validation rejections without echoing extra keys:** `host_tool_state.rejection()` no longer
