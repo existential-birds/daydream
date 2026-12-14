@@ -6,7 +6,7 @@
 Set up https://github.com/existential-birds/daydream for this repository.
 Read its README and CLI help, install Daydream with uv and Python 3.14+,
 and help me authenticate a supported backend (Claude by default, or Codex
-or Pi). Run a report-only review with --review against the
+or Pi). Run a report-only review with daydream review against the
 intended base branch. Show me the findings and where the run evidence was saved.
 ```
 
@@ -39,17 +39,18 @@ uv tool install --editable . --with-editable packages/daydream-improve
 ## Review code
 
 ```bash
-daydream /path/to/project                    # report only (same as --review)
-daydream --comment /path/to/project          # post inline PR comments
-daydream --fix /path/to/project              # review, offer fixes, test, commit and push
-daydream --review --backend codex --base main /path/to/project
+daydream review                              # report on the Git repository you are in
+daydream review /path/to/project             # report only
+daydream review --comment /path/to/project   # post inline PR comments
+daydream review --fix /path/to/project       # review, offer fixes, test, commit and push
+daydream review --backend codex --base main /path/to/project
 ```
 
 A review ends with findings; only `--fix` [selects fixing](docs/runtime.md#validation-and-repair),
 and `--yes` answers its gates. One reviewer covers the whole change and challenges
 every finding in a fresh context before reporting it; it needs a backend with native
-host tools (Pi, Claude or Codex). Use `--help` for common options and `--help-all` for
-configuration and advanced flags.
+host tools (Pi, Claude or Codex). `daydream --help` lists the commands and common options;
+`--help-all` adds configuration and advanced flags.
 Reports land in `.review-output.md`; evidence for the [newest runs](docs/runtime.md#artifacts-and-recovery) in
 `.daydream/runs/<id>/` (`daydream evidence verify` checks it).
 Report-only local review uses the captured net base-to-final-working change,
@@ -69,7 +70,7 @@ branch from a separate `git worktree`:
 
 ```bash
 git worktree add --detach ../project-codex HEAD
-daydream --review --backend codex --base main --dump-artifacts /tmp/codex-artifacts ../project-codex
+daydream review --backend codex --base main --dump-artifacts /tmp/codex-artifacts ../project-codex
 ```
 
 `git worktree add --detach ../project-codex HEAD` checks out committed `HEAD` (not

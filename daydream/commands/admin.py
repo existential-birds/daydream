@@ -79,29 +79,23 @@ def _documents(paths: list[Path]) -> Iterator[dict[str, JsonValue]]:
             continue
 
 
-def handle_summarize_command(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(
-        prog="daydream summarize",
-        description="Print run-info markdown (rollup + per-phase breakdown table) for an evidence document "
-                    "or run directory.")
-    parser.add_argument("path", type=Path, metavar="PATH", help=(
-        "Either an evidence document (.jsonl) or a run directory containing evidence.jsonl "
-        "(and optional forks/ siblings)."))
-    return summarize(parser.parse_args(argv).path)
-
-
 def handle_evidence_command(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="daydream evidence",
-        description="Verify or unpack a run's local OpenTelemetry evidence: every document's seal, "
-                    "record count and SHA-256.")
+        description="Verify, unpack or summarize a run's local OpenTelemetry evidence; verify checks every "
+                    "document's seal, record count and SHA-256.")
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("verify", help="Verify one run directory (runs/<session_id>/).").add_argument(
         "run_dir", type=Path, metavar="RUN_DIR")
     unpack = sub.add_parser("unpack", help="Materialize a run-record.jsonl file into a run directory.")
     unpack.add_argument("run_record", type=Path, metavar="RUN_RECORD")
     unpack.add_argument("out_dir", type=Path, metavar="OUT_DIR")
+    sub.add_parser("summarize", help="Print run-info markdown (rollup + per-phase breakdown table).").add_argument(
+        "path", type=Path, metavar="PATH",
+        help="An evidence document (.jsonl) or a run directory containing evidence.jsonl (and optional forks/).")
     args = parser.parse_args(argv)
+    if args.action == "summarize":
+        return summarize(args.path)
     if args.action == "verify":
         report = verify_run_evidence(args.run_dir)
         print(json.dumps(report, indent=2))

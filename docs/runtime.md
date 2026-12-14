@@ -1609,7 +1609,7 @@ cap; the lock covers only creating and locking that stage, interrupted-write
 recovery, the comparison with an existing shard and publication, and recovery and
 readers leave a live writer's stage alone.
 The record bytes equal the in-memory canonical record. Live run info and
-`daydream summarize` fold documents into the run-info table one at a time. The
+`daydream evidence summarize` fold documents into the run-info table one at a time. The
 recorder encodes each record once, straight to an ASCII-escaped OTLP/JSON line, and
 appends it; no document is rewritten. [The finalization measurement](../scripts/measure_finalization_memory.py)
 reports each stage's peak memory and runtime and the bundle's bytes read.

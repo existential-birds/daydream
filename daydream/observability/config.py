@@ -57,17 +57,15 @@ class TraceExporterFactory(Protocol):
 
 
 def resolve_observability_config(*, destinations: Sequence[str] | None = None, disabled: bool = False,
-                                 content: str | None = None, environ: Mapping[str, str] | None = None,
-                                 ) -> ObservabilityConfig:
-    """Resolve CLI-over-environment settings, with explicit off taking priority."""
+                                 environ: Mapping[str, str] | None = None) -> ObservabilityConfig:
+    """Resolve CLI-over-environment destinations, with explicit off taking priority; content policy is env-only."""
     if disabled:
         return ObservabilityConfig()
     env = os.environ if environ is None else environ
     if destinations is None:
         raw = env.get("DAYDREAM_TRACE_TO", "").strip()
         destinations = tuple(name.strip() for name in raw.split(",")) if raw else ()
-    policy = env.get("DAYDREAM_TRACE_CONTENT", "full") if content is None else content
+    policy = env.get("DAYDREAM_TRACE_CONTENT", "full")
     if policy not in ("full", "metadata"):
-        raise ObservabilityError("Trace content must be 'full' or 'metadata' (--trace-content or "
-                                 "DAYDREAM_TRACE_CONTENT)")
+        raise ObservabilityError("DAYDREAM_TRACE_CONTENT must be 'full' or 'metadata'")
     return ObservabilityConfig(tuple(destinations), policy == "full", env.get("OTEL_SERVICE_NAME", "daydream"))

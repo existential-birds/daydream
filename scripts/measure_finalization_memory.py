@@ -10,7 +10,7 @@ stage's) and seconds:
 
 - ``record``: recording every event, appending evidence as each invocation finishes;
 - ``write``: the root's seal on recorder exit (and the snapshot callback);
-- ``summarize``: run info over the written run directory (``daydream summarize``);
+- ``summarize``: run info over the written run directory (``daydream evidence summarize``);
 - ``bundle``: ``write_run_bundle``, the ``--dump-artifacts`` projection of the frozen run;
 - ``capture``: ``capture_run_record`` (trajectory evidence only; no review sidecars).
 

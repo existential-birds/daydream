@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING
 
+import pytest
+
+from daydream import cli
 from daydream.commands.admin import summarize
 from daydream.evidence.models import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME, UsageLedger
 from daydream.pricing import MODEL_PRICES
 from daydream.review_publish.models import render_run_info, usage_from_documents
 from tests.harness.trajectory import evidence_document
-
-if TYPE_CHECKING:
-    import pytest
 
 _FIXTURE_DIR = Path(__file__).parent / "fixtures" / "trajectories"
 
@@ -55,8 +54,14 @@ def test_run_info_applies_price_overrides_folds_forks_and_never_shows_unknown_co
     prices.write_text('[prices."my-custom-model"]\ninput = 10.0\noutput = 20.0\n', encoding="utf-8")
     monkeypatch.setenv("DAYDREAM_PRICES_FILE", str(prices))
 
-    assert summarize(trajectory) == 0
-    out = capsys.readouterr().out
+    outputs = []
+    for verb in (["evidence", "summarize"], ["summarize"]):  # the hidden alias behaves identically
+        with pytest.raises(SystemExit) as caught:
+            cli.main([*verb, str(trajectory)])
+        assert caught.value.code == 0
+        outputs.append(capsys.readouterr().out)
+    out = outputs[0]
+    assert outputs[1] == out
     assert "- **Cost:** $2.00" in out
     review_row = next(line for line in out.splitlines() if line.startswith("| Review |"))
     assert "$2.00" in review_row

@@ -27,7 +27,7 @@ async def test_posting_aborts_when_owner_repo_undeterminable(
     """
     monkeypatch.setenv("DAYDREAM_APP_ID", "12345")
     monkeypatch.setenv("DAYDREAM_APP_PRIVATE_KEY", "-----BEGIN RSA PRIVATE KEY-----\nx\n-----END RSA PRIVATE KEY-----")
-    spec = make_spec(feature_branch_repo, PRCommentMode(), presentation=Presentation(quiet=False, cleanup=False))
+    spec = make_spec(feature_branch_repo, PRCommentMode(), presentation=Presentation(quiet=False))
     assert await run(spec) == 1
     assert "Cannot determine owner/repo" in capsys.readouterr().out
     assert fake_gh.records == []

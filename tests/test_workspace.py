@@ -137,3 +137,11 @@ async def test_ephemeral_copy_configuration_overrides_then_falls_back_to_default
         assert not any((fallback.repo / name).exists() for name in ("custom.cfg", ".env.local"))
     assert not any(path.exists() for path in (work.repo, fallback.repo))
     assert ((repo / "custom.cfg").read_text(), (repo / ".env").read_text()) == ("k=v\n", "DEFAULT=1\n")
+    # A traversing entry aborts before any copy, and the ephemeral worktree leaves no residue.
+    (tmp_path / "outside-source.txt").write_text("secret\n")
+    traversing = WorkspaceRequest(base="main", ephemeral=True, copy=True,
+                                  copy_paths=["custom.cfg", "../outside-source.txt"])
+    with pytest.raises(WorkspaceCopyPathError, match="must be relative and must not contain"):
+        async with open_workspace(repo, traversing, private_owner=owner):
+            pass
+    assert list(owner.worktrees.iterdir()) == []

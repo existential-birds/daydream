@@ -6,7 +6,7 @@ head; there is no separate interface. This page owns its supported options, outp
 versions and exit codes.
 
 ```bash
-daydream review /path/to/checkout --review --non-interactive \
+daydream review /path/to/checkout --non-interactive \
   --base main --approved-head-sha "$(git -C /path/to/checkout rev-parse HEAD)" \
   --expected-diff expected.patch --author-description-file description.txt \
   --result-out out/result.json --dump-artifacts out/bundle
@@ -14,8 +14,8 @@ daydream review /path/to/checkout --review --non-interactive \
 
 ## Guarantees
 
-When `--approved-head-sha` pins a local review of a checkout in place (no `--branch`,
-`--pr-number` or `--worktree`, which fetch or ask GitHub):
+When `--approved-head-sha` pins a local review of a checkout in place (no `--branch` or
+`--pr-number`, which fetch or ask GitHub):
 
 - **Offline from GitHub.** The run resolves provenance from the checkout only. It makes no
   GitHub API request, runs no `gh` command and needs no GitHub credentials; App credential
@@ -37,18 +37,20 @@ When `--approved-head-sha` pins a local review of a checkout in place (no `--bra
 
 | Option | Meaning |
 |--------|---------|
-| `TARGET` | The checkout to review. |
-| `--review` | Review and report only (the default mode). |
+| `TARGET` | The checkout to review. Default: the Git repository containing the current directory. |
 | `--non-interactive` | Never wait on stdin. |
 | `--base REF` | Base to compare against; `origin/REF` is preferred when it exists. Default: `origin/HEAD`, else `main`, else `master`. |
 | `--approved-head-sha SHA` | The full commit SHA the checkout's `HEAD` must be; pins the review offline. |
-| `--expected-diff PATH` | Refuse unless the analysed diff is byte-identical to `PATH`. Requires `--approved-head-sha`; local `--review` only. |
+| `--expected-diff PATH` | Refuse unless the analysed diff is byte-identical to `PATH`. Requires `--approved-head-sha`; local review only. |
 | `--author-description-file PATH` | Frozen author description (UTF-8, at most 64 KiB). Requires `--approved-head-sha`. |
 | `--result-out PATH` | Write the result file. Refused with `--comment`, `--fix` or `--findings-out`. |
 | `--ignore-path PATH` | Exclude a path from the analysed diff (repeatable). |
 | `--dump-artifacts DIR` | Also merge the run bundle into `DIR`. |
-| `--capture-data`, `--dataset-store DIR` | Also commit the run record to a local store. |
+| `--capture-data [DIR]` | Also commit the run record to a local store (default `DIR`: `~/.daydream/dataset`). |
 | `--backend`, `--model`, `--reasoning-effort`, `--review-profile` | Model selection, as for any review. |
+
+Existing automation's spellings stay accepted but are hidden from `--help` and `--help-all`:
+`--dataset-store DIR` (as `--capture-data DIR`), `--no-capture-data` and `--no-tracing`.
 
 The analysed diff is the bundle's `diff.patch`: `git diff MERGE_BASE HEAD` without external
 diff or text conversion, with `a/` and `b/` prefixes, with the review's own outputs
