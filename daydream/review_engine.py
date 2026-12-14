@@ -223,7 +223,10 @@ class Review(ReviewTables):
                 raise ValueError("attempts take only undecided targets and pending revisions no live work holds")
         identifiers = []
         for targets, held in planned:
-            attempt = Attempt(f"attempt:{len(self.attempts) + 1}", kind, targets, held)
+            attempt = Attempt(
+                f"attempt:{len(self.attempts) + 1}", kind, targets, held,
+                repository_rules=self._match_attempt_rules(kind, targets, held),
+            )
             self.attempts[attempt.attempt_id] = attempt
             self.owners.update(dict.fromkeys([*targets, *(_key(uid, rev) for uid, rev in held.items())],
                                              attempt.attempt_id))
@@ -245,18 +248,20 @@ class Review(ReviewTables):
             raise ValueError("cross_assignment can be skipped only after every local target is decided")
         self.cross_noop = meta
 
-    def attempt_rules(self, attempt: Attempt) -> RepositoryRules | None:
-        """Repository rules whose scope matches at least one changed file assigned to *attempt*."""
+    def _match_attempt_rules(
+        self, kind: AttemptKind, targets: Sequence[str], claim_uids: Iterable[str]
+    ) -> RepositoryRules | None:
+        """Snapshot repository rules whose scope matches at least one changed file assigned to an attempt."""
         if self.repository_rules is None:
             return None
-        if attempt.kind == "challenge":
-            claims = [self.claims[uid] for uid in attempt.claims if uid in self.claims]
+        if kind == "challenge":
+            claims = [self.claims[uid] for uid in claim_uids if uid in self.claims]
             files = {c.payload.file for c in claims} | {
                 ref.path for c in claims for ref in c.payload.evidence_refs if isinstance(ref, AssignedRef)
             }
         else:
-            files = {self.targets[t].file for t in attempt.targets}
-            if attempt.kind == "cross_assignment":
+            files = {self.targets[t].file for t in targets}
+            if kind == "cross_assignment":
                 files |= {
                     target.file
                     for tid, target in self.targets.items()
@@ -270,7 +275,7 @@ class Review(ReviewTables):
         attempt = self.attempts[attempt_id]
         if self.sealed or attempt.binding is not None:
             raise ValueError("Review is sealed or this attempt already opened")
-        schemas = RULE_SCHEMAS if self.attempt_rules(attempt) is not None else SCHEMAS
+        schemas = RULE_SCHEMAS if attempt.repository_rules is not None else SCHEMAS
         schema = schemas["challenge" if attempt.kind == "challenge" else "discovery"]
         tools = {LOOKUP_TOOL: HostTool(strict_model_schema(LookupRequest), self.navigator.lookup)}
         allowed = self.allowed_tools
@@ -294,7 +299,7 @@ class Review(ReviewTables):
                       if ADMIT_TOOL in binding.host_tools
                       else "reduce optional prose or selectors so structured_output fits")
             raise HostToolRejected(f"submission exceeds {SUBMISSION_MAX_BYTES} UTF-8 bytes; {remedy}")
-        has_rules = self.attempt_rules(attempt) is not None
+        has_rules = attempt.repository_rules is not None
         model = ((RuleChallengeSubmission if has_rules else ChallengeSubmission) if attempt.kind == "challenge"
                  else (RuleDiscoverySubmission if has_rules else DiscoverySubmission))
         sources = SourceResolver(self.subject, self.root, self.inputs.options(), captured=self.inputs.captured,

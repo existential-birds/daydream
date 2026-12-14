@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
     from daydream.committed_review_model import AttemptKind, ReviewTarget
     from daydream.host_tools import HostToolBinding
+    from daydream.repository_rules import RepositoryRules
     from daydream.review_stage_inputs import SourceResolver, StageInputs
 
 
@@ -56,6 +57,7 @@ class Attempt:
     kind: AttemptKind
     targets: tuple[str, ...]
     claims: dict[str, int]
+    repository_rules: RepositoryRules | None = None
     binding: HostToolBinding | None = None
     judged: set[str] = field(default_factory=set)
     admitted_claims: list[str] = field(default_factory=list)
@@ -188,7 +190,7 @@ class _Validation:
                                                 and ref.source_range.covers(payload.line) for ref in refs):
             raise HostToolRejected("claim.payload.line: choose a line inside a cited source_range of the claim's file")
         if submitted.uid:
-            self._revision(submitted)
+            payload = self._revision(submitted, payload)
         elif submitted.revision != 0:
             raise HostToolRejected('claims: a new claim uses uid="" and revision=0')
         elif any(retained.payload == payload for retained in self.review.claims.values()) or any(
@@ -196,13 +198,16 @@ class _Validation:
             raise HostToolRejected("claim.payload: a retained claim already states exactly this claim; omit it")
         self.batch.claims.append((submitted, payload))
 
-    def _revision(self, submitted: AnyClaimSubmission) -> None:
+    def _revision(self, submitted: AnyClaimSubmission, payload: ClaimPayload) -> ClaimPayload:
         existing = self.review.claims.get(submitted.uid)
         if (submitted.uid in self.updated or existing is None or existing.revision != submitted.revision
                 or self.attempt.claims.get(submitted.uid) != submitted.revision):
             raise HostToolRejected("claim.uid/revision: revise a claim assigned to this work at its current "
                                    "revision, at most once per submission")
         self.updated.add(submitted.uid)
+        if isinstance(submitted.payload, RulePayloadSubmission) or existing.payload.rule_id is None:
+            return payload
+        return payload.model_copy(update={"rule_id": existing.payload.rule_id})
 
 
 def _claims_of(submission: AnyReviewSubmission) -> Sequence[AnyClaimSubmission]:

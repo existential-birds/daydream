@@ -278,7 +278,7 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
     from daydream.prompt_budget import SanctionedInputUnavailable  # noqa: PLC0415
 
     backend = OneShotHttpBackend(config, env=env)
-    schemas = ONE_SHOT_RULE_SCHEMAS if review.attempt_rules(attempt) is not None else ONE_SHOT_SCHEMAS
+    schemas = ONE_SHOT_RULE_SCHEMAS if attempt.repository_rules is not None else ONE_SHOT_SCHEMAS
     schema = schemas["challenge" if attempt.kind == "challenge" else "discovery"]
     if (recorder := get_current_recorder()) is not None:
         attempt.origin = lambda: (recorder.trajectory_id, recorder.active_invocation_id)

@@ -402,7 +402,7 @@ class Schedule:
             self._settle(attempt_id, budget, stop, settled=settled, cleaned=binding.cleanup_complete, route=route)
 
     def _recorded(self, attempt: Attempt) -> Callable[[str], str] | None:
-        return self.plan.guidance.recorded_for(self.review.attempt_rules(attempt))
+        return self.plan.guidance.recorded_for(attempt.repository_rules)
 
     def _announce(self, attempt: Attempt, route: str, budget: BudgetLedger, *, supply: bool) -> bool:
         """Emit the dispatch event; review_admit is exposed when one batch may not hold the work, or without supply."""

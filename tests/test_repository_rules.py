@@ -6,15 +6,19 @@ import hashlib
 import json
 import secrets
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
+import jsonschema  # type: ignore[import-untyped]
 import pytest
 
+from daydream import clock
 from daydream.backends.openai_compat import OneShotConfig
 from daydream.backends.pi import PiBackend
 from daydream.committed_review import CommittedReviewRequest, HostedReviewPolicy, run_committed_review
+from daydream.committed_review_model import ADMIT_TOOL, AttemptKind
 from daydream.committed_review_prompts import OPERATOR_GUIDANCE_LINE
 from daydream.findings import (
     IMMUTABLE_FINDINGS_SCHEMA_VERSION,
@@ -24,7 +28,7 @@ from daydream.findings import (
 )
 from daydream.git.repo import GitRepo
 from daydream.git.snapshot import capture_source
-from daydream.host_tools import HostToolBinding, HostToolRejected
+from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolRejected
 from daydream.repository_rules import (
     REPOSITORY_RULE_ID_MAX_CHARS,
     REPOSITORY_RULE_MAX_SCOPE_GLOBS,
@@ -36,6 +40,8 @@ from daydream.repository_rules import (
     RepositoryRule,
     validate_repository_rules,
 )
+from daydream.review_budget import BudgetLedger
+from daydream.review_engine import Review
 from daydream.review_prior import (
     PriorReviewDecisions,
     PriorTargetDecision,
@@ -60,6 +66,7 @@ from tests.test_committed_review import (
 from tests.test_deep_orchestrator import _profile_with_pipeline
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
 
     from daydream.review_result import ImmutableReviewInput
@@ -518,3 +525,221 @@ async def test_no_rules_is_byte_identical_for_absent_and_empty_lists(
             "planned_work_id": result.sealed.planned_work_id,
         })
     assert snapshots[0] == snapshots[1] == snapshots[2]
+
+
+def _two_file_review(tmp_path: Path) -> tuple[Review, dict[str, str], dict[str, str]]:
+    """Build a captured Review over ``api.py`` and ``other.py`` with one rule scoped strictly to ``api.py``."""
+    repo = (tmp_path / "engine-repo").resolve()
+    seed_feature_branch(
+        repo,
+        base={"api.py": "VALUE = 1\n", "other.py": "TOTAL = 1\n"},
+        feature={"api.py": "VALUE = 0\n", "other.py": "TOTAL = 0\n"},
+    )
+    base_sha, head_sha = git(repo, "rev-parse", "main"), git(repo, "rev-parse", "HEAD")
+    captured = capture_source(repo, tmp_path / "cap", base_sha=base_sha, head_sha=head_sha, local=False, exclude=[])
+    diff_path = tmp_path / "cap.patch"
+    diff_path.write_text(captured.diff, encoding="utf-8")
+    inputs = StageInputs.capture(diff_path, list(captured.files), captured)
+    subject = analyzed_subject("committed", head_sha, base_sha, hashlib.sha256(captured.diff.encode()).hexdigest())
+    rules = validate_repository_rules([{"id": "rule-api", "statement": "Never set VALUE to 0.", "scope": ["api.py"]}])
+    review = Review(inputs, "run-1", subject, root=captured.root, repository_rules=rules)
+    target_by_file = {t.file: t.target_id for t in inputs.targets}
+    source_by_file = {t.file: t.source_options[0].source_id for t in inputs.targets}
+    return review, target_by_file, source_by_file
+
+
+def _claim_payload(
+    file: str, source_id: str, *, claim: str, severity: str = "medium", rule_id: str | object | None = ...,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "claim": claim, "trigger": "Caller executes module.", "consequence": "Unexpected zero.",
+        "grounds": "Captured diff assigns zero.", "file": file, "line": 1, "severity": severity,
+        "evidence_refs": [{"source_id": source_id, "basis": "supplied_diff", "source_range": None}],
+    }
+    if rule_id is not ...:
+        payload["rule_id"] = rule_id
+    return payload
+
+
+@asynccontextmanager
+async def _open_attempt(
+    review: Review, kind: AttemptKind, targets: tuple[str, ...] = (), claims: dict[str, int] | None = None, *,
+    incremental: bool = False,
+) -> AsyncIterator[tuple[str, HostToolBinding, dict[str, Any]]]:
+    (attempt_id,) = review.plan(kind, [targets], [claims or {}])
+    budget = BudgetLedger("test", deadline=clock.monotonic() + 60, limit=40)
+    binding, schema = review.open(attempt_id, budget=budget, reserves=None, incremental=incremental)
+    async with binding.attempt(HostToolEndpoint):
+        yield attempt_id, binding, cast("dict[str, Any]", schema)
+    review.close(attempt_id)
+
+
+def _submit(binding: HostToolBinding, tool: str, value: dict[str, Any], *,
+            schema: dict[str, Any], terminal: bool) -> dict[str, Any]:
+    jsonschema.validate(value, schema)
+    call_id = f"call-{binding.calls}"
+    binding.admit(call_id, tool, value, terminal=terminal)
+    raw = binding.submit(call_id, value) if terminal else binding.call(call_id, tool, value)
+    return cast("dict[str, Any]", raw)
+
+
+async def test_incremental_challenge_attempt_freezes_matched_rules_across_batches(tmp_path: Path) -> None:
+    """An attempt's matched rules and schema stay frozen across incremental batches even if a claim changes files."""
+    review, target_by_file, source_by_file = _two_file_review(tmp_path)
+    async with _open_attempt(review, "discovery", (target_by_file["api.py"], target_by_file["other.py"])) as (
+        _, disc_binding, disc_schema,
+    ):
+        _submit(disc_binding, "structured_output", {
+            "targets": [
+                {"target_id": target_by_file["api.py"], "status": "reviewed", "reason": "checked", "evidence_refs": []},
+                {"target_id": target_by_file["other.py"], "status": "reviewed", "reason": "checked",
+                 "evidence_refs": []},
+            ],
+            "claims": [
+                {"uid": "", "revision": 0, "title": "Api bug",
+                 "payload": _claim_payload("api.py", source_by_file["api.py"], claim="Api zero.", rule_id="rule-api")},
+                {"uid": "", "revision": 0, "title": "Other bug",
+                 "payload": _claim_payload("other.py", source_by_file["other.py"], claim="Other zero.", rule_id=None)},
+                {"uid": "", "revision": 0, "title": "Second other bug",
+                 "payload": _claim_payload("other.py", source_by_file["other.py"], claim="Other zero 2.",
+                                           rule_id=None)},
+            ],
+        }, schema=disc_schema, terminal=True)
+    uid_api, uid_other, uid_other2 = list(review.claims)
+
+    # Direction A: starts rule-matched; batch 1 moves uid_api onto other.py; batch 2 stays on rule schema cleanly.
+    async with _open_attempt(review, "challenge", claims={uid_api: 1, uid_other: 1}, incremental=True) as (
+        _, ch1_binding, ch1_schema,
+    ):
+        assert "rule_id" in ch1_schema["properties"]["claims"]["items"]["properties"]["payload"]["properties"]
+        _submit(ch1_binding, ADMIT_TOOL, {
+            "verdicts": [{"uid": uid_api, "revision": 1, "verdict": "confirmed", "grounds": "moved",
+                          "duplicate_of": None, "evidence_refs": []}],
+            "claims": [{"uid": uid_api, "revision": 1, "title": "Moved to other",
+                        "payload": _claim_payload("other.py", source_by_file["other.py"], claim="Moved.",
+                                                  rule_id=None)}],
+        }, schema=ch1_schema, terminal=False)
+        _submit(ch1_binding, "structured_output", {
+            "verdicts": [{"uid": uid_other, "revision": 1, "verdict": "confirmed", "grounds": "ok",
+                          "duplicate_of": None, "evidence_refs": []}],
+            "claims": [{"uid": uid_other, "revision": 1, "title": "Other refined",
+                        "payload": _claim_payload("other.py", source_by_file["other.py"], claim="Other zero.",
+                                                  rule_id=None)}],
+        }, schema=ch1_schema, terminal=True)
+    assert (review.claims[uid_api].revision, review.claims[uid_other].disposition) == (2, "confirmed")
+
+    # Direction B: new attempt over unmatched claims (uid_api@2 and uid_other2@1) starts without rules; batch 1 moves
+    # uid_api@2 back onto api.py; batch 2 stays on non-rule schema and refuses rule_id.
+    async with _open_attempt(review, "challenge", claims={uid_api: 2, uid_other2: 1}, incremental=True) as (
+        _, ch2_binding, ch2_schema,
+    ):
+        assert "rule_id" not in ch2_schema["properties"]["claims"]["items"]["properties"]["payload"]["properties"]
+        _submit(ch2_binding, ADMIT_TOOL, {
+            "verdicts": [{"uid": uid_api, "revision": 2, "verdict": "confirmed", "grounds": "back to api",
+                          "duplicate_of": None, "evidence_refs": []}],
+            "claims": [{"uid": uid_api, "revision": 2, "title": "Back on api",
+                        "payload": _claim_payload("api.py", source_by_file["api.py"], claim="Back on api.")}],
+        }, schema=ch2_schema, terminal=False)
+        bad_b2 = {
+            "verdicts": [{"uid": uid_other2, "revision": 1, "verdict": "confirmed", "grounds": "ok",
+                          "duplicate_of": None, "evidence_refs": []}],
+            "claims": [{"uid": uid_other2, "revision": 1, "title": "Bad",
+                        "payload": _claim_payload("other.py", source_by_file["other.py"], claim="Other zero 2.",
+                                                  rule_id=None)}],
+        }
+        ch2_binding.admit("c2-bad", "structured_output", bad_b2, terminal=True)
+        with pytest.raises(HostToolRejected):
+            ch2_binding.submit("c2-bad", bad_b2)
+        _submit(ch2_binding, "structured_output", {
+            "verdicts": [{"uid": uid_other2, "revision": 1, "verdict": "confirmed", "grounds": "ok",
+                          "duplicate_of": None, "evidence_refs": []}],
+            "claims": [{"uid": uid_other2, "revision": 1, "title": "Other 2 confirmed",
+                        "payload": _claim_payload("other.py", source_by_file["other.py"], claim="Other zero 2.")}],
+        }, schema=ch2_schema, terminal=True)
+
+    # Next planned attempt for uid_api@3 (now on api.py) gets the freshly matched rule-api schema.
+    (ch3_id,) = review.plan("challenge", claims=[{uid_api: 3}])
+    ch3_rules = review.attempts[ch3_id].repository_rules
+    assert ch3_rules is not None
+    assert ch3_rules.ids == frozenset({"rule-api"})
+
+
+async def test_non_rule_challenge_revision_preserves_admitted_rule_id(tmp_path: Path) -> None:
+    """Revising a rule-citing claim in a non-rule challenge preserves rule_id across severity, text and title edits."""
+    review, target_by_file, source_by_file = _two_file_review(tmp_path)
+    async with _open_attempt(review, "discovery", (target_by_file["api.py"], target_by_file["other.py"])) as (
+        _, disc_binding, disc_schema,
+    ):
+        _submit(disc_binding, "structured_output", {
+            "targets": [
+                {"target_id": target_by_file["api.py"], "status": "reviewed", "reason": "checked", "evidence_refs": []},
+                {"target_id": target_by_file["other.py"], "status": "reviewed", "reason": "checked",
+                 "evidence_refs": []},
+            ],
+            "claims": [
+                {"uid": "", "revision": 0, "title": "Norm candidate",
+                 "payload": _claim_payload("other.py", source_by_file["other.py"], claim="Norm claim.",
+                                           severity="medium", rule_id="rule-api")},
+                {"uid": "", "revision": 0, "title": "Edit candidate",
+                 "payload": _claim_payload("other.py", source_by_file["other.py"], claim="Edit claim.",
+                                           severity="medium", rule_id="rule-api")},
+                {"uid": "", "revision": 0, "title": "Explicit clear candidate",
+                 "payload": _claim_payload("api.py", source_by_file["api.py"], claim="Api claim.",
+                                           severity="medium", rule_id="rule-api")},
+            ],
+        }, schema=disc_schema, terminal=True)
+    uid_norm, uid_edit, uid_clear = list(review.claims)
+
+    # 1. Severity normalization under a non-rule challenge stays confirmed at rev 1 and preserves rule_id.
+    review.calibrated[(uid_norm, 1)] = "low"
+    async with _open_attempt(review, "challenge", claims={uid_norm: 1}) as (ch_norm, b_norm, s_norm):
+        assert review.attempts[ch_norm].repository_rules is None
+        assert "rule_id" not in s_norm["properties"]["claims"]["items"]["properties"]["payload"]["properties"]
+        _submit(b_norm, "structured_output", {
+            "verdicts": [{"uid": uid_norm, "revision": 1, "verdict": "confirmed", "grounds": "calibrated",
+                          "duplicate_of": None, "evidence_refs": []}],
+            "claims": [{"uid": uid_norm, "revision": 1, "title": "Norm candidate",
+                        "payload": _claim_payload("other.py", source_by_file["other.py"], claim="Norm claim.",
+                                                  severity="low")}],
+        }, schema=s_norm, terminal=True)
+    assert (review.claims[uid_norm].disposition, review.claims[uid_norm].revision,
+            review.claims[uid_norm].payload.severity, review.claims[uid_norm].rule_id) == (
+        "confirmed", 1, "low", "rule-api",
+    )
+
+    # 2. Substantive wording revision under a non-rule challenge bumps revision while preserving rule_id.
+    async with _open_attempt(review, "challenge", claims={uid_edit: 1}) as (_, b_edit, s_edit):
+        _submit(b_edit, "structured_output", {
+            "verdicts": [{"uid": uid_edit, "revision": 1, "verdict": "confirmed", "grounds": "tightened",
+                          "duplicate_of": None, "evidence_refs": []}],
+            "claims": [{"uid": uid_edit, "revision": 1, "title": "Edit candidate",
+                        "payload": _claim_payload("other.py", source_by_file["other.py"], claim="Tightened claim.")}],
+        }, schema=s_edit, terminal=True)
+    assert (review.claims[uid_edit].disposition, review.claims[uid_edit].revision,
+            review.claims[uid_edit].rule_id) == ("unresolved", 2, "rule-api")
+
+    # 3. Title-only edit under a non-rule challenge does not bump revision and keeps rule_id.
+    async with _open_attempt(review, "challenge", claims={uid_edit: 2}) as (_, b_title, s_title):
+        _submit(b_title, "structured_output", {
+            "verdicts": [{"uid": uid_edit, "revision": 2, "verdict": "confirmed", "grounds": "solid",
+                          "duplicate_of": None, "evidence_refs": []}],
+            "claims": [{"uid": uid_edit, "revision": 2, "title": "Refined title",
+                        "payload": _claim_payload("other.py", source_by_file["other.py"], claim="Tightened claim.")}],
+        }, schema=s_title, terminal=True)
+    assert (review.claims[uid_edit].disposition, review.claims[uid_edit].revision,
+            review.claims[uid_edit].title, review.claims[uid_edit].rule_id) == (
+        "confirmed", 2, "Refined title", "rule-api",
+    )
+
+    # 4. Under a rule-matched challenge, explicitly submitting rule_id=None clears rule_id as requested.
+    async with _open_attempt(review, "challenge", claims={uid_clear: 1}) as (ch_clear, b_clear, s_clear):
+        assert review.attempts[ch_clear].repository_rules is not None
+        _submit(b_clear, "structured_output", {
+            "verdicts": [{"uid": uid_clear, "revision": 1, "verdict": "confirmed", "grounds": "not rule-specific",
+                          "duplicate_of": None, "evidence_refs": []}],
+            "claims": [{"uid": uid_clear, "revision": 1, "title": "Explicit clear candidate",
+                        "payload": _claim_payload("api.py", source_by_file["api.py"], claim="Api claim.",
+                                                  severity="medium", rule_id=None)}],
+        }, schema=s_clear, terminal=True)
+    assert (review.claims[uid_clear].disposition, review.claims[uid_clear].revision,
+            review.claims[uid_clear].rule_id) == ("unresolved", 2, None)

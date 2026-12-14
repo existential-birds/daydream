@@ -141,7 +141,7 @@ async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch 
         supplied=supplied, incremental_admission=incremental, focused_cross=bool(pairs),
         advisory_hints=hints is not None or (kind == "discovery" and system1.hints is not None),
         precompiled_context=_has_precompiled(precompiled, kind=kind, supplied=supplied, has_claims=bool(claims)),
-        one_shot=one_shot, operator=operator, repository_rules=review.attempt_rules(attempt))
+        one_shot=one_shot, operator=operator, repository_rules=attempt.repository_rules)
     instructions = build_dispatch_instructions(kind, str(strategy), token, options)
     lead = _dispatch_lead(kind, incremental=incremental, one_shot=one_shot)
     prompt = f"{token} {lead}\n{token} Committed review assignment: {instruction_json(assignment)}\n"
