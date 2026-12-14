@@ -111,8 +111,9 @@ def prepare_review_acceleration(  # noqa: PLR0913 -- coordinates frozen precompi
     worktree_snapshot: str | None,
     already_decided: Collection[str],
     settings: Settings,
+    host_blocks: Sequence[PrecompiledContextBlock] = (),
 ) -> tuple[dict[str, HostCachedUnchangedDecision], PreparedAcceleration]:
-    """Verify opt-in prior decisions and precompiled context against frozen captured blobs."""
+    """Verify opt-in prior decisions and precompiled context (host blocks first) against frozen captured blobs."""
     cached: dict[str, HostCachedUnchangedDecision] = {}
     if acceleration.prior is not None:
         verified_prior = verify_prior_decisions(
@@ -124,9 +125,11 @@ def prepare_review_acceleration(  # noqa: PLR0913 -- coordinates frozen precompi
         cached = verified_prior.admitted
         settings["prior_decisions"] = verified_prior.descriptor
     verified_precompiled: VerifiedPrecompiledContext | None = None
-    if acceleration.precompiled:
+    if host_blocks:
+        settings["migration_lock_diagnostics"] = sum(block.kind == "diagnostic" for block in host_blocks)
+    if blocks := (*host_blocks, *acceleration.precompiled):
         verified_precompiled = prepare_precompiled_context(
-            acceleration.precompiled, root=root, subject=subject, captured=inputs.captured,
+            blocks, root=root, subject=subject, captured=inputs.captured,
             worktree_snapshot=worktree_snapshot, valid_targets={target.target_id for target in inputs.targets},
         )
         settings["precompiled_context"] = verified_precompiled.descriptor
