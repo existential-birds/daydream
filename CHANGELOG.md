@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Clearer change-summary writing targets and field-indexed rejections ([#2132](https://github.com/existential-birds/daydream/issues/2132)):**
+  The change-summary prompt now gives explicit character targets with headroom under the schema limits (<= 350 / 600
+  for `overview`, 1–8 `key_changes` bullets of <= 150 / 240, and <= 120 / 200 per file description) derived from the
+  enrichment models. Validation rejections report all failing fields and indices compactly without echoing repository
+  or submitted content, preserving strict plain-text, redaction, path, count and length validation.
+
 ## [0.50.1] - 2026-12-13
 
 ### Security
