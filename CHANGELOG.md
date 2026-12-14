@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Bounded host-tool validation rejections without echoing extra keys:** `host_tool_state.rejection()` no longer
+  echoes untrusted `extra_forbidden` key names in validation rejections—reporting `"unexpected field"` at the
+  declared parent location instead—and packs whole error details within `MAX_REJECTION_BYTES` (raw and
+  post-redaction) with a clean fallback instead of clipping mid-token.
+
 ## [0.52.0] - 2026-12-14
 
 ### Changed

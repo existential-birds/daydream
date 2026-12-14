@@ -16,7 +16,7 @@ from pydantic import JsonValue, ValidationError
 from daydream.redaction import redact_structured_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Set
+    from collections.abc import Callable, Mapping, Sequence, Set
 
 type JsonObject = dict[str, JsonValue]
 MAX_REJECTION_BYTES = 1024
@@ -108,13 +108,43 @@ def encode_strict(value: object, *, sort_keys: bool = False) -> str:
     return encoded
 
 
+_MAX_VALIDATION_DETAILS = 4
+
+
+def _fits_rejection(message: str) -> bool:
+    return (len(message.encode("utf-8", errors="replace")) <= MAX_REJECTION_BYTES
+            and len(redact_structured_text(message).encode("utf-8", errors="replace")) <= MAX_REJECTION_BYTES)
+
+
+def _validation_detail(error_type: str, loc: Sequence[int | str], message: str) -> str:
+    path_parts, detail = (loc[:-1], "unexpected field") if error_type == "extra_forbidden" else (loc, message)
+    return "$" + "".join(f"[{json.dumps(part)}]" for part in path_parts) + f": {detail}"
+
+
+def _pack_validation_rejection(name: str, details: Sequence[str]) -> str:
+    fallback = f"Invalid {name} arguments"
+    if not _fits_rejection(fallback):
+        return "Invalid arguments"
+    best = fallback
+    for count in range(1, min(len(details), _MAX_VALIDATION_DETAILS) + 1):
+        omitted = len(details) - count
+        suffix = f"; +{omitted} more" if omitted else ""
+        candidate = f"{fallback} at {'; '.join(details[:count])}{suffix}"
+        if not _fits_rejection(candidate):
+            break
+        best = candidate
+    return best
+
+
 def rejection(name: str, error: HostToolRejected | ValidationError) -> HostToolRejected:
     """A callback's own correction, or Pydantic's field errors without submitted values."""
     if isinstance(error, HostToolRejected):
         return HostToolRejected(str(error), code=error.code)
-    details = "; ".join("$" + "".join(f"[{json.dumps(part)}]" for part in item["loc"]) + f": {item['msg']}"
-                        for item in error.errors(include_url=False, include_input=False, include_context=False)[:4])
-    return HostToolRejected(f"Invalid {name} arguments at {details}")
+    details = list(dict.fromkeys(
+        _validation_detail(item["type"], item["loc"], item["msg"])
+        for item in error.errors(include_url=False, include_input=False, include_context=False)
+    ))
+    return HostToolRejected(_pack_validation_rejection(name, details))
 
 
 class BindingOptions(TypedDict, total=False):

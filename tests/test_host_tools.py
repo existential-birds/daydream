@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Unpack
+from typing import TYPE_CHECKING, Annotated, Unpack
 
 import httpx
 import pytest
-from pydantic import JsonValue
+from pydantic import Field, JsonValue, ValidationError
 
 from daydream import host_tools as policy
 from daydream.backends.host_endpoint import McpHostEndpoint
+from daydream.host_tool_state import MAX_REJECTION_BYTES, rejection
 from daydream.host_tools import (
     NATIVE_SUBMIT,
     HostTool,
@@ -35,13 +36,72 @@ if TYPE_CHECKING:
 type Json = dict[str, JsonValue]
 
 
+class _Claim(StrictModel):
+    title: str
+
+
 class _Result(StrictModel):
     verdict: str
-    findings: list[JsonValue]
+    findings: list[_Claim]
 
 
 class _Lookup(StrictModel):
     target_id: str
+
+
+def _validation_error(model: type[StrictModel], payload: Json) -> ValidationError:
+    with pytest.raises(ValidationError) as raised:
+        model.model_validate(payload)
+    return raised.value
+
+
+def _assert_validation_rejection_packing() -> None:
+    """Validation rejections pack whole details within MAX_REJECTION_BYTES and fall back cleanly."""
+    p300, p450 = "^" + "a" * 300 + "$", "^" + "a" * 450 + "$"
+    p_expand_pair = "^" + "/Users/a/" * 10 + "b" * 350 + "$"
+    p_expand_single = "^" + "/Users/a/" * 10 + "x" * 850 + "$"
+
+    class _Five(StrictModel):
+        f0: str
+        f1: str
+        f2: str
+        f3: str
+        f4: str
+
+    class _Wide(StrictModel):
+        f0: Annotated[str, Field(pattern=p300)]
+        f1: Annotated[str, Field(pattern=p300)]
+        f2: Annotated[str, Field(pattern=p300)]
+        f3: Annotated[str, Field(pattern=p300)]
+
+    class _RedactPair(StrictModel):
+        f0: Annotated[str, Field(pattern=p450)]
+        f1: Annotated[str, Field(pattern=p_expand_pair)]
+
+    class _Oversized(StrictModel):
+        a: Annotated[str, Field(pattern="^" + "a" * 1050 + "$")]
+
+    class _ShrinkOversized(StrictModel):
+        a: Annotated[str, Field(pattern="^/Users/" + "u" * 1050 + "$")]
+
+    class _RedactSingle(StrictModel):
+        a: Annotated[str, Field(pattern=p_expand_single)]
+
+    five = str(rejection("tool", _validation_error(_Five, {})))
+    assert five == ('Invalid tool arguments at $["f0"]: Field required; $["f1"]: Field required; '
+                    '$["f2"]: Field required; $["f3"]: Field required; +1 more')
+    wide = str(rejection("tool", _validation_error(_Wide, {"f0": "x", "f1": "x", "f2": "x", "f3": "x"})))
+    assert wide == (f'Invalid tool arguments at $["f0"]: String should match pattern {p300!r}; '
+                    f'$["f1"]: String should match pattern {p300!r}; +2 more')
+    pair = str(rejection("tool", _validation_error(_RedactPair, {"f0": "x", "f1": "x"})))
+    assert pair == f'Invalid tool arguments at $["f0"]: String should match pattern {p450!r}; +1 more'
+    small_err = _validation_error(_Lookup, {})
+    assert str(rejection("tool", _validation_error(_Oversized, {"a": "x"}))) == "Invalid tool arguments"
+    assert str(rejection("tool", _validation_error(_ShrinkOversized, {"a": "x"}))) == "Invalid tool arguments"
+    assert str(rejection("tool", _validation_error(_RedactSingle, {"a": "x"}))) == "Invalid tool arguments"
+    assert str(rejection("x" * MAX_REJECTION_BYTES, small_err)) == "Invalid arguments"
+    assert str(rejection("/Users/a/" * 50, small_err)) == "Invalid arguments"
+    assert all(len(text.encode()) <= MAX_REJECTION_BYTES for text in (five, wide, pair))
 
 
 _SCHEMA: Json = strict_model_schema(_Result)
@@ -193,12 +253,15 @@ async def test_http_operator_grants_are_frozen_and_retries_only_narrow_them() ->
 
 
 @pytest.mark.parametrize(("arguments", "expected"), [
-    ({"verdict": "complete", "findings": False}, "findings"), (_INVALID, "required judgment"),
-    ({"verdict": "\ud800", "findings": []}, "UTF-8"), (42, "JSON object"), (_RESULT, None),
+    ({"verdict": "complete", "findings": False}, '$["findings"]: Input should be a valid list'),
+    (_INVALID, "required judgment"), ({"verdict": "\ud800", "findings": []}, "UTF-8"), (42, "JSON object"),
+    (_RESULT, None),
 ], ids=["schema", "semantic", "unicode", "non-object", "none"])
 async def test_last_available_native_call_cannot_invite_an_impossible_correction(arguments: Json,
                                                                                  expected: str | None) -> None:
     """The final call accepts valid output, or a bounded, redacted rejection ends the allowance."""
+    if arguments == {"verdict": "complete", "findings": False}:
+        _assert_validation_rejection_packing()
     installed: list[Json] = []
     correction = ('target "target.py": add the required judgment; Authorization: Bearer callback-secret-123; '
                   + "é" * 1024)
@@ -406,13 +469,24 @@ async def test_http_parallel_batch_cannot_consume_the_protected_submission_start
         response = await _submit(client, "rejected", _INVALID)
         text = _text(response)
         assert (response["is_error"], "choose complete" in text, "callback-secret" in text) == (True, True, False)
+        extra_payload: Json = {
+            "verdict": "complete", "top_secret_canary": 1,
+            "findings": [{"title": "ok", "nested_secret_canary": 1, "n" * 1200: 2}],
+        }
+        extra_response = await _submit(client, "extra-keys", extra_payload)
+        extra_text = _text(extra_response)
+        assert extra_response["is_error"] is True
+        assert extra_text == ('Invalid structured_output arguments at '
+                              '$["findings"][0]: unexpected field; $: unexpected field')
+        assert all(secret not in extra_text for secret in ("top_secret_canary", "nested_secret_canary", "n" * 32))
+        assert len(extra_text.encode()) <= MAX_REJECTION_BYTES
         assert binding.authority_open
-        assert (binding.budget.remaining_tool_calls, binding.denied_starts, binding.budget.charged) == (1, 3, 95)
+        assert (binding.budget.remaining_tool_calls, binding.denied_starts, binding.budget.charged) == (1, 4, 95)
         assert _accepted(await _submit(client, "submit", _RESULT)) == _RESULT
         assert (binding.budget.charged, binding.budget.remaining_tool_calls) == (96, 0)
         extra = await _post(client, "/admit", {"id": "extra", "name": "read"})
         assert (extra["outcome"], extra["code"], binding.accepted) == ("correctable", "authority_closed", True)
-    assert (installed, binding.calls, binding.denied_starts) == ([_RESULT], 99, 3)
+    assert (installed, binding.calls, binding.denied_starts) == ([_RESULT], 100, 4)
 
 
 @pytest.mark.parametrize("stray", ["uncorrelated", "host-call"])
@@ -426,7 +500,13 @@ async def test_protected_refund_is_only_for_the_final_submissions_own_rejection(
         binding.admit("final", NATIVE_SUBMIT, _INVALID, terminal=True)
         calls: dict[str, Callable[[], object]] = {
             "uncorrelated": lambda: binding.submit("stray", float("nan")),
-            "host-call": lambda: binding.call("read-0", "review_source", {"undeclared": 1})}
-        with pytest.raises(HostToolFatal, match="no calls remain for correction"):
+            "host-call": lambda: binding.call("read-0", "review_source",
+                                              {"undeclared_secret_canary": 1, "k" * 1200: 2})}
+        with pytest.raises(HostToolFatal, match="no calls remain for correction") as raised:
             calls[stray]()
+        if stray == "host-call":
+            message = str(raised.value)
+            assert 'Invalid review_source arguments at $["target_id"]: Field required; $: unexpected field' in message
+            assert all(secret not in message for secret in ("undeclared_secret_canary", "k" * 32))
+            assert len(message.encode()) <= MAX_REJECTION_BYTES
         assert binding.budget.charged == 96
