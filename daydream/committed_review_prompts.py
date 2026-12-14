@@ -10,6 +10,12 @@ from typing import TYPE_CHECKING
 from daydream.json_utils import canonical_json
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
+from daydream.review_enrichment_models import (
+    CHANGE_SUMMARY_MAX_BULLET,
+    CHANGE_SUMMARY_MAX_BULLETS,
+    CHANGE_SUMMARY_MAX_FILE_DESCRIPTION,
+    CHANGE_SUMMARY_MAX_OVERVIEW,
+)
 from daydream.review_result import HISTORICAL_CONTEXT_MAX_BYTES
 
 if TYPE_CHECKING:
@@ -327,6 +333,20 @@ REVIEW_RISK_CRITERIA: dict[str, str] = {
                 "irreversible harm).",
 }
 
+
+_SUMMARY_OVERVIEW_TARGET = 350
+_SUMMARY_BULLET_TARGET = 150
+_SUMMARY_FILE_DESCRIPTION_TARGET = 120
+SUMMARY_RULES = (
+    "Summarize the captured pull request diff as plain text for a human reviewer. Describe what the change does, "
+    "neutrally: do not judge it or report defects, risks or recommendations, and do not mention the packet or its "
+    "truncation. Write single-line plain text only: no Markdown, HTML, comments, angle brackets (write 'Vec of "
+    "String', not 'Vec<String>'), fences, links, newlines or control/bidi characters. "
+    f"Aim for <= {_SUMMARY_OVERVIEW_TARGET} characters for overview (hard max {CHANGE_SUMMARY_MAX_OVERVIEW}), "
+    f"1-{CHANGE_SUMMARY_MAX_BULLETS} key_changes bullets aiming for <= {_SUMMARY_BULLET_TARGET} characters each "
+    f"(hard max {CHANGE_SUMMARY_MAX_BULLET}), and <= {_SUMMARY_FILE_DESCRIPTION_TARGET} characters per file "
+    f"description (hard max {CHANGE_SUMMARY_MAX_FILE_DESCRIPTION}). "
+    "Cover every file in selected_files once, by its exact path, and no other paths.")
 
 DIAGRAM_SEQUENCE_RULES = """\
 You are the sequence-diagram author for this captured change. Propose ONE sequence diagram of the interaction the \

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -40,7 +41,7 @@ def _claim_on(target: dict[str, Any]) -> dict[str, Any]:
         "evidence_refs": [{key: option[key] for key in ("source_id", "basis", "source_range")}]}}
 
 
-type Hook = Callable[[HostToolBinding, dict[str, Any], int], dict[str, Any]]
+type Hook = Callable[[HostToolBinding, dict[str, Any], int], dict[str, Any] | Awaitable[dict[str, Any]]]
 
 
 @dataclass
@@ -74,12 +75,15 @@ class Reviewer:
             value = {"targets": [{"target_id": t["target_id"], "status": "reviewed", "reason": "Inspected.",
                                   "evidence_refs": []} for t in targets],
                      "claims": [_claim_on(t) for t in targets if self.claimed(t["file"]) and not t["binary"]]}
+        call_id = f"submit-{len(self.calls)}"
+        index = self.kinds().count(kind) - 1
         async with binding.attempt(HostToolEndpoint):
             hook = self.hooks.get(kind)
             if hook is not None:
-                value = hook(binding, value, self.kinds().count(kind) - 1)
-            binding.admit(f"submit-{len(self.calls)}", "structured_output", value, terminal=True)
-            accepted = binding.submit(f"submit-{len(self.calls)}", value)
+                result = hook(binding, value, index)
+                value = await result if inspect.isawaitable(result) else result
+            binding.admit(call_id, "structured_output", value, terminal=True)
+            accepted = binding.submit(call_id, value)
             binding.native_settled = True
         if kind in self.after:
             self.after[kind](binding)

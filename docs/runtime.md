@@ -390,8 +390,14 @@ off).
 When requested on a non-empty diff, the host computes per-file changed-line counts and
 binary flags from the frozen diff (`diff_file_stats`, keeping pure deletions and binary or
 mode-only files), ranks files by descending churn and selects the top 25
-(`CHANGE_SUMMARY_MAX_FILES`). One fresh read-only invocation on the `discovery`
-(`[phases.review]`) backend, on a carved ledger of four calls and 120 s, reads a
+(`CHANGE_SUMMARY_MAX_FILES`). When discovery has planned batches and both the discovery
+and summary backends allow concurrency (`effective_fanout_concurrency >= 2`), the summary
+may start concurrently during discovery in a forked trajectory (`committed-summary`) once
+a spare slot is available with no discovery or challenge work waiting, on a standalone
+bounded ledger (four calls, at most 120 s within the review deadline) reconciled onto the
+review ledger when `Enrichments` adopts the result before sealing; otherwise it runs
+serially after risk and before diagrams. One fresh read-only invocation on the `change_summary`
+(or `discovery`, `[phases.review]`) backend reads a
 token-framed packet of those files' diff excerpts (24 KiB water-filled, never PR
 title/body/context) and answers through `structured_output`: `overview` (1–600
 characters, target <= 350), `key_changes` (1–8 bullets of 1–240, target <= 150) and one
