@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Batched independent read-only lookup guidance in cross-assignment review ([#2134](https://github.com/existential-birds/daydream/issues/2134)):**
+  Appended guidance to the stable `cross_assignment` system instructions advising models to issue known independent
+  read-only lookups together in one generation when the backend supports multiple calls, wait before dependent
+  lookups or continuation cursors, inspect returned results before relying on them, and submit `structured_output`
+  alone, while keeping separate call charging, correlation, source validation, and fresh challenge unchanged.
 - **Concurrent change-summary generation during discovery ([#2133](https://github.com/existential-birds/daydream/issues/2133)):**
   When a review requests a change summary and both discovery and summary backends allow concurrency (`>= 2`), the
   scheduler starts the summary in a forked trajectory as soon as a spare slot opens during discovery while giving

@@ -152,7 +152,11 @@ dispatch is one native conversation:
   and its verdicts. Native compaction can summarize the first message; investigation work
   recovers its targets through `review_source`, and every kind can request the historical
   context again.
-- `review_source` is a charged, read-only host lookup over frozen inputs. With `target_id`,
+- `review_source` is a charged, read-only host lookup over frozen inputs. Cross-assignment
+  instructions advise requesting known independent read-only lookups in the same generation when
+  the backend supports multiple calls, waiting on dependent paths, ranges, searches, or
+  continuation cursors, and submitting `structured_output` alone; each call remains separately
+  charged and correlated. With `target_id`,
   `path` and `historical_context` all null it pages the catalog (16 KiB pages with
   `status`, `total_targets`, `decided_targets`, each entry's `decided` status and `owner`,
   and omitted counts); `path` lists one changed path's targets; `target_id` returns the

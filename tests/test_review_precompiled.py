@@ -389,3 +389,18 @@ def test_build_dispatch_instructions_static_prefix_for_precompiled_and_one_shot(
         assert precompiled_pos < oneshot_pos < strategy_pos
         assert "supporting selector" in prefix_first
         assert "need_more_context" in prefix_first
+
+    batch_guidance = (
+        "When two or more read-only lookups are already known and independent, "
+        "request them in the same generation if your backend supports multiple "
+        "calls. For example, read a known interface and its known caller together. "
+        "Wait for a result before choosing a dependent path, range, search or "
+        "continuation cursor. Inspect every returned result before relying on it. "
+        "Submit structured_output alone."
+    )
+    cross_first = build_dispatch_instructions("cross_assignment", "Check correctness.", "1" * 32, base_opts)
+    cross_second = build_dispatch_instructions("cross_assignment", "Check correctness.", "2" * 32, base_opts)
+    assert cross_first.count(batch_guidance) == 1
+    assert cross_first.partition(HOST_TOKEN_FRAMING_PREFIX)[0] == cross_second.partition(HOST_TOKEN_FRAMING_PREFIX)[0]
+    for other_kind in ("discovery", "follow_up", "challenge"):
+        assert batch_guidance not in build_dispatch_instructions(other_kind, "Check correctness.", "1" * 32, base_opts)

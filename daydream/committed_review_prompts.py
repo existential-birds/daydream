@@ -172,7 +172,13 @@ _KIND_INSTRUCTIONS = {
         "evidence; reread source. They are one bounded page: claims summarizes retained claims (title, "
         "file and line, not their text), as many as fit; claims_omitted counts the rest, which no tool "
         "returns. Report spanning defects as new claims and decide any "
-        "inherited unfinished targets.\n"
+        "inherited unfinished targets. "
+        "When two or more read-only lookups are already known and independent, "
+        "request them in the same generation if your backend supports multiple "
+        "calls. For example, read a known interface and its known caller together. "
+        "Wait for a result before choosing a dependent path, range, search or "
+        "continuation cursor. Inspect every returned result before relying on it. "
+        "Submit structured_output alone.\n"
     ),
     "challenge": (
         "\nRestatements: assigned claims can restate one defect. Judge one as confirmed or rejected and each "

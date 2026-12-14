@@ -20,7 +20,7 @@ import httpx
 import pytest
 from rich.console import Console
 
-from daydream import backends as daydream_backends, committed_review, github_app, review_diagram
+from daydream import backends as daydream_backends, committed_review, first_message_context, github_app, review_diagram
 from daydream.backends import Backend, BackendCapabilities, BackendExecutionInput, PiSettings
 from daydream.backends.pi import PiBackend
 from daydream.backends.pi_hosted import (
@@ -1464,3 +1464,137 @@ async def test_committed_review_one_shot_need_more_context_escalates_inline_to_m
     partial_sealed = sealed_of(await run_committed_review(request_for(repo, profile=profile, one_shot=partial_cfg)))
     assert (partial_sealed["terminal_result"]["analysis_state"], cap_hit) == ("complete", True)
     assert partial_sealed["terminal_result"]["targets"]["reviewed"] == 2
+
+
+def _seed_spanning_split_repo(repo: Path, *, caller_line: str) -> Path:
+    importers = {f"b{i:02d}.py": "from a_callee import compute\n\nVAL = compute(0)\n" for i in range(4)}
+    filler = {f"m{i:02d}.py": "VALUE = 1\n" for i in range(11)}
+    base = {"a_callee.py": "def compute(x: int) -> int:\n    return x + 1\n",
+            **importers, **filler, "z_caller.py": "from a_callee import compute\n\nRESULT = compute(0)\n"}
+    feature = {"a_callee.py": "def compute(x: int, *, strict: bool) -> int:\n    return x * 2 if strict else x\n",
+               **dict.fromkeys(importers, "from a_callee import compute\n\nVAL = compute(0, strict=True)\n"),
+               **dict.fromkeys(filler, "VALUE = 2\n"),
+               "z_caller.py": f"from a_callee import compute\n\n{caller_line}\n"}
+    seed_feature_branch(repo, base=base, feature=feature)
+    return repo
+
+
+def _lookup_query(**fields: str | None) -> dict[str, str | None]:
+    return {"target_id": None, "path": None, "historical_context": None, "cursor": None, **fields}
+
+
+def _cross_claim_for_spanning_defect(callee_target: dict[str, Any], *, caller_end: int) -> dict[str, Any]:
+    opt = next(o for o in callee_target["source_options"] if o["side"] == "new")
+    return {
+        "uid": "", "revision": 0, "title": "Caller omits required strict argument",
+        "payload": {
+            "claim": "z_caller.py calls compute(1) without the new required strict keyword argument.",
+            "trigger": "Importing z_caller.py executes compute(1).",
+            "consequence": "Raises TypeError at import time.",
+            "grounds": "a_callee.py requires strict: bool; z_caller.py still calls compute(1).",
+            "file": "a_callee.py", "line": 1, "severity": "high",
+            "evidence_refs": [
+                {key: opt[key] for key in ("source_id", "basis", "source_range")},
+                {"path": "z_caller.py", "side": "new",
+                 "source_range": {"start": 3, "end": caller_end}, "basis": "source_inspection"},
+            ],
+        },
+    }
+
+
+def _run_batched_cross_hook(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
+    start_charged = binding.budget.charged
+    # Generation 1: two independent lookups admitted and correlated separately in one generation.
+    q_callee, q_caller = _lookup_query(target_id="a_callee.py"), _lookup_query(target_id="z_caller.py")
+    binding.admit("gen1-callee", "review_source", q_callee)
+    binding.admit("gen1-caller", "review_source", q_caller)
+    res_callee = cast("dict[str, Any]", binding.call("gen1-callee", "review_source", q_callee))
+    res_caller = cast("dict[str, Any]", binding.call("gen1-caller", "review_source", q_caller))
+    assert (binding.budget.charged - start_charged, res_callee["status"], res_caller["target"]["file"]) == (
+        2, "partial", "z_caller.py")
+    # Generation 2: dependent continuation cursor read(s) after inspecting page 1.
+    content, cursor, cursor_calls = res_callee["content"], res_callee["next_cursor"], 0
+    while cursor is not None:
+        cursor_calls += 1
+        q_next = _lookup_query(target_id="a_callee.py", cursor=cursor)
+        binding.admit(f"gen2-cursor-{cursor_calls}", "review_source", q_next)
+        page = cast("dict[str, Any]", binding.call(f"gen2-cursor-{cursor_calls}", "review_source", q_next))
+        content += page["content"]
+        cursor = page["next_cursor"]
+    assert (cursor_calls >= 1, "strict: bool" in content) == (True, True)
+    # Refused lookup is charged and correctable without closing authority.
+    q_bad = _lookup_query(target_id="a_callee.py", path="a_callee.py")
+    binding.admit("gen3-bad-lookup", "review_source", q_bad)
+    with pytest.raises(HostToolRejected, match="at most one"):
+        binding.call("gen3-bad-lookup", "review_source", q_bad)
+    assert binding.authority_open
+    # Mixed lookup + non-terminal structured_output refuses submit while keeping lookup correlation and authority open.
+    valid_claim = _cross_claim_for_spanning_defect(res_callee["target"], caller_end=3)
+    binding.admit("gen4-mixed-lookup", "review_source", q_caller)
+    with pytest.raises(HostToolRejected, match="alone"):
+        binding.admit("gen4-mixed-submit", "structured_output", {**value, "claims": [valid_claim]}, terminal=False)
+    assert cast("dict[str, Any]", binding.call("gen4-mixed-lookup", "review_source", q_caller))[
+        "target"]["file"] == "z_caller.py"
+    # Independent frozen side/range validation refuses an out-of-range supporting selector.
+    forged = {**value, "claims": [_cross_claim_for_spanning_defect(res_callee["target"], caller_end=99)]}
+    binding.admit("gen5-bad-range", "structured_output", forged, terminal=True)
+    with pytest.raises(HostToolRejected, match=r"source_range allowed 1\.\.3"):
+        binding.submit("gen5-bad-range", forged)
+    assert (binding.authority_open, binding.budget.charged - start_charged) == (True, 6 + cursor_calls)
+    return {**value, "claims": [valid_claim]}
+
+
+async def test_cross_assignment_batched_lookups_spanning_defect_and_clean_twin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise batched, dependent, refused, mixed, and sequential cross-assignment lookups on defect/clean twins."""
+    monkeypatch.setattr(first_message_context, "LOOKUP_PAGE_MAX_BYTES", 96)
+    defect_repo = _seed_spanning_split_repo(tmp_path / "defect", caller_line="RESULT = compute(1)")
+    clean_repo = _seed_spanning_split_repo(tmp_path / "clean", caller_line="RESULT = compute(1, strict=True)")
+    guidance = "When two or more read-only lookups are already known and independent"
+
+    defect_reviewer = Reviewer(claimed=lambda _: False, hooks={"cross_assignment": _run_batched_cross_hook})
+    install(monkeypatch, defect_reviewer)
+    defect_res = await run_committed_review(request_for(defect_repo))
+    defect_sealed = sealed_of(defect_res)
+    batches = [set(call["work"]["work"]["targets"]["ids"])
+               for call in defect_reviewer.calls if call["kind"] == "discovery"]
+    assert any("a_callee.py" in b and "z_caller.py" not in b for b in batches)
+    assert any("z_caller.py" in b and "a_callee.py" not in b for b in batches)
+    assert (defect_res.complete, defect_reviewer.kinds().count("cross_assignment"),
+            defect_reviewer.kinds().count("challenge"), len(defect_sealed["findings"])) == (True, 1, 1, 1)
+    assert defect_sealed["findings"][0]["title"] == "Caller omits required strict argument"
+    for call in defect_reviewer.calls:
+        expected = 1 if call["kind"] == "cross_assignment" else 0
+        assert call["review_system_instructions"].count(guidance) == expected
+
+    # Truthful unresolved coverage when fresh challenge leaves the spanning claim unresolved.
+    unresolved_reviewer = Reviewer(
+        claimed=lambda _: False,
+        hooks={"cross_assignment": _run_batched_cross_hook,
+               "challenge": lambda _b, val, _i: {**val, "verdicts": [{**v, "verdict": "unresolved"}
+                                                                     for v in val["verdicts"]]}},
+    )
+    install(monkeypatch, unresolved_reviewer)
+    unresolved_res = await run_committed_review(request_for(defect_repo))
+    unresolved_sealed = sealed_of(unresolved_res)
+    assert (unresolved_res.complete, unresolved_sealed["terminal_result"]["analysis_state"],
+            [c["disposition"] for c in unresolved_sealed["claims"]], unresolved_sealed["findings"]) == (
+        False, "incomplete", ["unresolved"], [])
+
+    # Clean twin with a sequential single-call-at-a-time backend produces zero findings and zero challenges.
+    def sequential_clean_cross(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
+        for idx, tid in enumerate(("a_callee.py", "z_caller.py")):
+            q = _lookup_query(target_id=tid)
+            binding.admit(f"seq-{idx}", "review_source", q)
+            res = cast("dict[str, Any]", binding.call(f"seq-{idx}", "review_source", q))
+            assert res["target"]["file"] == tid
+        return value
+
+    clean_reviewer = Reviewer(claimed=lambda _: False, hooks={"cross_assignment": sequential_clean_cross})
+    install(monkeypatch, clean_reviewer)
+    clean_res = await run_committed_review(request_for(clean_repo))
+    clean_sealed = sealed_of(clean_res)
+    assert (clean_res.complete, clean_reviewer.kinds().count("cross_assignment"),
+            clean_reviewer.kinds().count("challenge"), clean_sealed["claims"], clean_sealed["findings"]) == (
+        True, 1, 0, [], [])
