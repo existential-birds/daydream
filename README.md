@@ -39,10 +39,11 @@ uv tool install --editable . --with-editable packages/daydream-improve
 ## Review code
 
 ```bash
-daydream /path/to/project                    # report only (same as --review)
-daydream --comment /path/to/project          # post inline PR comments
-daydream --fix /path/to/project              # review, offer fixes, test, commit and push
-daydream --review --backend codex --base main /path/to/project
+daydream review                              # report on the Git repository you are in
+daydream review /path/to/project             # report only
+daydream review --comment /path/to/project   # post inline PR comments
+daydream review --fix /path/to/project       # review, offer fixes, test, commit and push
+daydream review --backend codex --base main /path/to/project
 ```
 
 A review ends with findings; only `--fix` [selects fixing](docs/runtime.md#validation-and-repair),
@@ -69,7 +70,7 @@ branch from a separate `git worktree`:
 
 ```bash
 git worktree add --detach ../project-codex HEAD
-daydream --review --backend codex --base main --dump-artifacts /tmp/codex-artifacts ../project-codex
+daydream review --backend codex --base main --dump-artifacts /tmp/codex-artifacts ../project-codex
 ```
 
 `git worktree add --detach ../project-codex HEAD` checks out committed `HEAD` (not

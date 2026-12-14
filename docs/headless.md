@@ -6,7 +6,7 @@ head; there is no separate interface. This page owns its supported options, outp
 versions and exit codes.
 
 ```bash
-daydream review /path/to/checkout --review --non-interactive \
+daydream review /path/to/checkout --non-interactive \
   --base main --approved-head-sha "$(git -C /path/to/checkout rev-parse HEAD)" \
   --expected-diff expected.patch --author-description-file description.txt \
   --result-out out/result.json --dump-artifacts out/bundle
@@ -37,12 +37,11 @@ When `--approved-head-sha` pins a local review of a checkout in place (no `--bra
 
 | Option | Meaning |
 |--------|---------|
-| `TARGET` | The checkout to review. |
-| `--review` | Review and report only (the default mode). |
+| `TARGET` | The checkout to review. Default: the Git repository containing the current directory. |
 | `--non-interactive` | Never wait on stdin. |
 | `--base REF` | Base to compare against; `origin/REF` is preferred when it exists. Default: `origin/HEAD`, else `main`, else `master`. |
 | `--approved-head-sha SHA` | The full commit SHA the checkout's `HEAD` must be; pins the review offline. |
-| `--expected-diff PATH` | Refuse unless the analysed diff is byte-identical to `PATH`. Requires `--approved-head-sha`; local `--review` only. |
+| `--expected-diff PATH` | Refuse unless the analysed diff is byte-identical to `PATH`. Requires `--approved-head-sha`; local review only. |
 | `--author-description-file PATH` | Frozen author description (UTF-8, at most 64 KiB). Requires `--approved-head-sha`. |
 | `--result-out PATH` | Write the result file. Refused with `--comment`, `--fix` or `--findings-out`. |
 | `--ignore-path PATH` | Exclude a path from the analysed diff (repeatable). |

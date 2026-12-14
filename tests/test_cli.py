@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import signal
 from operator import attrgetter
 from pathlib import Path
@@ -128,13 +129,17 @@ def test_incompatible_cli_flags_are_rejected_with_the_offending_flag(
 def test_help_lists_visible_verbs_and_unavailable_verbs_never_become_review_targets(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Both help tiers name each visible verb, installed plugin verbs included; hidden helpers stay unlisted."""
+    """Both help tiers name each visible verb, installed plugin verbs included; hidden helpers stay unlisted.
+
+    Review has one documented spelling, `daydream review`: the accepted --review switch is in neither tier."""
     for flag in ("--help", "--help-all"):
         with pytest.raises(SystemExit):
             cli.main([flag])
-        listing = capsys.readouterr().out.split("commands:\n")[1].split("\n\n")[0]
+        out = capsys.readouterr().out
+        listing = out.split("commands:\n")[1].split("\n\n")[0]
         assert [line.split()[0] for line in listing.splitlines()] == [
             "review", "setup", "post-findings", "evidence", "improve"]
+        assert (out.startswith("usage: daydream review "), re.search(r"--review(?![\w-])", out)) == (True, None)
     # Without its plugin, a plugin verb exits with an install hint, like a removed command, instead of a review.
     monkeypatch.setattr(cli, "entry_points", lambda **_kwargs: ())
     for verb, hint in (("improve", "needs the daydream-improve plugin"), ("bench", "is no longer a command")):

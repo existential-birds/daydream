@@ -30,6 +30,7 @@ from daydream.committed_review_prompts import bounded_author_description
 from daydream.config import BUDGET_CLEANUP_GRACE_S
 from daydream.deep.orchestrator import run_review
 from daydream.git.models import GitError, WrongBranchError
+from daydream.git.repo import GitRepo
 from daydream.hooks import Hooks, RuleBasedToolSupervisor
 from daydream.json_utils import atomic_write_json
 from daydream.observability.config import ObservabilityError, resolve_observability_config
@@ -119,11 +120,20 @@ def _refusal(spec: RunSpec, *, interactive: bool) -> tuple[str, str] | None:
     return None
 
 
-def _resolve(spec: RunSpec, execution: RunnerExecutionInput | None, hooks: Hooks, context: RunContext) -> _Resolved:
+def _target_dir(target: Path | None) -> Path:
+    """The explicit target, else the top level of the Git repository containing the current directory."""
+    if target is not None:
+        return target.resolve()
+    top = GitRepo(Path.cwd()).read("rev-parse", "--show-toplevel")
+    if not top:
+        raise ValueError(f"no TARGET given and '{Path.cwd()}' is not inside a Git repository; "
+                         "run daydream from a repository or pass its directory")
+    return Path(top).resolve()
+
+
+def _resolve(spec: RunSpec, execution: RunnerExecutionInput | None, hooks: Hooks) -> _Resolved:
     """Load repository policy and the review profile once from the target directory."""
-    chosen = spec.target or Path(context.choice("Enter target directory", default=".", safe_default=".",
-                                                console=console))
-    target_dir = chosen.resolve()
+    target_dir = _target_dir(spec.target)
     if not target_dir.is_dir():
         raise ValueError(f"'{target_dir}' is not a valid directory")
     repo = load_repo_config(target_dir)
@@ -179,7 +189,7 @@ async def _run(
     policy = InteractionPolicy(assume=spec.interaction.assume, interactive=interactive,
                                quiet=spec.presentation.quiet, log_mode=spec.presentation.log_mode)
     try:
-        resolved = _resolve(spec, execution, hooks, RunContext(policy))
+        resolved = _resolve(spec, execution, hooks)
     except (ValueError, ProfileError) as exc:
         print_error(console, "Configuration Error", str(exc))
         return 1

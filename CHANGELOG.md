@@ -16,6 +16,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--help-all` the advanced run flags, like review. Run-info summaries move to
   `daydream evidence summarize PATH`; `daydream summarize` remains a hidden alias with the same behavior,
   and the agent's `daydream search` helper is no longer listed in help.
+- **One review spelling:** help and docs spell a review `daydream review [TARGET]`. `--review` and bare
+  `daydream [TARGET]` still work; `--review` is no longer listed in `--help` or `--help-all`.
+- **Default review target:** without `TARGET`, a review covers the top level of the Git repository
+  containing the current directory instead of prompting for a directory; outside a Git repository it
+  exits 1 with an error.
+- **Prompts off without a terminal:** first-run docs drop `--non-interactive`, which stays accepted,
+  because prompts are already off without a TTY or when `CI` is set.
+
+### Removed
+
+- **Review report cleanup:** the end-of-run "Cleanup review output after completion?" prompt and the
+  `--cleanup` / `--no-cleanup` flags are gone. Daydream never deletes `.review-output.md`; remove it
+  yourself when you no longer need it. Scripts that pass either flag must drop it.
 
 ## [0.51.0] - 2026-12-14
 

@@ -19,7 +19,7 @@ from daydream.observability.spans import step_scope
 from daydream.repo_config import RepoConfig
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.run_session import BackendPool, GitHubTarget, RunSession
-from daydream.run_spec import FixLoopMode, LocalReviewMode, ModelPolicy, Presentation, RunMode, RunSpec, Unattended
+from daydream.run_spec import FixLoopMode, LocalReviewMode, ModelPolicy, RunMode, RunSpec, Unattended
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -35,12 +35,11 @@ def make_spec(
     target: Path | str | None = None, mode: RunMode | None = None,
     **overrides: Any,  # noqa: ANN401 - forwarded to dataclasses.replace, which types each field
 ) -> RunSpec:
-    """An unattended request that assumes "yes" and keeps its output; ``overrides`` replace RunSpec fields."""
+    """An unattended request that assumes "yes"; ``overrides`` replace RunSpec fields."""
     selected = mode if mode is not None else LocalReviewMode()
     if isinstance(selected, FixLoopMode) and selected.test_command is None:
         selected = replace(selected, test_command=PASSING_TEST_COMMAND)
-    spec = RunSpec(mode=selected, target=None if target is None else Path(target), interaction=Unattended("yes"),
-                   presentation=Presentation(cleanup=False))
+    spec = RunSpec(mode=selected, target=None if target is None else Path(target), interaction=Unattended("yes"))
     return replace(spec, **overrides)
 
 

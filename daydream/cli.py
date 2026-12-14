@@ -79,7 +79,7 @@ _UNAVAILABLE = {
 
 def _command_help() -> str:
     """One line per visible verb, installed plugin verbs included, for ``daydream --help``."""
-    lines = [("review", "Review a change (the default when no command is given)"),
+    lines = [("review", "Review a change"),
              *((verb, text) for verb, (_handler, text) in _VERBS.items() if text),
              *((entry.name, entry.dist.metadata.get("Summary", "") if entry.dist else "")
                for entry in entry_points(group=COMMAND_ENTRY_POINTS))]

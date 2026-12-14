@@ -120,7 +120,7 @@ fingerprint markers in each comment body:
   a REST-only proxy, dedup reads REST review comments, which needs `--bot-login` or
   `$DAYDREAM_BOT_HANDLE` because REST has no `viewerDidAuthor`.
 
-Comment format is unchanged from `daydream --comment` — these workflows add
+Comment format is unchanged from `daydream review --comment` — these workflows add
 triggers and posting identity, not a new output format.
 
 Review artifacts require current findings schema version 8 with typed terminal coverage. Producer and poster install the same release commit; older schemas are rejected. For states, invocation freshness and output absence, see the [terminal findings contract](../../../docs/runtime.md#terminal-review-findings-contract).

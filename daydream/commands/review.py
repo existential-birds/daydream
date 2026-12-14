@@ -91,7 +91,8 @@ def _add_agent_arguments(parser: argparse.ArgumentParser, advanced: Helper) -> N
         "native knob: Codex as -c model_reasoning_effort=<EFFORT>, Claude as --effort, Pi as --thinking, "
         "Antigravity as --effort. Takes precedence over any per-phase config-file override."))
     parser.add_argument("--non-interactive", action="store_true", help=advanced(
-        "Run without prompting; take each prompt's safe default (decline a fix gate, exit the test/heal loop)."))
+        "Run without prompting even on a terminal (prompts are already off without a TTY or when CI is set); "
+        "take each prompt's safe default (decline a fix gate, exit the test/heal loop)."))
     parser.add_argument("--verbose", action="store_true", dest="log_mode", help=advanced(
         "Bypass Rich UI and emit redacted agent events as plain text to stdout; on unexpected fatal errors, "
         "additionally write redacted chained diagnostics to stderr."))
@@ -130,7 +131,7 @@ def spec_from_args(
                                  trajectory_path=args.trajectory_path, result_path=result_path,
                                  capture=capture, store_path=args.dataset_store_path),
         archive=DumpBundle(Path(args.dump_artifacts)) if args.dump_artifacts else NoArchive(),
-        presentation=Presentation(log_mode=args.log_mode, cleanup=getattr(args, "cleanup", None)),
+        presentation=Presentation(log_mode=args.log_mode),
         github=LocalRepo() if pinned else DiscoverRepo(),
     )
 
@@ -150,20 +151,21 @@ def add_help_all(parser: argparse.ArgumentParser, full_parser: Callable[[], argp
 def _build_main_parser(*, full_help: bool = False, commands: str = "") -> argparse.ArgumentParser:
     """Build review arguments with identical parsing in both help modes; full_help affects visibility only."""
     parser = argparse.ArgumentParser(
-        prog="daydream", description=f"Automated code review and fix loop.\n\n{commands}".rstrip(),
+        prog="daydream review", description=f"Automated code review and fix loop.\n\n{commands}".rstrip(),
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Phase A emission: `daydream --review --findings-out PATH` writes a strict-schema findings\n"
+        epilog="Phase A emission: `daydream review --findings-out PATH` writes a strict-schema findings\n"
                "artifact (fingerprints + comment placement) for the privileged `daydream post-findings` poster."
         if full_help else None,
     )
     add_help_all(parser, lambda: _build_main_parser(full_help=True, commands=commands))
-    parser.add_argument("target", nargs="?", metavar="TARGET", help="Target directory (default: prompt interactively).")
+    parser.add_argument("target", nargs="?", metavar="TARGET", help=(
+        "Directory to review (default: the Git repository containing the current directory)."))
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--fix", action="store_true", help="Review, then offer fixes, test, commit and push.")
     output.add_argument("--comment", action="store_true",
                         help="Review and post inline PR comments, then exit (no fix, no test).")
-    output.add_argument("--review", action="store_true",
-                        help="Review and write a report to terminal/markdown, then exit (the default).")
+    # Reviewing is what `daydream review` does without --fix or --comment; --review stays accepted, unlisted.
+    output.add_argument("--review", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--branch", metavar="BRANCH", help="Branch to review (default: cwd's local HEAD).")
     parser.add_argument("--base", metavar="BASE", help=(
         "Base ref to compare against (default: the target PR's base with --comment, or with --findings-out; "
@@ -189,8 +191,8 @@ def _add_review_modifiers(parser: argparse.ArgumentParser, advanced: Helper) -> 
     parser.add_argument("--copy", action="append", default=[], metavar="PATH", dest="extra_copy", type=Path,
                         help=advanced("Extra path to copy into ephemeral worktree (repeatable)."))
     parser.add_argument("--findings-out", metavar="PATH", help=advanced(
-        "Write a strict-schema findings artifact (Phase A emission for `daydream post-findings`; "
-        "works with the default deep review flow or --review)."))
+        "Write a strict-schema findings artifact for `daydream post-findings` (Phase A emission; "
+        "not with --comment or --fix)."))
     parser.add_argument("--pr-number", type=int, metavar="N", help=advanced(
         "Pin the target PR number (trajectory metadata and the --findings-out artifact target; "
         "default: auto-detect from the current branch)."))
@@ -209,8 +211,6 @@ def _add_review_modifiers(parser: argparse.ArgumentParser, advanced: Helper) -> 
         ("risk", "risk", "Rate the inherent risk level of the reviewed change in the sealed review and report "
          "(opt-in; also settable via [tool.daydream] risk).",
          advanced("Disable review risk rating, overriding a config-file default.")),
-        ("cleanup", "cleanup", advanced("Cleanup review output after completion"),
-         advanced("Keep review output after completion")),
     ):
         switch = parser.add_mutually_exclusive_group()
         switch.add_argument(f"--{name}", action="store_true", default=None, dest=dest, help=on_help)

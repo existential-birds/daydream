@@ -1,23 +1,19 @@
-"""Gate prompts, report cleanup and distinct Git-timeout reporting."""
+"""Gate prompts and distinct Git-timeout reporting."""
 
 from __future__ import annotations
 
-from dataclasses import replace
 from io import StringIO
 from typing import TYPE_CHECKING
 
 import pytest
 from rich.console import Console
 
-from daydream.config import REVIEW_OUTPUT_FILE
-from daydream.deep.orchestrator import perform_cleanup
 from daydream.git.models import GitTimeoutError
 from daydream.git.repo import GitRepo
-from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_run_context
-from daydream.run_spec import FixLoopMode, Interactive, Presentation
+from daydream.run_context import resolve_run_context
+from daydream.run_spec import FixLoopMode, Interactive
 from daydream.runner import run
-from tests.harness.git_helpers import repo_with_main, work_context
-from tests.harness.specs import make_deep_run, make_session, make_spec
+from tests.harness.specs import make_spec
 from tests.harness.stub_backend import force_interactive, install_stub_backend, silence
 
 if TYPE_CHECKING:
@@ -39,20 +35,6 @@ def test_closed_stdin_resolves_a_gate_prompt_to_its_safe_default(monkeypatch: py
                for _ in range(3)]
     assert choices == ["n", "n", "y"]
     assert "stdin closed (EOF)" in output.getvalue()
-
-
-async def test_cleanup_removes_the_review_report_only_when_enabled(tmp_path: Path) -> None:
-    """Explicit cleanup flags win; otherwise the run policy decides, and unattended runs keep the report."""
-    repo = repo_with_main(tmp_path, "cleanup")
-    ctx = make_deep_run(make_session(work_context(repo, run_id="session-current"),
-                                     spec=make_spec(repo, FixLoopMode())))
-    report = ctx.session.work.repo / REVIEW_OUTPUT_FILE
-    for cleanup, assume, kept in ((False, "yes", True), (None, None, True), (None, "yes", False), (True, None, False)):
-        report.write_text("review\n")
-        ctx.session = replace(ctx.session, spec=replace(ctx.session.spec, presentation=Presentation(cleanup=cleanup)))
-        with bind_run_context(RunContext(InteractionPolicy(assume=assume, interactive=False))):
-            await perform_cleanup(ctx)
-        assert report.exists() is kept, (cleanup, assume)
 
 
 @pytest.mark.usefixtures("fake_gh")

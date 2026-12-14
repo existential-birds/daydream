@@ -43,9 +43,11 @@ def _denied_observability(*_a: object, **_k: object) -> NoReturn:
 @pytest.mark.usefixtures("fake_gh")
 def test_cli_main_only_fix_selects_fixing(
     git_repo: Path, tiny_diff_target: Path, monkeypatch: pytest.MonkeyPatch, mute_side_effects: Callable[..., None],
-    capsys: pytest.CaptureFixture[str],
+    capsys: pytest.CaptureFixture[str], tmp_path: Path,
 ) -> None:
     """Only --fix selects fixing: a bare review ends with findings and --yes alone is refused.
+
+    Without TARGET the run reviews the enclosing repository's top level, and fails clearly outside one.
 
     The operator answers yes to every question, so an offered fix gate would edit the tree. The change
     also adds route files whose legal names fall outside the model-path grammar; the fix edits them too."""
@@ -72,9 +74,11 @@ def test_cli_main_only_fix_selects_fixing(
     # The repository's own .daydream.toml supplies the only test command, so the fix loop can pass only if
     # the runner loaded repository policy from the CLI's target.
     (tiny_diff_target / ".daydream.toml").write_text(f"[test]\ncommand = '{sys.executable} -c pass'\n")
-    target = (str(tiny_diff_target), "--no-cleanup")
+    target = (str(tiny_diff_target),)
 
-    code = _cli_main_exit(monkeypatch, *target)
+    # Without TARGET, the review covers the repository containing the current directory, from its top level.
+    monkeypatch.chdir(tiny_diff_target / "src/routes")
+    code = _cli_main_exit(monkeypatch)
     assert (
         code, "### 1. Sample issue" in (tiny_diff_target / ".review-output.md").read_text(),
         [question for question in asked if "Apply fixes" in question],
@@ -96,6 +100,16 @@ def test_cli_main_only_fix_selects_fixing(
     git(git_repo, "checkout", "-b", "unchanged")
     assert (_cli_main_exit(monkeypatch, *empty, "--fix", "--yes"), "No diff found" in capsys.readouterr().out) == (
         0, True)
+    # Outside any Git repository, a run without TARGET stops with a clear error instead of prompting.
+    (outside := tmp_path / "outside").mkdir()
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    monkeypatch.chdir(outside)
+    errors: list[str] = []
+    monkeypatch.setattr("daydream.runner.print_error", lambda _c, _title, message: errors.append(message))
+    prompts = len(asked)
+    assert (_cli_main_exit(monkeypatch), errors, len(asked)) == (
+        1, [f"no TARGET given and '{outside}' is not inside a Git repository; "
+            "run daydream from a repository or pass its directory"], prompts)
 
 
 @pytest.mark.usefixtures("fake_gh")

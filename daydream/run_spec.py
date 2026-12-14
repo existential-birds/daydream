@@ -260,7 +260,6 @@ class Presentation:
 
     quiet: bool = True
     log_mode: bool = False
-    cleanup: bool | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

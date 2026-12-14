@@ -10,7 +10,7 @@ activate it or choose credentials/endpoints. CLI `--trace-to` replaces
 ```bash
 export LANGSMITH_PROJECT=daydream
 # Set LANGSMITH_API_KEY in the launching environment.
-daydream --review /path/to/project --trace-to langsmith --trace-content metadata
+daydream review /path/to/project --trace-to langsmith --trace-content metadata
 ```
 
 HoneyHive needs `HH_API_KEY` and the deployment's `HH_API_URL`. Generic `otlp`

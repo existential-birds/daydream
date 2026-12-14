@@ -16,8 +16,7 @@ from typing import TYPE_CHECKING, Literal
 
 from daydream import clock
 from daydream.agent import console
-from daydream.artifacts.session import artifact_dir_for, review_output_path_for
-from daydream.config import REVIEW_OUTPUT_FILE
+from daydream.artifacts.session import artifact_dir_for
 from daydream.deep.review_state import DeepArtifact, DeepMode, DeepRun, ReviewInput, deep_dir, diff_key
 from daydream.deep.review_terminal import (
     finalize_review,
@@ -38,13 +37,12 @@ from daydream.review_budget import StopRecord
 from daydream.review_publish import placement
 from daydream.review_result import AnalyzedSubject, analyzed_subject, capture_revision, stamp_item_uids
 from daydream.run_artifacts import open_recorder
-from daydream.run_context import resolve_run_context
 from daydream.run_record.capture import original_task_value
 from daydream.run_session import Stop
 from daydream.run_spec import FixLoopMode, PRCommentMode
 from daydream.severity import severity_sorted
 from daydream.tree_sitter_index import build_import_graph_with_status
-from daydream.ui import print_error, print_info, print_success, print_warning
+from daydream.ui import print_error, print_info, print_warning
 
 if TYPE_CHECKING:
     from daydream.review_publish.models import PRInfo
@@ -281,29 +279,7 @@ async def _execute_review(run: DeepRun) -> int:
     except BaseException as exc:
         _seal_interrupted(run, exc)
         raise
-    exit_code = _finish_review(run, exit_code)
-    # Cleanup follows every success, including a declined gate; failures and findings exports keep evidence.
-    if exit_code == 0 and run.input.findings_out is None:
-        await perform_cleanup(run)
-    return exit_code
-
-
-async def perform_cleanup(run: DeepRun) -> None:
-    """Remove review output on successful exits when cleanup is enabled.
-
-    Explicit flags win; otherwise --yes accepts, unattended runs retain it, and interactive runs prompt.
-    """
-    session = run.session
-    cleanup = session.spec.presentation.cleanup
-    enabled = cleanup if cleanup is not None else resolve_run_context().confirm(
-        safe_default=False, question="Cleanup review output after completion? [y/N]", default="n", console=console)
-    if not enabled:
-        return
-    path = review_output_path_for(session.work.repo, session=session.artifacts,
-                                  allow_standalone=session.allow_standalone_artifacts)
-    if path.exists():
-        path.unlink()
-        print_success(console, f"Cleaned up {REVIEW_OUTPUT_FILE}")
+    return _finish_review(run, exit_code)
 
 
 async def run_review(session: RunSession, run_artifacts: RunArtifacts) -> int:
