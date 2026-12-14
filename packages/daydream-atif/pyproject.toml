@@ -1,10 +1,10 @@
 [project]
 name = "daydream-atif"
 # Released in lockstep with daydream: this version and the daydream pin always equal the core version.
-version = "0.50.1"
+version = "0.51.0"
 description = "Export Daydream run evidence as Harbor-compatible ATIF trajectories"
 requires-python = ">=3.14"
-dependencies = ["daydream==0.50.1", "pydantic>=2.14.4"]
+dependencies = ["daydream==0.51.0", "pydantic>=2.14.4"]
 
 [project.scripts]
 daydream-atif = "daydream_atif.cli:main"
