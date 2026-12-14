@@ -20,7 +20,14 @@ import httpx
 import pytest
 from rich.console import Console
 
-from daydream import backends as daydream_backends, committed_review, first_message_context, github_app, review_diagram
+from daydream import (
+    backends as daydream_backends,
+    committed_review,
+    first_message_context,
+    github_app,
+    review_diagram,
+    review_enrichments,
+)
 from daydream.backends import Backend, BackendCapabilities, BackendExecutionInput, PiSettings
 from daydream.backends.pi import PiBackend
 from daydream.backends.pi_hosted import (
@@ -116,8 +123,25 @@ def evidence_holds(repo: Path, needle: str) -> bool:
     return any(needle.encode() in p.read_bytes() for p in (repo / ".daydream").rglob("*") if p.is_file())
 
 
-def _summarize_after_rejections(rejections: list[str]) -> Callable[[HostToolBinding, dict[str, Any], int],
-                                                                   dict[str, Any]]:
+def _reject_once(binding: HostToolBinding, call_id: str, bad: dict[str, Any]) -> str:
+    binding.admit(call_id, "structured_output", bad, terminal=True)
+    with pytest.raises(HostToolRejected) as rejected:
+        binding.submit(call_id, bad)
+    return str(rejected.value)
+
+
+def _reject_extra_field(
+    rejections: dict[str, str], label: str, extra_key: str,
+) -> Callable[[HostToolBinding, dict[str, Any], int], dict[str, Any]]:
+    def hook(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
+        rejections[label] = _reject_once(binding, f"extra-{label}", {**value, extra_key: "secret"})
+        return value
+    return hook
+
+
+def _summarize_after_rejections(
+    rejections: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> Callable[[HostToolBinding, dict[str, Any], int], dict[str, Any]]:
     def summarize(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
         for bad in (
             {**value, "overview": "é" * 601, "key_changes": ["ok", *(["b" * 241] * 7)],
@@ -125,13 +149,49 @@ def _summarize_after_rejections(rejections: list[str]) -> Callable[[HostToolBind
             {**value, "overview": "Breaks <!-- end --> block.", "key_changes": ["   "],
              "files": [{"path": "invented.py", "description": "bad\u202ebidi"},
                        value["files"][1], value["files"][1]]},
+            {**value, "unexpected_canary_key": "top", "k" * 1200: "big",
+             "files": [{**value["files"][0], "nested_canary": "nested"}, *value["files"][1:]]},
         ):
-            binding.admit(f"bad-{len(rejections)}", "structured_output", bad, terminal=True)
-            with pytest.raises(HostToolRejected) as rejected:
-                binding.submit(f"bad-{len(rejections)}", bad)
-            rejections.append(str(rejected.value))
-        return {**value, "overview": "Sets zero (sk-secret1234567890abcdef) " + "é" * 500}
+            rejections.append(_reject_once(binding, f"bad-{len(rejections)}", bad))
+        bounded: tuple[tuple[int, dict[str, Any], Callable[[str], str] | None], ...] = (
+            (50, {**value, "overview": "é" * 601}, None),
+            (64, {**value, "overview": "é" * 601, "key_changes": ["b" * 241]}, None),
+            (69, {**value, "overview": "é" * 601, "key_changes": ["b" * 241]}, None),
+            (69, {**value, "overview": "é" * 601, "key_changes": ["b" * 241]},
+             lambda text: text.replace("overview", "overview-expanded")),
+            (20, {**value, "overview": "é" * 601}, None),
+        )
+        for limit, bad, redactor in bounded:
+            with monkeypatch.context() as mp:
+                mp.setattr(review_enrichments, "MAX_REJECTION_BYTES", limit)
+                if redactor is not None:
+                    mp.setattr(review_enrichments, "redact_structured_text", redactor)
+                rejections.append(_reject_once(binding, f"bad-{len(rejections)}", bad))
+        return {**value, "overview": "Sets zero (sk-secret123456789) " + "é" * 569, "key_changes": ["é" * 240],
+                "files": [{**value["files"][0], "description": "é" * 200}, *value["files"][1:]]}
     return summarize
+
+
+def _assert_enrichment_rejections(rejections: list[str], extra_rejections: dict[str, str]) -> None:
+    assert all(token in rejections[0] for token in ("overview:", "600", "key_changes[1]:", "240",
+                                                    "files[0].description:", "200", " more"))
+    assert len(rejections[0].encode("utf-8")) <= 1024
+    assert all(leaked not in rejections[0] for leaked in ("é", "bbbb", "dddd"))
+    assert all(token in rejections[1] for token in ("overview:", "HTML tags/comments", "key_changes[0]:", "blank",
+                                                    "files[0].description:", "control or bidi", "files[0].path:",
+                                                    "unexpected path", "files[2].path:", "duplicate path",
+                                                    "by its exact path"))
+    assert all(leaked not in rejections[1] for leaked in ("invented.py", "<!--", "\u202e"))
+    assert ("files[0]: unexpected field" in rejections[2], rejections[2].count("unexpected field")) == (True, 3)
+    assert all(leaked not in rejections[2] for leaked in ("unexpected_canary_key", "nested_canary", "kkkk"))
+    assert len(rejections[2].encode("utf-8")) <= 1024
+    assert (rejections[3], len(rejections[3].encode("utf-8")) <= 50) == ("summary: invalid schema", True)
+    assert (rejections[4], len(rejections[4].encode("utf-8")) <= 64) == ("summary: invalid schema", True)
+    assert rejections[5] == "summary: overview: String should have at most 600 characters; +1 more"
+    assert len(rejections[5].encode("utf-8")) == 69
+    assert rejections[6] == "summary: invalid schema"
+    assert rejections[7] == "invalid schema"
+    assert extra_rejections == {"confidence": "confidence: unexpected field", "risk": "risk: unexpected field"}
 
 
 def _exhaust(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
@@ -169,7 +229,13 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     """Discovery, a fresh challenge and enrichments seal a review; guidance and secrets stay out of evidence."""
     repo = subject_repo(tmp_path)
     rejections: list[str] = []
-    reviewer = Reviewer(hooks={"discovery": _exhaust, "summary": _summarize_after_rejections(rejections)})
+    extra_rejections: dict[str, str] = {}
+    reviewer = Reviewer(hooks={
+        "discovery": _exhaust,
+        "summary": _summarize_after_rejections(rejections, monkeypatch),
+        "confidence": _reject_extra_field(extra_rejections, "confidence", "confidence_canary_key"),
+        "risk": _reject_extra_field(extra_rejections, "risk", "risk_canary_key"),
+    })
     install(monkeypatch, reviewer)
     description = "Draws\u2028line breaks: guard the divisor."
     result = await run_committed_review(request_for(repo, author=description, change_summary=True, risk=True,
@@ -189,20 +255,15 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     # Two root-module files are below the diagram's eligibility thresholds: no diagram call runs.
     assert value["diagram"] == {"kind": "unavailable", "reason": "not_eligible"}
     assert ("sk-secret" not in value["change_summary"]["overview"],
+            len(value["change_summary"]["overview"]) == 600,
             value["change_summary"]["overview"].endswith("é" * 500),
+            len(value["change_summary"]["key_changes"][0]) == 240,
+            len(value["change_summary"]["files"][0]["description"]) == 200,
             len({f["path"] for f in value["change_summary"]["files"]}) == len(value["change_summary"]["files"]) == 3
-            ) == (True, True, True)
+            ) == (True, True, True, True, True, True)
     summary_instructions = next(c["review_system_instructions"] for c in reviewer.calls if c["kind"] == "summary")
     assert all(token in summary_instructions for token in ("<= 350", "600", "1-8", "<= 150", "240", "<= 120", "200"))
-    assert all(token in rejections[0] for token in ("overview:", "600", "key_changes[1]:", "240",
-                                                    "files[0].description:", "200", " more"))
-    assert len(rejections[0].encode("utf-8")) <= 1024
-    assert all(leaked not in rejections[0] for leaked in ("é", "bbbb", "dddd"))
-    assert all(token in rejections[1] for token in ("overview:", "HTML tags/comments", "key_changes[0]:", "blank",
-                                                    "files[0].description:", "control or bidi", "files[0].path:",
-                                                    "unexpected path", "files[2].path:", "duplicate path",
-                                                    "by its exact path"))
-    assert all(leaked not in rejections[1] for leaked in ("invented.py", "<!--", "\u202e"))
+    _assert_enrichment_rejections(rejections, extra_rejections)
     # Outputs: the sealed result, its report and the summary the result offers.
     assert json.loads((repo / ".daydream/committed-review.json").read_text()) == value
     summary = json.loads((repo / ".daydream/review-summary.json").read_text())

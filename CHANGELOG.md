@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Bounded, non-echoing enrichment validation rejections ([#2132](https://github.com/existential-birds/daydream/issues/2132)):**
+  Enrichment schema rejections omit untrusted extra field names (top-level and nested) instead of echoing them, and
+  enforce `MAX_REJECTION_BYTES` (accounting for redaction and `; +N more` suffixes) from the first error onward,
+  falling back to a concise generic schema error rather than overflowing or clipping mid-item.
+
 ## [0.52.0] - 2026-12-14
 
 ### Changed

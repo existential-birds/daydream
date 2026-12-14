@@ -352,24 +352,32 @@ def _cut(text: str) -> str:
     return truncate_utf8_to_budget(text, _FIELD_MAX_BYTES)
 
 
-def _error_path(loc: tuple[int | str, ...]) -> str:
-    return "".join(f"[{part}]" if isinstance(part, int) else f".{part}" if i else part for i, part in enumerate(loc))
+def _format_error(loc: tuple[int | str, ...], msg: str) -> str:
+    path = "".join(f"[{part}]" if isinstance(part, int) else f".{part}" if i else part for i, part in enumerate(loc))
+    return f"{path}: {msg}" if path else msg
+
+
+def _fits_rejection(text: str) -> bool:
+    return (len(text.encode("utf-8", errors="replace")) <= MAX_REJECTION_BYTES
+            and len(redact_structured_text(text).encode("utf-8")) <= MAX_REJECTION_BYTES)
 
 
 def _join_rejections(label: str, issues: Sequence[str]) -> str:
     """Pack compact field-indexed feedback within MAX_REJECTION_BYTES without mid-item clipping."""
-    kept: list[str] = []
-    for index, issue in enumerate(issues):
-        remaining = len(issues) - index - 1
-        suffix = f"; +{remaining} more" if remaining else ""
-        if kept and len((f"{label}: " + "; ".join([*kept, issue]) + suffix).encode("utf-8")) > MAX_REJECTION_BYTES:
-            return f"{label}: " + "; ".join(kept) + f"; +{len(issues) - len(kept)} more"
-        kept.append(issue)
-    return f"{label}: " + "; ".join(kept)
+    best = fallback if _fits_rejection(fallback := f"{label}: invalid schema") else "invalid schema"
+    if issues and _fits_rejection(full := f"{label}: " + "; ".join(issues)):
+        return full
+    for count in range(1, len(issues)):
+        candidate = f"{label}: " + "; ".join(issues[:count]) + f"; +{len(issues) - count} more"
+        if not _fits_rejection(candidate):
+            return best
+        best = candidate
+    return best
 
 
 def _validation_rejection(label: str, exc: ValidationError) -> str:
-    issues = [f"{path}: {item['msg']}" if (path := _error_path(item["loc"])) else item["msg"]
+    issues = [_format_error(item["loc"][:-1], "unexpected field") if item["type"] == "extra_forbidden"
+              else _format_error(item["loc"], item["msg"])
               for item in exc.errors(include_url=False, include_input=False, include_context=False)]
     return _join_rejections(label, issues)
 
