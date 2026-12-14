@@ -321,6 +321,10 @@ def test_command_and_selection_parsing_reject_invalid_input(capsys: pytest.Captu
         with pytest.raises(SystemExit):
             command(argv)
     assert "unrecognized arguments" in capsys.readouterr().err
+    for flag, advanced_shown in (("--help", False), ("--help-all", True)):  # help is tiered like review's
+        with pytest.raises(SystemExit):
+            command([flag])
+        assert ("--dump-artifacts" in capsys.readouterr().out) is advanced_shown
     assert parse_selection(" 3, 1-2,2 ", total=3) == [3, 1, 2]
     assert parse_selection("", total=3) == []
     for raw in ("0", "2-4", "a", "1,,2", "3-1"):

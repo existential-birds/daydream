@@ -48,8 +48,8 @@ daydream --review --backend codex --base main /path/to/project
 A review ends with findings; only `--fix` [selects fixing](docs/runtime.md#validation-and-repair),
 and `--yes` answers its gates. One reviewer covers the whole change and challenges
 every finding in a fresh context before reporting it; it needs a backend with native
-host tools (Pi, Claude or Codex). Use `--help` for common options and `--help-all` for
-configuration and advanced flags.
+host tools (Pi, Claude or Codex). `daydream --help` lists the commands and common options;
+`--help-all` adds configuration and advanced flags.
 Reports land in `.review-output.md`; evidence for the [newest runs](docs/runtime.md#artifacts-and-recovery) in
 `.daydream/runs/<id>/` (`daydream evidence verify` checks it).
 Report-only local review uses the captured net base-to-final-working change,

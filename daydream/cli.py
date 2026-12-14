@@ -60,21 +60,46 @@ def _signal_handlers() -> Iterator[None]:
                 signal.signal(sig, handler)
 
 
+# Core verbs with their one-line help; a verb without help still runs but stays out of ``daydream --help``.
+_VERBS: dict[str, tuple[Callable[[list[str]], int], str | None]] = {
+    "setup": (admin.handle_setup_command, "Set up a self-hosted Daydream review bot"),
+    "post-findings": (admin.handle_post_findings_command, "Post a findings artifact to its pull request"),
+    "evidence": (admin.handle_evidence_command, "Verify, unpack or summarize a run's evidence"),
+    "search": (search.handle_search_command, None),  # the review agent's bounded search helper
+    "summarize": (lambda argv: admin.handle_evidence_command(["summarize", *argv]), None),
+}
+# Verbs that are never review targets: a plugin verb whose plugin is absent, or a removed command.
+_UNAVAILABLE = {
+    "improve": "needs the daydream-improve plugin; from a daydream checkout, run "
+               "`uv tool install --editable . --with-editable packages/daydream-improve`",
+    **dict.fromkeys(("bench", "benchmark"), "is no longer a command; benchmarks run from "
+                    "https://github.com/existential-birds/code-review-benchmarks"),
+}
+
+
+def _command_help() -> str:
+    """One line per visible verb, installed plugin verbs included, for ``daydream --help``."""
+    lines = [("review", "Review a change (the default when no command is given)"),
+             *((verb, text) for verb, (_handler, text) in _VERBS.items() if text),
+             *((entry.name, entry.dist.metadata.get("Summary", "") if entry.dist else "")
+               for entry in entry_points(group=COMMAND_ENTRY_POINTS))]
+    return "commands:\n" + "\n".join(f"  {verb:<15} {text}".rstrip() for verb, text in lines) + \
+        "\n\nRun `daydream COMMAND --help` for a command's options."
+
+
 def _request(argv: list[str]) -> int | RunSpec:
     """Dispatch a synchronous verb or plugin; bare targets and leading flags select review."""
     verb = argv[0] if argv else "review"
-    handlers: dict[str, Callable[[list[str]], int]] = {
-        "search": search.handle_search_command, "summarize": admin.handle_summarize_command,
-        "evidence": admin.handle_evidence_command, "post-findings": admin.handle_post_findings_command,
-        "setup": admin.handle_setup_command,
-    }
-    if handler := handlers.get(verb):
-        return handler(argv[1:])
+    if verb in _VERBS:
+        return _VERBS[verb][0](argv[1:])
     plugins = () if verb == "review" else entry_points(group=COMMAND_ENTRY_POINTS, name=verb)
     for entry in plugins:  # loading only the selected verb keeps other plugins unimported
         plugin: Callable[[list[str]], int | RunSpec] = entry.load()
         return plugin(argv[1:])
-    return review.parse_args(argv)
+    if message := _UNAVAILABLE.get(verb):
+        print(f"error: '{verb}' {message}", file=sys.stderr)
+        return 2
+    return review.parse_args(argv, commands=_command_help())
 
 
 def _run(spec: RunSpec) -> int:
@@ -96,11 +121,6 @@ def main(argv: list[str] | None = None) -> None:
     """
     argv = list(argv) if argv is not None else sys.argv[1:]
     verbose = "--verbose" in argv[:argv.index("--")] if "--" in argv else "--verbose" in argv
-    # Removed benchmark commands would otherwise become review targets.
-    if argv[:1] in (["bench"], ["benchmark"]):
-        print(f"error: '{argv[0]}' is no longer a command; benchmarks run from "
-              "https://github.com/existential-birds/code-review-benchmarks", file=sys.stderr)
-        sys.exit(2)
     with _signal_handlers():
         try:
             request = _request(argv)

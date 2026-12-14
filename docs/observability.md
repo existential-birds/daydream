@@ -86,7 +86,7 @@ imports observability; [import-linter](../pyproject.toml) enforces the one-way d
   user paths), not the remote export scrubbing, which stays for remote destinations;
   [operator instructions](runtime.md#operator-instructions)
   are recorded only as their size-and-digest marker.
-- **Consumers.** The `--dump-artifacts` bundle, `daydream summarize`, PR run info and dataset
+- **Consumers.** The `--dump-artifacts` bundle, `daydream evidence summarize`, PR run info and dataset
   capture read documents through one checked read that reduces them to a view.
   Dataset run records (`daydream.run.v6`, typed by [`RunRecord`](../daydream/run_record/model.py))
   are one JSON envelope whose evidence sections are each `{status, value, reason}`;

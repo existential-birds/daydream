@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **CLI command discovery:** `daydream --help` (and `--help-all`) lists the commands (`review`, `setup`,
+  `post-findings`, `evidence` and installed plugin verbs such as `improve`) with one line each.
+  `daydream improve` without the `daydream-improve` plugin prints an install hint and exits 2 instead of
+  reviewing a directory named `improve`. `daydream improve --help` shows common options and
+  `--help-all` the advanced run flags, like review. Run-info summaries move to
+  `daydream evidence summarize PATH`; `daydream summarize` remains a hidden alias with the same behavior,
+  and the agent's `daydream search` helper is no longer listed in help.
+
 ## [0.51.0] - 2026-12-14
 
 ### Changed

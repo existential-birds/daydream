@@ -137,20 +137,26 @@ def spec_from_args(
 
 class _HelpAllAction(argparse.Action):
     def __call__(self, parser: argparse.ArgumentParser, *_args: object) -> None:
-        _build_main_parser(full_help=True).print_help()
+        self.const().print_help()
         parser.exit()
 
 
-def _build_main_parser(*, full_help: bool = False) -> argparse.ArgumentParser:
+def add_help_all(parser: argparse.ArgumentParser, full_parser: Callable[[], argparse.ArgumentParser]) -> None:
+    """Offer ``--help-all``, which prints the full-help build of the same parser."""
+    parser.add_argument("--help-all", action=_HelpAllAction, nargs=0, const=full_parser, default=argparse.SUPPRESS,
+                        help="Show all flags, including advanced ones, then exit.")
+
+
+def _build_main_parser(*, full_help: bool = False, commands: str = "") -> argparse.ArgumentParser:
     """Build review arguments with identical parsing in both help modes; full_help affects visibility only."""
     parser = argparse.ArgumentParser(
-        prog="daydream", description="Automated code review and fix loop.",
-        epilog="Phase A emission: `daydream --review --findings-out PATH` writes a strict-schema findings "
+        prog="daydream", description=f"Automated code review and fix loop.\n\n{commands}".rstrip(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Phase A emission: `daydream --review --findings-out PATH` writes a strict-schema findings\n"
                "artifact (fingerprints + comment placement) for the privileged `daydream post-findings` poster."
         if full_help else None,
     )
-    parser.add_argument("--help-all", action=_HelpAllAction, nargs=0, default=argparse.SUPPRESS,
-                        help="Show all flags, including advanced ones, then exit.")
+    add_help_all(parser, lambda: _build_main_parser(full_help=True, commands=commands))
     parser.add_argument("target", nargs="?", metavar="TARGET", help="Target directory (default: prompt interactively).")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--fix", action="store_true", help="Review, then offer fixes, test, commit and push.")
@@ -258,12 +264,12 @@ def _refuse_unpinned(parser: argparse.ArgumentParser, args: argparse.Namespace) 
         parser.error(f"{pinned[0]} is bound to a pinned head; add --approved-head-sha")
 
 
-def parse_args(argv: list[str]) -> RunSpec:
+def parse_args(argv: list[str], *, commands: str = "") -> RunSpec:
     """Parse target, run mode, branch/worktree selection and modifiers into one run request.
 
-    An explicit leading ``review`` verb parses identically to the default.
+    An explicit leading ``review`` verb parses identically to the default; ``commands`` lists the CLI's verbs in help.
     """
-    parser = _build_main_parser()
+    parser = _build_main_parser(commands=commands)
     args = parser.parse_args(argv[1:] if argv[:1] == ["review"] else argv)
     _refuse_conflicts(parser, args)
     approved = args.approved_head_sha

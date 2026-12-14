@@ -125,6 +125,24 @@ def test_incompatible_cli_flags_are_rejected_with_the_offending_flag(
         assert expected in capsys.readouterr().err, argv
 
 
+def test_help_lists_visible_verbs_and_unavailable_verbs_never_become_review_targets(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both help tiers name each visible verb, installed plugin verbs included; hidden helpers stay unlisted."""
+    for flag in ("--help", "--help-all"):
+        with pytest.raises(SystemExit):
+            cli.main([flag])
+        listing = capsys.readouterr().out.split("commands:\n")[1].split("\n\n")[0]
+        assert [line.split()[0] for line in listing.splitlines()] == [
+            "review", "setup", "post-findings", "evidence", "improve"]
+    # Without its plugin, a plugin verb exits with an install hint, like a removed command, instead of a review.
+    monkeypatch.setattr(cli, "entry_points", lambda **_kwargs: ())
+    for verb, hint in (("improve", "needs the daydream-improve plugin"), ("bench", "is no longer a command")):
+        with pytest.raises(SystemExit) as caught:
+            cli.main([verb, "/tmp/project"])
+        assert (caught.value.code, hint in capsys.readouterr().err) == (2, True), verb
+
+
 def test_cli_maps_only_a_purely_grouped_interrupt_to_shutdown_exit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

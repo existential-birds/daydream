@@ -84,7 +84,10 @@ Improve ships as the `daydream-improve` workspace plugin
 ([package](../packages/daydream-improve/src/daydream_improve/)). It registers `improve` under
 the `daydream.commands` entry-point group, and its `ImproveAuditMode` and `ImprovePlanMode`
 subclass the core `FlowMode` seam in [run_spec.py](../daydream/run_spec.py); core never imports
-it. Steps: recon → audit → vet → select-plans → write-plans → publish-improve-issues →
+it. `daydream --help` lists each installed `daydream.commands` verb with its package summary;
+without the plugin, core still reserves `improve` and prints an install hint instead of reviewing
+a directory of that name.
+Steps: recon → audit → vet → select-plans → write-plans → publish-improve-issues →
 improve-report; a plan run skips audit, vet and select-plans. Read
 [service discovery](../packages/daydream-improve/src/daydream_improve/services.py). All model phases require Claude's independent
 snapshot-root guard. Model output schemas are generated from the plugin's Pydantic models.

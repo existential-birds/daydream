@@ -261,10 +261,11 @@ async def run_improve(session: RunSession, mode: ImproveAuditMode | ImprovePlanM
         return await _run_steps(state, (*steps, *_CLOSING_STEPS))
 
 
-def _parser(*, plan: bool) -> argparse.ArgumentParser:
+def _parser(*, plan: bool, full_help: bool = False) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="daydream improve" + (" plan" if plan else ""), description=(
         "Investigate one requested change and write its implementation plan." if plan
         else "Audit a repository and write prioritized advisory artifacts."))
+    review.add_help_all(parser, lambda: _parser(plan=plan, full_help=True))
     if plan:
         parser.add_argument("description", metavar="DESCRIPTION", help="Change to investigate and plan")
     parser.add_argument("target", metavar="TARGET", help="Repository to audit")
@@ -279,7 +280,7 @@ def _parser(*, plan: bool) -> argparse.ArgumentParser:
     parser.add_argument("--scope", metavar="SERVICE_OR_GLOB", help=(
         "Restrict the audit to one service, a glob over service roots, or a named group from "
         "[tool.daydream.improve.service_groups]"))
-    review.add_shared_arguments(parser)
+    review.add_shared_arguments(parser, full_help=full_help)
     return parser
 
 
