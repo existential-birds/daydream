@@ -313,11 +313,7 @@ async def _assert_summary_order(repo: Path, monkeypatch: pytest.MonkeyPatch, ord
     assert [k for k in reviewer.kinds() if k != "summary"] == ["discovery", "challenge", "confidence", "risk"]
 
 
-async def _assert_saturated_summary_priority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DAYDREAM_FANOUT_CONCURRENCY", "2")
-    split_repo = tmp_path / "split"
-    modules = {f"m{i:02d}.py": "VALUE = 1\n" for i in range(17)}
-    seed_feature_branch(split_repo, base=modules, feature=dict.fromkeys(modules, "VALUE = 0\n"))
+def _saturation_hooks(total_batches: int) -> tuple[dict[str, Any], Callable[[], tuple[int, int]]]:
     active = peak = discoveries_started = discoveries_finished = 0
     finished_when_summary_started = -1
     first_wave, summary_entered = anyio.Event(), anyio.Event()
@@ -332,7 +328,7 @@ async def _assert_saturated_summary_priority(tmp_path: Path, monkeypatch: pytest
                 first_wave.set()
             elif discoveries_started == 1:
                 await first_wave.wait()
-            elif discoveries_started == 5:
+            elif discoveries_started == total_batches:
                 await summary_entered.wait()
             discoveries_finished += 1
         else:
@@ -341,13 +337,20 @@ async def _assert_saturated_summary_priority(tmp_path: Path, monkeypatch: pytest
         active -= 1
         return val
 
-    split_reviewer = Reviewer(
-        claimed=lambda _: False,
-        hooks={"discovery": lambda _b, v, _i: track("discovery", v),
-               "summary": lambda _b, v, _i: track("summary", v)},
-    )
+    hooks = {"discovery": lambda _b, v, _i: track("discovery", v), "summary": lambda _b, v, _i: track("summary", v)}
+    return hooks, lambda: (peak, finished_when_summary_started)
+
+
+async def _assert_saturated_summary_priority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DAYDREAM_FANOUT_CONCURRENCY", "2")
+    split_repo = tmp_path / "split"
+    modules = {f"m{i:02d}.py": "VALUE = 1\n" for i in range(17)}
+    seed_feature_branch(split_repo, base=modules, feature=dict.fromkeys(modules, "VALUE = 0\n"))
+    sat_hooks, read_sat = _saturation_hooks(5)
+    split_reviewer = Reviewer(claimed=lambda _: False, hooks=sat_hooks)
     install(monkeypatch, split_reviewer)
     split_res = await run_committed_review(request_for(split_repo, change_summary=True))
+    peak, finished_when_summary_started = read_sat()
     assert (split_res.complete, sealed_of(split_res)["change_summary"]["kind"], peak,
             finished_when_summary_started, split_reviewer.kinds().count("summary")) == (True, "built", 2, 4, 1)
 
@@ -1279,14 +1282,19 @@ async def test_hosted_phase_overrides_dispatch_and_summarize_each_stage(
         "nous": {"models": [{"id": "primary-m"}, {"id": "disc-m"}]},
         "openrouter": {"models": [{"id": "chal-m"}, {"id": "cross-m"}], "modelOverrides": {"diag-m": {}}},
     }})
-    policy = replace(operator_policy, provider="nous", model="primary-m", thinking="medium", phases={
-        "discovery": HostedPhaseOverride(model="disc-m", thinking="high"),
-        "cross_assignment": HostedPhaseOverride(provider="openrouter", model="cross-m", thinking="xhigh"),
-        "challenge": HostedPhaseOverride(provider="openrouter", model="chal-m"),
-        "change_summary": HostedPhaseOverride(thinking="off"),
-        "diagram": HostedPhaseOverride(provider="openrouter", model="diag-m", thinking="minimal"),
-    })
-    reviewer = Reviewer(claimed=lambda file: file == "m00.py", hooks={"diagram": lambda *_: GROUNDED})
+    policy = replace(
+        operator_policy, provider="nous", model="primary-m", thinking="medium",
+        environment={**operator_policy.environment, "DAYDREAM_FANOUT_CONCURRENCY": "2"},
+        phases={
+            "discovery": HostedPhaseOverride(model="disc-m", thinking="high"),
+            "cross_assignment": HostedPhaseOverride(provider="openrouter", model="cross-m", thinking="xhigh"),
+            "challenge": HostedPhaseOverride(provider="openrouter", model="chal-m"),
+            "change_summary": HostedPhaseOverride(thinking="off"),
+            "diagram": HostedPhaseOverride(provider="openrouter", model="diag-m", thinking="minimal"),
+        },
+    )
+    sat_hooks, read_sat = _saturation_hooks(5)
+    reviewer = Reviewer(claimed=lambda file: file == "m00.py", hooks={**sat_hooks, "diagram": lambda *_: GROUNDED})
     install(monkeypatch, reviewer)
     validated, providers, real_create = list[Backend](), dict[Backend, str | None](), daydream_backends.create_backend
 
@@ -1311,7 +1319,7 @@ async def test_hosted_phase_overrides_dispatch_and_summarize_each_stage(
         ("discovery", "nous", "disc-m", "high"), ("cross_assignment", "openrouter", "cross-m", "xhigh"),
         ("challenge", "openrouter", "chal-m", "medium"), ("summary", "nous", "primary-m", "off"),
         ("diagram", "openrouter", "diag-m", "minimal")}
-    assert (set(validated), len(validated)) == (set(providers), 5)
+    assert (set(validated), len(validated), read_sat()) == (set(providers), 5, (2, 4))
     expected_phases = {
         "discovery": {"provider": "nous", "model": "disc-m", "reasoning_effort": "high"},
         "cross_assignment": {"provider": "openrouter", "model": "cross-m", "reasoning_effort": "xhigh"},

@@ -98,52 +98,71 @@ def emit_schedule_event(recorder: EvidenceRecorder | None, kind: str, name: str,
 
 
 class CapacityGate:
-    """Per-backend capacity limiters where discovery and challenge take priority over optional background work."""
+    """Review-wide capacity gate where discovery and challenge take priority over optional background work."""
 
     def __init__(self, ceiling: int) -> None:
         self._ceiling = ceiling
-        self._limiters: dict[int, anyio.CapacityLimiter] = {}
-        self._waiting: dict[int, int] = {}
-        self._events: dict[int, anyio.Event] = {}
+        self._active_total = 0
+        self._active: dict[int, tuple[int, int]] = {}
+        self._waiting = 0
+        self._changed = anyio.Event()
 
-    def limiter(self, backend: Backend) -> anyio.CapacityLimiter:
-        key = id(backend)
-        if key not in self._limiters:
-            self._limiters[key] = anyio.CapacityLimiter(effective_fanout_concurrency(self._ceiling, backend))
-        return self._limiters[key]
+    def limit(self, backend: Backend) -> int:
+        """Effective concurrency limit for *backend* within this gate's ceiling."""
+        return effective_fanout_concurrency(self._ceiling, backend)
 
     def can_share(self, *backends: Backend) -> bool:
         """Whether every backend allows at least two concurrent invocations within this gate's ceiling."""
-        return all(effective_fanout_concurrency(self._ceiling, backend) >= 2 for backend in backends)
+        return all(self.limit(backend) >= 2 for backend in backends)
 
-    def _notify(self, key: int) -> None:
-        if (event := self._events.pop(key, None)) is not None:
-            event.set()
+    def _notify(self) -> None:
+        self._changed.set()
+        self._changed = anyio.Event()
 
-    def _reserve_waiting(self, backend: Backend, count: int) -> None:
+    def _can_acquire(self, cap: int) -> bool:
+        effective = min((self._ceiling, cap, *(active_cap for _, active_cap in self._active.values())))
+        return self._active_total < effective
+
+    def _acquire(self, backend: Backend, cap: int) -> None:
         key = id(backend)
-        self._waiting[key] = self._waiting.get(key, 0) + count
+        count, _ = self._active.get(key, (0, cap))
+        self._active[key] = (count + 1, cap)
+        self._active_total += 1
 
-    def _release_waiting(self, backend: Backend, count: int) -> None:
+    def _release(self, backend: Backend) -> None:
         key = id(backend)
-        self._waiting[key] -= count
-        if self._waiting[key] == 0:
-            self._notify(key)
+        count, cap = self._active[key]
+        if count == 1:
+            del self._active[key]
+        else:
+            self._active[key] = (count - 1, cap)
+        self._active_total -= 1
+        self._notify()
+
+    def _reserve_waiting(self, count: int) -> None:
+        self._waiting += count
+
+    def _release_waiting(self, count: int) -> None:
+        self._waiting -= count
+        if self._waiting == 0:
+            self._notify()
 
     @asynccontextmanager
     async def priority_slot(self, backend: Backend, *, pre_reserved: bool = False) -> AsyncIterator[None]:
-        limiter = self.limiter(backend)
         if not pre_reserved:
-            self._reserve_waiting(backend, 1)
+            self._reserve_waiting(1)
         try:
-            await limiter.acquire()
+            cap = self.limit(backend)
+            while not self._can_acquire(cap):
+                await self._changed.wait()
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            self._acquire(backend, cap)
         finally:
-            self._release_waiting(backend, 1)
+            self._release_waiting(1)
         try:
             yield
         finally:
-            limiter.release()
-            self._notify(id(backend))
+            self._release(backend)
 
     @contextmanager
     def priority_batch(self, backend: Backend, count: int) -> Iterator[PriorityBatch]:
@@ -155,17 +174,16 @@ class CapacityGate:
             batch.close()
 
     async def acquire_spare(self, backend: Backend, ready: anyio.Event) -> None:
-        """Acquire a token on *backend* once *ready* is set, no priority work is waiting, and a slot is free."""
-        key, limiter = id(backend), self.limiter(backend)
+        """Acquire a slot on *backend* once *ready* is set, no priority work is waiting, and capacity is free."""
+        cap = self.limit(backend)
         await ready.wait()
-        while self._waiting.get(key, 0) > 0 or limiter.available_tokens < 1:
-            await self._events.setdefault(key, anyio.Event()).wait()
+        while self._waiting > 0 or not self._can_acquire(cap):
+            await self._changed.wait()
         await anyio.lowlevel.checkpoint_if_cancelled()
-        limiter.acquire_nowait()
+        self._acquire(backend, cap)
 
     def release_spare(self, backend: Backend) -> None:
-        self.limiter(backend).release()
-        self._notify(id(backend))
+        self._release(backend)
 
 
 class PriorityBatch:
@@ -173,7 +191,7 @@ class PriorityBatch:
 
     def __init__(self, gate: CapacityGate, backend: Backend, count: int) -> None:
         self._gate, self._backend, self._unentered = gate, backend, count
-        gate._reserve_waiting(backend, count)  # noqa: SLF001 -- owned friend helper of CapacityGate
+        gate._reserve_waiting(count)  # noqa: SLF001 -- owned friend helper of CapacityGate
 
     @asynccontextmanager
     async def slot(self) -> AsyncIterator[None]:
@@ -183,7 +201,7 @@ class PriorityBatch:
 
     def close(self) -> None:
         if self._unentered:
-            self._gate._release_waiting(self._backend, self._unentered)  # noqa: SLF001 -- owned friend helper
+            self._gate._release_waiting(self._unentered)  # noqa: SLF001 -- owned friend helper
             self._unentered = 0
 
 

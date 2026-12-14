@@ -531,9 +531,10 @@ split  <=>  B > 4  and  I - X >= 2 * B
 allowances defined below. Otherwise one discovery attempt holds every target. A change of
 only host-decided targets plans no attempt. No setting selects another rule; a profile
 that still sets `[pipeline] assignment_policy` is refused before any review work. Split
-attempts run concurrently under one
-`anyio.CapacityLimiter(effective_fanout_concurrency(10, backend))` per backend (by
-default ten at a time on Pi, eight on Claude and Codex and two on Antigravity;
+attempts and optional background enrichments share one review-wide `CapacityGate` bounded by
+`effective_fanout_concurrency(10, backend)` across active backends so priority work always
+precedes background work and aggregate concurrency stays within the active fan-out envelope
+(by default ten at a time on Pi, eight on Claude and Codex and two on Antigravity;
 `DAYDREAM_FANOUT_CONCURRENCY` sets a hint up to ten), each in a forked trajectory.
 `settings.assignment_policy` records `name` (`broad`), `decomposed`,
 `planned_assignments` and `cross_assignment` (`required` or `not_applicable`).
@@ -845,7 +846,7 @@ Explicitly configured `discovery_fast` and `challenge_fast` overrides take prece
 System 1 fast-tier environment variables; env-configured hosted fast tiers inherit their
 base phase's provider and are likewise validated against `models.json` (when present)
 before model work. The hosted defaults and preferred example are `nous` /
-`deepseek/deepseek-v4.1-flash-1017`; these are configurable choices, not an allowlist, and
+`deepseek/deepseek-v4.1-flash-1214`; these are configurable choices, not an allowlist, and
 ordinary Pi defaults are unchanged. Every bound hosted phase passes `validate_hosted()`
 before model work (and before Git capture on non-immutable requests), and resolved
 per-phase settings are recorded in sealed `settings["hosted_policy"]["phases"]` and

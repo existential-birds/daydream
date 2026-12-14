@@ -7,8 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Hosted committed reviews default to `deepseek/deepseek-v4.1-flash-1214`:** `CommittedReviewRequest.model` now
+  defaults to the new DeepSeek V4.1 Flash checkpoint, and `daydream.pricing.MODEL_PRICES` prices it at `$0.10`
+  input and `$0.40` output per 1M tokens (cached input falls back to the input price). `1017` pricing is retained
+  for existing runs.
+
 ### Fixed
 
+- **Bounded host-tool validation rejections without echoing extra keys:** `host_tool_state.rejection()` no longer
+  echoes untrusted `extra_forbidden` key names in validation rejections—reporting `"unexpected field"` at the
+  declared parent location instead—and packs whole error details within `MAX_REJECTION_BYTES` (raw and
+  post-redaction) with a clean fallback instead of clipping mid-token.
+- **Review-wide aggregate concurrency and priority across distinct phase backends ([#2133](https://github.com/existential-birds/daydream/issues/2133)):**
+  `CapacityGate` now enforces aggregate concurrency limits and discovery/challenge slot priority across all backends
+  bound to a review rather than per backend instance, preventing concurrent `change_summary` runs on a distinct phase
+  backend from starting while priority batches are queued or exceeding the active fan-out limit.
 - **Bounded, non-echoing enrichment validation rejections ([#2132](https://github.com/existential-birds/daydream/issues/2132)):**
   Enrichment schema rejections omit untrusted extra field names (top-level and nested) instead of echoing them, and
   enforce `MAX_REJECTION_BYTES` (accounting for redaction and `; +N more` suffixes) from the first error onward,
