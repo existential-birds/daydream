@@ -240,8 +240,7 @@ async def _owned(resolved: _Resolved, private_base: Path | None) -> int:
     fixing, flow = isinstance(spec.mode, FixLoopMode), spec.mode if isinstance(spec.mode, FlowMode) else None
     request = WorkspaceRequest(
         branch=spec.branch, base=spec.git.base, ephemeral=spec.worktree, copy=fixing,
-        copy_paths=repo.workspace.copy_paths, allow_unborn=flow is not None and flow.allow_unborn,
-        extra_copy=spec.mode.copy if isinstance(spec.mode, FixLoopMode) else ())
+        copy_paths=repo.workspace.copy_paths, allow_unborn=flow is not None and flow.allow_unborn)
     dump = _absolute(spec.archive.directory) if isinstance(spec.archive, DumpBundle) else None
     async with (
         open_workspace(target_dir, request, private_owner=owner, auth=github.execution.auth,
@@ -290,8 +289,7 @@ async def _dispatch(session: RunSession, run_artifacts: RunArtifacts) -> int:
             f"cwd is on the base branch {work.base_branch!r} -- there's nothing to review against itself.\n"
             "Either:\n"
             "  - check out a feature branch in this worktree and re-run, or\n"
-            "  - run with --branch <feature-branch> to review the server's version, or\n"
-            "  - run with --worktree to force ephemeral isolation."
+            "  - run with --branch <feature-branch> to review the server's version."
         )
     return await run_review(session, run_artifacts)
 

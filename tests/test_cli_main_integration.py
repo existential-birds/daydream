@@ -112,24 +112,6 @@ def test_cli_main_only_fix_selects_fixing(
             "run daydream from a repository or pass its directory"], prompts)
 
 
-@pytest.mark.usefixtures("fake_gh")
-def test_cli_main_rejects_workspace_copy_traversal(repo_with_origin: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reject traversal through --copy with exit 1 and no external-file/worktree residue.
-
-    --worktree reaches copying before the ordinary WrongBranch guard."""
-    _silence_all(monkeypatch)
-    install_stub_backend(monkeypatch, repo_with_origin)
-    monkeypatch.setattr("daydream.runner.print_error", lambda *_a, **_kw: None)
-
-    code = _cli_main_exit(
-        monkeypatch, str(repo_with_origin), "--fix", "--yes", "--worktree", "--copy", "safe.txt",
-        "--copy", "../outside-source.txt",
-    )
-    assert code == 1
-    wt_root = repo_with_origin / ".daydream" / "worktrees"
-    assert not wt_root.exists() or not any(wt_root.iterdir())
-
-
 def test_cli_main_pre_config_failure_diagnoses_only_with_a_real_verbose_token(
     git_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

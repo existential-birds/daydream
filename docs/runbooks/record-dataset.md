@@ -1,6 +1,6 @@
 # Record dataset workflow
 
-Review runs with `--capture-data` (or `--dataset-store DIR`) commit one immutable
+Review runs with `--capture-data [DIR]` (default `~/.daydream/dataset`) commit one immutable
 `daydream.run.v6` record to the private local store; core `daydream` never uploads.
 Publication, download, snapshots, harvest, adjudication, corpus projection and System 1
 calibration live in the `daydream-research` workspace package

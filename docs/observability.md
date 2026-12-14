@@ -4,13 +4,13 @@ Read before changing tracing, timing, billing, or backend lifecycle evidence.
 Tracing is operator-controlled and off by default. Repository config cannot
 activate it or choose credentials/endpoints. CLI `--trace-to` replaces
 `DAYDREAM_TRACE_TO`; `--no-tracing` overrides both. Full content is the default;
-`--trace-content metadata` omits conversation/tool payloads and exception text.
+`DAYDREAM_TRACE_CONTENT=metadata` omits conversation/tool payloads and exception text.
 [Local evidence](#local-evidence) is always recorded and needs no destination.
 
 ```bash
 export LANGSMITH_PROJECT=daydream
 # Set LANGSMITH_API_KEY in the launching environment.
-daydream review /path/to/project --trace-to langsmith --trace-content metadata
+DAYDREAM_TRACE_CONTENT=metadata daydream review /path/to/project --trace-to langsmith
 ```
 
 HoneyHive needs `HH_API_KEY` and the deployment's `HH_API_URL`. Generic `otlp`

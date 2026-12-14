@@ -14,8 +14,8 @@ daydream review /path/to/checkout --non-interactive \
 
 ## Guarantees
 
-When `--approved-head-sha` pins a local review of a checkout in place (no `--branch`,
-`--pr-number` or `--worktree`, which fetch or ask GitHub):
+When `--approved-head-sha` pins a local review of a checkout in place (no `--branch` or
+`--pr-number`, which fetch or ask GitHub):
 
 - **Offline from GitHub.** The run resolves provenance from the checkout only. It makes no
   GitHub API request, runs no `gh` command and needs no GitHub credentials; App credential
@@ -46,8 +46,11 @@ When `--approved-head-sha` pins a local review of a checkout in place (no `--bra
 | `--result-out PATH` | Write the result file. Refused with `--comment`, `--fix` or `--findings-out`. |
 | `--ignore-path PATH` | Exclude a path from the analysed diff (repeatable). |
 | `--dump-artifacts DIR` | Also merge the run bundle into `DIR`. |
-| `--capture-data`, `--dataset-store DIR` | Also commit the run record to a local store. |
+| `--capture-data [DIR]` | Also commit the run record to a local store (default `DIR`: `~/.daydream/dataset`). |
 | `--backend`, `--model`, `--reasoning-effort`, `--review-profile` | Model selection, as for any review. |
+
+Existing automation's spellings stay accepted but are hidden from `--help` and `--help-all`:
+`--dataset-store DIR` (as `--capture-data DIR`), `--no-capture-data` and `--no-tracing`.
 
 The analysed diff is the bundle's `diff.patch`: `git diff MERGE_BASE HEAD` without external
 diff or text conversion, with `a/` and `b/` prefixes, with the review's own outputs

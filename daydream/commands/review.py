@@ -56,20 +56,18 @@ def add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = T
     tracing = parser.add_mutually_exclusive_group()
     tracing.add_argument("--trace-to", action="append", default=None, metavar="NAME", help=advanced(
         "Export OpenLLMetry traces to a destination (langsmith, honeyhive, otlp, or a Hooks exporter); repeatable"))
-    tracing.add_argument("--no-tracing", action="store_true",
-                         help=advanced("Disable tracing, including DAYDREAM_TRACE_TO"))
-    parser.add_argument("--trace-content", choices=("full", "metadata"), default=None, help=advanced(
-        "Trace content: full captures redacted messages and tools; metadata omits content"))
+    tracing.add_argument("--no-tracing", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--trajectory", metavar="PATH", type=Path, dest="trajectory_path", help=advanced(
         "Copy the run's root evidence document (typed JSONL records) to PATH (default: publish "
         f"<target>/.daydream/{RUNS_DIRNAME}/<session_id>/{RUN_DOCUMENT_NAME} with its sibling documents after "
         "finalization; explicit external paths receive live updates)"))
-    parser.add_argument("--capture-data", action="store_true", dest="dataset_capture", help=advanced(
-        "Capture validated run evidence in the private local JSONL store (opt-in)"))
+    parser.add_argument("--capture-data", nargs="?", const=True, type=Path, dest="dataset_capture", metavar="DIR",
+                        help=advanced("Capture validated run evidence in a private local JSONL store "
+                                      "(default DIR: ~/.daydream/dataset; opt-in)"))
+    # Accepted spellings kept for existing automation: an opt-out and the store directory alone.
     parser.add_argument("--no-capture-data", action="store_true", dest="dataset_capture_disabled",
-                        help=advanced("Disable local JSONL run-record capture"))
-    parser.add_argument("--dataset-store", type=Path, dest="dataset_store_path", metavar="DIR", help=advanced(
-        "Local JSONL store directory (default: ~/.daydream/dataset); enables data capture"))
+                        help=argparse.SUPPRESS)
+    parser.add_argument("--dataset-store", type=Path, dest="dataset_store_path", help=argparse.SUPPRESS)
     parser.add_argument("--dump-artifacts", metavar="DIR", help=advanced(
         "Merge the finalized run bundle (evidence documents, review output, deep artifacts, diffs, findings) "
         "into DIR for CI upload. Preserves unrelated destination files. Always copies exact assembled bytes, "
@@ -78,7 +76,7 @@ def add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = T
 
 
 def _add_agent_arguments(parser: argparse.ArgumentParser, advanced: Helper) -> None:
-    parser.add_argument("--review-profile", metavar="PATH", dest="review_profile_path", help=(
+    parser.add_argument("--review-profile", metavar="PATH", dest="review_profile_path", help=advanced(
         "Explicit review-profile TOML path (highest-precedence source; beats DAYDREAM_REVIEW_PROFILE, "
         "the repo-committed review_profile setting, and the packaged default)"))
     parser.add_argument("--backend", "-b", choices=["claude", "codex", "pi", "antigravity"], help=(
@@ -86,7 +84,7 @@ def _add_agent_arguments(parser: argparse.ArgumentParser, advanced: Helper) -> N
     parser.add_argument("--model", "-m", metavar="MODEL", help=(
         "Global default model across phases (default: config file, then the per-backend table). "
         "This global --model takes precedence over any per-phase config-file override."))
-    parser.add_argument("--reasoning-effort", metavar="EFFORT", help=(
+    parser.add_argument("--reasoning-effort", metavar="EFFORT", help=advanced(
         "Global reasoning-effort override (e.g. low, medium, high). Consumed by every backend through its "
         "native knob: Codex as -c model_reasoning_effort=<EFFORT>, Claude as --effort, Pi as --thinking, "
         "Antigravity as --effort. Takes precedence over any per-phase config-file override."))
@@ -105,7 +103,7 @@ def _resolve_cli_observability(parser: argparse.ArgumentParser, args: argparse.N
     """Turn invalid operator settings into the same actionable CLI errors as invalid flags."""
     try:
         return resolve_observability_config(
-            destinations=args.trace_to, disabled=args.no_tracing, content=args.trace_content)
+            destinations=args.trace_to, disabled=args.no_tracing)
     except ObservabilityError as exc:
         parser.error(str(exc))
 
@@ -115,7 +113,8 @@ def spec_from_args(
     git: GitTarget | None = None, review: ReviewOptions | None = None, result_path: Path | None = None,
 ) -> RunSpec:
     """Build the run request from shared flags; repository policy loads in the runner after target resolution."""
-    capture = not args.dataset_capture_disabled and (args.dataset_capture or args.dataset_store_path is not None)
+    store = args.dataset_capture if isinstance(args.dataset_capture, Path) else args.dataset_store_path
+    capture = not args.dataset_capture_disabled and (args.dataset_capture is not None or store is not None)
     git, review = git or LocalCheckout(), review or ReviewOptions()
     pinned = (isinstance(mode, LocalReviewMode) and isinstance(git, LocalCheckout) and not git.worktree
               and review.approved_head_sha)
@@ -129,7 +128,7 @@ def spec_from_args(
             Path(args.review_profile_path) if args.review_profile_path else None)),
         evidence=EvidenceOptions(observability=_resolve_cli_observability(parser, args),
                                  trajectory_path=args.trajectory_path, result_path=result_path,
-                                 capture=capture, store_path=args.dataset_store_path),
+                                 capture=capture, store_path=store),
         archive=DumpBundle(Path(args.dump_artifacts)) if args.dump_artifacts else NoArchive(),
         presentation=Presentation(log_mode=args.log_mode),
         github=LocalRepo() if pinned else DiscoverRepo(),
@@ -177,8 +176,6 @@ def _build_main_parser(*, full_help: bool = False, commands: str = "") -> argpar
 
 def _add_review_modifiers(parser: argparse.ArgumentParser, advanced: Helper) -> None:
     """Selection modifiers and opt-in switches; advanced ones are hidden until --help-all."""
-    parser.add_argument("--worktree", action="store_true", dest="force_worktree",
-                        help=advanced("Force ephemeral worktree even when --branch is omitted."))
     parser.add_argument("--test-command", help=advanced(
         "Canonical test command (issue #726), split with shell-style quoting and run without a shell from the "
         "repository root, so pipes, &&, globs and VAR=value prefixes are not interpreted; wrap them in a script. "
@@ -188,8 +185,6 @@ def _add_review_modifiers(parser: argparse.ArgumentParser, advanced: Helper) -> 
     parser.add_argument("--approve-on-clean", action="store_true", help=advanced(
         "Approve the PR when every finding of a complete review is low severity (issue #343): "
         "post event: 'APPROVE' instead of 'COMMENT'."))
-    parser.add_argument("--copy", action="append", default=[], metavar="PATH", dest="extra_copy", type=Path,
-                        help=advanced("Extra path to copy into ephemeral worktree (repeatable)."))
     parser.add_argument("--findings-out", metavar="PATH", help=advanced(
         "Write a strict-schema findings artifact for `daydream post-findings` (Phase A emission; "
         "not with --comment or --fix)."))
@@ -222,7 +217,7 @@ def _add_review_modifiers(parser: argparse.ArgumentParser, advanced: Helper) -> 
 
 def _review_mode(args: argparse.Namespace) -> RunMode:
     if args.fix:
-        return FixLoopMode(test_command=args.test_command, copy=tuple(args.extra_copy))
+        return FixLoopMode(test_command=args.test_command)
     if args.comment:
         return PRCommentMode()
     return LocalReviewMode() if args.findings_out is None else FindingsExportMode(Path(args.findings_out))
@@ -230,10 +225,10 @@ def _review_mode(args: argparse.Namespace) -> RunMode:
 
 def _git_target(args: argparse.Namespace) -> GitTarget:
     if args.pr_number is not None:
-        return PinnedPRTarget(number=args.pr_number, branch=args.branch, base=args.base, worktree=args.force_worktree)
+        return PinnedPRTarget(number=args.pr_number, branch=args.branch, base=args.base)
     if args.branch is not None:
         return BranchTarget(branch=args.branch, base=args.base)
-    return LocalCheckout(base=args.base, worktree=args.force_worktree)
+    return LocalCheckout(base=args.base)
 
 
 def _refuse_conflicts(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:

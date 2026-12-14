@@ -125,10 +125,9 @@ class FindingsExportMode:
 
 @dataclass(frozen=True)
 class FixLoopMode:
-    """Review, then fix, test, commit and push behind the fix gate; ``copy`` adds ignored files to the worktree."""
+    """Review, then fix, test, commit and push behind the fix gate."""
 
     test_command: str | None = None
-    copy: tuple[Path, ...] = ()
 
 
 class FlowMode[SessionT = Never, ArtifactsT = Never](ABC):

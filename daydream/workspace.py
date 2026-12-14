@@ -46,8 +46,8 @@ class WorkspaceRequest:
     """Which checkout to open: in place, or a detached worktree when ``branch`` or ``ephemeral`` asks.
 
     ``copy`` copies ignored support files into a worktree: ``copy_paths`` (``[workspace] copy``)
-    replaces the ignored ``.env*`` defaults and ``extra_copy`` adds to either. ``allow_unborn``
-    admits an unborn checkout for flows without commit anchors.
+    replaces the ignored ``.env*`` defaults. ``allow_unborn`` admits an unborn checkout for flows
+    without commit anchors.
     """
 
     branch: str | None = None
@@ -55,7 +55,6 @@ class WorkspaceRequest:
     ephemeral: bool = False
     copy: bool = False
     copy_paths: Sequence[str] | None = None
-    extra_copy: Sequence[Path] = ()
     allow_unborn: bool = False
 
 
@@ -138,7 +137,7 @@ async def open_workspace(
         code.run(lambda: git.worktree_add(worktree, ref))
         if request.copy:
             code.run(lambda: CodeWorkspace(worktree).run(lambda: copy_files_into_ephemeral(
-                source, worktree, configured=request.copy_paths, extra=request.extra_copy)))
+                source, worktree, configured=request.copy_paths)))
         yield CodeWorkspace(worktree).run(lambda: _anchored(worktree, source, base, run_id))
     finally:
         try:
@@ -207,9 +206,9 @@ class AuditWorkspace:
 
 
 def copy_files_into_ephemeral(
-    source: Path, dest: Path, *, configured: Sequence[str] | None = None, extra: Sequence[Path] = (),
+    source: Path, dest: Path, *, configured: Sequence[str] | None = None,
 ) -> None:
-    """Copy configured support files, then additive ``extra`` entries, in first-seen order.
+    """Copy configured support files in first-seen order.
 
     ``configured`` replaces the defaults: ignored .env/.env.local/.env.* files. Missing entries
     and non-files are skipped. Every entry is validated against both roots before anything is
@@ -221,7 +220,7 @@ def copy_files_into_ephemeral(
         entries = [path for path in dict.fromkeys(map(Path, defaults)) if git.check_ignore(str(path))]
     else:
         entries = [Path(path) for path in configured]
-    unique = list(dict.fromkeys([*entries, *extra]))
+    unique = list(dict.fromkeys(entries))
     for entry in unique:
         _check_copy_path(entry, source, "source")
         _check_copy_path(entry, dest, "destination")

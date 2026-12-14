@@ -23,12 +23,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exits 1 with an error.
 - **Prompts off without a terminal:** first-run docs drop `--non-interactive`, which stays accepted,
   because prompts are already off without a TTY or when `CI` is set.
+- **Smaller default help:** `--review-profile` and `--reasoning-effort` move to `--help-all`; both parse
+  as before.
+- **Capture store:** `--capture-data [DIR]` takes the local store directory (default
+  `~/.daydream/dataset`). `--dataset-store DIR`, `--no-capture-data` and `--no-tracing` stay accepted with
+  unchanged behavior but are hidden from `--help` and `--help-all`, so existing automation such as
+  `--capture-data --dataset-store DIR` keeps working.
 
 ### Removed
 
 - **Review report cleanup:** the end-of-run "Cleanup review output after completion?" prompt and the
   `--cleanup` / `--no-cleanup` flags are gone. Daydream never deletes `.review-output.md`; remove it
   yourself when you no longer need it. Scripts that pass either flag must drop it.
+- **`--trace-content`:** set `DAYDREAM_TRACE_CONTENT=metadata` (or `full`) instead.
+- **`--copy PATH`:** list ignored support files under `[workspace] copy` in the repository config instead.
+  Embedders lose `FixLoopMode.copy` for the same reason.
+- **`--worktree`:** a local review runs in the checkout; `--branch BRANCH` still reviews `origin/BRANCH` in
+  an ephemeral worktree.
 
 ## [0.51.0] - 2026-12-14
 
