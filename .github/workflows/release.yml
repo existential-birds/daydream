@@ -95,7 +95,9 @@ jobs:
                   sys.exit(f"{kind} metadata {msg['Name']}=={msg['Version']} does not match tag {tag}")
           PY
       - name: Validate distribution metadata
-        run: uv run --locked --only-group dev --no-install-workspace twine check --strict dist/*
+        run: |
+          uv sync --locked --only-group dev --no-install-workspace
+          uv run --no-sync twine check --strict dist/*
       - name: Upload distribution artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
