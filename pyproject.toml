@@ -1,6 +1,6 @@
 [project]
 name = "daydream-review"
-version = "0.55.2"
+version = "0.56.0"
 description = "Agentic AI code review CLI for Git changes (Claude, Codex, Pi) that challenges each finding before reporting it"
 readme = "README.md"
 license = "Apache-2.0"
