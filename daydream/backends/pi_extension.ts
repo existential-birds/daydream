@@ -2,6 +2,7 @@
 import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { getCurrentTools } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const emit = (value: object) =>
@@ -207,7 +208,8 @@ function readPacket(): any {
 }
 
 export default async function (pi: ExtensionAPI) {
-  let packet: any = {}, failed = false, sourceReady = false, terminalCallId: string | undefined, lastPrompt: string | undefined;
+  let packet: any = {}, failed = false, sourceReady = false, terminalCallId: string | undefined;
+  let lastContext: object | undefined;
   let upstreamProvider: string | undefined, promptTokenIds: number[] | undefined;
   let tokenIds: number[] = [], logprobs: Array<Record<string, unknown>> = [];
   let truncated = false, tokenIdsDropped = false;
@@ -366,11 +368,14 @@ export default async function (pi: ExtensionAPI) {
     }
   });
   pi.on("tool_execution_end", (_event, ctx) => failed && host && ctx.abort());
-  pi.on("agent_start", async (_event, ctx) => {
-    const prompt = ctx?.getSystemPrompt?.();
-    if (typeof prompt === "string" && prompt && prompt !== lastPrompt) {
-      lastPrompt = prompt;
-      await emit({ type: "daydream_system_prompt", system_prompt: prompt });
+  pi.on("context_with_system", async ({ messages }, ctx) => {
+    // Resolve Pi's ordered transcript declarations, including changes since the previous turn.
+    const tools = getCurrentTools(messages).map(({ name, description, parameters }) =>
+      ({ name, description, parameters }));
+    const context = { type: "daydream_system_prompt", system_prompt: ctx.getSystemPrompt(), tools };
+    if (!isDeepStrictEqual(context, lastContext)) {
+      lastContext = context;
+      await emit(context);
     }
   });
   pi.on("before_provider_request", event => {

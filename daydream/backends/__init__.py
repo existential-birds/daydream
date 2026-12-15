@@ -251,7 +251,7 @@ class RequestControls:
 
 @dataclass
 class RequestEvent:
-    """Effective request after adapter transformations; observers may see a recorded system prompt."""
+    """Effective request after adapter transformations. Tools are ordered, [] for none, None if unavailable."""
     prompt: str
     controls: RequestControls
     system_prompt: str | None = None

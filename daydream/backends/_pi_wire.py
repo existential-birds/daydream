@@ -185,6 +185,13 @@ class Result(Wire):
         return details
 
 
+class Tool(Wire):
+    """Just the declaration, excluding Pi's extension metadata and source paths."""
+    name: str
+    description: str
+    parameters: dict[str, JsonValue]
+
+
 class Event(StreamMeta):
     """One native or extension event; the type selects which of these independently admitted fields apply."""
 
@@ -192,6 +199,7 @@ class Event(StreamMeta):
     message: Annotated[Message, Obj] = Message()
     assistantMessageEvent: Annotated[Update, Obj] = Update()
     system_prompt: Soft[str] = None
+    tools: Soft[list[Tool]] = None
     sampling: Soft[Sampling] = None
     status: Soft[Annotated[int, Field(ge=100, le=599)]] = None
     headers: Soft[dict[str, JsonValue]] = None

@@ -325,9 +325,9 @@ def _assert_discovery_evidence(
     _, raw_doc = recorder.reference().validated("run-oneshot")
     doc = cast("dict[str, Any]", raw_doc)
     extra = doc["extra"]
-    contexts = extra["request_contexts"]
-    assert len(contexts) == 1
-    recorded_prompt = next(iter(contexts.values()))["system_prompt"]
+    (context,) = extra["request_contexts"].values()
+    assert (context["tools"], context["tools_sha256"]) == ([], hashlib.sha256(b"[]").hexdigest())
+    recorded_prompt = context["system_prompt"]
     assert "SECRET_OPERATOR_CANARY_RULE_99" not in recorded_prompt
     assert "[withheld:" in recorded_prompt
 
@@ -392,6 +392,7 @@ async def test_discovery_one_shot_direct_admission_records_evidence_and_provenan
         "https://api.example.com/v1/chat/completions", "Bearer sk-test-secret-123456", "ok"
     )
     assert (req_body["model"], req_body["temperature"]) == (_MODEL, 0)
+    assert "tools" not in req_body
     assert req_body["response_format"]["json_schema"]["schema"] == ONE_SHOT_SCHEMAS["discovery"]
     assert ONE_SHOT_SEARCH_GUIDANCE in req_body["messages"][0]["content"]
     assert "SECRET_OPERATOR_CANARY_RULE_99" in req_body["messages"][0]["content"]
