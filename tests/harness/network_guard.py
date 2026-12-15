@@ -1,11 +1,11 @@
 """Fail any test that tries to reach the network beyond this host (#2164).
 
 Tests must stub HTTP transports: a live endpoint is slow when the network is open, flaky when
-it isn't, and can spend money with a real key. The root ``conftest.py`` installs this guard once
-per pytest process, before any test module loads, so it covers every testpath (``tests`` and each
-package) and no fixture or ``monkeypatch.undo()`` can lift it. Loopback and Unix sockets stay
-allowed for local fakes; proxy variables are dropped so neither the suite nor its subprocesses can
-tunnel out through a local proxy.
+it isn't, and can spend money with a real key. Pytest's ``addopts`` loads this module as a plugin
+(``-p``), so the guard is installed once per pytest process before any test module loads. It
+covers every testpath (``tests`` and each package), and no fixture or ``monkeypatch.undo()`` can
+lift it. Loopback and Unix sockets stay allowed for local fakes; proxy variables are dropped so
+neither the suite nor its subprocesses can tunnel out through a local proxy.
 """
 
 from __future__ import annotations
