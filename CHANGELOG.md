@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.55.0] - 2026-12-15
+
 ### Added
 
 - **Offline System 1 calibration ([#2157](https://github.com/existential-birds/daydream/issues/2157)):**
@@ -4453,7 +4455,8 @@ Initial release of Daydream - an automated code review and fix loop using the Cl
 - `rich` - Terminal UI components
 - `pyfiglet` - ASCII art header generation
 
-[unreleased]: https://github.com/existential-birds/daydream/compare/v0.54.0...HEAD
+[unreleased]: https://github.com/existential-birds/daydream/compare/v0.55.0...HEAD
+[0.55.0]: https://github.com/existential-birds/daydream/compare/v0.54.0...v0.55.0
 [0.54.0]: https://github.com/existential-birds/daydream/compare/v0.53.0...v0.54.0
 [0.53.0]: https://github.com/existential-birds/daydream/compare/v0.52.0...v0.53.0
 [0.52.0]: https://github.com/existential-birds/daydream/compare/v0.51.0...v0.52.0
