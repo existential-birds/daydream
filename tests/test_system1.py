@@ -75,9 +75,10 @@ def _s1_client(handler: Handler, **client: object) -> s1.System1Client:
     return _CLIENT(config, transport=httpx.MockTransport(handler))
 
 
-def _patch_s1(monkeypatch: pytest.MonkeyPatch, handler: Handler) -> None:
-    monkeypatch.setattr("daydream.system1.System1Client",
-                        lambda cfg: _CLIENT(cfg, transport=httpx.MockTransport(handler)))
+def _patch_s1(monkeypatch: pytest.MonkeyPatch, handler: Handler, target: str = "daydream.system1.System1Client",
+              ) -> None:
+    """Serve ``handler`` from every client built through ``target`` (the name the code under test looks up)."""
+    monkeypatch.setattr(target, lambda cfg: _CLIENT(cfg, transport=httpx.MockTransport(handler)))
 
 
 def _target_ans(*, non_behavioral: float, cross_file: float, tier: str, risk: float | None,
