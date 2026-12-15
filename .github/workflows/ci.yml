@@ -1,324 +1,34 @@
 name: CI
-run-name: ${{ inputs.benchmark_id && format('CI benchmark {0}', inputs.benchmark_id) || '' }}
+
+on:
+  pull_request:
+    branches: [main, master]
 
 permissions:
   contents: read
-  actions: read
-  pull-requests: read
 
-on:
-  push:
-    branches: [main, master]
-  pull_request:
-    branches: [main, master]
-  merge_group:
-    types: [checks_requested]
-  workflow_dispatch:
-    inputs:
-      benchmark_id:
-        description: Unique benchmark dispatch identity
-        type: string
-        default: ""
-      test_jobs:
-        description: Pytest jobs (1..20; 1 is the eight-worker benchmark baseline)
-        type: string
-        default: "8"
-
-# Only superseded PR runs are cancelled. Push runs have a unique group so
-# every main/master commit keeps its own verification run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
-  plan:
-    runs-on: ubuntu-24.04
-    outputs:
-      mode: ${{ steps.plan.outputs.mode }}
-      full: ${{ steps.plan.outputs.full }}
-      count: ${{ steps.shards.outputs.count }}
-      matrix: ${{ steps.shards.outputs.matrix }}
-      workers: ${{ steps.shards.outputs.workers }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Plan CI gate
-        id: plan
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci_plan.py plan
-      - name: Plan pytest shards
-        id: shards
-        env:
-          TEST_JOBS: ${{ inputs.test_jobs || '8' }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          count = int(os.environ["TEST_JOBS"])
-          if not 1 <= count <= 20:
-              raise ValueError("Pytest job count must be between 1 and 20")
-          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
-              output.write(f"count={count}\nworkers={8 if count == 1 else 4}\n")
-              output.write(f"matrix={json.dumps({'index': list(range(count))})}\n")
-          PY
-
-  static-checks:
-    needs: plan
-    if: needs.plan.outputs.count != '1'
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14"
-      - name: Set up uv
-        if: needs.plan.outputs.mode != 'reuse'
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      - name: Verify uv.lock is in sync
-        if: needs.plan.outputs.mode != 'reuse'
-        run: make lockcheck
-      - name: Install dependencies
-        if: needs.plan.outputs.mode != 'reuse'
-        run: make install
-      - name: Lint with ruff
-        if: needs.plan.outputs.mode != 'reuse'
-        run: make lint
-      - name: Check cognitive complexity
-        if: needs.plan.outputs.mode != 'reuse'
-        run: make complexity
-      - name: Check architecture ratchets
-        if: needs.plan.outputs.mode != 'reuse'
-        run: make arch-lint
-      - name: Check import boundaries
-        if: needs.plan.outputs.mode != 'reuse'
-        run: make import-lint
-      - name: Run vulture
-        if: needs.plan.outputs.full == 'true'
-        run: make deadcode
-      - name: Type check with mypy
-        if: needs.plan.outputs.full == 'true'
-        run: make typecheck
-      - name: Install packaged runtimes
-        if: needs.plan.outputs.full == 'true'
-        run: make package-check
-      - name: Run script unit tests
-        if: needs.plan.outputs.full == 'true'
-        run: make test-scripts
-      - name: Naming grep-gate
-        run: make check-naming
-      - name: Lint workflows with actionlint
-        run: make actionlint
-
-  test-shard:
-    needs: plan
-    if: needs.plan.outputs.full == 'true' && needs.plan.outputs.count != '1'
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14"
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      - name: Verify uv.lock is in sync
-        run: make lockcheck
-      - name: Install dependencies
-        run: make install
-      - name: Run pytest shard
-        env:
-          SHARD_INDEX: ${{ matrix.index }}
-          SHARD_COUNT: ${{ needs.plan.outputs.count }}
-          PYTEST_WORKERS: ${{ needs.plan.outputs.workers }}
-        run: >-
-          uv run python scripts/ci_shard.py run
-          --index "$SHARD_INDEX" --count "$SHARD_COUNT" --workers "$PYTEST_WORKERS"
-          --output "shard-$SHARD_INDEX"
-      - name: Upload shard evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: shard-${{ matrix.index }}
-          overwrite: true
-          path: shard-${{ matrix.index }}/
-          if-no-files-found: error
-
-  coverage:
-    needs: [plan, test-shard]
-    if: always() && needs.plan.result == 'success' && needs.plan.outputs.full == 'true' && needs.plan.outputs.count != '1'
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14"
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      - name: Verify uv.lock is in sync
-        run: make lockcheck
-      - name: Install dependencies
-        run: make install
-      - name: Download all shard evidence
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: shard-*
-          path: shard-evidence
-      - name: Combine and enforce branch coverage
-        env:
-          SHARD_COUNT: ${{ needs.plan.outputs.count }}
-        run: uv run python scripts/ci_shard.py combine --diagnostic --count "$SHARD_COUNT" --input shard-evidence
-      - name: Check coverage report
-        run: make coverage-report
-      - name: Upload coverage report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage-report
-          overwrite: true
-          path: coverage.xml
-          if-no-files-found: error
-
-  legacy-check:
-    needs: plan
-    # Literal pre-sharding single-job baseline, only for controlled dispatches.
-    if: github.event_name == 'workflow_dispatch' && needs.plan.outputs.count == '1'
-    runs-on: ubuntu-24.04
-    # Keep the measured worker count independent of runner CPU availability.
-    env:
-      PYTEST_WORKERS: "8"
-      PYTEST_REPORT_ARGS: "--junitxml=baseline-tests.xml"
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-
-      # After Python setup, every check below is a gate step in the Makefile: the ordered
-      # check set lives there once (see `make check`). This job adds only the
-      # setup steps and the coverage artifact upload, so a gate change is a
-      # one-file edit.
-
-      # Reads the freshly checked-out committed uv.lock BEFORE `uv sync` can heal
-      # it. Fails if a release bumped pyproject.toml but forgot `uv lock`, so a
-      # stale lock (which breaks `uv sync --locked` for reproducible installs)
-      # can never merge.
-      - name: Verify uv.lock is in sync
-        run: make lockcheck
-
-      - name: Install dependencies
-        # The `install` step syncs all extras so the full suite runs with every
-        # dependency it exercises.
-        run: make install
-
-      - name: Lint with ruff
-        run: make lint
-
-      - name: Check cognitive complexity
-        run: make complexity
-
-      - name: Check architecture ratchets
-        run: make arch-lint
-
-      - name: Run vulture
-        run: make deadcode
-
-      - name: Check import boundaries
-        run: make import-lint
-
-      - name: Type check with mypy
-        run: make typecheck
-
-      - name: Install packaged runtimes
-        run: make package-check
-
-      - name: Naming grep-gate
-        run: make check-naming
-
-      - name: Lint workflows with actionlint
-        run: make actionlint
-
-      - name: Run script unit tests
-        run: make test-scripts
-
-      - name: Run tests
-        # The coverage flags live in the `test` step (not in pyproject addopts),
-        # so targeted runs like `pytest tests/foo.py` stay plain and never trip
-        # the enforced floor even when all their tests pass (#336).
-        run: make test
-
-      - name: Upload coverage report
-        # Machine-readable XML from pytest-cov (--cov-report=xml on the Run tests
-        # step above, #932). Uploaded on every check run so coverage results are
-        # inspectable after any full run, not just green ones.
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ea165f8d65b6e75b540449e92b4886f43607fa02 v7.0.2
-        with:
-          name: coverage-report
-          overwrite: true
-          path: |
-            coverage.xml
-            baseline-tests.xml
-          if-no-files-found: error
-
-
   check:
-    needs: [plan, static-checks, test-shard, coverage, legacy-check]
-    if: always()
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
-      - name: Require complete CI gate
-        env:
-          PLAN_RESULT: ${{ needs.plan.result }}
-          MODE: ${{ needs.plan.outputs.count == '1' && 'baseline' || needs.plan.outputs.mode }}
-          BASELINE_RESULT: ${{ needs.legacy-check.result }}
-          STATIC_RESULT: ${{ needs.static-checks.result }}
-          SHARD_RESULT: ${{ needs.test-shard.result }}
-          COVERAGE_RESULT: ${{ needs.coverage.result }}
-        run: |
-          test "$PLAN_RESULT" = success
-          python3 scripts/ci_shard.py gate --mode "$MODE" --static-result "$STATIC_RESULT" --shard-result "$SHARD_RESULT" --coverage-result "$COVERAGE_RESULT" --baseline-result "$BASELINE_RESULT"
-      # Implicit success() prevents publication after any failed dependency.
-      - name: Record successful merge-group tree
-        if: github.event_name == 'merge_group' && needs.plan.outputs.full == 'true'
-        run: python3 scripts/ci_plan.py record --proof-dir "${{ runner.temp }}/ci-proof"
-      - name: Upload successful merge-group tree
-        if: github.event_name == 'merge_group' && needs.plan.outputs.full == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          name: ci-proof
+          python-version: "3.14"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - run: make check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: coverage-report
+          path: coverage.xml
           overwrite: true
-          path: ${{ runner.temp }}/ci-proof/proof.json
-          retention-days: 14
           if-no-files-found: error
