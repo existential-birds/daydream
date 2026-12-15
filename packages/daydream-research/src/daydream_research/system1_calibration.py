@@ -222,7 +222,7 @@ def _calibrate_gate(
         scored.append((p, case.positive, eligible))
         positive_probability = p if gate.gate_when_below else 1.0 - p
         samples.append((positive_probability, case.positive))
-        if case.outcome is not None:
+        if case.outcome in ("accepted", "rejected"):
             finding_samples.append((positive_probability, case.outcome == "accepted"))
     total = len(gate.cases)
     sweep = tuple(_sweep_point(gate, scored, threshold) for threshold in gate.thresholds)
@@ -242,14 +242,18 @@ def _calibrate_gate(
     )
 
 
-async def _evaluate_chunked(client: System1Client, gate: _Gate) -> list[DecisionOutcome]:
-    """Replay *gate* cases in bounded chunks so large corpora do not share one batch deadline."""
+async def _predictions(
+    client: System1Client, gate: _Gate, *, recorded: bool,
+) -> tuple[list[Prediction | None], list[DecisionOutcome]]:
+    """Read scores for the selected model or replay in bounded chunks, returning any calls for accounting."""
+    if recorded:
+        return [p if (p := c.recorded) and p.model == client.config.model else None for c in gate.cases], []
     items = [(case.state, gate.questions) for case in gate.cases]
     chunk_size = max(1, client.config.client.max_concurrency * 2)
     outcomes: list[DecisionOutcome] = []
     for start in range(0, len(items), chunk_size):
         outcomes.extend(await client.evaluate_many(items[start : start + chunk_size], record_usage=False))
-    return outcomes
+    return [_live_prediction(gate, o) for o in outcomes], outcomes
 
 
 def _usage_fields(outcomes: Sequence[DecisionOutcome]) -> dict[str, Any]:
@@ -310,12 +314,8 @@ async def run_shadow_calibration(
     calibrations: list[GateCalibration] = []
     finding_samples: list[tuple[float, bool]] = []
     for gate in gates:
-        if recorded:
-            predictions = [p if (p := c.recorded) and p.model == client.config.model else None for c in gate.cases]
-        else:
-            outcomes = await _evaluate_chunked(client, gate)
-            all_outcomes.extend(outcomes)
-            predictions = [_live_prediction(gate, o) for o in outcomes]
+        predictions, outcomes = await _predictions(client, gate, recorded=recorded)
+        all_outcomes.extend(outcomes)
         calibrations.append(_calibrate_gate(gate, predictions, finding_samples))
     target_skip, claim_fast_reject, cross_assignment_noop = calibrations
     return CalibrationReport(
