@@ -123,6 +123,9 @@ def hosted_findings_value(items: Sequence[JsonObject], sealed: SealedReview,
     value: JsonObject = {
         "items": list(items), "terminal_coverage": sealed.terminal_result.model_dump(mode="json"),
         "candidate_claims": [known.candidate(claim, survived=claim.uid in delivered) for claim in sealed.claims]}
+    for key in ("system1_triage", "system1_cross_assignment", "system1_challenge_triage"):
+        if isinstance(rows := sealed.settings.get(key), dict):
+            value[key] = rows
     for name, scorer in (("confidence", sealed.confidence), ("risk", sealed.risk)):
         dumped: JsonObject = scorer.model_dump(mode="json")
         if isinstance(system1 := sealed.settings.get(f"system1_{name}"), dict):

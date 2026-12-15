@@ -9,12 +9,13 @@ only when a flag enables it.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING
 
 from daydream.config import system1_flag_enabled
 from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase
+from daydream.redaction import redact_value
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -79,11 +80,21 @@ async def triage_skips(inputs: StageInputs, env: Mapping[str, str] | None, run_i
 
     hooks.triages, hooks.pending_usage = await triage_targets(client=client, target_diffs=diffs, session_id=run_id)
     gates = client.config.gates
-    hooks.skipped = {target_id: decision for target_id, triage in hooks.triages.items()
-                     if isinstance(decision := triage.skip_decision(gates), FastPath)}
-    if hooks.skipped:
-        settings["system1_triage"] = {"mode": "fast_path", "model": client.config.model,
-                                      "threshold": gates.skip_threshold, "skipped_targets": list(hooks.skipped)}
+    rows: list[JsonValue] = []
+    for target_id, triage in sorted(hooks.triages.items()):
+        decision = triage.skip_decision(gates)
+        reasons: list[JsonValue] = []
+        if isinstance(decision, FastPath):
+            hooks.skipped[target_id] = decision
+        else:
+            reasons.extend(decision.reasons)
+        rows.append({"target_id": target_id, **{k: v for k, v in asdict(triage).items() if k != "model"},
+                     "decision": "escalate" if reasons else "skip", "reasons": reasons})
+    if rows:
+        evidence: dict[str, JsonValue] = {
+            "mode": "fast_path" if gates.skip_non_behavioral else "shadow", "model": client.config.model,
+            "threshold": gates.skip_threshold, "skipped_targets": list(hooks.skipped), "decisions": rows}
+        settings["system1_triage"] = redact_value(evidence)
     return hooks
 
 
@@ -160,17 +171,21 @@ class System1Hooks:
                 client=ready, batches=[_diffs(review, batch) for batch in batches], import_graph=self.import_graph,
                 import_graph_complete=self.graph_complete,
                 admitted_claims=[c.model_dump(mode="json") for c in review.claims.values()], session_id=review.run_id)
-        meta: dict[str, JsonValue] = {"model": plan.model or ready.config.model, "p_cross_needed": plan.p_cross_needed,
-                                      "threshold": gates.cross_assignment_threshold}
+        unfinished = len(review.undecided())
+        meta: dict[str, JsonValue] = {
+            "model": redact_value(plan.model or ready.config.model), "p_cross_needed": plan.p_cross_needed,
+            "requested_model": redact_value(ready.config.model),
+            "threshold": gates.cross_assignment_threshold, "cross_batch_edges": plan.cross_batch_edge_count,
+            "import_graph_complete": plan.import_graph_complete, "injection_flagged": plan.injection_flagged,
+            "unfinished_targets": unfinished}
         if plan.qualifies_for_noop(gate_enabled=gates.gate_cross_assignment, threshold=gates.cross_assignment_threshold,
-                                   unfinished_targets=len(review.undecided())):
+                                   unfinished_targets=unfinished):
             noop: dict[str, JsonValue] = {"action": "noop", **meta}
             settings["system1_cross_assignment"] = noop
             review.record_cross_noop(noop)
             return True
         if plan.p_cross_needed is not None or plan.focused_pairs:
             settings["system1_cross_assignment"] = {"action": "focused", **meta,
-                                                    "cross_batch_edges": plan.cross_batch_edge_count,
                                                     "focused_pairs": len(plan.focused_pairs)}
         return False
 
@@ -196,7 +211,8 @@ class System1Hooks:
                 rejected.append(claim.uid)
         if plan.triages:
             settings["system1_challenge_triage"] = {
-                "model": ready.config.model, "triaged_claims": len(plan.triages), "fast_rejected": [*rejected],
+                "model": redact_value(ready.config.model), "triaged_claims": len(plan.triages),
+                "fast_rejected": [*rejected],
                 "duplicate_clusters": [[*c] for c in plan.duplicate_clusters],
                 "decisions": plan.evidence(gates)}
 

@@ -189,6 +189,9 @@ class Findings(StrictModel):
     items: list[FindingItem]
     terminal_coverage: JsonObject | None
     candidate_claims: Omittable[list[JsonObject]] = None
+    system1_triage: Omittable[JsonObject] = None
+    system1_cross_assignment: Omittable[JsonObject] = None
+    system1_challenge_triage: Omittable[JsonObject] = None
     confidence: JsonObject | None = None
     risk: JsonObject | None = None
 

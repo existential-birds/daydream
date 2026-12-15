@@ -24,6 +24,7 @@ from daydream.system1 import (
     injection_detected,
 )
 from daydream.system1_triage import CLAIM_TRIAGE_QUESTIONS, CROSS_ASSIGNMENT_QUESTIONS
+from daydream_research.system1_cases import Prediction
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -48,18 +49,23 @@ class CalibrationPoint(StrictModel):
     gate_precision: float | None
 
 
-class GateCalibration(StrictModel):
+class ScoreSummary(StrictModel):
+    evaluated_cases: int
+    evaluated_positives: int
+    evaluated_negatives: int
+    brier_score: float | None
+    ece: float | None
+
+
+class GateCalibration(ScoreSummary):
     """One gate's coverage, calibration error, threshold sweep, and recall-floored recommendation."""
 
     name: str
     total_cases: int
-    evaluated_cases: int
     hard_denied_cases: int
     injection_flagged_cases: int
     fallback_cases: int
     total_positives: int
-    brier_score: float | None
-    ece: float | None
     recall_floor: float
     recommended_threshold: float | None
     recommended_gated_fraction: float | None
@@ -79,6 +85,8 @@ class CalibrationReport(StrictModel):
     target_skip: GateCalibration
     claim_fast_reject: GateCalibration
     cross_assignment_noop: GateCalibration
+    recorded: bool
+    finding_outcomes: ScoreSummary
 
 
 def compute_brier_and_ece(samples: Sequence[tuple[float, bool]]) -> tuple[float | None, float | None]:
@@ -105,8 +113,8 @@ def _percentile_ms(latencies_s: Sequence[float], quantile: float) -> float | Non
     return round(ordered[min(len(ordered) - 1, max(0, math.ceil(quantile * len(ordered)) - 1))] * 1000.0, 2)
 
 
-# (gate probability, positive-class probability, model-side live eligibility) from one decided outcome.
-type _Signal = tuple[float, float, bool]
+# (gate probability, model-side eligibility) from one decided outcome.
+type _Signal = tuple[float, bool]
 # (gate probability, positive, live gate eligibility) of one usable case.
 type _Scored = tuple[float, bool, bool]
 
@@ -125,7 +133,7 @@ def _target_signal(outcome: Decided, gates: GateThresholds) -> _Signal | None:
         and tier.choice == "mechanical"
         and risk_score <= SKIP_TIER_RISK_SCORE_MAX
     )
-    return p_no_risk, 1.0 - p_no_risk, eligible
+    return p_no_risk, eligible
 
 
 def _claim_signal(outcome: Decided, gates: GateThresholds) -> _Signal | None:
@@ -133,12 +141,12 @@ def _claim_signal(outcome: Decided, gates: GateThresholds) -> _Signal | None:
     if p_invalid is None:
         return None
     p_search = outcome.noul("needs_repo_search")
-    return p_invalid, 1.0 - p_invalid, p_search is not None and p_search <= gates.local_challenge_search_max
+    return p_invalid, p_search is not None and p_search <= gates.local_challenge_search_max
 
 
 def _cross_signal(outcome: Decided) -> _Signal | None:
     p_needed = outcome.noul("cross_boundary_needed")
-    return None if p_needed is None else (p_needed, p_needed, True)
+    return None if p_needed is None else (p_needed, True)
 
 
 @dataclass(frozen=True)
@@ -172,21 +180,19 @@ def _sweep_point(gate: _Gate, scored: Sequence[_Scored], threshold: float) -> Ca
     )
 
 
-def _score(gate: _Gate, outcomes: Sequence[DecisionOutcome]) -> tuple[list[_Scored], list[tuple[float, bool]], int]:
-    """Return usable (gate probability, positive, live-eligible) triples, Brier samples and injection count."""
-    injections = 0
-    scored: list[_Scored] = []
-    brier_samples: list[tuple[float, bool]] = []
-    for case, outcome in zip(gate.cases, outcomes, strict=True):
-        signal = gate.signal(outcome) if isinstance(outcome, Decided) else None
-        if signal is None:
-            continue
-        gate_prob, pos_prob, eligible = signal
-        injected = injection_detected(outcome)
-        injections += injected
-        scored.append((gate_prob, case.positive, case.gateable and eligible and not injected))
-        brier_samples.append((pos_prob, case.positive))
-    return scored, brier_samples, injections
+def _live_prediction(gate: _Gate, outcome: DecisionOutcome) -> Prediction | None:
+    if not isinstance(outcome, Decided) or (signal := gate.signal(outcome)) is None:
+        return None
+    probability, eligible = signal
+    return Prediction(model=outcome.response.model, probability=probability, eligible=eligible,
+                      injection_flagged=injection_detected(outcome))
+
+
+def _summary(samples: Sequence[tuple[float, bool]]) -> ScoreSummary:
+    positives = sum(y for _, y in samples)
+    brier, ece = compute_brier_and_ece(samples)
+    return ScoreSummary(evaluated_cases=len(samples), evaluated_positives=positives,
+                        evaluated_negatives=len(samples) - positives, brier_score=brier, ece=ece)
 
 
 def _recommend(gate: _Gate, sweep: Sequence[CalibrationPoint], scored: Sequence[_Scored]) -> CalibrationPoint | None:
@@ -200,23 +206,35 @@ def _recommend(gate: _Gate, sweep: Sequence[CalibrationPoint], scored: Sequence[
     )
 
 
-def _calibrate_gate(gate: _Gate, outcomes: Sequence[DecisionOutcome]) -> GateCalibration:
-    """Score usable outcomes, sweep thresholds, and recommend the recall-floored, most conservative best."""
-    scored, brier_samples, injections = _score(gate, outcomes)
+def _calibrate_gate(
+    gate: _Gate, predictions: Sequence[Prediction | None], finding_samples: list[tuple[float, bool]],
+) -> GateCalibration:
+    """Score each prediction once against the reviewer and independently against eligible finding judgments."""
+    scored: list[_Scored] = []
+    samples: list[tuple[float, bool]] = []
+    injections = 0
+    for case, prediction in zip(gate.cases, predictions, strict=True):
+        if prediction is None:
+            continue
+        p = prediction.probability
+        injections += prediction.injection_flagged
+        eligible = case.gateable and prediction.eligible and not prediction.injection_flagged
+        scored.append((p, case.positive, eligible))
+        positive_probability = p if gate.gate_when_below else 1.0 - p
+        samples.append((positive_probability, case.positive))
+        if case.outcome is not None:
+            finding_samples.append((positive_probability, case.outcome == "accepted"))
     total = len(gate.cases)
     sweep = tuple(_sweep_point(gate, scored, threshold) for threshold in gate.thresholds)
     best = _recommend(gate, sweep, scored)
-    brier, ece = compute_brier_and_ece(brier_samples)
     return GateCalibration(
         name=gate.name,
         total_cases=total,
-        evaluated_cases=len(scored),
+        **_summary(samples).model_dump(),
         hard_denied_cases=gate.hard_denied_cases,
         injection_flagged_cases=injections,
         fallback_cases=total - len(scored),
         total_positives=sum(case.positive for case in gate.cases),
-        brier_score=brier,
-        ece=ece,
         recall_floor=gate.recall_floor,
         recommended_threshold=None if best is None else best.threshold,
         recommended_gated_fraction=None if best is None else best.gated_fraction,
@@ -253,6 +271,7 @@ async def run_shadow_calibration(
     dataset: ShadowDataset,
     client: System1Client,
     *,
+    recorded: bool = False,
     target_recall_floor: float = 0.99,
     claim_recall_floor: float = 0.98,
     cross_recall_floor: float = 0.99,
@@ -289,13 +308,20 @@ async def run_shadow_calibration(
     )
     all_outcomes: list[DecisionOutcome] = []
     calibrations: list[GateCalibration] = []
+    finding_samples: list[tuple[float, bool]] = []
     for gate in gates:
-        outcomes = await _evaluate_chunked(client, gate)
-        all_outcomes.extend(outcomes)
-        calibrations.append(_calibrate_gate(gate, outcomes))
+        if recorded:
+            predictions = [p if (p := c.recorded) and p.model == client.config.model else None for c in gate.cases]
+        else:
+            outcomes = await _evaluate_chunked(client, gate)
+            all_outcomes.extend(outcomes)
+            predictions = [_live_prediction(gate, o) for o in outcomes]
+        calibrations.append(_calibrate_gate(gate, predictions, finding_samples))
     target_skip, claim_fast_reject, cross_assignment_noop = calibrations
     return CalibrationReport(
         model=client.config.model,
+        recorded=recorded,
+        finding_outcomes=_summary(finding_samples),
         runs_scanned=len(dataset.run_ids),
         **_usage_fields(all_outcomes),
         target_skip=target_skip,

@@ -884,6 +884,8 @@ _DECOMPOSED_TARGETS = {
 
 def _decomposed_handler(request: httpx.Request) -> httpx.Response:
     qkeys, state = _request(request)
+    if qkeys == set(tri.CLAIM_TRIAGE_QUESTIONS):
+        return _s1_response(_claim_ans(invalid=0.12, search=0.08, severity="high"))
     if qkeys == set(tri.CROSS_ASSIGNMENT_QUESTIONS):  # Low, but a deterministic cross-batch import edge overrides it.
         return _s1_response({"cross_boundary_needed": _noul(0.03), **_GUARD_OK})
     if qkeys == set(tri.BATCH_PAIR_COUPLING_QUESTIONS):
@@ -1002,7 +1004,7 @@ async def test_hosted_policy_fast_phase_overrides_and_env_fallback(
         validated.append(backend.model)
 
     monkeypatch.setattr(PiBackend, "validate_hosted_policy", _ready)
-    reviewer = _review_agent(monkeypatch)
+    reviewer = _review_agent(monkeypatch, claims_fn=lambda refs: [_claim(refs, "m19.py", 2, "high", "Guard")])
     policy = HostedReviewPolicy(
         agent_dir=agent_dir, environment=env, output_dir=(tmp_path / "out").resolve(),
         private_base=(tmp_path / "priv").resolve(), profile=profile, trusted_prepared_source=True,
@@ -1022,6 +1024,20 @@ async def test_hosted_policy_fast_phase_overrides_and_env_fallback(
         "provider": "openrouter", "model": "env-arb-fast-m", "reasoning_effort": "minimal"}
     assert result.summary is not None
     assert result.summary["hosted_phases"] == sealed["settings"]["hosted_policy"]["phases"]
+    # With all gates off the run record still pairs each prediction with its subject.
+    with (policy.output_dir / "run-record.jsonl").open() as stream:
+        findings = json.loads(next(stream))["findings"]["value"]
+    triage = findings["system1_triage"]
+    rows = {r["target_id"]: r for r in triage["decisions"]}
+    assert (triage["mode"], triage["skipped_targets"], list(rows)) == (
+        "shadow", [], sorted(t["target_id"] for t in sealed["targets"]))
+    assert (rows["m19.py"]["p_non_behavioral"], rows["m19.py"]["p_cross_file"],
+            rows["m16.py"]["injection_flagged"], rows["pkg/auth/tokens.py"]["hard_denied"]) == (0.02, 0.8, True, True)
+    assert rows["m00.py"]["reasons"] == ["gate_disabled"]
+    assert findings["system1_cross_assignment"]["p_cross_needed"] == 0.03
+    (claim,) = findings["candidate_claims"]
+    (decision,) = findings["system1_challenge_triage"]["decisions"]
+    assert (decision["uid"], decision["revision"], decision["p_invalid"]) == (claim["uid"], claim["revision"], 0.12)
     # An unregistered model or invalid thinking level on an env-configured hosted fast tier fails closed.
     before = len(reviewer.calls)
     for key, val, match in (("DAYDREAM_SYSTEM1_FAST_ARBITER_MODEL", "unregistered-fast", "does not declare exact"),

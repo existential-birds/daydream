@@ -67,6 +67,27 @@ secret values. Operators decide revocation, rotation, access restrictions, and
 remote history remediation. Never edit immutable evidence in place. Private
 harvest clones use `DAYDREAM_GIT_TOKEN` through child Git configuration, not URLs.
 
+## Frozen System 1 calibration
+
+Use `daydream-research calibrate-system1 --store FRESH_STORE --snapshot-id SNAPSHOT_ID --recorded`
+to score a captured model offline. `--model` selects the requested model ID. Without
+`--recorded` the command sends replay inputs to the configured Decisions endpoint.
+Replays cannot restore unchanged enclosing source or the original import graph from
+a patch alone.
+
+Hosted `daydream.run.v6` records keep optional `system1_triage`,
+`system1_challenge_triage` and `system1_cross_assignment` evidence in `findings.value`.
+The loader pairs scores with target IDs, claim revisions and decomposed review
+plans. Missing or mismatched predictions stay unevaluated. Older snapshots still
+support endpoint replay from their available evidence.
+
+The gate reports measure agreement with reviewed findings and independent
+challenger verdicts. `finding_outcomes` separately compares claim scores with
+decisive accepted or rejected judgments for the same run and finding at the
+snapshot cutoffs. These labels describe acceptance. A rejection alone cannot
+distinguish a false positive from an accepted risk or a decision to defer a fix.
+No calibration command changes live gate settings.
+
 ## Stores on Docker Desktop bind mounts
 
 A Docker Desktop (macOS) bind mount can grant a held file lock to another descriptor in the
