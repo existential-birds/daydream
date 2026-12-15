@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +19,7 @@ from daydream_research.system1_cases import (
 )
 
 from daydream.config import DEFAULT_SYSTEM1_MODEL
+from daydream.review_stage_inputs import TARGET_MAX_BYTES, plan_targets
 from daydream.review_system1 import TARGET_TRIAGE_QUESTIONS
 from daydream.system1_triage import CLAIM_TRIAGE_QUESTIONS, CROSS_ASSIGNMENT_QUESTIONS
 from research_tests.harness.cli import cli_main
@@ -335,6 +337,32 @@ def test_shadow_inputs_load_from_archives_snapshots_and_cli(
     capsys.readouterr()
     assert cli_main(["calibrate-system1", "--run-dir", str(run1)]) == 0
     assert json.loads(capsys.readouterr().out)["runs_scanned"] == 1
+
+
+def test_frozen_renamed_hunk_is_confirmed_by_its_old_side_ref(tmp_path: Path) -> None:
+    run = projection_run("new", dispositions=("accepted",))
+    task = run["original_task"]["value"]
+    diff = (
+        "diff --git a/context.py b/context.py\n--- a/context.py\n+++ b/context.py\n@@ -1 +1 @@\n-x\n+y\n"
+        "diff --git a/old.py b/new.py\nrename from old.py\nrename to new.py\n--- a/old.py\n+++ b/new.py\n"
+        "@@ -1 +1 @@\n-old_guard()\n+pass\n"
+        f"@@ -10 +10 @@\n-old\n+{'x' * TARGET_MAX_BYTES}\n"
+    )
+    task.update(changed_files=["context.py", "new.py"], diff=diff,
+                diff_sha256=hashlib.sha256(diff.encode()).hexdigest())
+    (context, _), (guard, _), _ = plan_targets(diff, task["changed_files"])
+    refs = [t.source_options[0].model_dump(mode="json") for t in (guard, context)]
+    assert refs[0]["path"] == "old.py"
+    findings = run["findings"]["value"]
+    findings["items"][0]["path"] = "new.py"
+    findings["candidate_claims"] = [{"file": "new.py", "line": None, "evidence_refs": refs, "survived": True,
+                                     "disposition": "confirmed", "title": "Missing guard", "item_uid": "item:0"}]
+    store = LocalRecordStore(tmp_path / "records")
+    store.commit_run(run)
+    snapshot = store.select_snapshot(observed_before="2100-01-01T00:00:00Z")
+    targets = load_shadow_cases_from_store(store.root, snapshot["snapshot_id"]).targets
+    assert [(t.state["path"], t.positive) for t in targets] == [
+        ("context.py", False), ("new.py", True), ("new.py", False)]
 
 
 def test_frozen_claims_and_cross_assignment_use_recorded_scores_and_distinct_labels(

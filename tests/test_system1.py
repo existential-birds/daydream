@@ -899,11 +899,17 @@ def _decomposed_handler(request: httpx.Request) -> httpx.Response:
     return _s1_response(_DECOMPOSED_TARGETS.get(state["path"], default))
 
 
+def _decomposed_spec(monkeypatch: pytest.MonkeyPatch) -> RunSpec:
+    _setenv(monkeypatch, ENABLED="1", OPENROUTER_API_KEY="sk-or-test", GATE_CROSS_ASSIGNMENT="1")
+    _patch_s1(monkeypatch, _decomposed_handler)
+    return RunSpec(
+        models=ModelChoice(backend="pi", model="pi-full-tier"), review=ReviewOptions(
+            profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=48)))
+
+
 @pytest.fixture
 def decomposed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str, RunSpec]:
     """Twenty modules in five batches plus a hard-denied auth batch; imports m00 <- ... <- m05 cross batches."""
-    _setenv(monkeypatch, ENABLED="1", OPENROUTER_API_KEY="sk-or-test", GATE_CROSS_ASSIGNMENT="1")
-    _patch_s1(monkeypatch, _decomposed_handler)
     repo = tmp_path / "decomposed"
     base: dict[str, str] = {f"m{i:02d}.py": f"VAL = {i}\n" for i in range(20)}
     base |= {"m19_helper.py": "def guard() -> bool:\n    return True\n",
@@ -913,9 +919,30 @@ def decomposed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, s
         **{f"m{i:02d}.py": f"from m{i - 1:02d} import VAL\nOUT = VAL + {i}\n" for i in range(1, 6)},
         "m19.py": "from m19_helper import guard\nVAL = 99 if guard() else 0\n",
         "pkg/auth/tokens.py": "def check() -> bool:\n    return False\n"})
-    return repo, git(repo, "rev-parse", "main"), RunSpec(
-        models=ModelChoice(backend="pi", model="pi-full-tier"), review=ReviewOptions(
-            profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=48)))
+    return repo, git(repo, "rev-parse", "main"), _decomposed_spec(monkeypatch)
+
+
+async def test_cross_gate_requires_coverage_even_when_every_target_has_a_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unfinished(_: HostToolBinding, value: dict[str, Any], index: int) -> dict[str, Any]:
+        if index == 0:
+            value["targets"][0].update(status="not_reviewed", reason="Unresolved contract.")
+        return value
+
+    repo = tmp_path / "independent"
+    seed_feature_branch(repo, base={"base.py": "x = 1\n"}, feature={f"mod{i}.py": "y = 2\n" for i in range(20)})
+    reviewer = Reviewer(hooks={"discovery": unfinished})
+    install(monkeypatch, reviewer)
+    _, sealed = await _sealed(CommittedReviewRequest(repo, git(repo, "rev-parse", "main"),
+                                                    spec=_decomposed_spec(monkeypatch)))
+    gate = sealed["settings"]["system1_cross_assignment"]
+    assert gate["import_graph_complete"]
+    assert not gate["cross_batch_edges"]
+    assert gate["p_cross_needed"] < gate["threshold"]
+    assert gate["unfinished_targets"] == 1
+    assert gate["action"] == "focused"
+    assert _dispatches(reviewer, "cross_assignment")
 
 
 async def test_committed_review_system1_decomposed_risk_order_fast_tier_and_cross_pairs(

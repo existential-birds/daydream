@@ -171,7 +171,7 @@ class System1Hooks:
                 client=ready, batches=[_diffs(review, batch) for batch in batches], import_graph=self.import_graph,
                 import_graph_complete=self.graph_complete,
                 admitted_claims=[c.model_dump(mode="json") for c in review.claims.values()], session_id=review.run_id)
-        unfinished = len(review.undecided())
+        unfinished = review.unfinished_target_count()
         meta: dict[str, JsonValue] = {
             "model": redact_value(plan.model or ready.config.model), "p_cross_needed": plan.p_cross_needed,
             "requested_model": redact_value(ready.config.model),

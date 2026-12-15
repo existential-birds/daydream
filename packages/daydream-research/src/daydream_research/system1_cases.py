@@ -311,13 +311,16 @@ def _store_cross(
     ),)
 
 
-def _confirmed_targets(findings: Mapping[str, Any]) -> set[str]:
+def _confirmed_targets(findings: Mapping[str, Any], by_target: Mapping[str, tuple[str, str]]) -> set[str]:
     """Whole-file targets use the reported path. Split targets use the confirmed claim's assigned hunk IDs."""
     confirmed = {item.get("path") or item.get("file") for item in findings["items"]}
     for claim in _records(findings.get("candidate_claims")):
         if claim.get("survived"):
-            confirmed.update(ref["target_id"] for ref in _records(claim.get("evidence_refs"))
-                             if "target_id" in ref and ref.get("path") == claim.get("file"))
+            # An assigned old-side source on a rename carries the old path, but its target owns the new path.
+            for ref in _records(claim.get("evidence_refs")):
+                tid = ref.get("target_id")
+                if isinstance(tid, str) and tid in by_target and by_target[tid][0] == claim.get("file"):
+                    confirmed.add(tid)
     return {target for target in confirmed if isinstance(target, str)}
 
 
@@ -342,7 +345,8 @@ def load_shadow_cases_from_store(store_dir: Path, snapshot_id: str) -> ShadowDat
                     if r["disposition"] in {"accepted", "rejected"} and not r["evidence_after_as_of"]}
         datasets.append(ShadowDataset(
             run_ids=(run_id,),
-            targets=_target_cases(run_id, by_target, _confirmed_targets(findings), findings.get("system1_triage")),
+            targets=_target_cases(run_id, by_target, _confirmed_targets(findings, by_target),
+                                  findings.get("system1_triage")),
             claims=tuple(_claim_cases(run_id, claims, blocks, triage=findings.get("system1_challenge_triage"),
                                       outcomes=outcomes)),
             cross_assignments=_store_cross(run, findings, claims, by_target),
