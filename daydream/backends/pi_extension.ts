@@ -122,12 +122,23 @@ const isFiniteNumber = (value: unknown): value is number =>
 const isNonNegativeInt = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
-function chatTools(payload: unknown) {
+type ProviderApi = "openai-completions" | "openai-responses" | "anthropic-messages";
+
+function providerTools(payload: unknown, api: ProviderApi) {
   if (!isRecord(payload) || !Array.isArray(payload.tools)) return undefined;
+  // Inline additions and deferred tools make the top-level list incomplete.
+  const messages = api === "openai-responses" ? payload.input : payload.messages;
+  if (Array.isArray(messages) && messages.some(m => isRecord(m) && "tools" in m)) return undefined;
+  const anthropic = api === "anthropic-messages";
   const tools = [];
   for (const tool of payload.tools) {
-    if (!isRecord(tool) || tool.type !== "function" || !isRecord(tool.function)) return undefined;
-    const { name, description, parameters } = tool.function;
+    if (!isRecord(tool) || tool.type !== (anthropic ? undefined : "function") || tool.defer_loading === true) {
+      return undefined;
+    }
+    const declaration = api === "openai-completions" ? tool.function : tool;
+    if (!isRecord(declaration)) return undefined;
+    const { name, description } = declaration;
+    const parameters = anthropic ? declaration.input_schema : declaration.parameters;
     if (typeof name !== "string" || typeof description !== "string" || !isRecord(parameters)) return undefined;
     tools.push({ name, description, parameters });
   }
@@ -221,7 +232,8 @@ function readPacket(): any {
 
 export default async function (pi: ExtensionAPI) {
   let packet: any = {}, failed = false, sourceReady = false, terminalCallId: string | undefined;
-  let chatPrompt: string | undefined, lastContext: object | undefined;
+  let providerPrompt: { prompt: string; api: ProviderApi } | undefined;
+  let lastContext: object | undefined;
   const changedContext = (system_prompt: string, tools: unknown) => {
     const context = { system_prompt, tools };
     if (isDeepStrictEqual(context, lastContext)) return undefined;
@@ -387,10 +399,11 @@ export default async function (pi: ExtensionAPI) {
   });
   pi.on("tool_execution_end", (_event, ctx) => failed && host && ctx.abort());
   pi.on("context_with_system", async ({ messages }, ctx) => {
-    // Chat completions can rewrite strict function schemas after transcript assembly.
-    const prompt = ctx.getSystemPrompt();
-    chatPrompt = ctx.model?.api === "openai-completions" ? prompt : undefined;
-    if (chatPrompt !== undefined) return;
+    // These APIs can rewrite function schemas after transcript assembly.
+    const prompt = ctx.getSystemPrompt(), api = ctx.model?.api;
+    providerPrompt = api === "openai-completions" || api === "openai-responses" || api === "anthropic-messages"
+      ? { prompt, api } : undefined;
+    if (providerPrompt) return;
     const tools = getCurrentTools(messages).map(({ name, description, parameters }) =>
       ({ name, description, parameters }));
     const context = changedContext(prompt, tools);
@@ -399,7 +412,7 @@ export default async function (pi: ExtensionAPI) {
   pi.on("before_provider_request", async ({ payload }) => {
     resetStreamMeta();
     // Always emit on each provider attempt so the host clears stale per-attempt wire metadata.
-    const context = chatPrompt === undefined ? undefined : changedContext(chatPrompt, chatTools(payload));
+    const context = providerPrompt && changedContext(providerPrompt.prompt, providerTools(payload, providerPrompt.api));
     await emit({ type: "daydream_provider_request", sampling: extractSampling(payload), ...context });
   });
   pi.on("after_provider_response", event => {

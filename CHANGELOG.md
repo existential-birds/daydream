@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Pi now records the final function schemas sent to OpenAI-compatible chat providers, including
-  required nullable inputs introduced by strict mode ([#2156](https://github.com/existential-birds/daydream/issues/2156)).
+- Pi now records the final tool schemas sent to OpenAI Chat Completions, OpenAI Responses and
+  Anthropic Messages providers, including changes to required inputs
+  ([#2156](https://github.com/existential-birds/daydream/issues/2156)).
 
 ## [0.55.0] - 2026-12-15
 

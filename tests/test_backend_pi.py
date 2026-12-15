@@ -500,10 +500,11 @@ async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction() ->
     read = {"name": "read", "description": "Read", "parameters": {
         "type": "object", "properties": {"offset": {"anyOf": [{"type": "integer"}, {"type": "null"}]}},
         "required": ["offset"], "additionalProperties": False}}
+    listing = {"name": "ls", "description": "List", "parameters": {"type": "object", "required": []}}
     frames = [
         _row("session", id="wire-telemetry"),
-        # Turn 1: the converted declaration, sampling without messages or keys, safe headers and stream metadata.
-        _row("daydream_provider_request", system_prompt="assembled", tools=[read],
+        # Turn 1: converted declarations, sampling without messages or keys, safe headers and stream metadata.
+        _row("daydream_provider_request", system_prompt="assembled", tools=[read, listing],
              sampling={**_SAMPLING, "messages": ["ignored"], "api_key": "sk-never"}),
         _row("daydream_provider_response", status=200, headers={
             **{name.title(): value for name, value in _SAFE_HEADERS.items()}, **_SECRET_HEADERS}),
@@ -542,7 +543,7 @@ async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction() ->
     events, _ = await _run(PiBackend(model="fixture-model"), frames)
     assert not [canary for canary in ("canary", "secret-compaction-summary", "sk-never") if canary in repr(events)]
     assert [(e.system_prompt, e.tools, e.controls.tool_count) for e in events if isinstance(e, RequestEvent)][1:] == [
-        ("assembled", [read], 1), ("assembled", [], 0)]  # The unchanged retry carries no duplicate context.
+        ("assembled", [read, listing], 2), ("assembled", [], 0)]  # The unchanged retry carries no duplicate context.
     gen1, gen2 = [cast("dict[str, Any]", e.generation) for e in events if isinstance(e, TurnEndEvent)]
     assert (gen1["upstream_provider"], gen1["response_status"], gen1["response_headers"], gen1["sampling"]) == (
         "Fireworks", 200, _SAFE_HEADERS, _SAMPLING)

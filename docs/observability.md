@@ -156,8 +156,10 @@ when `upstream_provider`, `prompt_token_ids`, `token_ids`, or `logprobs` without
 first-token latency (`ttft_ns` from monotonic `message_start` to first non-empty `message_update`
 delta, omitted without streaming deltas), Pi `usage.reasoning` (with fallbacks) and
 `cacheWrite`, and the assembled prompt and ordered native and host tool declarations.
-For `openai-completions`, the extension reads function declarations from `before_provider_request`
-after any strict schema conversion. Other APIs use the declarations from `context_with_system`.
+For `openai-completions`, `openai-responses` and `anthropic-messages`, the extension reads the ordered
+tool declarations from `before_provider_request` after schema conversion. It marks tools unavailable when inline
+additions or deferred tools leave the top-level list incomplete. Other APIs use the declarations
+from `context_with_system`.
 The first assembled request replaces the provisional launch prompt in invocation evidence.
 Each distinct redacted prompt and tool list has one `request_context` per document,
 addressed by `context_sha256`. Its `tools_sha256` hashes the
