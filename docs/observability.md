@@ -155,10 +155,14 @@ headers (`after_provider_response`, never auth/cookie/credential headers), passi
 when `upstream_provider`, `prompt_token_ids`, `token_ids`, or `logprobs` without raw `bytes` appear),
 first-token latency (`ttft_ns` from monotonic `message_start` to first non-empty `message_update`
 delta, omitted without streaming deltas), Pi `usage.reasoning` (with fallbacks) and
-`cacheWrite`, and the assembled prompt and ordered native and host tool declarations via
-`context_with_system` (`daydream_system_prompt`). The first assembled request replaces the provisional
-launch prompt in invocation evidence. Each distinct redacted prompt and tool list has one
-`request_context` per document, addressed by `context_sha256`. Its `tools_sha256` hashes the
+`cacheWrite`, and the assembled prompt and ordered native and host tool declarations.
+For `openai-completions`, `openai-responses` and `anthropic-messages`, the extension reads the ordered
+tool declarations from `before_provider_request` after schema conversion. It marks tools unavailable when inline
+additions or deferred tools leave the top-level list incomplete. Other APIs use the declarations
+from `context_with_system`.
+The first assembled request replaces the provisional launch prompt in invocation evidence.
+Each distinct redacted prompt and tool list has one `request_context` per document,
+addressed by `context_sha256`. Its `tools_sha256` hashes the
 redacted list, including `[]` for one-shot HTTP. A null list and digest mean unavailable schemas,
 as with Claude and Codex built-ins.
 Pi tool observations unwrap `AgentToolResult.content` to the exact model-visible text blocks

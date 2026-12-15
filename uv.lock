@@ -723,7 +723,7 @@ wheels = [
 
 [[package]]
 name = "daydream-atif"
-version = "0.55.0"
+version = "0.55.1"
 source = { editable = "packages/daydream-atif" }
 dependencies = [
     { name = "daydream-review" },
@@ -784,7 +784,7 @@ provides-extras = ["hub"]
 
 [[package]]
 name = "daydream-review"
-version = "0.55.0"
+version = "0.55.1"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },

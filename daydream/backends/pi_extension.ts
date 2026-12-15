@@ -122,6 +122,29 @@ const isFiniteNumber = (value: unknown): value is number =>
 const isNonNegativeInt = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
+type ProviderApi = "openai-completions" | "openai-responses" | "anthropic-messages";
+
+function providerTools(payload: unknown, api: ProviderApi) {
+  if (!isRecord(payload) || !Array.isArray(payload.tools)) return undefined;
+  // Inline additions and deferred tools make the top-level list incomplete.
+  const messages = api === "openai-responses" ? payload.input : payload.messages;
+  if (Array.isArray(messages) && messages.some(m => isRecord(m) && "tools" in m)) return undefined;
+  const anthropic = api === "anthropic-messages";
+  const tools = [];
+  for (const tool of payload.tools) {
+    if (!isRecord(tool) || tool.type !== (anthropic ? undefined : "function") || tool.defer_loading === true) {
+      return undefined;
+    }
+    const declaration = api === "openai-completions" ? tool.function : tool;
+    if (!isRecord(declaration)) return undefined;
+    const { name, description } = declaration;
+    const parameters = anthropic ? declaration.input_schema : declaration.parameters;
+    if (typeof name !== "string" || typeof description !== "string" || !isRecord(parameters)) return undefined;
+    tools.push({ name, description, parameters });
+  }
+  return tools;
+}
+
 function extractSampling(payload: unknown): Record<string, number | boolean> {
   if (!isRecord(payload)) return {};
   const gc = isRecord(payload.generationConfig) ? payload.generationConfig : undefined;
@@ -209,7 +232,14 @@ function readPacket(): any {
 
 export default async function (pi: ExtensionAPI) {
   let packet: any = {}, failed = false, sourceReady = false, terminalCallId: string | undefined;
+  let providerPrompt: { prompt: string; api: ProviderApi } | undefined;
   let lastContext: object | undefined;
+  const changedContext = (system_prompt: string, tools: unknown) => {
+    const context = { system_prompt, tools };
+    if (isDeepStrictEqual(context, lastContext)) return undefined;
+    lastContext = context;
+    return context;
+  };
   let upstreamProvider: string | undefined, promptTokenIds: number[] | undefined;
   let tokenIds: number[] = [], logprobs: Array<Record<string, unknown>> = [];
   let truncated = false, tokenIdsDropped = false;
@@ -369,19 +399,21 @@ export default async function (pi: ExtensionAPI) {
   });
   pi.on("tool_execution_end", (_event, ctx) => failed && host && ctx.abort());
   pi.on("context_with_system", async ({ messages }, ctx) => {
-    // Resolve Pi's ordered transcript declarations, including changes since the previous turn.
+    // These APIs can rewrite function schemas after transcript assembly.
+    const prompt = ctx.getSystemPrompt(), api = ctx.model?.api;
+    providerPrompt = api === "openai-completions" || api === "openai-responses" || api === "anthropic-messages"
+      ? { prompt, api } : undefined;
+    if (providerPrompt) return;
     const tools = getCurrentTools(messages).map(({ name, description, parameters }) =>
       ({ name, description, parameters }));
-    const context = { type: "daydream_system_prompt", system_prompt: ctx.getSystemPrompt(), tools };
-    if (!isDeepStrictEqual(context, lastContext)) {
-      lastContext = context;
-      await emit(context);
-    }
+    const context = changedContext(prompt, tools);
+    if (context) await emit({ type: "daydream_system_prompt", ...context });
   });
-  pi.on("before_provider_request", event => {
+  pi.on("before_provider_request", async ({ payload }) => {
     resetStreamMeta();
     // Always emit on each provider attempt so the host clears stale per-attempt wire metadata.
-    void emit({ type: "daydream_provider_request", sampling: extractSampling(event?.payload) });
+    const context = providerPrompt && changedContext(providerPrompt.prompt, providerTools(payload, providerPrompt.api));
+    await emit({ type: "daydream_provider_request", sampling: extractSampling(payload), ...context });
   });
   pi.on("after_provider_response", event => {
     // Never send cookies, credentials, or arbitrary gateway headers to the recorder.

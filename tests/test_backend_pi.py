@@ -496,11 +496,16 @@ def _text(text: str) -> dict[str, list[dict[str, str]]]:
 
 async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction() -> None:
     """Pi records wire sampling, headers, ttft, reasoning/cache_write, tool timing, rollout, retry reset, compaction."""
+    # Strict chat providers convert optional native inputs into required, nullable fields.
+    read = {"name": "read", "description": "Read", "parameters": {
+        "type": "object", "properties": {"offset": {"anyOf": [{"type": "integer"}, {"type": "null"}]}},
+        "required": ["offset"], "additionalProperties": False}}
+    listing = {"name": "ls", "description": "List", "parameters": {"type": "object", "required": []}}
     frames = [
         _row("session", id="wire-telemetry"),
-        # Turn 1: sampling without prompts or keys, case-insensitive safe headers (secrets blocked), a delta for
-        # ttft, a stream meta whose logprob bytes are stripped, reasoning=0 and cacheWrite=15.
-        _row("daydream_provider_request", sampling={**_SAMPLING, "messages": ["ignored"], "api_key": "sk-never"}),
+        # Turn 1: converted declarations, sampling without messages or keys, safe headers and stream metadata.
+        _row("daydream_provider_request", system_prompt="assembled", tools=[read, listing],
+             sampling={**_SAMPLING, "messages": ["ignored"], "api_key": "sk-never"}),
         _row("daydream_provider_response", status=200, headers={
             **{name.title(): value for name, value in _SAFE_HEADERS.items()}, **_SECRET_HEADERS}),
         _row("turn_start"), _row("message_start", message={"role": "assistant"}),
@@ -521,7 +526,7 @@ async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction() ->
             "usage": {"input": 50, "output": 10, "reasoning": 4, "cacheWrite": 0, "cost": {"total": 0.001}}}),
         # Turn 2: a retried provider request clears stale metadata; huge JSON ints drop without OverflowError;
         # misaligned token_ids/logprobs drop token_ids and mark truncated; a header names the upstream.
-        _row("daydream_provider_request", sampling={"temperature": 0.9}),
+        _row("daydream_provider_request", system_prompt="assembled", tools=[], sampling={"temperature": 0.9}),
         _row("daydream_provider_response", status=429, headers={"X-OpenRouter-Provider": "StaleProvider"}),
         _row(_META, upstream_provider="StaleStream", token_ids=[999]),
         _row("daydream_provider_request", sampling={"temperature": 10**400}),
@@ -537,6 +542,8 @@ async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction() ->
     ]
     events, _ = await _run(PiBackend(model="fixture-model"), frames)
     assert not [canary for canary in ("canary", "secret-compaction-summary", "sk-never") if canary in repr(events)]
+    assert [(e.system_prompt, e.tools, e.controls.tool_count) for e in events if isinstance(e, RequestEvent)][1:] == [
+        ("assembled", [read, listing], 2), ("assembled", [], 0)]  # The unchanged retry carries no duplicate context.
     gen1, gen2 = [cast("dict[str, Any]", e.generation) for e in events if isinstance(e, TurnEndEvent)]
     assert (gen1["upstream_provider"], gen1["response_status"], gen1["response_headers"], gen1["sampling"]) == (
         "Fireworks", 200, _SAFE_HEADERS, _SAMPLING)

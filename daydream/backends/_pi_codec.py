@@ -186,7 +186,7 @@ class PiStream:
     def _on_request(self, event: Event) -> Iterable[AgentEvent]:
         self._stream, self._response, self._hints = {}, None, None
         self._sampling = event.sampling.model_dump(exclude_none=True) if event.sampling else None
-        return ()
+        return self._on_system_prompt(event)
 
     def _on_stream_meta(self, event: Event) -> Iterable[AgentEvent]:
         self._stream = event.rollout()
