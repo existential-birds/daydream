@@ -101,14 +101,11 @@ lockcheck install static test coverage-report
 `static` runs `lint deadcode typecheck complexity import-lint arch-lint package-check actionlint check-naming test-scripts` in
 parallel (the Makefile's `STATIC_CHECKS`), so the gate pays for the slowest of them.
 
-This is the same set of steps a full `check` job in `.github/workflows/ci.yml` runs.
-The pre-push hook runs `make check` after verifying signatures, so a green local
-`make check` is what keeps your push from being rejected. CI defaults to eight duration-weighted standard `ubuntu-24.04`
-pytest jobs with four workers each. A final `check` joins static checks and validated aggregate branch
-coverage; missing or failed shards cannot pass. The script unit tests run in the
-static job. See [coverage aggregation](docs/coverage.md) in [the CI shard tooling](scripts/ci_shard.py).
-
-CI runs the full gate before a queued merge and reuses only a verified merge-group tree afterward. PR updates run basic checks only while effective branch rules enforce the queue and required `check`; otherwise they run in full. See the [CI spend policy](.github/workflows/README.md#ci-spend-policy). The local gate always runs in full.
+The pre-push hook verifies commit signatures and runs the complete gate locally.
+Push the checked-out PR head from a clean worktree and record that result in
+the PR's Test Plan. The [required GitHub check](.github/workflows/ci.yml)
+calls the same target before merge. A new revision needs its own passing run.
+There is no post-merge test run.
 
 ## Testing
 

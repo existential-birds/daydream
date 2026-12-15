@@ -1,11 +1,7 @@
 .PHONY: install lint typecheck test test-scripts actionlint check static lockcheck package-check hooks deadcode coverage-report check-naming complexity import-lint arch-lint
 
-# One worker per logical CPU: `auto` counts physical cores, which halves the
-# workers on hyperthreaded cloud runners. CI shards set their own count.
+# Use all logical CPUs, including hyperthreads.
 PYTEST_WORKERS ?= logical
-# Optional reporting on this invocation only; nested pytest subprocesses do not
-# inherit these flags through PYTEST_ADDOPTS.
-PYTEST_REPORT_ARGS ?=
 
 install:
 	# All extras so `make check` runs every test with the dependencies it exercises.
@@ -15,10 +11,10 @@ package-check:
 	bash scripts/check-packaged-runtimes.sh
 
 lint:
-	uv run ruff check daydream tests packages scripts/check_architecture.py scripts/ci_*.py scripts/measure_finalization_memory.py scripts/release.py
+	uv run ruff check daydream tests packages scripts/check_architecture.py scripts/measure_finalization_memory.py scripts/release.py
 
 typecheck:
-	uv run mypy daydream tests packages scripts/check_architecture.py scripts/ci_*.py scripts/measure_finalization_memory.py scripts/release.py
+	uv run mypy daydream tests packages scripts/check_architecture.py scripts/measure_finalization_memory.py scripts/release.py
 
 # Whole-project dead-code detection (#935), configured in [tool.vulture].
 deadcode:
@@ -36,19 +32,14 @@ import-lint:
 arch-lint:
 	uv run python scripts/check_architecture.py
 
-# Coverage flags live here (not in global addopts) so targeted runs like
-# `uv run pytest tests/foo.py` stay plain and never trip the floor enforced by
-# [tool.coverage.report] fail_under in pyproject.toml (#336).
-# CI reaches these flags through `make test`; xdist parallelism stays via
-# the PYTEST_WORKERS override (logical CPUs locally). No --no-cov-on-fail so coverage.xml survives
-# a failed run for the coverage-report / CI artifact upload.
+# Keep the coverage floor on the complete suite so focused pytest runs stay plain.
+# Write coverage.xml even on failure for the PR's diagnostic artifact.
 test:
-	uv run pytest -n $(PYTEST_WORKERS) --cov --cov-branch --cov-report=term-missing --cov-report=xml $(PYTEST_REPORT_ARGS)
+	uv run pytest -n $(PYTEST_WORKERS) --cov --cov-branch --cov-report=term-missing --cov-report=xml
 
-# Part of the gate's parallel `static` step; CI runs it in its static job.
+# Only the trace scripts live outside pytest's testpaths. The full suite includes tests/test_release.py.
 test-scripts:
 	uv run python -m unittest discover -s .agents/skills/daydream-trace-analysis/scripts -p 'test_*.py'
-	uv run pytest tests/test_release.py
 
 # Machine-readable coverage report for humans who want the XML locally; the
 # terminal term-missing report + coverage floor enforcement already happen inside

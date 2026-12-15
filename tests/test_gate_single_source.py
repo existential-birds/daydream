@@ -37,39 +37,19 @@ _SHIM = (
 )
 
 
-def _make_words(pattern: str) -> list[str]:
-    match = re.search(pattern, _MAKEFILE, re.MULTILINE)
-    assert match, pattern
-    return match[1].split()
-
-
-def _steps(job: str) -> dict[str, dict[str, Any]]:
-    return {step["name"]: step for step in _CI["jobs"][job]["steps"]}
-
-
-_GATE = _make_words(r"^check:\s*(\S.*)$")
-# CI steps that are not local gate targets, each with its reason.
-_CI_ONLY_STEPS = {
-    "Plan pytest shards": "select supported shard counts for the manual benchmark and normal weighted gate",
-    "Run pytest shard": "partition the complete collection and record checkout-bound execution and coverage",
-    "Combine and enforce branch coverage": "validate every shard receipt before applying the aggregate floor",
-    "Require complete CI gate": "reject failed, cancelled, missing or unexpectedly skipped dependencies",
-    "Plan CI gate": "remote evidence decides whether CI repeats a gate; local hooks always run the full gate",
-    "Record successful merge-group tree": "publish the verified queue checkout only after the full remote gate",
-}
-
-
 def test_gate_files_never_restate_the_floor_and_guidance_lists_the_steps_and_links_shipped_paths() -> None:
-    # docs/coverage.md is absent on purpose: its table is measurement history, not policy.
+    check = re.search(r"^check:\s*(\S.*)$", _MAKEFILE, re.MULTILINE)
+    assert check
+    gate = check[1].split()
     for rel in ("Makefile", ".github/workflows/ci.yml", "CONTRIBUTING.md", "AGENTS.md",
                 ".github/PULL_REQUEST_TEMPLATE.md"):
         text = (_ROOT / rel).read_text(encoding="utf-8")
         assert not re.search(r"(?<![\w.])\d+(?:\.\d+)?\s*%|fail_under\s*=\s*\d+", text), rel
     guidance = next(line for line in (_ROOT / "AGENTS.md").read_text().splitlines()
                     if line.startswith("make check") and "#" in line)
-    assert [step.strip() for step in guidance.split("#", 1)[1].split(" (the gate)")[0].split("+")] == _GATE
+    assert [step.strip() for step in guidance.split("#", 1)[1].split(" (the gate)")[0].split("+")] == gate
     contributing = (_ROOT / "CONTRIBUTING.md").read_text().split("which runs, in order:", 1)[1]
-    assert contributing.split("```text\n", 1)[1].split("\n```", 1)[0].split() == _GATE
+    assert contributing.split("```text\n", 1)[1].split("\n```", 1)[0].split() == gate
     # Ignored local tooling must not hide a broken link, so only tracked paths and their parents count.
     tracked = {_ROOT / name for name in git(_ROOT, "ls-files", "-z").split("\0") if name}
     shipped = tracked | {parent for path in tracked for parent in path.parents if parent.is_relative_to(_ROOT)}
@@ -80,29 +60,20 @@ def test_gate_files_never_restate_the_floor_and_guidance_lists_the_steps_and_lin
                 f"broken reference {target!r} in {path.relative_to(_ROOT)}")
 
 
-def test_ci_runs_only_declared_gate_targets_and_keeps_the_complete_gate_blocking() -> None:
-    """Queue/manual checks retain all full gates; only a passed full queue gate publishes proof."""
-    targets = {*_GATE, *_make_words(r"^STATIC_CHECKS = (.+)$")}
-    jobs = _CI["jobs"]
-    for step in (step for job in jobs.values() for step in job["steps"]):
-        if isinstance(step.get("run"), str) and step.get("name") not in _CI_ONLY_STEPS:
-            invocation = re.fullmatch(r"make\s+([A-Za-z0-9_.-]+)", step["run"].strip())
-            assert invocation, f"{step.get('name')}: run a make target or explain it"
-            assert invocation[1] in targets, f"{step.get('name')}: run a gate target or explain it"
-    assert workflow_triggers(_CI)["merge_group"]["types"] == ["checks_requested"]
-    assert {job["runs-on"] for job in jobs.values()} == {"ubuntu-24.04"}
-    assert not any(item.get("continue-on-error") for job in jobs.values() for item in (job, *job["steps"]))
-    dependencies = {"plan", "static-checks", "test-shard", "coverage", "legacy-check"}
-    assert (jobs["check"]["if"], set(jobs["check"]["needs"])) == ("always()", dependencies)
-    assert jobs["test-shard"]["strategy"]["fail-fast"] is False
-    assert _steps("test-shard")["Upload shard evidence"]["with"]["if-no-files-found"] == "error"
-    assert "--diagnostic" in _steps("coverage")["Combine and enforce branch coverage"]["run"]
-    final = _steps("check")
-    assert list(final).index("Require complete CI gate") < list(final).index("Record successful merge-group tree")
-    assert set(final["Require complete CI gate"]["env"].values()) >= {
-        f"${{{{ needs.{job}.result }}}}" for job in dependencies}
-    for name in ("Record successful merge-group tree", "Upload successful merge-group tree"):
-        assert final[name]["if"] == "github.event_name == 'merge_group' && needs.plan.outputs.full == 'true'"
+def test_ci_runs_the_full_local_gate_on_pull_requests_only() -> None:
+    assert workflow_triggers(_CI) == {"pull_request": {"branches": ["main", "master"]}}
+    assert _CI["permissions"] == {"contents": "read"}
+    job = _CI["jobs"]["check"]
+    assert job["runs-on"] == "ubuntu-24.04"
+    assert "if" not in job
+    assert not any(item.get("continue-on-error") for item in (job, *job["steps"]))
+    (gate,) = [step for step in job["steps"] if "run" in step]
+    assert gate["run"] == "make check"
+    assert "if" not in gate
+    upload = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
+    assert upload["if"] == "always()"
+    assert upload["with"]["path"] == "coverage.xml"
+    assert upload["with"]["if-no-files-found"] == "error"
 
 
 def _run_with_shims(tmp_path: Path, command: list[str], cwd: Path, shims: dict[str, int],
@@ -151,14 +122,17 @@ def test_pre_commit_lints_only_staged_python_bytes_and_propagates_failure(
     assert "ruff" in (proc.stdout + proc.stderr).lower()
 
 
-def test_pre_push_scrubs_inherited_git_env_from_the_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pre_push_runs_the_full_gate_without_git_env_and_propagates_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Inherited Git-local variables would redirect gate fixtures into the pushing worktree's index."""
     monkeypatch.delenv("MAKEFLAGS", raising=False)
     monkeypatch.delenv("MFLAGS", raising=False)
     sentinels = {name: f"/sentinel/{name.lower()}" for name in _GIT_LOCAL_ENV}
-    proc, records = _run_with_shims(tmp_path, [str(_ROOT / "scripts" / "hooks" / "pre-push")], _ROOT,
-                                    dict.fromkeys(("make", "uv", "docker"), 0), sentinels)
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "✓ All checks passed" in proc.stdout
-    gate = next(record for record in records if record["command"] == "make")
-    assert gate["git_local_env"] == dict.fromkeys(_GIT_LOCAL_ENV)
+    command = [str(_ROOT / "scripts" / "hooks" / "pre-push")]
+    for exit_code in (0, 1):
+        proc, records = _run_with_shims(tmp_path, command, _ROOT, {"make": exit_code}, sentinels)
+        assert (proc.returncode == 0) == (exit_code == 0), proc.stdout + proc.stderr
+        (gate,) = records
+        assert (gate["command"], gate["args"]) == ("make", ["check"])
+        assert gate["git_local_env"] == dict.fromkeys(_GIT_LOCAL_ENV)

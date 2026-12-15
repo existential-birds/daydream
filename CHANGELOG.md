@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Pull requests run the same [`make check`](CONTRIBUTING.md#everyday-commands-and-the-required-gate)
+  as the local pre-push hook. The suite no longer runs again after merge, and
+  each run executes the release tests once.
+
 ## [0.55.1] - 2026-12-15
 
 ### Fixed

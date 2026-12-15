@@ -225,4 +225,4 @@ rules in these owners rather than expanding this file with defaults and inventor
 | Tracing, timing, billing | [Observability](docs/observability.md); tracing is operator-controlled and owns a per-run provider, never a global provider or `Traceloop.init()` |
 | Improve audit/plans | [Improve implementation](packages/daydream-improve/src/daydream_improve/), [Improve flow](docs/extensions.md#improve); `daydream_improve/services.py` owns service discovery |
 | Capture, harvest, adjudication, dataset publication, corpus projection | [Research](README.md#research), [record dataset workflow](docs/runbooks/record-dataset.md); preserve immutable evidence, repository provenance, and C5 benchmark isolation |
-| Bot/workflow publication or CI policy | [Packaged workflows](daydream/templates/workflows/README.md), [self-hosted bot](docs/self-hosted-bot-setup.md), [CI spend policy](.github/workflows/README.md#ci-spend-policy) |
+| Bot/workflow publication or CI policy | [Packaged workflows](daydream/templates/workflows/README.md), [self-hosted bot](docs/self-hosted-bot-setup.md), [pull request checks](.github/workflows/README.md#pull-request-checks) |
