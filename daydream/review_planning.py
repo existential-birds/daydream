@@ -326,7 +326,7 @@ def _outcome(*, complete: bool, stops: list[StopRecord]) -> PhaseOutcome:
 def _phases(review: Review, *, decomposed: bool, global_stops: list[StopRecord]) -> dict[str, PhaseOutcome]:
     if not review.targets:
         return {"no_diff": PhaseOutcome(status="complete", noop=True)}
-    covered = all(review.decisions[t].status in crm.COVERED_STATUSES for t in review.targets)
+    covered = review.unfinished_target_count() == 0
     phases = {"discovery": _outcome(complete=covered and not global_stops,
                                     stops=[*review.phase_stops(_PHASE_KINDS["discovery"]), *global_stops]),
               "cross_assignment": PhaseOutcome(status="complete", noop=True)}

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Offline System 1 calibration ([#2157](https://github.com/existential-birds/daydream/issues/2157)):**
+  Hosted runs retain target, claim and cross-assignment decisions in shadow mode. Score a
+  [frozen snapshot](docs/runbooks/record-dataset.md#frozen-system-1-calibration) with `calibrate-system1 --recorded`
+  to compare those predictions with challenger verdicts and harvested finding judgments separately.
 - **Host-supplied `repository_rules` and `rule_id` citations on committed reviews ([#2147](https://github.com/existential-birds/daydream/issues/2147)):**
   `CommittedReviewRequest.repository_rules` accepts a validated, bounded list of `{id, statement, scope}` repository
   rules (`daydream/repository_rules.py`, validated before source capture or any model call). Matching rules are

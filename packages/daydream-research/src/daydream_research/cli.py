@@ -186,6 +186,8 @@ def _build_calibrate_system1_parser() -> argparse.ArgumentParser:
                         help="Archived run directory or archive root (repeatable).")
     parser.add_argument("--store", type=Path, help="Private JSONL record store (requires --snapshot-id).")
     parser.add_argument("--snapshot-id", help="Frozen snapshot ID inside --store.")
+    parser.add_argument("--recorded", action="store_true",
+                        help="Use only stored predictions for the selected model. Requires a snapshot, makes no calls.")
     parser.add_argument("--model", help="System 1 Decisions model override (default: DAYDREAM_SYSTEM1_MODEL or Jev).")
     parser.add_argument("--out", type=Path, help="Write JSON calibration report to this path instead of stdout.")
     parser.add_argument("--target-recall-floor", type=float, default=0.99)
@@ -202,6 +204,8 @@ def _calibration_config(model: str | None) -> System1Config:
 
 
 def _calibration_input_error(args: argparse.Namespace) -> tuple[str, str] | None:
+    if args.recorded and (args.run_dir or not args.store):
+        return "Recorded calibration requires a snapshot", "Pass --store and --snapshot-id without --run-dir."
     if not args.run_dir and not args.store:
         return "Calibration input required", "Pass at least one --run-dir or --store with --snapshot-id."
     if bool(args.store) != bool(args.snapshot_id):
@@ -220,7 +224,7 @@ def _handle_calibrate_system1_command(argv: list[str]) -> int:
         return 2
     try:
         config = _calibration_config(args.model)
-        if not config.client.api_key:
+        if not args.recorded and not config.client.api_key:
             print_error(console, "Missing OpenRouter API key", "Set OPENROUTER_API_KEY to run shadow calibration.")
             return 1
         datasets = [load_shadow_cases_from_runs(args.run_dir)] if args.run_dir else []
@@ -229,6 +233,7 @@ def _handle_calibrate_system1_command(argv: list[str]) -> int:
         report = anyio.run(
             partial(
                 run_shadow_calibration,
+                recorded=args.recorded,
                 target_recall_floor=args.target_recall_floor,
                 claim_recall_floor=args.claim_recall_floor,
                 cross_recall_floor=args.cross_recall_floor,

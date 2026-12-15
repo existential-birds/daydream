@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -18,12 +19,14 @@ from daydream_research.system1_cases import (
 )
 
 from daydream.config import DEFAULT_SYSTEM1_MODEL
+from daydream.review_stage_inputs import TARGET_MAX_BYTES, plan_targets
 from daydream.review_system1 import TARGET_TRIAGE_QUESTIONS
 from daydream.system1_triage import CLAIM_TRIAGE_QUESTIONS, CROSS_ASSIGNMENT_QUESTIONS
 from research_tests.harness.cli import cli_main
-from research_tests.harness.record_projection import projection_run
+from research_tests.harness.record_projection import append_projection_evidence, projection_run
 from tests.harness.dataset import run_record
 from tests.harness.fake_clock import FakeClock
+from tests.harness.trajectory import portable_document
 from tests.test_system1 import (
     _claim_ans,
     _claim_record,
@@ -334,6 +337,97 @@ def test_shadow_inputs_load_from_archives_snapshots_and_cli(
     capsys.readouterr()
     assert cli_main(["calibrate-system1", "--run-dir", str(run1)]) == 0
     assert json.loads(capsys.readouterr().out)["runs_scanned"] == 1
+
+
+def test_frozen_renamed_hunk_is_confirmed_by_its_old_side_ref(tmp_path: Path) -> None:
+    run = projection_run("new", dispositions=("accepted",))
+    task = run["original_task"]["value"]
+    diff = (
+        "diff --git a/context.py b/context.py\n--- a/context.py\n+++ b/context.py\n@@ -1 +1 @@\n-x\n+y\n"
+        "diff --git a/old.py b/new.py\nrename from old.py\nrename to new.py\n--- a/old.py\n+++ b/new.py\n"
+        "@@ -1 +1 @@\n-old_guard()\n+pass\n"
+        f"@@ -10 +10 @@\n-old\n+{'x' * TARGET_MAX_BYTES}\n"
+    )
+    task.update(changed_files=["context.py", "new.py"], diff=diff,
+                diff_sha256=hashlib.sha256(diff.encode()).hexdigest())
+    (context, _), (guard, _), _ = plan_targets(diff, task["changed_files"])
+    refs = [t.source_options[0].model_dump(mode="json") for t in (guard, context)]
+    assert refs[0]["path"] == "old.py"
+    findings = run["findings"]["value"]
+    findings["items"][0]["path"] = "new.py"
+    findings["candidate_claims"] = [{"file": "new.py", "line": None, "evidence_refs": refs, "survived": True,
+                                     "disposition": "confirmed", "title": "Missing guard", "item_uid": "item:0"}]
+    store = LocalRecordStore(tmp_path / "records")
+    store.commit_run(run)
+    snapshot = store.select_snapshot(observed_before="2100-01-01T00:00:00Z")
+    targets = load_shadow_cases_from_store(store.root, snapshot["snapshot_id"]).targets
+    assert [(t.state["path"], t.positive) for t in targets] == [
+        ("context.py", False), ("new.py", True), ("new.py", False)]
+
+
+def test_frozen_claims_and_cross_assignment_use_recorded_scores_and_distinct_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Replay the captured model, never giving the host its own verdict as a ground-truth label."""
+    store = LocalRecordStore(tmp_path / "records")
+    run = projection_run("example", dispositions=("rejected",))
+    findings = run["findings"]["value"]
+    findings["items"][0]["path"] = "example.py"
+    claim = {"uid": "a", "revision": 1, "item_uid": "item:0", "title": "Bug", "file": "example.py",
+             "disposition": "confirmed", "survived": True, "attempt_id": "x"}
+    rejected = {**claim, "uid": "b", "item_uid": "item:1", "attempt_id": "d",
+                "disposition": "rejected", "survived": False}
+    findings["candidate_claims"] = [
+        claim, rejected, {**rejected, "uid": "c", "disposition": "duplicate"},
+        {**rejected, "uid": "d", "challenge_verdicts": [{"revision": 1, "attempt_id": "host:system1"}]},
+    ]
+
+    def event(name: str, **metadata: object) -> dict[str, Any]:
+        return {"phase": "review", "event": name, "timestamp": "2026-10-04T10:00:00Z", "metadata": metadata}
+
+    events = [event("review_plan", decomposed=True, work_items=[{"targets": ["example.py"]}, {"targets": ["b"]}]),
+              event("work_dispatch", attempt_id="old"), event("work_dispatch", kind="discovery", attempt_id="d"),
+              event("work_dispatch", kind="cross_assignment", attempt_id="x")]
+    run["trajectories"]["value"]["documents"] = [
+        portable_document("example", session_id="example", extra={"phase_events": events})]
+    store.commit_run(run)
+    snapshot_id = store.select_snapshot(observed_before="2100-01-01T00:00:00Z")["snapshot_id"]
+    old = load_shadow_cases_from_store(store.root, snapshot_id)
+    assert [(c.state["file"], c.positive) for c in old.claims] == [("example.py", True), ("example.py", False)]
+    assert old.targets[0].positive
+    assert old.cross_assignments[0].positive
+    assert old.cross_assignments[0].state["admitted_local_claims"][0]["file"] == "example.py"
+
+    # A separate store has the new optional v6 evidence. A stale claim revision has no usable score.
+    store = LocalRecordStore(tmp_path / "scored")
+    findings["system1_triage"] = {"model": DEFAULT_SYSTEM1_MODEL, "decisions": [
+        "[REDACTED]", {},
+        {"target_id": "example.py", "p_non_behavioral": 0.25, "reasons": ["gate_disabled", "below_threshold"]}]}
+    findings["system1_challenge_triage"] = {"model": DEFAULT_SYSTEM1_MODEL, "decisions": [
+        {"uid": "a", "revision": 1, "p_invalid": 0.10, "reasons": ["gate_disabled", "below_threshold"]},
+        {"uid": "b", "revision": 1, "p_invalid": "[REDACTED]"},
+        {"uid": "b", "revision": 2, "p_invalid": 0.01, "reasons": ["gate_disabled"]}, {}]}
+    findings["system1_cross_assignment"] = {"model": DEFAULT_SYSTEM1_MODEL, "p_cross_needed": 0.80,
+                                              "action": "focused", "cross_batch_edges": 1}
+    store.commit_run(run)
+    before = store.select_snapshot(observed_before="2100-01-01T00:00:00Z")["snapshot_id"]
+    append_projection_evidence(store, run, dispositions=("rejected",))
+    after = store.select_snapshot(observed_before="2100-01-01T00:00:00Z")["snapshot_id"]
+    assert load_shadow_cases_from_store(store.root, before).claims[0].outcome is None
+    current = load_shadow_cases_from_store(store.root, after)
+    assert [c.outcome for c in current.claims] == ["rejected", None]
+    assert not current.cross_assignments[0].gateable
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    assert cli_main(["calibrate-system1", "--store", str(store.root), "--snapshot-id", after, "--recorded",
+                     "--model", DEFAULT_SYSTEM1_MODEL]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["total_calls"] == 0
+    assert (report["target_skip"]["brier_score"], report["cross_assignment_noop"]["ece"]) == (0.0625, 0.2)
+    assert (report["claim_fast_reject"]["evaluated_cases"], report["claim_fast_reject"]["brier_score"]) == (1, 0.01)
+    assert (report["finding_outcomes"]["evaluated_negatives"], report["finding_outcomes"]["brier_score"]) == (1, 0.81)
+    assert cli_main(["calibrate-system1", "--store", str(store.root), "--snapshot-id", after, "--recorded",
+                     "--model", "other"]) == 0
+    assert json.loads(capsys.readouterr().out)["finding_outcomes"]["evaluated_cases"] == 0
 
 
 def test_shadow_calibration_matches_live_gates_and_recommends_conservatively(

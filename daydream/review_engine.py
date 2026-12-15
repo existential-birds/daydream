@@ -123,6 +123,9 @@ def hosted_findings_value(items: Sequence[JsonObject], sealed: SealedReview,
     value: JsonObject = {
         "items": list(items), "terminal_coverage": sealed.terminal_result.model_dump(mode="json"),
         "candidate_claims": [known.candidate(claim, survived=claim.uid in delivered) for claim in sealed.claims]}
+    for key in ("system1_triage", "system1_cross_assignment", "system1_challenge_triage"):
+        if isinstance(rows := sealed.settings.get(key), dict):
+            value[key] = rows
     for name, scorer in (("confidence", sealed.confidence), ("risk", sealed.risk)):
         dumped: JsonObject = scorer.model_dump(mode="json")
         if isinstance(system1 := sealed.settings.get(f"system1_{name}"), dict):
@@ -206,6 +209,10 @@ class Review(ReviewTables):
     def undecided(self) -> list[str]:
         return [target_id for target_id in self.targets if target_id not in self.decisions]
 
+    def unfinished_target_count(self) -> int:
+        """Count undecided targets and final decisions that left their target unreviewed."""
+        return len(self.targets) - sum(d.status in COVERED_STATUSES for d in self.decisions.values())
+
     def pending(self) -> list[Claim]:
         return [claim for claim in self.claims.values() if claim.disposition == "unresolved"]
 
@@ -244,8 +251,8 @@ class Review(ReviewTables):
 
     def record_cross_noop(self, meta: JsonObject) -> None:
         """Host System 1 verified decoupled batches: cross_assignment is complete without a dispatch."""
-        if self.undecided() or any(a.kind == "cross_assignment" for a in self.attempts.values()):
-            raise ValueError("cross_assignment can be skipped only after every local target is decided")
+        if self.unfinished_target_count() or any(a.kind == "cross_assignment" for a in self.attempts.values()):
+            raise ValueError("cross_assignment can be skipped only after every local target is covered")
         self.cross_noop = meta
 
     def _match_attempt_rules(
@@ -369,8 +376,7 @@ class Review(ReviewTables):
 
     def unfinished(self) -> bool:
         """Whether sealing can no longer call this review complete."""
-        return bool(self.pending() or any(self.decisions.get(t) is None or self.decisions[t].status
-                                          not in COVERED_STATUSES for t in self.targets)
+        return bool(self.pending() or self.unfinished_target_count()
                     or any(entry.stop is not None for entry in self.log if isinstance(entry, HostStop)))
 
     def summaries(self, claims: Iterable[Claim], limit: int = 16 * 1024) -> list[JsonValue]:

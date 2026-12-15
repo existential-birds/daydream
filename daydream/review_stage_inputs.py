@@ -73,13 +73,7 @@ class StageInputs:
             text = diff_path.read_text(encoding="utf-8")
         if hashlib.sha256(text.encode()).hexdigest() != canonical.sha256:
             raise inputs.SanctionedInputUnavailable("canonical change bytes changed during preparation")
-        wanted = set(files)
-        blocks: dict[str, list[str]] = {}
-        for path, block in iter_diff_blocks(text):
-            if path in wanted:
-                blocks.setdefault(path, []).append(block)
-        ids, parts = count(1), count(1)
-        planned = [pair for path in sorted(blocks) for pair in _plan_file(path, blocks[path], ids, parts, wanted)]
+        planned = plan_targets(text, files)
         return cls(canonical, text, tuple(target for target, _ in planned),
                    {target.target_id: diff for target, diff in planned}, captured)
 
@@ -109,6 +103,17 @@ class StageInputs:
                     batches.append([])
                 batches[-1].append(target_id)
         return [tuple(batch) for batch in batches]
+
+
+def plan_targets(text: str, files: Iterable[str]) -> list[tuple[ReviewTarget, str]]:
+    """Plan the same file/hunk identities and diff slices for live and frozen changes."""
+    wanted = set(files)
+    blocks: dict[str, list[str]] = {}
+    for path, block in iter_diff_blocks(text):
+        if path in wanted:
+            blocks.setdefault(path, []).append(block)
+    ids, parts = count(1), count(1)
+    return [pair for path in sorted(blocks) for pair in _plan_file(path, blocks[path], ids, parts, wanted)]
 
 
 def _side_paths(file: str, blocks: list[str]) -> tuple[str, str]:

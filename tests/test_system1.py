@@ -884,6 +884,8 @@ _DECOMPOSED_TARGETS = {
 
 def _decomposed_handler(request: httpx.Request) -> httpx.Response:
     qkeys, state = _request(request)
+    if qkeys == set(tri.CLAIM_TRIAGE_QUESTIONS):
+        return _s1_response(_claim_ans(invalid=0.12, search=0.08, severity="high"))
     if qkeys == set(tri.CROSS_ASSIGNMENT_QUESTIONS):  # Low, but a deterministic cross-batch import edge overrides it.
         return _s1_response({"cross_boundary_needed": _noul(0.03), **_GUARD_OK})
     if qkeys == set(tri.BATCH_PAIR_COUPLING_QUESTIONS):
@@ -897,11 +899,17 @@ def _decomposed_handler(request: httpx.Request) -> httpx.Response:
     return _s1_response(_DECOMPOSED_TARGETS.get(state["path"], default))
 
 
+def _decomposed_spec(monkeypatch: pytest.MonkeyPatch) -> RunSpec:
+    _setenv(monkeypatch, ENABLED="1", OPENROUTER_API_KEY="sk-or-test", GATE_CROSS_ASSIGNMENT="1")
+    _patch_s1(monkeypatch, _decomposed_handler)
+    return RunSpec(
+        models=ModelChoice(backend="pi", model="pi-full-tier"), review=ReviewOptions(
+            profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=48)))
+
+
 @pytest.fixture
 def decomposed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str, RunSpec]:
     """Twenty modules in five batches plus a hard-denied auth batch; imports m00 <- ... <- m05 cross batches."""
-    _setenv(monkeypatch, ENABLED="1", OPENROUTER_API_KEY="sk-or-test", GATE_CROSS_ASSIGNMENT="1")
-    _patch_s1(monkeypatch, _decomposed_handler)
     repo = tmp_path / "decomposed"
     base: dict[str, str] = {f"m{i:02d}.py": f"VAL = {i}\n" for i in range(20)}
     base |= {"m19_helper.py": "def guard() -> bool:\n    return True\n",
@@ -911,9 +919,30 @@ def decomposed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, s
         **{f"m{i:02d}.py": f"from m{i - 1:02d} import VAL\nOUT = VAL + {i}\n" for i in range(1, 6)},
         "m19.py": "from m19_helper import guard\nVAL = 99 if guard() else 0\n",
         "pkg/auth/tokens.py": "def check() -> bool:\n    return False\n"})
-    return repo, git(repo, "rev-parse", "main"), RunSpec(
-        models=ModelChoice(backend="pi", model="pi-full-tier"), review=ReviewOptions(
-            profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=48)))
+    return repo, git(repo, "rev-parse", "main"), _decomposed_spec(monkeypatch)
+
+
+async def test_cross_gate_requires_coverage_even_when_every_target_has_a_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unfinished(_: HostToolBinding, value: dict[str, Any], index: int) -> dict[str, Any]:
+        if index == 0:
+            value["targets"][0].update(status="not_reviewed", reason="Unresolved contract.")
+        return value
+
+    repo = tmp_path / "independent"
+    seed_feature_branch(repo, base={"base.py": "x = 1\n"}, feature={f"mod{i}.py": "y = 2\n" for i in range(20)})
+    reviewer = Reviewer(hooks={"discovery": unfinished})
+    install(monkeypatch, reviewer)
+    _, sealed = await _sealed(CommittedReviewRequest(repo, git(repo, "rev-parse", "main"),
+                                                    spec=_decomposed_spec(monkeypatch)))
+    gate = sealed["settings"]["system1_cross_assignment"]
+    assert gate["import_graph_complete"]
+    assert not gate["cross_batch_edges"]
+    assert gate["p_cross_needed"] < gate["threshold"]
+    assert gate["unfinished_targets"] == 1
+    assert gate["action"] == "focused"
+    assert _dispatches(reviewer, "cross_assignment")
 
 
 async def test_committed_review_system1_decomposed_risk_order_fast_tier_and_cross_pairs(
@@ -1002,7 +1031,7 @@ async def test_hosted_policy_fast_phase_overrides_and_env_fallback(
         validated.append(backend.model)
 
     monkeypatch.setattr(PiBackend, "validate_hosted_policy", _ready)
-    reviewer = _review_agent(monkeypatch)
+    reviewer = _review_agent(monkeypatch, claims_fn=lambda refs: [_claim(refs, "m19.py", 2, "high", "Guard")])
     policy = HostedReviewPolicy(
         agent_dir=agent_dir, environment=env, output_dir=(tmp_path / "out").resolve(),
         private_base=(tmp_path / "priv").resolve(), profile=profile, trusted_prepared_source=True,
@@ -1022,6 +1051,20 @@ async def test_hosted_policy_fast_phase_overrides_and_env_fallback(
         "provider": "openrouter", "model": "env-arb-fast-m", "reasoning_effort": "minimal"}
     assert result.summary is not None
     assert result.summary["hosted_phases"] == sealed["settings"]["hosted_policy"]["phases"]
+    # With all gates off the run record still pairs each prediction with its subject.
+    with (policy.output_dir / "run-record.jsonl").open() as stream:
+        findings = json.loads(next(stream))["findings"]["value"]
+    triage = findings["system1_triage"]
+    rows = {r["target_id"]: r for r in triage["decisions"]}
+    assert (triage["mode"], triage["skipped_targets"], list(rows)) == (
+        "shadow", [], sorted(t["target_id"] for t in sealed["targets"]))
+    assert (rows["m19.py"]["p_non_behavioral"], rows["m19.py"]["p_cross_file"],
+            rows["m16.py"]["injection_flagged"], rows["pkg/auth/tokens.py"]["hard_denied"]) == (0.02, 0.8, True, True)
+    assert rows["m00.py"]["reasons"] == ["gate_disabled"]
+    assert findings["system1_cross_assignment"]["p_cross_needed"] == 0.03
+    (claim,) = findings["candidate_claims"]
+    (decision,) = findings["system1_challenge_triage"]["decisions"]
+    assert (decision["uid"], decision["revision"], decision["p_invalid"]) == (claim["uid"], claim["revision"], 0.12)
     # An unregistered model or invalid thinking level on an env-configured hosted fast tier fails closed.
     before = len(reviewer.calls)
     for key, val, match in (("DAYDREAM_SYSTEM1_FAST_ARBITER_MODEL", "unregistered-fast", "does not declare exact"),
