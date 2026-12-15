@@ -179,7 +179,6 @@ def _hermetic_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> It
     for key in os.environ:
         if key.startswith(_HOST_ENV_PREFIXES) or key in _HOST_ENV:
             monkeypatch.delenv(key)
-    install_network_guard(monkeypatch)
     monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh-config"))
     guard = install_gh_guard(tmp_path.parent / f"{tmp_path.name}-gh-guard", monkeypatch)
     cfg = Path(tempfile.mkdtemp(prefix=f"{tmp_path.name}-claude-config-", dir=tmp_path.parent))
@@ -188,7 +187,9 @@ def _hermetic_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> It
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfg))
     CURRENT_RECORDER.set(None)
     ACTIVE_SIGNAL_RUNS.clear()
-    yield
+    with pytest.MonkeyPatch.context() as network:  # own instance: a test's monkeypatch.undo() can't lift it
+        install_network_guard(network)
+        yield
     CURRENT_RECORDER.set(None)
     ACTIVE_SIGNAL_RUNS.clear()
     guard.finish()

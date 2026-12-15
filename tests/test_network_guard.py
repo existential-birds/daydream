@@ -11,7 +11,8 @@ import pytest
 from tests.harness.network_guard import ExternalNetworkError
 
 
-def test_off_host_resolution_and_connections_fail_while_loopback_works() -> None:
+def test_off_host_resolution_and_connections_fail_while_loopback_works(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.undo()  # a test resetting its own patches keeps the guard
     assert not any(os.environ.get(name) for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"))
     with pytest.raises(ExternalNetworkError, match=re.escape("openrouter.ai")):
         socket.getaddrinfo("openrouter.ai", 443)
