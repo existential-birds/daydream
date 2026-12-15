@@ -1,26 +1,33 @@
 """Fail any test that tries to reach the network beyond this host (#2164).
 
 Tests must stub HTTP transports: a live endpoint is slow when the network is open, flaky when
-it isn't, and can spend money with a real key. Loopback and Unix sockets stay allowed for
-local fakes; proxy variables are dropped so a client cannot tunnel out through a local proxy.
+it isn't, and can spend money with a real key. The root ``conftest.py`` installs this guard once
+per pytest process, before any test module loads, so it covers every testpath (``tests`` and each
+package) and no fixture or ``monkeypatch.undo()`` can lift it. Loopback and Unix sockets stay
+allowed for local fakes; proxy variables are dropped so neither the suite nor its subprocesses can
+tunnel out through a local proxy.
 """
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import os
 import socket
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import pytest
 
 _LOCAL_NAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", ""})
 _PROXY_VARS = ("http_proxy", "https_proxy", "all_proxy", "ws_proxy", "wss_proxy")
+type _Address = tuple[object, ...] | str | bytes
 
 
 class ExternalNetworkError(RuntimeError):
-    """Raised when a test opens a connection or resolves a name beyond loopback."""
+    """Raised when a test opens a connection, sends a datagram or resolves a name beyond loopback."""
 
 
 def _is_local(host: object) -> bool:
@@ -36,38 +43,49 @@ def _is_local(host: object) -> bool:
         return False
 
 
-def _check(address: tuple[object, ...] | str | bytes) -> None:
-    if isinstance(address, (str, bytes)):  # AF_UNIX path
+def _check(address: _Address | None) -> None:
+    if address is None or isinstance(address, (str, bytes)):  # unconnected send or AF_UNIX path
         return
     host = address[0] if address else None
     if not _is_local(host):
         raise ExternalNetworkError(f"test tried to reach {host!r}; stub the transport instead (#2164)")
 
 
-def install_network_guard(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Block non-loopback name resolution and connections for the rest of the test."""
-    for name in _PROXY_VARS:
-        for key in (name, name.upper()):
-            if key in os.environ:
-                monkeypatch.delenv(key)
-    real_getaddrinfo = socket.getaddrinfo
-    real_connect = socket.socket.connect
-    real_connect_ex = socket.socket.connect_ex
-
-    def getaddrinfo(host: bytes | str | None, port: bytes | str | int | None,
-                    family: int = 0, type: int = 0, proto: int = 0, flags: int = 0) -> list[Any]:
+def _guarded_resolver(real: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(real)
+    def resolve(host: bytes | str | None, *args: object, **kwargs: object) -> object:
         if host is not None:
             _check((host,))
-        return real_getaddrinfo(host, port, family, type, proto, flags)
+        return real(host, *args, **kwargs)
 
-    def connect(self: socket.socket, address: tuple[object, ...] | str | bytes) -> None:
-        _check(address)
-        real_connect(self, address)
+    return resolve
 
-    def connect_ex(self: socket.socket, address: tuple[object, ...] | str | bytes) -> int:
-        _check(address)
-        return real_connect_ex(self, address)
 
-    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
-    monkeypatch.setattr(socket.socket, "connect", connect)
-    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+def _guarded_method(real: Callable[..., Any], address: Callable[[tuple[object, ...]], object]) -> Callable[..., Any]:
+    @functools.wraps(real)
+    def send(self: socket.socket, *args: object) -> object:
+        target = address(args)
+        _check(target if isinstance(target, (tuple, str, bytes)) else None)
+        return real(self, *args)
+
+    return send
+
+
+def install_network_guard() -> None:
+    """Block non-loopback resolution, connections and datagrams for the rest of this process."""
+    if getattr(socket.getaddrinfo, "network_guard", False):
+        return
+    for name in _PROXY_VARS:
+        os.environ.pop(name, None)
+        os.environ.pop(name.upper(), None)
+    for resolver in ("getaddrinfo", "gethostbyname", "gethostbyname_ex"):
+        setattr(socket, resolver, _guarded_resolver(getattr(socket, resolver)))
+    # connect(address), connect_ex(address), sendto(data, [flags,] address), sendmsg(buffers, ancdata, flags, address)
+    for method, address in (("connect", lambda a: a[0]), ("connect_ex", lambda a: a[0]),
+                            ("sendto", lambda a: a[-1]), ("sendmsg", lambda a: a[3] if len(a) > 3 else None)):
+        setattr(socket.socket, method, _guarded_method(getattr(socket.socket, method), address))
+    socket.getaddrinfo.network_guard = True  # type: ignore[attr-defined]
+
+
+def pytest_configure(config: pytest.Config) -> None:  # noqa: ARG001 - pytest hook signature
+    install_network_guard()
