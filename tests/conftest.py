@@ -19,6 +19,7 @@ from daydream.fix.testing import head_sha
 from daydream.workspace import WorkContext
 from tests.harness.fake_gh import FakeGitHubClient, install_fake_gh, install_gh_guard
 from tests.harness.git_helpers import bare_remote, commit, git, repo_with_main, seed_feature_branch, write_and_stage
+from tests.harness.network_guard import install_network_guard
 from tests.harness.remote_ci import NoCIRemote
 from tests.harness.specs import make_spec as _make_spec
 from tests.harness.trajectory import make_recorder
@@ -173,11 +174,12 @@ def mute_side_effects(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
 
 @pytest.fixture(autouse=True)
 def _hermetic_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Hide host GitHub, tracing and System 1 credentials, fail any unfaked ``gh``/GitHub call,
-    give Claude a fresh empty plugin registry, and clear recorder state around each test."""
+    """Hide host GitHub, tracing and System 1 credentials, fail any off-host connection or unfaked ``gh``/GitHub
+    call, give Claude a fresh empty plugin registry, and clear recorder state around each test."""
     for key in os.environ:
         if key.startswith(_HOST_ENV_PREFIXES) or key in _HOST_ENV:
             monkeypatch.delenv(key)
+    install_network_guard(monkeypatch)
     monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh-config"))
     guard = install_gh_guard(tmp_path.parent / f"{tmp_path.name}-gh-guard", monkeypatch)
     cfg = Path(tempfile.mkdtemp(prefix=f"{tmp_path.name}-claude-config-", dir=tmp_path.parent))

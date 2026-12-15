@@ -312,7 +312,7 @@ def test_shadow_inputs_load_from_archives_snapshots_and_cli(
     assert cli_main(["calibrate-system1", "--run-dir", str(run1)]) == 1
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
     assert cli_main(["calibrate-system1", "--run-dir", str(run1), "--model", "   "]) == 1
-    _patch_s1(monkeypatch, _shadow_handler)
+    _patch_s1(monkeypatch, _shadow_handler, "daydream_research.cli.System1Client")
     out_file = tmp_path / "calibration.json"
     assert (
         cli_main(

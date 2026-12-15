@@ -1,0 +1,23 @@
+"""The suite-wide guard fails off-host network use and leaves loopback fakes working (#2164)."""
+
+from __future__ import annotations
+
+import os
+import re
+import socket
+
+import pytest
+
+from tests.harness.network_guard import ExternalNetworkError
+
+
+def test_off_host_resolution_and_connections_fail_while_loopback_works() -> None:
+    assert not any(os.environ.get(name) for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"))
+    with pytest.raises(ExternalNetworkError, match=re.escape("openrouter.ai")):
+        socket.getaddrinfo("openrouter.ai", 443)
+    off_host = ((("192.0.2.1", 443), socket.socket.connect), (("203.0.113.9", 443), socket.socket.connect_ex))
+    for address, attempt in off_host:
+        with socket.socket() as client, pytest.raises(ExternalNetworkError, match=re.escape(address[0])):
+            attempt(client, address)
+    with socket.create_server(("127.0.0.1", 0)) as server, socket.create_connection(server.getsockname()) as client:
+        assert client.getpeername() == server.getsockname()
