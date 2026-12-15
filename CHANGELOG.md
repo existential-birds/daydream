@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Committed-review discovery now checks each target against named review areas
+  (correctness, completeness, companion changes, contracts, failure handling, security,
+  performance, tests, documentation, maintainability and unexplained additions) and asks
+  for every supportable problem, including low-severity ones, instead of only the most
+  serious. Challenge no longer rejects a real claim for being minor, and treats the
+  same defect at two places as two claims. The default profile's digest changes, so
+  earlier cached target decisions are not reused.
+
 ## [0.55.2] - 2026-12-15
 
 ### Changed

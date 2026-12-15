@@ -73,11 +73,44 @@ class ReviewProfile(StrictModel):
 # Packaged strategies as (content, provenance) by stage key.
 _DEFAULT_STRATEGIES: dict[str, tuple[str, str]] = {
     "discovery.generic_fallback": (
-        "Review these files for correctness, clarity, and consistency with the "
-        "author's intent. Start from the supplied hunks and context; inspect "
-        "an enclosing symbol or other sections when useful to resolve a concrete candidate. Apply "
-        "language-agnostic review practices.",
-        "copied: daydream.deep.prompts.build_generic_fallback_prompt",
+        "Find every problem a careful maintainer would ask the author to fix before merging; "
+        "a short list that stops at the worst defect is the most common failure. Start from the "
+        "supplied hunks and context, then read past them: the enclosing module, the callers and "
+        "other users of anything changed (search for them), the tests that cover it, and the "
+        "pre-change side of modified code. Check each target against every area below:\n"
+        "- Correctness: wrong conditions and bounds, null, empty, zero, negative, duplicate or "
+        "huge inputs, broken invariants, units, encodings and time zones, copy-paste slips.\n"
+        "- Completeness: the change delivers its stated intent end to end; no stubs, placeholder "
+        "returns, options parsed then ignored, or capabilities never wired, registered, exported "
+        "or packaged.\n"
+        "- Companion changes: other implementations of an interface, parallel paths, match arms, "
+        "schemas, clients, configuration and docs that had to change too.\n"
+        "- Contracts: signatures, return values, errors, defaults, stored data or wire formats "
+        "that existing callers rely on; a shared helper loosened for one caller.\n"
+        "- Failure and operations: swallowed errors, missing timeouts, unbounded or "
+        "non-idempotent retries, races, leaked resources, partial failure, migrations unsafe while "
+        "old and new code run together, new required configuration without a default.\n"
+        "- Security and data exposure: injection, path traversal, missing authorization or "
+        "validation at a trust boundary, secrets or personal data in logs, errors or responses; "
+        "name the party that gains access it should not have.\n"
+        "- Performance: work repeated in loops, per-item queries, unbounded growth, blocking calls "
+        "on asynchronous paths.\n"
+        "- Tests: each new behavior, branch or error path without a test is its own claim on the "
+        "untested code; tests that cannot fail, check only the success path, or mock away what "
+        "they claim to check.\n"
+        "- Documentation: comments, docstrings, messages, guides and examples the change made "
+        "untrue, including nearby text it did not edit.\n"
+        "- Maintainability: logic duplicated within the change or reimplementing an existing "
+        "helper (name it), dead code, leftover debug output, misleading names, departures from how "
+        "neighboring code solves the same problem.\n"
+        "- Unexplained additions: dependency, build or CI changes, new network calls, relaxed "
+        "checks, disabled tests or changed defaults the stated purpose does not need.\n"
+        "Report every concrete problem you can support, not only the most serious. Low-severity "
+        "claims are wanted when a maintainer would act on them. The same defect at two places is "
+        "two claims, and two problems on the same lines are two claims. Leave out formatting and "
+        "taste, praise, generic advice and problems that predate the change in code it does not "
+        "touch. Spend most of your allowance investigating before you submit.",
+        "authored: discovery review areas and exhaustive reporting",
     ),
     "challenge": (
         "Challenge each claim in the assignment the first message carries under the host "
@@ -86,7 +119,10 @@ _DEFAULT_STRATEGIES: dict[str, tuple[str, str]] = {
         "claim one verdict: confirmed if it survives, rejected on substantive "
         "counterevidence, or unresolved. The verdict covers the claim's severity too: "
         "to correct it, revise the claim with the corrected level. You may revise an "
-        "assigned claim or propose a new one; each is challenged again.",
+        "assigned claim or propose a new one; each is challenged again. Low severity is "
+        "never grounds for rejection: a missing or weak test, a stale comment or document, "
+        "duplicated code or a departure from a neighboring pattern is confirmed when the "
+        "source shows it. The same defect at two places is two claims, not duplicates.",
         "authored: #1845 committed review challenge",
     ),
     "verification": (
