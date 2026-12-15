@@ -1,6 +1,15 @@
 # daydream
 
-[![DOI](https://zenodo.org/badge/1147075973.svg)](https://doi.org/10.5281/zenodo.21614348) [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/existential-birds/daydream/blob/main/LICENSE) [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/existential-birds/daydream)
+<p align="center">
+  <a href="https://pypi.org/project/daydream-review/"><img alt="daydream-review on PyPI" src="https://img.shields.io/pypi/v/daydream-review?style=for-the-badge&amp;label=PyPI%20%C2%B7%20daydream-review&amp;logo=pypi&amp;logoColor=FFD64D&amp;labelColor=16132B&amp;color=FFD64D"></a>
+  <a href="https://github.com/existential-birds/daydream/actions/workflows/ci.yml"><img alt="CI on main" src="https://img.shields.io/github/actions/workflow/status/existential-birds/daydream/ci.yml?branch=main&amp;style=for-the-badge&amp;label=CI&amp;logo=githubactions&amp;logoColor=white&amp;labelColor=16132B"></a>
+  <a href="https://doi.org/10.5281/zenodo.21614348"><img alt="Cite Daydream on Zenodo" src="https://img.shields.io/badge/DOI-10.5281%2Fzenodo.21614348-FFB476?style=for-the-badge&amp;logo=zenodo&amp;logoColor=FFB476&amp;labelColor=16132B"></a>
+  <br>
+  <a href="https://daydream.tools/docs"><img alt="Daydream CLI documentation" src="https://img.shields.io/badge/Docs-daydream.tools-64D9FF?style=for-the-badge&amp;logo=readthedocs&amp;logoColor=64D9FF&amp;labelColor=16132B"></a>
+  <a href="https://daydream.tools/how-it-works"><img alt="Interactive walkthrough" src="https://img.shields.io/badge/How_it_works-8BB9FF?style=for-the-badge&amp;labelColor=16132B"></a>
+  <a href="https://github.com/existential-birds/code-review-benchmarks"><img alt="Code review benchmarks" src="https://img.shields.io/badge/Benchmarks-FF90CC?style=for-the-badge&amp;logo=speedtest&amp;logoColor=FF90CC&amp;labelColor=16132B"></a>
+  <a href="https://github.com/existential-birds/daydream/blob/main/LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/License-Apache_2.0-E39DFD?style=for-the-badge&amp;logo=apache&amp;logoColor=E39DFD&amp;labelColor=16132B"></a>
+</p>
 
 ```text
 Set up https://github.com/existential-birds/daydream for this repository.
