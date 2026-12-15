@@ -122,6 +122,18 @@ const isFiniteNumber = (value: unknown): value is number =>
 const isNonNegativeInt = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
+function chatTools(payload: unknown) {
+  if (!isRecord(payload) || !Array.isArray(payload.tools)) return undefined;
+  const tools = [];
+  for (const tool of payload.tools) {
+    if (!isRecord(tool) || tool.type !== "function" || !isRecord(tool.function)) return undefined;
+    const { name, description, parameters } = tool.function;
+    if (typeof name !== "string" || typeof description !== "string" || !isRecord(parameters)) return undefined;
+    tools.push({ name, description, parameters });
+  }
+  return tools;
+}
+
 function extractSampling(payload: unknown): Record<string, number | boolean> {
   if (!isRecord(payload)) return {};
   const gc = isRecord(payload.generationConfig) ? payload.generationConfig : undefined;
@@ -209,7 +221,13 @@ function readPacket(): any {
 
 export default async function (pi: ExtensionAPI) {
   let packet: any = {}, failed = false, sourceReady = false, terminalCallId: string | undefined;
-  let lastContext: object | undefined;
+  let chatPrompt: string | undefined, lastContext: object | undefined;
+  const changedContext = (system_prompt: string, tools: unknown) => {
+    const context = { system_prompt, tools };
+    if (isDeepStrictEqual(context, lastContext)) return undefined;
+    lastContext = context;
+    return context;
+  };
   let upstreamProvider: string | undefined, promptTokenIds: number[] | undefined;
   let tokenIds: number[] = [], logprobs: Array<Record<string, unknown>> = [];
   let truncated = false, tokenIdsDropped = false;
@@ -369,19 +387,20 @@ export default async function (pi: ExtensionAPI) {
   });
   pi.on("tool_execution_end", (_event, ctx) => failed && host && ctx.abort());
   pi.on("context_with_system", async ({ messages }, ctx) => {
-    // Resolve Pi's ordered transcript declarations, including changes since the previous turn.
+    // Chat completions can rewrite strict function schemas after transcript assembly.
+    const prompt = ctx.getSystemPrompt();
+    chatPrompt = ctx.model?.api === "openai-completions" ? prompt : undefined;
+    if (chatPrompt !== undefined) return;
     const tools = getCurrentTools(messages).map(({ name, description, parameters }) =>
       ({ name, description, parameters }));
-    const context = { type: "daydream_system_prompt", system_prompt: ctx.getSystemPrompt(), tools };
-    if (!isDeepStrictEqual(context, lastContext)) {
-      lastContext = context;
-      await emit(context);
-    }
+    const context = changedContext(prompt, tools);
+    if (context) await emit({ type: "daydream_system_prompt", ...context });
   });
-  pi.on("before_provider_request", event => {
+  pi.on("before_provider_request", async ({ payload }) => {
     resetStreamMeta();
     // Always emit on each provider attempt so the host clears stale per-attempt wire metadata.
-    void emit({ type: "daydream_provider_request", sampling: extractSampling(event?.payload) });
+    const context = chatPrompt === undefined ? undefined : changedContext(chatPrompt, chatTools(payload));
+    await emit({ type: "daydream_provider_request", sampling: extractSampling(payload), ...context });
   });
   pi.on("after_provider_response", event => {
     // Never send cookies, credentials, or arbitrary gateway headers to the recorder.
