@@ -29,6 +29,7 @@ from daydream.backends import (
     TurnEndEvent,
     UsageEvent,
 )
+from daydream.backends.driver import StagedRequestEvent
 from daydream.evidence.models import GENERIC_MODEL_LABELS, JsonObject, RequestContextRecord, TraceSink, UsageLedger
 from daydream.evidence.steps import (
     Turn,
@@ -179,8 +180,11 @@ class AttemptAccumulator:
             case DiagnosticEvent():
                 self._diagnostic(event)
             case RequestEvent():
+                context = request_context(event)
+                if isinstance(self.request, StagedRequestEvent) and self.request.provisional:
+                    self._requests.pop()
                 self.request = event
-                self._requests.append(request_context(event))
+                self._requests.append(context)
                 self.sink.request(event)
             case _:
                 self._observe_turn(event)

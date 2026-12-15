@@ -23,7 +23,6 @@ from daydream.backends import (
     AgentRequest,
     ContinuationToken,
     DiagnosticEvent,
-    RequestEvent,
     ResultEvent,
     TextEvent,
     ThinkingEvent,
@@ -34,7 +33,14 @@ from daydream.backends import (
     UsageEvent,
 )
 from daydream.backends._pi_wire import HEADERS, LABEL, ROUTING_HEADERS, Event, Message, StreamMeta, Usage
-from daydream.backends.driver import ExitStatus, SpawnSpec, StreamStalledError, current_lifecycle, process_exit_message
+from daydream.backends.driver import (
+    ExitStatus,
+    SpawnSpec,
+    StagedRequestEvent,
+    StreamStalledError,
+    current_lifecycle,
+    process_exit_message,
+)
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.host_tool_state import PI_VERSION
 from daydream.redaction import redact_structured_text, scrub_literals
@@ -70,7 +76,7 @@ class PiPlan:
     """One invocation's prepared native request."""
 
     spec: SpawnSpec
-    event: RequestEvent
+    event: StagedRequestEvent
     literals: frozenset[str]
     native: bool
     hosted: bool
@@ -168,8 +174,14 @@ class PiStream:
         return ()
 
     def _on_system_prompt(self, event: Event) -> Iterable[AgentEvent]:
-        prompt = event.system_prompt
-        return [replace(self.event, system_prompt=prompt, timestamp=clock.now_iso())] if prompt else ()
+        if not event.system_prompt:
+            return ()
+        tools = None if event.tools is None else [tool.model_dump() for tool in event.tools]
+        controls = self.event.controls
+        if tools is not None:
+            controls = replace(controls, tool_count=len(tools))
+        return [replace(self.event, provisional=False, system_prompt=event.system_prompt, tools=tools,
+                        controls=controls, timestamp=clock.now_iso())]
 
     def _on_request(self, event: Event) -> Iterable[AgentEvent]:
         self._stream, self._response, self._hints = {}, None, None

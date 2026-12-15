@@ -30,7 +30,7 @@ import anyio
 from pydantic import BaseModel, ConfigDict, ValidationError, WrapValidator
 
 from daydream import clock
-from daydream.backends import STREAM_IDLE_TIMEOUT_ENV, AgentEvent
+from daydream.backends import STREAM_IDLE_TIMEOUT_ENV, AgentEvent, RequestEvent
 from daydream.process_teardown import cancel_processes, observe_process_exit, terminate_process
 from daydream.redaction import redact_structured_text
 from daydream.review_budget import AttemptLifecycle, LifecycleStage
@@ -63,6 +63,13 @@ Soft = Annotated[T | None, WrapValidator(_soft)]
 class Wire(BaseModel):
     """A frozen, non-coercing view of one native record; unknown native keys are ignored."""
     model_config = ConfigDict(strict=True, frozen=True)
+
+
+@dataclass
+class StagedRequestEvent(RequestEvent):
+    """A CLI dispatch superseded by its assembled request, with private paths for tool redaction."""
+    provisional: bool = True
+    private_tool_paths: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
 
 def private_file(stack: AsyncExitStack, text: str, *, prefix: str, suffix: str) -> Path:

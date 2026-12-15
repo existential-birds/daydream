@@ -34,12 +34,12 @@ from daydream.backends import (
     JsonOutput,
     PiSettings,
     RequestControls,
-    RequestEvent,
 )
 from daydream.backends._pi_codec import PiError, PiPlan, PiStream
 from daydream.backends.driver import (
     Soft,
     SpawnSpec,
+    StagedRequestEvent,
     SubprocessJsonlDriver,
     Wire,
     current_lifecycle,
@@ -106,14 +106,16 @@ def configured_pi_model(cwd: Path, agent_dir: Path | None) -> str | None:
     return model
 
 
-def _auth_literals(agent_dir: Path) -> frozenset[str]:
+def _auth_literals(agent_dir: Path, endpoint: McpHostEndpoint | None) -> frozenset[str]:
     """Pi's native credentials, harvested per invocation, plus each JSON-escaped spelling a JSONL line can add."""
     try:
         auth = _AUTH.validate_json((agent_dir / "auth.json").read_bytes())
     except (OSError, ValidationError):
-        return frozenset()
+        auth = {}
     secrets = {value for entry in auth.values() if entry for key, value in entry.items()
                if isinstance(value, str) and value.strip() and is_credential_field(key, entry)}
+    if endpoint is not None:
+        secrets.update((endpoint.token, endpoint.url))
     literals = set(secrets)
     for _ in range(3):
         secrets = {json.dumps(secret)[1:-1] for secret in secrets}
@@ -165,6 +167,14 @@ class _ReviewContext:
     provider: str | None
     thinking: str | None
     inputs: tuple[tuple[Path, str | None], ...]
+
+
+def _tool_paths(cwd: Path, context: _ReviewContext | None, *files: str) -> tuple[str, ...]:
+    """Private launch paths that can recur inside dynamic tool descriptions and schemas."""
+    if context is None:
+        return files
+    roots = (cwd.absolute(), cwd.resolve(), context.source, context.agent_dir)
+    return (*files, *(str(root) for root in roots if root.name))
 
 
 class PiBackend:
@@ -323,21 +333,24 @@ class PiBackend:
         env["DAYDREAM_PI_PACKET"] = str(private(json.dumps(self._packet(cwd, request, endpoint, provider),
                                                            ensure_ascii=False)))
         extension = stack.enter_context(as_file(files("daydream.backends").joinpath("pi_extension.ts")))
+        system_path, prompt_path = str(private(system)), str(private(prompt))
         argv = ["pi", "--mode", "json", *(_HOSTED_FLAGS if hosted else []), *selection,
-                *(["--no-context-files"] if context else []), "--append-system-prompt", str(private(system)),
+                *(["--no-context-files"] if context else []), "--append-system-prompt", system_path,
                 *self._scope(request, tools, session, native=native), "--extension", str(extension),
-                f"@{private(prompt)}"]
+                f"@{prompt_path}"]
         controls = RequestControls("pi", read_only=request.read_only, persist_session=request.persist_session,
                                    resumed=resume is not None, tool_count=len(tools) if request.read_only else None,
                                    native_schema=None if request.schema is None else native,
                                    host_tools=request.host_tools is not None)
-        event = RequestEvent(prompt=prompt, controls=controls, system_prompt=system,
-                             model_name=self._model_override if context else self.model, provider_name=provider,
-                             session_id=session, reasoning_effort=thinking, output_schema=request.schema)
+        event = StagedRequestEvent(
+            prompt=prompt, controls=controls, system_prompt=system,
+            private_tool_paths=_tool_paths(cwd, context, env["DAYDREAM_PI_PACKET"], system_path, prompt_path),
+            model_name=self._model_override if context else self.model, provider_name=provider,
+            session_id=session, reasoning_effort=thinking, output_schema=request.schema)
         process_cwd = context.source if context is not None else cwd
         agent_dir = env.get("PI_CODING_AGENT_DIR") or str(self._settings.agent_dir or Path.home() / ".pi/agent")
-        plan = PiPlan(SpawnSpec(argv, env, process_cwd, merge_stderr=True), event,
-                      _auth_literals(process_cwd / agent_dir), native, hosted,
+        literals = _auth_literals(process_cwd / agent_dir, endpoint)
+        plan = PiPlan(SpawnSpec(argv, env, process_cwd, merge_stderr=True), event, literals, native, hosted,
                       (self._settings.response_idle_timeout_s, self._execution.stream_idle_timeout_s))
         return PiStream(plan, request, endpoint)
 

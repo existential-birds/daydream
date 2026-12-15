@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- [#2156](https://github.com/existential-birds/daydream/issues/2156) Request evidence now includes
+  Pi's ordered tool declarations and records an empty tool list for one-shot HTTP requests.
 - **Source capture survives Git's background maintenance ([#2048](https://github.com/existential-birds/daydream/issues/2048)):**
   the object-store copy reads only loose objects and pack pairs (never `maintenance.lock`, temporary files or derived
   indexes), hard-links them where the filesystem allows, and repeats its walk when a concurrent repack or prune

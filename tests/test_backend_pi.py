@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -36,6 +37,7 @@ from daydream.backends.pi_hosted import UnsupportedHostedPolicy, check_hosted_re
 from daydream.committed_review_prompts import DispatchPromptOptions, build_dispatch_instructions
 from daydream.evidence.models import DaydreamPhase
 from daydream.host_tools import HostToolBinding, UnsubmittedTurn
+from daydream.json_utils import canonical_json
 from daydream.prompts.grounding import READ_ONLY_PI_SEARCH_GUIDANCE
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.retry import classify_failure, message_category
@@ -48,6 +50,7 @@ from tests.harness.fake_cli_process import (
     patch_stall_when_blocked,
     replay_process,
 )
+from tests.harness.trajectory import make_recorder, read_trajectory
 
 if TYPE_CHECKING:
 
@@ -269,7 +272,8 @@ async def test_observations_scrub_native_credentials_and_resume_the_session(
     native credentials never reach any event, and a pi token resumes its session."""
     (tmp_path / "auth.json").write_text(json.dumps({"nous": {"type": "api_key", "key": "sk-native-secret"}}))
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
-    lines = ["{}", _row("daydream_system_prompt", system_prompt="assembled prompt"),
+    lines = ["{}", _row("daydream_system_prompt", system_prompt="assembled prompt",
+                       tools=[{"name": "read", "parameters": {}, "description": "read"}, {"name": "broken"}]),
              _end(content=[{"type": "text", "text": "the key is sk-native-secret"}]),
              *_tool("r", "read", isError=True, result={
                  "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}],
@@ -280,7 +284,8 @@ async def test_observations_scrub_native_credentials_and_resume_the_session(
     result = _first(events, ToolResultEvent)
     assert (result.id, result.output, result.is_error, result.details) == (
         "r", "a\nb", True, {"truncation": {"truncated": True}})
-    assert [e.system_prompt for e in events if isinstance(e, RequestEvent)][1:] == ["assembled prompt"]
+    assert [(e.system_prompt, e.tools) for e in events if isinstance(e, RequestEvent)][1:] == [
+        ("assembled prompt", None)]  # One malformed declaration withholds the whole list.
     assert "sk-native-secret" not in repr(events)
     argv = list(spawn.call_args.args)
     assert argv[argv.index("--session-id") + 1] == "pi_ses_old"
@@ -374,6 +379,13 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProces
                 _row("daydream_host_tool_fatal", id="s", outcome="fatal", error="TOKEN=fatal-canary")]}.get(
                 case, ["{}", _row("daydream_host_tools_ready")])
             if case == "accepted":
+                tools: list[dict[str, object]] = [
+                    {"name": name, "description": "Read", "parameters": {"type": "object"},
+                     "sourceInfo": {"path": env["DAYDREAM_PI_PACKET"]}} for name in ("read", "grep", "ls", "find")]
+                tools.append({"name": "structured_output", "description": host["authorization"],
+                              "parameters": {**packet["schemas"]["structured_output"],
+                                             "examples": [packet["source_root"], env["DAYDREAM_PI_PACKET"]]}})
+                lines.append(_row("daydream_system_prompt", system_prompt="assembled", tools=tools))
                 await client.post("/admit", json={"id": "r", "name": "read"})
                 reply = (await client.post("/call", json={"id": "s", "name": "structured_output",
                                                           "arguments": {"answer": "ok"}, "terminal": True})).json()
@@ -395,7 +407,7 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProces
 
 @pytest.mark.parametrize("case", ["accepted", "unsubmitted", "old-version", "refused", "fatal"])
 async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
-    monkeypatch: pytest.MonkeyPatch, case: str,
+    monkeypatch: pytest.MonkeyPatch, case: str, tmp_path: Path,
 ) -> None:
     """Readiness precedes provider work; only a host-accepted submission is the result."""
     binding = HostToolBinding(deadline=clock.monotonic() + 60, accept=lambda value: value)
@@ -409,7 +421,24 @@ async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
             await collect(PiBackend(model="m").execute(Path("/tmp"), request), events)
         assert (binding.accepted, binding.accepted_result, "fatal-canary" in repr(events)) == (False, None, False)
         return
-    events = [event async for event in PiBackend(model="m").execute(Path("/tmp"), request)]
+    recorder = make_recorder(tmp_path)
+    backend = PiBackend(model="m")
+    backend.bind_review_context(tmp_path)
+    async with recorder, recorder.invocation(phase=DaydreamPhase.REVIEW) as invocation:
+        events = [event async for event in backend.execute(tmp_path, request)]
+        for event in events:
+            invocation.observe(event)
+    extra = read_trajectory(recorder.path)["extra"]
+    (recorded,) = extra["subtrajectories"][0]["requests"]
+    context = extra["request_contexts"][recorded["context_sha256"]]
+    assert context["system_prompt"] == "assembled"
+    assert context["tools"] == [
+        *({"name": name, "description": "Read", "parameters": {"type": "object"}}
+          for name in ("read", "grep", "ls", "find")),
+        {"name": "structured_output", "description": "Bearer [REDACTED_CREDENTIAL]",
+         "parameters": {**_SCHEMA, "examples": ["[REDACTED_CREDENTIAL]"] * 2}}]
+    assert recorded["tools_sha256"] == context["tools_sha256"] == hashlib.sha256(
+        canonical_json(context["tools"]).encode()).hexdigest()
     assert (binding.accepted_result, binding.calls, binding.cleanup_complete) == ({"answer": "ok"}, 2, True)
     assert _first(events, ResultEvent).structured_output == {"answer": "ok"}
     assert any(isinstance(e, DiagnosticEvent) and e.code == "pi_native_capacity" for e in events)

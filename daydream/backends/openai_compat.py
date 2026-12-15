@@ -400,7 +400,7 @@ class OneShotHttpBackend:
         binding.prompt_bytes = len(f"{request.instructions or ''}{request.prompt}".encode())
         yield core.RequestEvent(
             prompt=request.prompt, system_prompt=request.instructions, model_name=self.model,
-            provider_name=self._config.provider, output_schema=schema,
+            provider_name=self._config.provider, output_schema=schema, tools=[],
             controls=core.RequestControls(backend="one_shot_http", read_only=True, persist_session=False,
                                           tool_count=0, native_schema=True, host_tools=True))
         api_key = self._config.resolve_api_key(self._env)

@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING
 
 from daydream import clock
+from daydream.backends.driver import StagedRequestEvent
 from daydream.evidence.models import JsonObject, RequestContextRecord
 from daydream.json_utils import canonical_json
 from daydream.redaction import FAILED, RedactOutcome, redact
@@ -54,10 +55,12 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _redact_tools(tools: object) -> RedactOutcome[JsonValue]:
+def _redact_tools(event: RequestEvent) -> RedactOutcome[JsonValue]:
     """Normalize tools to finite JSON before redaction; any failure withholds them whole."""
     try:
-        outcome = redact(None if tools is None else json.loads(json.dumps(tools, sort_keys=True, allow_nan=False)))
+        tools = None if event.tools is None else json.loads(json.dumps(event.tools, sort_keys=True, allow_nan=False))
+        paths = event.private_tool_paths if isinstance(event, StagedRequestEvent) else ()
+        outcome = redact(tools, literals=paths)
     except (TypeError, ValueError, RecursionError):
         outcome = RedactOutcome(None, changed=True, failed=True)
     return RedactOutcome([{"_redaction": FAILED}], changed=True, failed=True) if outcome.failed else outcome
@@ -71,7 +74,7 @@ def request_context(event: RequestEvent) -> tuple[JsonObject, RequestContextReco
                          "controls": controls}
     if event.system_prompt is None and event.tools is None:
         return entry, None
-    prompt, tools = redact(event.system_prompt), _redact_tools(event.tools)
+    prompt, tools = redact(event.system_prompt), _redact_tools(event)
     surfaces: list[JsonValue] = [name for name, outcome in (("system_prompt", prompt), ("tools", tools))
                                  if outcome.changed]
     flags: JsonObject = {"redacted": True, "redacted_surfaces": surfaces} if surfaces else {}
