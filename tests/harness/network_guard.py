@@ -53,8 +53,10 @@ def _check(address: _Address | None) -> None:
 
 def _guarded_resolver(real: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(real)
-    def resolve(host: bytes | str | None, *args: object, **kwargs: object) -> object:
-        if host is not None:
+    def resolve(host: bytes | str | tuple[object, ...] | None, *args: object, **kwargs: object) -> object:
+        if isinstance(host, tuple):  # getnameinfo((host, port, ...), flags)
+            _check(host)
+        elif host is not None:
             _check((host,))
         return real(host, *args, **kwargs)
 
@@ -78,8 +80,10 @@ def install_network_guard() -> None:
     for name in _PROXY_VARS:
         os.environ.pop(name, None)
         os.environ.pop(name.upper(), None)
-    for resolver in ("getaddrinfo", "gethostbyname", "gethostbyname_ex"):
+    # Forward and reverse lookups; getfqdn() resolves through the guarded gethostbyaddr.
+    for resolver in ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr"):
         setattr(socket, resolver, _guarded_resolver(getattr(socket, resolver)))
+    socket.getnameinfo = _guarded_resolver(socket.getnameinfo)
     # connect(address), connect_ex(address), sendto(data, [flags,] address), sendmsg(buffers, ancdata, flags, address)
     for method, address in (("connect", lambda a: a[0]), ("connect_ex", lambda a: a[0]),
                             ("sendto", lambda a: a[-1]), ("sendmsg", lambda a: a[3] if len(a) > 3 else None)):
