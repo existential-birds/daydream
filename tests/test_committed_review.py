@@ -783,11 +783,10 @@ async def test_immutable_envelope_rejects_unsupported_or_inconsistent_identity(
     assert not operator_policy.private_base.exists()
 
 
-type Prepared = tuple[Path, dict[str, Any], Path | None]
+type PrepareFault = Callable[[Path, Path, str, dict[str, Any]], Path | None]
 
 
-def _identity_fault(repo: Path, _tmp: Path, fault: str) -> Prepared:
-    value = immutable_envelope(repo)
+def _identity_fault(_repo: Path, _tmp: Path, fault: str, value: dict[str, Any]) -> None:
     key = {"head": "head_sha", "base": "comparison_base_sha", "tree": "head_tree_sha",
            "review-key": "review_diff_key"}[fault]
     materialization = value["materialization"]
@@ -795,30 +794,25 @@ def _identity_fault(repo: Path, _tmp: Path, fault: str) -> Prepared:
                             else "a" * (64 if fault == "review-key" else 40))
     if fault in {"head", "base"}:
         value["provenance"][key] = materialization[key]
-    return repo, value, None
 
 
-def _object_fifo_fault(repo: Path, _tmp: Path, _fault: str) -> Prepared:
-    value = immutable_envelope(repo)
+def _object_fifo_fault(repo: Path, _tmp: Path, _fault: str, value: dict[str, Any]) -> None:
     oid = value["materialization"]["head_sha"]
     (repo / ".git/objects" / oid[:2] / oid[2:]).unlink()
     os.mkfifo(repo / ".git/objects" / oid[:2] / oid[2:])
-    return repo, value, None
 
 
-def _symlink_parent_fault(repo: Path, tmp_path: Path, _fault: str) -> Prepared:
+def _symlink_parent_fault(repo: Path, tmp_path: Path, _fault: str, value: dict[str, Any]) -> None:
     (repo / "nested").mkdir()
     (repo / "nested/link").symlink_to("../api.py")
     git(repo, "add", "nested/link")
     commit(repo, "capture a symlink under a real parent")
-    value = immutable_envelope(repo)
+    value.update(immutable_envelope(repo))
     (repo / "nested").rename(tmp_path / "outside-nested")
     (repo / "nested").symlink_to(tmp_path / "outside-nested", target_is_directory=True)
-    return repo, value, None
 
 
-def _ref_fault(repo: Path, tmp_path: Path, fault: str) -> Prepared:
-    value = immutable_envelope(repo)
+def _ref_fault(repo: Path, tmp_path: Path, fault: str, value: dict[str, Any]) -> None:
     if fault == "ref-symlink":
         refs = repo / ".git/refs/heads"
         refs.rename(tmp_path / "outside-refs")
@@ -826,31 +820,28 @@ def _ref_fault(repo: Path, tmp_path: Path, fault: str) -> Prepared:
     else:
         (repo / ".git/refs/heads/feature").unlink()
         (repo / ".git/packed-refs").write_text(f"{value['materialization']['head_sha']} invalid refs/heads/feature\n")
-    return repo, value, None
 
 
-def _size_fault(repo: Path, _tmp: Path, _fault: str) -> Prepared:
+def _size_fault(repo: Path, _tmp: Path, _fault: str, value: dict[str, Any]) -> None:
     """33 linked copies of an 8 MiB compressible blob exceed the tree bound in one compressed Git object."""
-    value = immutable_envelope(repo)
-    write_and_stage(repo, "too-large.txt", "x" * (8 * 1024 * 1024 - 1) + "\n")
-    for index in range(32):
-        os.link(repo / "too-large.txt", repo / f"copy-{index}.txt")
-        git(repo, "add", f"copy-{index}.txt")
+    original = repo / "too-large.txt"
+    original.write_text("x" * (8 * 1024 * 1024 - 1) + "\n")
+    copies = [f"copy-{index}.txt" for index in range(32)]
+    for name in copies:
+        os.link(original, repo / name)
+    git(repo, "add", "--", original.name, *copies)
     head = commit(repo, "capture an unsupported compressible text blob")
     value["provenance"]["head_sha"] = head
     # Source bounds precede expansion, including validation of the stale digest.
     value["materialization"].update(head_sha=head, head_tree_sha=git(repo, "rev-parse", head + "^{tree}"))
-    return repo, value, None
 
 
-def _in_place_fault(repo: Path, tmp_path: Path, _fault: str) -> Prepared:
-    value = immutable_envelope(repo)
-    return repo, value, _bundled(repo, tmp_path, value)
+def _in_place_fault(repo: Path, tmp_path: Path, _fault: str, value: dict[str, Any]) -> Path:
+    return _bundled(repo, tmp_path, value)
 
 
-FAULTS: dict[str, tuple[Callable[[Path, Path, str], Prepared], type[Exception], str]] = {
-    "authority": (lambda repo, _tmp, _fault: (repo, immutable_envelope(repo), None), ValueError,
-                  "trusted_prepared_source=True"),
+FAULTS: dict[str, tuple[PrepareFault, type[Exception], str]] = {
+    "authority": (lambda *_: None, ValueError, "trusted_prepared_source=True"),
     "head": (_identity_fault, GitError, "checkout HEAD differs"),
     "base": (_identity_fault, GitError, "does not match the local merge base"),
     "tree": (_identity_fault, GitError, "tree identity mismatch"),
@@ -872,19 +863,21 @@ async def test_immutable_invalid_evidence_fails_before_native_work(
     """Real object/checkout disagreement must refuse analysis, never become complete-empty."""
     shared = tmp_path / "source"
     seed_feature_branch(shared, base={"api.py": "VALUE = 1\n"}, feature={"api.py": "VALUE = 0\n"})
+    envelope = immutable_envelope(shared)
     for fault, (prepare, error, match) in FAULTS.items():
         # Identity faults leave the repository untouched; the others each corrupt a private copy.
         (tmp_path / fault).mkdir()
         repo = shared if fault in SHARED else tmp_path / fault / "source"
         if repo != shared:
             shutil.copytree(shared, repo, symlinks=True)
-        source, value, bundle = prepare(repo, tmp_path / fault, fault)
+        value = copy.deepcopy(envelope)
+        bundle = prepare(repo, tmp_path / fault, fault, value)
         policy = replace(operator_policy, trusted_prepared_source=fault != "authority")
         tracemalloc.start()
         try:
             with pytest.raises(error, match=match) as raised:
                 await run_committed_review(CommittedReviewRequest(
-                    source, value["materialization"]["requested_base_sha"], hosted_policy=policy,
+                    repo, value["materialization"]["requested_base_sha"], hosted_policy=policy,
                     immutable_input=ImmutableReviewInput(value), immutable_bundle=bundle))
         finally:
             peak = tracemalloc.get_traced_memory()[1]

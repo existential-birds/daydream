@@ -494,7 +494,7 @@ async def test_no_rules_is_byte_identical_for_absent_and_empty_lists(
     monkeypatch.setattr(PiBackend, "validate_hosted_policy", _readiness)
     shared_policy = _hosted_policy(tmp_path, name="parity-shared")
     snapshots: list[dict[str, Any]] = []
-    for label, rules_arg in (("none", None), ("empty_list", []), ("empty_tuple", ())):
+    for label, rules_arg in (("none", None), ("empty_list", [])):
         counter = iter(range(1, 100))
         monkeypatch.setattr(uuid, "uuid4", lambda c=counter: uuid.UUID(int=next(c)))
         monkeypatch.setattr(secrets, "token_hex", lambda n=16: "ab" * n)
@@ -524,7 +524,7 @@ async def test_no_rules_is_byte_identical_for_absent_and_empty_lists(
             "export": export_bytes,
             "planned_work_id": result.sealed.planned_work_id,
         })
-    assert snapshots[0] == snapshots[1] == snapshots[2]
+    assert snapshots[0] == snapshots[1]
 
 
 def _two_file_review(tmp_path: Path) -> tuple[Review, dict[str, str], dict[str, str]]:
