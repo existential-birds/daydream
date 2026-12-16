@@ -109,7 +109,8 @@ _DEFAULT_STRATEGIES: dict[str, tuple[str, str]] = {
         "claims are wanted when a maintainer would act on them. The same defect at two places is "
         "two claims, and two problems on the same lines are two claims. Leave out formatting and "
         "taste, praise, generic advice and problems that predate the change in code it does not "
-        "touch. Spend most of your allowance investigating before you submit.",
+        "touch. Keep investigating until every target's callers, tests, pre-change behavior and "
+        "review areas are verified; submit as soon as no concrete question remains.",
         "authored: discovery review areas and exhaustive reporting",
     ),
     "challenge": (
