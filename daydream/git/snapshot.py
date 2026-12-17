@@ -410,6 +410,26 @@ def prepare_immutable_source(source: Path, identity: ImmutableReviewInput, desti
         _cleanup_immutable(isolated, destination)
 
 
+def _verify_prepared_commits(prepared: IsolatedRepo, local: _Materialization) -> None:
+    objects = _objects(prepared.git)
+    oids = prepared.git.read(
+        "rev-parse", "HEAD", f"{local.head_sha}^{{commit}}", f"{local.comparison_base_sha}^{{commit}}",
+        f"{local.requested_base_sha}^{{commit}}", f"{local.head_sha}^{{tree}}",
+        f"{local.comparison_base_sha}^{{tree}}", check="prepared immutable commits unavailable").splitlines()
+    expected = [local.head_sha, local.head_sha, local.comparison_base_sha, local.requested_base_sha,
+                local.head_tree_sha, local.comparison_tree_sha]
+    if (oids != expected
+            or tuple(prepared.git.paths("diff", "--name-only", local.comparison_base_sha, local.head_sha, "--"))
+            != prepared.files):
+        raise GitError("prepared immutable source tree, commit, or file identity mismatch")
+    if prepared.git.read("merge-base", local.requested_base_sha, local.head_sha) != local.comparison_base_sha:
+        raise GitError("immutable comparison does not match the local merge base")
+    if (local.kind == "synthetic"
+            and sorted(name for name, kind, _ in objects if kind == "commit")
+            != sorted({local.comparison_base_sha, local.head_sha})):
+        raise GitError("immutable synthetic bundle contains extra commit history")
+
+
 def validate_prepared_immutable_source(prepared: IsolatedRepo, source: Path, identity: ImmutableReviewInput, *,
                                        private_base: Path) -> None:
     """Verify a caller-prepared ``IsolatedRepo`` matches *identity*, stays confined, and passes live validation."""
@@ -423,13 +443,7 @@ def validate_prepared_immutable_source(prepared: IsolatedRepo, source: Path, ide
             or hashlib.sha256(prepared.diff.encode()).hexdigest() != local.review_diff_key):
         raise GitError("prepared immutable source identity mismatch")
     head_bytes, config_bytes, exclude_bytes = verify_prepared_storage(prepared.git, storage_dir, local.head_sha)
-    oids = prepared.git.read(
-        "rev-parse", "HEAD", f"{local.head_sha}^{{tree}}", f"{local.comparison_base_sha}^{{tree}}",
-        f"{local.requested_base_sha}^{{commit}}", check="prepared immutable commits unavailable").splitlines()
-    if (oids != [local.head_sha, local.head_tree_sha, local.comparison_tree_sha, local.requested_base_sha]
-            or tuple(prepared.git.paths("diff", "--name-only", local.comparison_base_sha, local.head_sha, "--"))
-            != prepared.files):
-        raise GitError("prepared immutable source tree, commit, or file identity mismatch")
+    _verify_prepared_commits(prepared, local)
     flags = verify_prepared_index(prepared.git, local.head_sha, local.comparison_base_sha, bundled=bundled)
     prepared.verify_baseline((head_bytes, config_bytes, exclude_bytes, flags))
     prepared.validate()

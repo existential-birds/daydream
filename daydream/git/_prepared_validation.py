@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
@@ -28,6 +29,11 @@ _EXPECTED_EXCLUDE = b".daydream/\n.review-output.md\n"
 _REGULAR = frozenset({"100644", "100755"})
 _MAX_FILES = 100_000
 _MAX_SOURCE_BYTES = 256 * 1024 * 1024
+_MAX_OBJECT_BYTES = 2 * 1024 * 1024 * 1024
+_HEAD_MAX_BYTES = 128
+_CONFIG_MAX_BYTES = 64 * 1024
+_EXCLUDE_MAX_BYTES = 1024
+_OPEN_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
 def empty_git_marker(source: Path) -> bool:
@@ -40,6 +46,18 @@ def empty_git_marker(source: Path) -> bool:
 
 def _raise_os_error(exc: OSError) -> NoReturn:
     raise exc
+
+
+def _read_bounded_regular(path: Path, limit: int) -> bytes:
+    fd = os.open(path, _OPEN_FLAGS)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise GitError("prepared immutable source storage metadata must be a bounded regular file")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise GitError("prepared immutable source storage metadata exceeds size limit")
+    return data
 
 
 def _check_prepared_confinement(
@@ -78,22 +96,39 @@ def validate_prepared_paths(
     return storage_dir
 
 
+def _stat_object_dir(root_path: Path, dirnames: list[str], filenames: list[str]) -> int:
+    if any(not stat.S_ISDIR((root_path / name).lstat().st_mode) for name in dirnames):
+        raise GitError("prepared immutable source object store cannot contain symlinks or non-regular files")
+    total = 0
+    for name in filenames:
+        info = (root_path / name).lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise GitError("prepared immutable source object store cannot contain symlinks or non-regular files")
+        total += info.st_size
+    return total
+
+
+def _check_objects_tree(objects_dir: Path) -> None:
+    seen = total_bytes = 0
+    for root_dir, dirnames, filenames in os.walk(objects_dir, followlinks=False, onerror=_raise_os_error):
+        total_bytes += _stat_object_dir(Path(root_dir), dirnames, filenames)
+        seen += len(dirnames) + len(filenames)
+        if seen > _MAX_FILES or total_bytes > _MAX_OBJECT_BYTES:
+            raise SourceTooLargeError("prepared immutable source object store exceeds the supported size or count")
+
+
 def _check_object_store_confinement(storage_dir: Path) -> None:
     if any(os.path.lexists(storage_dir / rel) for rel in _FORBIDDEN_STORAGE_ENTRIES):
         raise GitError("prepared immutable source storage contains forbidden alternate or commondir reference")
     if any((storage_dir / rel).is_symlink() for rel in _NO_SYMLINK_STORAGE_PATHS):
         raise GitError("prepared immutable source storage metadata cannot be symlinks")
+    info_dir = storage_dir / "info"
+    if not info_dir.is_dir() or any(child.name != "exclude" for child in info_dir.iterdir()):
+        raise GitError("prepared immutable source storage info directory contains disallowed entries")
     objects_dir = storage_dir / "objects"
     if not objects_dir.is_dir():
         raise GitError("prepared immutable source object directory is unavailable")
-    seen = 0
-    for root_dir, dirnames, filenames in os.walk(objects_dir, followlinks=False, onerror=_raise_os_error):
-        root_path = Path(root_dir)
-        seen += len(dirnames) + len(filenames)
-        if seen > _MAX_FILES:
-            raise SourceTooLargeError("prepared immutable source object store exceeds the supported count")
-        if any((root_path / name).is_symlink() for name in (*dirnames, *filenames)):
-            raise GitError("prepared immutable source object store cannot contain symlinks")
+    _check_objects_tree(objects_dir)
 
 
 def _parse_local_config(raw: bytes, head_sha: str) -> None:
@@ -111,14 +146,19 @@ def _parse_local_config(raw: bytes, head_sha: str) -> None:
 
 
 def verify_prepared_storage(git: GitRepo, storage_dir: Path, head_sha: str) -> tuple[bytes, bytes, bytes]:
-    """Independently verify object-store confinement, ``HEAD``, ``info/exclude``, and ``config``."""
+    """Independently verify object-store confinement, ``HEAD``, ``info/exclude``, ``index``, and ``config``."""
     try:
         _check_object_store_confinement(storage_dir)
-        head_bytes = (storage_dir / "HEAD").read_bytes()
-        config_bytes = (storage_dir / "config").read_bytes()
-        exclude_bytes = (storage_dir / "info/exclude").read_bytes()
+        head_bytes = _read_bounded_regular(storage_dir / "HEAD", _HEAD_MAX_BYTES)
+        config_bytes = _read_bounded_regular(storage_dir / "config", _CONFIG_MAX_BYTES)
+        exclude_bytes = _read_bounded_regular(storage_dir / "info/exclude", _EXCLUDE_MAX_BYTES)
+        index_info = (storage_dir / "index").lstat()
     except OSError as exc:
         raise GitError("prepared immutable source storage is unavailable") from exc
+    if not stat.S_ISREG(index_info.st_mode):
+        raise GitError("prepared immutable source index must be a regular file")
+    if index_info.st_size > _MAX_SOURCE_BYTES:
+        raise SourceTooLargeError("prepared immutable source index exceeds the supported size")
     if head_bytes != (head_sha + "\n").encode("ascii") or exclude_bytes != _EXPECTED_EXCLUDE:
         raise GitError("prepared immutable source storage metadata is invalid")
     raw_config = git.run("config", "--no-includes", "--local", "--list", "-z",

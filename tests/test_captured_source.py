@@ -331,8 +331,11 @@ def test_capture_allows_native_index_stat_refresh(
     assert (_source_state(repo), (repo / "subject.py").read_bytes()) == (before, b"value = 1\n")
 
 
-def _build_immutable_input(repo: Path, base: str, head: str, *, bundle_sha256: str | None = None,
-                           head_tree_override: str | None = None) -> ImmutableReviewInput:
+def _build_immutable_input(
+    repo: Path, base: str, head: str, *, requested_base: str | None = None,
+    bundle_sha256: str | None = None, kind: str = "exact",
+) -> ImmutableReviewInput:
+    req_base = base if requested_base is None else requested_base
     env = inert_env(repo)
     diff = GitRepo(repo, env).run(
         f"--attr-source={head}", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
@@ -342,12 +345,12 @@ def _build_immutable_input(repo: Path, base: str, head: str, *, bundle_sha256: s
         "schema_version": 1,
         "provenance": {
             "repository": "acme/widget", "pr_number": 7, "head_sha": head,
-            "requested_base_sha": base, "comparison_base_sha": base,
+            "requested_base_sha": req_base, "comparison_base_sha": base,
             "title": "Fix bug", "body": "", "context": "",
         },
         "materialization": {
-            "kind": "exact", "head_sha": head, "requested_base_sha": base, "comparison_base_sha": base,
-            "head_tree_sha": head_tree_override or git(repo, "rev-parse", f"{head}^{{tree}}"),
+            "kind": kind, "head_sha": head, "requested_base_sha": req_base, "comparison_base_sha": base,
+            "head_tree_sha": git(repo, "rev-parse", f"{head}^{{tree}}"),
             "comparison_tree_sha": git(repo, "rev-parse", f"{base}^{{tree}}"),
             "review_diff_key": hashlib.sha256(diff.encode()).hexdigest(),
             "bundle_sha256": bundle_sha256,
@@ -612,11 +615,13 @@ def _assert_prepared_rejections(
     prepared: IsolatedRepo, source: tuple[Path, str, str], identity: ImmutableReviewInput,
     private_base: Path, tmp_path: Path,
 ) -> None:
-    repo, base, head = source
+    repo, _, _ = source
     other_private = tmp_path / "other-private"
     other_private.mkdir()
     base_env = prepared.git.env or {}
-    wrong_tree = _build_immutable_input(repo, base, head, head_tree_override="0" * 40)
+    wrong_tree_data = identity.to_dict()
+    wrong_tree_data["materialization"]["head_tree_sha"] = "0" * 40
+    wrong_tree = ImmutableReviewInput(wrong_tree_data)
     cases: list[tuple[object, ImmutableReviewInput, Path, str]] = [
         ("bad", identity, private_base, "IsolatedRepo"),
         (prepared, identity, other_private, "not confined"),
@@ -691,6 +696,123 @@ def _assert_prepared_bounds_cache_and_storage_confinement(
         real_objects.rename(storage / "objects")
 
 
+def _assert_prepared_metadata_hardening(
+    prepared: IsolatedRepo, repo: Path, identity: ImmutableReviewInput, private_base: Path,
+) -> None:
+    """FIFOs at HEAD/index and oversized config fail closed immediately without blocking."""
+    assert prepared.git.env is not None
+    storage = Path(prepared.git.env["GIT_DIR"])
+    orig_head, orig_config, orig_index = ((storage / name).read_bytes() for name in ("HEAD", "config", "index"))
+    try:
+        (storage / "HEAD").unlink()
+        os.mkfifo(storage / "HEAD")
+        with pytest.raises(GitError, match="bounded regular file"):
+            validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
+    finally:
+        (storage / "HEAD").unlink(missing_ok=True)
+        (storage / "HEAD").write_bytes(orig_head)
+    try:
+        (storage / "config").write_bytes(orig_config + b"#" * (65 * 1024) + b"\n")
+        with pytest.raises(GitError, match="bounded regular file"):
+            validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
+    finally:
+        (storage / "config").write_bytes(orig_config)
+    try:
+        (storage / "index").unlink()
+        os.mkfifo(storage / "index")
+        with pytest.raises(GitError, match="must be a regular file"):
+            validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
+    finally:
+        (storage / "index").unlink(missing_ok=True)
+        (storage / "index").write_bytes(orig_index)
+
+
+def _assert_prepared_info_and_object_hardening(
+    prepared: IsolatedRepo, repo: Path, identity: ImmutableReviewInput,
+    private_base: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Object-store non-regular files, object-store size limit, and info/attributes all fail closed."""
+    assert prepared.git.env is not None
+    storage = Path(prepared.git.env["GIT_DIR"])
+    pack_fifo = storage / "objects/pack/evil.fifo"
+    pack_fifo.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(pack_fifo)
+    try:
+        with pytest.raises(GitError, match="non-regular files"):
+            validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
+    finally:
+        pack_fifo.unlink(missing_ok=True)
+    with monkeypatch.context() as scoped:
+        scoped.setattr("daydream.git._prepared_validation._MAX_OBJECT_BYTES", 1)
+        with pytest.raises(SourceTooLargeError, match="supported size or count"):
+            validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
+    with monkeypatch.context() as scoped:
+        scoped.setattr("daydream.git._prepared_validation._MAX_SOURCE_BYTES", 1)
+        with pytest.raises(SourceTooLargeError, match="index exceeds"):
+            validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
+    dir_link = storage / "objects/zz"
+    dir_link.symlink_to(repo)
+    try:
+        with pytest.raises(GitError, match="non-regular files"):
+            validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
+    finally:
+        dir_link.unlink(missing_ok=True)
+    attrs = storage / "info/attributes"
+    attrs.write_text("* -diff\n")
+    try:
+        with pytest.raises(GitError, match="disallowed entries"):
+            validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
+    finally:
+        attrs.unlink(missing_ok=True)
+
+
+def _assert_prepared_commit_and_synthetic_rejections(tmp_path: Path, private_base: Path) -> None:
+    """Prepared validation rejects non-merge-base comparisons and synthetic bundles with extra commits."""
+    history_repo = tmp_path / "merge-base-repo"
+    init_repo(history_repo)
+    write_and_stage(history_repo, "subject.py", "value = 0\n")
+    c0 = commit(history_repo, "c0")
+    write_and_stage(history_repo, "subject.py", "value = 1\n")
+    c1 = commit(history_repo, "c1")
+    write_and_stage(history_repo, "subject.py", "value = 2\n")
+    c2 = commit(history_repo, "c2")
+    valid_history = _build_immutable_input(history_repo, c0, c2)
+    wrong_merge_base = _build_immutable_input(history_repo, c0, c2, requested_base=c1)
+    with prepare_immutable_source(
+        history_repo, valid_history, private_base / "immutable-inputs" / "merge-base",
+    ) as prepared, pytest.raises(GitError, match="does not match the local merge base"):
+        validate_prepared_immutable_source(prepared, history_repo, wrong_merge_base, private_base=private_base)
+
+    synth_repo = tmp_path / "synth-repo"
+    init_repo(synth_repo)
+    write_and_stage(synth_repo, "subject.py", "value = 0\n")
+    s_base = commit(synth_repo, "base")
+    write_and_stage(synth_repo, "subject.py", "value = 1\n")
+    s_head = commit(synth_repo, "head")
+    git(synth_repo, "update-ref", "refs/heads/base", s_base)
+    git(synth_repo, "update-ref", "refs/heads/head", s_head)
+    synth_bundle = tmp_path / "synth.bundle"
+    git(synth_repo, "bundle", "create", str(synth_bundle), "refs/heads/base", "refs/heads/head")
+    synth_tree = tmp_path / "synth-tree"
+    synth_tree.mkdir()
+    (synth_tree / "subject.py").write_bytes((synth_repo / "subject.py").read_bytes())
+    (synth_tree / ".git").mkdir()
+    synth_identity = _build_immutable_input(
+        synth_repo, s_base, s_head,
+        bundle_sha256=hashlib.sha256(synth_bundle.read_bytes()).hexdigest(), kind="synthetic",
+    )
+    with prepare_immutable_source(
+        synth_tree, synth_identity, private_base / "immutable-inputs" / "synthetic", bundle=synth_bundle,
+    ) as synth:
+        validate_prepared_immutable_source(synth, synth_tree, synth_identity, private_base=private_base)
+        head_tree = git(synth_repo, "rev-parse", f"{s_head}^{{tree}}")
+        author_env = {**(synth.git.env or {}), "GIT_AUTHOR_NAME": "Daydream", "GIT_AUTHOR_EMAIL": "t@invalid",
+                      "GIT_COMMITTER_NAME": "Daydream", "GIT_COMMITTER_EMAIL": "t@invalid"}
+        GitRepo(synth.root, author_env).run("commit-tree", head_tree, "-m", "extra", check="commit-tree failed")
+        with pytest.raises(GitError, match="extra commit history"):
+            validate_prepared_immutable_source(synth, synth_tree, synth_identity, private_base=private_base)
+
+
 def test_validate_prepared_immutable_source(
     source: tuple[Path, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -703,9 +825,12 @@ def test_validate_prepared_immutable_source(
         validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
         _assert_prepared_worker_isolation(prepared, monkeypatch)
         _assert_prepared_bounds_cache_and_storage_confinement(prepared, source, identity, private_base, monkeypatch)
+        _assert_prepared_metadata_hardening(prepared, repo, identity, private_base)
+        _assert_prepared_info_and_object_hardening(prepared, repo, identity, private_base, monkeypatch)
         _assert_prepared_relative_path_rejections(prepared, repo, identity, private_base, monkeypatch)
         _assert_prepared_forged_baseline_rejections(prepared, repo, base, identity, private_base)
         _assert_prepared_rejections(prepared, source, identity, private_base, tmp_path)
+    _assert_prepared_commit_and_synthetic_rejections(tmp_path, private_base)
 
     # A failing close() during teardown never masks the active exception or leaves destination behind.
     failing_dest = private_base / "immutable-inputs" / "failing-close"

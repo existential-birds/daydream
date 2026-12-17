@@ -205,12 +205,9 @@ class Enrichments:
         if summary is None or (outcome := await summary()) is None:
             return await self._judge(self._summary_judge(), fork=fork)
         built, charged = outcome
-        remaining = self.ledger.remaining_tool_calls
-        if built is None or self.ledger.expired() or (remaining is not None and remaining < charged):
-            return None
-        for _ in range(charged):
-            self.ledger.charge()
-        return built
+        expired = self.ledger.expired()
+        applied = sum(self.ledger.charge() for _ in range(charged))
+        return built if not expired and applied == charged else None
 
     async def _diagram(self, *, fork: EvidenceRecorder | None = None) -> review_diagram.DiagramResult:
         """Author once and repair once on the captured change and head tree; the host renders what grounds."""
