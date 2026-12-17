@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from daydream.git import blob_reader
-from daydream.git.blob_reader import close_reader
+from daydream.git.blob_reader import close_reader, reader_for
 from daydream.git.models import (
     BinarySource,
     FrozenSourceRejected,
@@ -22,6 +22,7 @@ from daydream.git.models import (
     MissingSource,
     PathAbsentError,
     SnapshotPreparationError,
+    SourceTooLargeError,
     TextSource,
     TooLargeSource,
     blob_bytes,
@@ -640,6 +641,56 @@ def _assert_prepared_rejections(
         validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
 
 
+def _assert_prepared_bounds_cache_and_storage_confinement(
+    prepared: IsolatedRepo, source: tuple[Path, str, str], identity: ImmutableReviewInput,
+    private_base: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prepared validation resets stale blob-reader caches, enforces tree bounds, and confines .git/objects."""
+    repo, _, head = source
+    assert prepared.git.env is not None
+    storage = Path(prepared.git.env["GIT_DIR"])
+
+    # Stale/forged BlobReader tree cache is overwritten on validate_prepared_immutable_source().
+    reader_for(prepared.git).seed_tree(head, [])
+    assert prepared.read("new", "subject.py") == MissingSource(absent=True)
+    validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
+    restored = prepared.read("new", "subject.py")
+    assert isinstance(restored, TextSource)
+    assert restored.content == b"value = 1\n"
+
+    # Immutable blob bounds are enforced on head and comparison base trees.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(blob_reader, "MAX_BLOB_BYTES", 4)
+        with pytest.raises(SourceTooLargeError, match="supported size or count"):
+            validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
+
+    # Forbidden commondir/alternates and symlinked object store entries fail closed.
+    for rel in ("commondir", "objects/info/alternates"):
+        target = storage / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("/tmp\n")
+        with pytest.raises(GitError, match="forbidden alternate or commondir"):
+            validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
+        target.unlink()
+
+    pack_link = storage / "objects/pack/evil.pack"
+    pack_link.parent.mkdir(parents=True, exist_ok=True)
+    pack_link.symlink_to(repo / "subject.py")
+    with pytest.raises(GitError, match="cannot contain symlinks"):
+        validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
+    pack_link.unlink()
+
+    real_objects = storage / "objects.real"
+    (storage / "objects").rename(real_objects)
+    (storage / "objects").symlink_to(real_objects)
+    try:
+        with pytest.raises(GitError, match="cannot be symlinks"):
+            validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
+    finally:
+        (storage / "objects").unlink()
+        real_objects.rename(storage / "objects")
+
+
 def test_validate_prepared_immutable_source(
     source: tuple[Path, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -651,6 +702,7 @@ def test_validate_prepared_immutable_source(
     with prepare_immutable_source(repo, identity, private_base / "immutable-inputs" / "non-bundle") as prepared:
         validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
         _assert_prepared_worker_isolation(prepared, monkeypatch)
+        _assert_prepared_bounds_cache_and_storage_confinement(prepared, source, identity, private_base, monkeypatch)
         _assert_prepared_relative_path_rejections(prepared, repo, identity, private_base, monkeypatch)
         _assert_prepared_forged_baseline_rejections(prepared, repo, base, identity, private_base)
         _assert_prepared_rejections(prepared, source, identity, private_base, tmp_path)

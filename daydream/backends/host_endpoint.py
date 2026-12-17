@@ -99,7 +99,7 @@ class McpHostEndpoint(HostToolEndpoint):
         """Serve one call synchronously on the loop, after the binding's slow check for a mutating one.
 
         The check runs on a worker thread, so the loop serves other requests meanwhile. Any failure
-        is captured on ``binding.validation_error`` for the callback to consume without re-running on the loop.
+        is captured on ``binding.validation_error`` and failed closed by ``_serve`` before any callback runs.
         """
         tool = self.binding.host_tools.get(name) if isinstance(name, str) else None
         is_submit = name == NATIVE_SUBMIT
@@ -259,6 +259,15 @@ class McpHostEndpoint(HostToolEndpoint):
         except (HostToolRejected, HostToolFatal) as exc:
             return True, [str(exc)]
 
+    def _check_validation_error(self) -> None:
+        if (err := self.binding.validation_error) is None:
+            return
+        if isinstance(err, HostToolFatal):
+            raise self.binding.fail(err) from err.__cause__
+        raise self.binding.fail(HostToolFatal(
+            "Host validation failed unexpectedly", code="callback_failed",
+            preacceptance=not self.binding.possibly_accepted)) from err
+
     def _serve(self, call_id: object, name: object, arguments: object, *, terminal: bool) -> JsonObject:
         binding = self.binding
         if not self.current():
@@ -270,6 +279,7 @@ class McpHostEndpoint(HostToolEndpoint):
         unknown = None if name in self.schemas() else (
             f"Unknown host tool {name!r}; call one of these by its exact name: {', '.join(self.schemas())}")
         binding.admit(call_id, name, arguments, terminal=terminal, malformed=unknown)
+        self._check_validation_error()
         if name != NATIVE_SUBMIT:
             return binding.call(call_id, name, arguments)
         result = dict(binding.submit(call_id, arguments))

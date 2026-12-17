@@ -305,17 +305,17 @@ class Review(ReviewTables):
             allowed = allowed - {ADMIT_TOOL}
         binding = HostToolBinding(
             budget=budget, accept=lambda value: self._admit(attempt, value, final=True), allowed_tools=allowed,
-            reserves=reserves, protected_submission=True, validate=self.check, host_tools=tools,
+            reserves=reserves, protected_submission=True, validate=self._validate_input, host_tools=tools,
             native_requirement=NativeCapacityRequirement(LARGEST_TOOL_RESULT_BYTES, BATCH_OUTPUT_BYTES))
         binding.configure_schema(schema)
         attempt.binding = binding
         return binding, schema
 
-    def _check_binding(self, binding: HostToolBinding) -> None:
-        if binding.validation_error is not None:
-            raise binding.validation_error
-        if not binding.validated:
+    def _validate_input(self) -> None:
+        try:
             self.check()
+        except SanctionedInputUnavailable as exc:
+            raise HostToolFatal("Captured review input is unavailable", code="input_unavailable") from exc
 
     def _admit(self, attempt: Attempt, value: JsonObject, *, final: bool) -> JsonObject:
         binding = attempt.bound()
@@ -331,10 +331,8 @@ class Review(ReviewTables):
         sources = SourceResolver(self.subject, self.root, self.inputs.options(), captured=self.inputs.captured,
                                  worktree_snapshot=self.worktree_snapshot)
         batch = validate(self, attempt, model.model_validate(value, strict=False), sources)
-        try:
-            self._check_binding(binding)
-        except SanctionedInputUnavailable as exc:
-            raise HostToolFatal("Captured review input is unavailable", code="input_unavailable") from exc
+        if not binding.validated:
+            self._validate_input()
         return self._install(attempt, batch, final=final)
 
     def _install(self, attempt: Attempt, batch: Batch, *, final: bool) -> JsonObject:

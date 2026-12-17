@@ -136,7 +136,7 @@ class BlobReader:
             return
         index = _TreeIndex.from_entries(entries)
         with self._lock:
-            self._trees.setdefault(revision, index)
+            self._trees[revision] = index
 
     def _tree_locked(self, revision: str) -> _TreeIndex:
         cached = self._trees.get(revision)

@@ -430,6 +430,6 @@ def validate_prepared_immutable_source(prepared: IsolatedRepo, source: Path, ide
             or tuple(prepared.git.paths("diff", "--name-only", local.comparison_base_sha, local.head_sha, "--"))
             != prepared.files):
         raise GitError("prepared immutable source tree, commit, or file identity mismatch")
-    flags = verify_prepared_index(prepared.git, local.head_sha, bundled=bundled)
+    flags = verify_prepared_index(prepared.git, local.head_sha, local.comparison_base_sha, bundled=bundled)
     prepared.verify_baseline((head_bytes, config_bytes, exclude_bytes, flags))
     prepared.validate()

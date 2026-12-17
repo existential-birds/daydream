@@ -120,10 +120,10 @@ class CommittedReviewRequest(RequestedOutputs, _CommittedAcceleration):
     hosted_policy: HostedReviewPolicy | None = None
     immutable_input: ImmutableReviewInput | None = None
     immutable_bundle: Path | None = None
-    prepared_source: snapshot.IsolatedRepo | None = None
     local: bool = False
     operator_instructions: str | None = field(default=None, repr=False)
     repository_rules: Sequence[RepositoryRuleInput] | None = field(default=None, repr=False)
+    prepared_source: snapshot.IsolatedRepo | None = field(default=None, kw_only=True)
 
 
 async def run_committed_review(request: CommittedReviewRequest) -> CommittedReviewResult:

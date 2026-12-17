@@ -1336,7 +1336,9 @@ async def test_prepared_source_reuses_caller_isolated_repo_without_rebundling(
     with snapshot.prepare_immutable_source(
         source, identity, storage_dir, bundle=bundle, environment=operator_policy.environment,
     ) as prepared:
-        requested_base = identity.to_dict()["materialization"]["requested_base_sha"]
+        requested_base, is_local = identity.to_dict()["materialization"]["requested_base_sha"], True
+        positional = CommittedReviewRequest(source, requested_base, RunSpec(), None, None, None, is_local, "focus")
+        assert (positional.local, positional.operator_instructions, positional.prepared_source) == (True, "focus", None)
         with pytest.raises(ValueError, match="prepared_source requires a versioned immutable input"):
             await run_committed_review(CommittedReviewRequest(source, requested_base, prepared_source=prepared))
         with pytest.raises(ValueError, match="pass either immutable_bundle or prepared_source, not both"):

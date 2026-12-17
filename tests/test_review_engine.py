@@ -290,6 +290,29 @@ async def test_duplicate_verdicts_name_another_retained_claim_without_cycles(rev
     assert review.findings() == []
 
 
+async def _assert_plain_binding_validation_error_fails_closed() -> None:
+    """McpHostEndpoint._serve() fails closed on off-loop validate() errors without invoking accept()."""
+    boom, accepted = RuntimeError("storage check crashed"), 0
+
+    def fail_validate() -> None:
+        raise boom
+
+    def record_accept(value: dict[str, Any]) -> dict[str, Any]:
+        nonlocal accepted
+        accepted += 1
+        return value
+
+    plain = HostToolBinding(deadline=200.0, accept=record_accept, validate=fail_validate)
+    plain.configure_schema({"type": "object", "properties": {}, "additionalProperties": False})
+    async with plain.attempt(lambda b: McpHostEndpoint(b, native_owner="Pi")) as endpoint:
+        failed, _ = await endpoint.admitted(
+            NATIVE_SUBMIT, lambda: endpoint.call("p1", NATIVE_SUBMIT, {}, terminal=True))
+    assert (failed, accepted, plain.authority_open, plain.validated, plain.validation_error) == (
+        True, 0, False, False, None)
+    assert plain.fatal_error is not None
+    assert (plain.fatal_error.code, plain.fatal_error.__cause__ is boom) == ("callback_failed", True)
+
+
 def _assert_diff_integrity_failure_modes(tmp_path: Path) -> None:
     """Canonical diff revalidation catches same-size restored-mtime edits, appends, symlinks, and deletion."""
     fresh = _make_review(tmp_path / "diff_cases")
@@ -358,6 +381,7 @@ async def test_capacity_authority_and_input_integrity_end_admission(
     assert (binding.fatal_error.code, isinstance(binding.fatal_error.__cause__, SanctionedInputUnavailable)) == (
         "input_unavailable", True)
     assert "Captured review input is unavailable" in blocks[0]
+    await _assert_plain_binding_validation_error_fails_closed()
     _assert_diff_integrity_failure_modes(tmp_path)
 
 

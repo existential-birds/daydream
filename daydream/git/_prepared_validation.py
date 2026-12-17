@@ -5,13 +5,13 @@ from __future__ import annotations
 import os
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
-from daydream.git.blob_reader import reader_for
-from daydream.git.models import GitError
+from daydream.git import blob_reader
+from daydream.git.models import GitError, SourceTooLargeError
 
 if TYPE_CHECKING:
-    from daydream.git.repo import GitRepo
+    from daydream.git.repo import Entry, GitRepo
 
 INERT_REQUIRED = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_NO_REPLACE_OBJECTS": "1",
                   "GIT_TERMINAL_PROMPT": "0", "GIT_ATTR_NOSYSTEM": "1", "LC_ALL": "C"}
@@ -20,8 +20,14 @@ _SAFE_CONFIG_KEYS = frozenset({
     "core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates",
     "core.ignorecase", "core.precomposeunicode", "extensions.objectformat",
 })
+_FORBIDDEN_STORAGE_ENTRIES = ("commondir", "objects/info/alternates", "objects/info/http-alternates")
+_NO_SYMLINK_STORAGE_PATHS = (
+    "HEAD", "config", "info", "info/exclude", "index", "objects", "objects/info", "objects/pack",
+)
 _EXPECTED_EXCLUDE = b".daydream/\n.review-output.md\n"
 _REGULAR = frozenset({"100644", "100755"})
+_MAX_FILES = 100_000
+_MAX_SOURCE_BYTES = 256 * 1024 * 1024
 
 
 def empty_git_marker(source: Path) -> bool:
@@ -30,6 +36,10 @@ def empty_git_marker(source: Path) -> bool:
     with suppress(OSError):
         return not marker.is_symlink() and marker.is_dir() and not any(marker.iterdir())
     return False
+
+
+def _raise_os_error(exc: OSError) -> NoReturn:
+    raise exc
 
 
 def _check_prepared_confinement(
@@ -68,6 +78,24 @@ def validate_prepared_paths(
     return storage_dir
 
 
+def _check_object_store_confinement(storage_dir: Path) -> None:
+    if any(os.path.lexists(storage_dir / rel) for rel in _FORBIDDEN_STORAGE_ENTRIES):
+        raise GitError("prepared immutable source storage contains forbidden alternate or commondir reference")
+    if any((storage_dir / rel).is_symlink() for rel in _NO_SYMLINK_STORAGE_PATHS):
+        raise GitError("prepared immutable source storage metadata cannot be symlinks")
+    objects_dir = storage_dir / "objects"
+    if not objects_dir.is_dir():
+        raise GitError("prepared immutable source object directory is unavailable")
+    seen = 0
+    for root_dir, dirnames, filenames in os.walk(objects_dir, followlinks=False, onerror=_raise_os_error):
+        root_path = Path(root_dir)
+        seen += len(dirnames) + len(filenames)
+        if seen > _MAX_FILES:
+            raise SourceTooLargeError("prepared immutable source object store exceeds the supported count")
+        if any((root_path / name).is_symlink() for name in (*dirnames, *filenames)):
+            raise GitError("prepared immutable source object store cannot contain symlinks")
+
+
 def _parse_local_config(raw: bytes, head_sha: str) -> None:
     parsed: dict[str, str] = {}
     for record in filter(None, raw.split(b"\0")):
@@ -83,10 +111,9 @@ def _parse_local_config(raw: bytes, head_sha: str) -> None:
 
 
 def verify_prepared_storage(git: GitRepo, storage_dir: Path, head_sha: str) -> tuple[bytes, bytes, bytes]:
-    """Independently verify ``HEAD``, ``info/exclude``, and ``config`` before tree/index queries."""
+    """Independently verify object-store confinement, ``HEAD``, ``info/exclude``, and ``config``."""
     try:
-        if any((storage_dir / name).is_symlink() for name in ("HEAD", "config", "info/exclude", "index")):
-            raise GitError("prepared immutable source storage metadata cannot be symlinks")
+        _check_object_store_confinement(storage_dir)
         head_bytes = (storage_dir / "HEAD").read_bytes()
         config_bytes = (storage_dir / "config").read_bytes()
         exclude_bytes = (storage_dir / "info/exclude").read_bytes()
@@ -100,8 +127,17 @@ def verify_prepared_storage(git: GitRepo, storage_dir: Path, head_sha: str) -> t
     return head_bytes, config_bytes, exclude_bytes
 
 
-def verify_prepared_index(git: GitRepo, head_sha: str, *, bundled: bool) -> bytes:
-    """Independently verify the live index against *head_sha* and return its canonical ``ls-files`` bytes."""
+def _bounded_tree(git: GitRepo, revision: str) -> list[Entry]:
+    entries = git.entries("ls-tree", "-r", "-l", revision)
+    max_blob = blob_reader.MAX_BLOB_BYTES
+    if (len(entries) > _MAX_FILES or sum(e.size or 0 for e in entries) > _MAX_SOURCE_BYTES
+            or any((e.size or 0) > max_blob for e in entries)):
+        raise SourceTooLargeError("source files exceed the supported size or count")
+    return entries
+
+
+def verify_prepared_index(git: GitRepo, head_sha: str, comparison_base_sha: str, *, bundled: bool) -> bytes:
+    """Verify index against bounded *head_sha* and *comparison_base_sha* trees, resetting cached readers."""
     flags = git.run("ls-files", "-t", "-v", "--stage", "-z", check="isolated index unavailable").stdout
     observed: dict[str, tuple[bytes, str, str]] = {}
     for record in filter(None, flags.split(b"\0")):
@@ -110,13 +146,17 @@ def verify_prepared_index(git: GitRepo, head_sha: str, *, bundled: bool) -> byte
         if not sep or len(parts) != 4 or parts[3] != b"0" or (path := os.fsdecode(raw_path)) in observed:
             raise GitError("prepared immutable source index does not match head tree")
         observed[path] = (parts[0], parts[1].decode("ascii"), parts[2].decode("ascii"))
-    tree_entries = git.entries("ls-tree", "-r", "-l", head_sha)
-    reader_for(git).seed_tree(head_sha, tree_entries)
+    head_entries = _bounded_tree(git, head_sha)
+    base_entries = head_entries if comparison_base_sha == head_sha else _bounded_tree(git, comparison_base_sha)
     expected = {
         entry.path: (b"H" if entry.mode in _REGULAR or (bundled and entry.mode == "120000") else b"S",
                      entry.mode, entry.oid)
-        for entry in tree_entries
+        for entry in head_entries
     }
-    if len(observed) != len(tree_entries) or observed != expected:
+    if len(observed) != len(head_entries) or observed != expected:
         raise GitError("prepared immutable source index does not match head tree")
+    blob_reader.close_reader(git)
+    reader = blob_reader.reader_for(git)
+    reader.seed_tree(head_sha, head_entries)
+    reader.seed_tree(comparison_base_sha, base_entries)
     return flags
