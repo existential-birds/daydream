@@ -35,14 +35,10 @@ SUPPLIED_TARGET_CONTEXT_MAX_BYTES = 8 * 1024
 SUPPLIED_TARGET_SINGLE_MAX_BYTES = 24 * 1024
 SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES = 32 * 1024
 
-_CONTAINER_HEADER_MAX_LINES = 20
-_CONTAINER_MAX_BYTES = 2048
-_CALLER_MAX_BLOCKS = 2
-_CALLER_BLOCK_MAX_BYTES = 2048
-_CALLER_WINDOW_RADIUS = 8
+_CONTAINER_HEADER_MAX_LINES, _CONTAINER_MAX_BYTES = 20, 2048
+_CALLER_MAX_BLOCKS, _CALLER_BLOCK_MAX_BYTES, _CALLER_WINDOW_RADIUS = 2, 2048, 8
 CALLER_SCAN_WALL_BUDGET_S = 1.5
-_TEST_SNIPPET_MAX_BYTES = 2560
-_TEST_HEAD_LINES = 40
+_TEST_SNIPPET_MAX_BYTES, _TEST_HEAD_LINES = 2560, 40
 _TRIVIAL_SYMBOLS = frozenset({
     "__init__", "__str__", "__repr__", "__eq__", "__hash__", "__enter__", "__exit__",
     "__new__", "__call__", "constructor", "toString", "valueOf", "main", "init", "setup", "teardown",
@@ -311,6 +307,17 @@ def _caller_for_file(
          "source_range": {"start": sliced[0], "end": sliced[1]}}, sliced[2])
 
 
+def _symbol_callers(repo: Path, path: str, matches: Sequence[str], deadline: float) -> Iterable[str]:
+    seen: set[str] = {path}
+    for rel in matches:
+        if time.monotonic() > deadline:
+            return
+        if (Path(rel).suffix in LANGUAGE_BY_SUFFIX and (norm := safe_frozen_path(repo, rel))
+                and norm not in seen and not is_test_path(norm)):
+            seen.add(norm)
+            yield norm
+
+
 def _caller_candidates(
     repo: Path, path: str, symbols: Sequence[str], find_files: FileSearcher, deadline: float,
 ) -> Iterable[tuple[str, str]]:
@@ -321,9 +328,7 @@ def _caller_candidates(
             matches = find_files([sym])
         except (GitError, OSError):
             continue
-        for norm in dict.fromkeys(safe_frozen_path(repo, rel) for rel in matches):
-            if norm and norm != path and Path(norm).suffix in LANGUAGE_BY_SUFFIX and not is_test_path(norm):
-                yield norm, sym
+        yield from ((norm, sym) for norm in _symbol_callers(repo, path, matches, deadline))
 
 
 def _caller_blocks(  # noqa: PLR0913 -- bounded batch caller scan
@@ -341,9 +346,7 @@ def _caller_blocks(  # noqa: PLR0913 -- bounded batch caller scan
     return list(blocks.values())
 
 
-def _probe_test_candidate(
-    repo: Path, candidate: str, read_side: SideReader | None,
-) -> tuple[str, str | None] | None:
+def _probe_test_candidate(repo: Path, candidate: str, read_side: SideReader | None) -> tuple[str, str | None] | None:
     if path_is_hard_denied(candidate) or read_side is None:
         return (candidate, None) if _confined_file(repo, candidate) is not None else None
     text = read_side("new", candidate)
@@ -364,18 +367,16 @@ def _matching_test_blocks(
     repo: Path, target_id: str, path: str, changed_files: Collection[str],
     modified_names: Sequence[str], read_side: SideReader | None,
 ) -> list[Block]:
-    found = _find_matching_test(repo, path, changed_files, read_side)
-    if found is None:
+    if (found := _find_matching_test(repo, path, changed_files, read_side)) is None:
         return []
     test, preloaded = found
     blocks: list[Block] = [({"target_id": target_id, "context": "matching_test_path"}, test)]
     if path_is_hard_denied(test):
         return blocks
     text = preloaded if preloaded is not None else _read_text(repo, "new", test, read_side)
-    lines = [] if text is None else file_lines(text)
-    if not lines:
+    if text is None or not (lines := file_lines(text)):
         return blocks
-    idx = index_for_path(test, text.encode("utf-8")) if text is not None else None
+    idx = index_for_path(test, text.encode("utf-8"))
     symbols = _non_trivial_symbols(modified_names)
     start, end = 1, min(len(lines), _TEST_HEAD_LINES)
     if idx is not None and idx.definitions:
@@ -432,8 +433,7 @@ def supplied_target_context(
     caller_deadline = time.monotonic() + CALLER_SCAN_WALL_BUDGET_S
 
     def key(target_id: str, meta: JsonObject) -> tuple[str, str]:
-        fields = [meta["context"], meta.get("path"), meta.get("side"), meta.get("source_range")]
-        return target_id, instruction_json(fields)
+        return target_id, instruction_json([meta.get(k) for k in ("context", "path", "side", "source_range")])
 
     def blocks() -> Iterable[Block]:
         held: set[tuple[str, str]] = set()

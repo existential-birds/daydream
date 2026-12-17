@@ -492,3 +492,40 @@ async def test_coordinate_skeleton_excludes_hard_denied_and_non_http_diagram_kee
     assert len(diag_calls) == 1
     assert diag_calls[0]["budget"].limit == 24
     assert "coordinate_skeleton" in diag_calls[0]["prompt"]
+
+
+def test_ast_call_handles_dollar_ts_identifiers_and_whitespace_around_dot() -> None:
+    from daydream.tree_sitter_index import first_call_line, index_for_path  # noqa: PLC0415
+
+    ts_src = b"function run() {\n  $foo();\n  foo$bar();\n}\n"
+    ts_idx = index_for_path("web/app.ts", ts_src)
+    assert ts_idx is not None
+    ts_lines = ts_src.decode().splitlines()
+    assert first_call_line(ts_idx.tree.root_node, ts_lines, "foo") is None
+    assert first_call_line(ts_idx.tree.root_node, ts_lines, "bar") is None
+    assert first_call_line(ts_idx.tree.root_node, ts_lines, "$foo") == 2
+    assert first_call_line(ts_idx.tree.root_node, ts_lines, "foo$bar") == 3
+
+    files = {
+        "a/mod.py": (
+            "from b import svc\n\n"
+            "def run(self) -> int:\n"
+            "    self . run()\n"
+            "    return svc . run()\n"
+        ),
+        "b/svc.py": "def run() -> int:\n    return 1\n",
+    }
+
+    class _SpacedDotTree:
+        def read(self, path: str) -> bytes | None:
+            return files[path].encode() if path in files else None
+
+    skeleton = review_diagram_skeleton.extract_coordinate_skeleton(
+        Grounder(_SpacedDotTree(), {"a/mod.py": [(3, 5)]}),
+        ["a/mod.py"], {"a/mod.py": {"b/svc.py"}}, {"a/mod.py": [(3, 5)]},
+    )
+    assert skeleton is not None
+    by_path = {entry["path"]: entry for entry in cast("list[dict[str, Any]]", skeleton["files"])}
+    calls_by_line = {c["line"]: c["targets"] for c in by_path["a/mod.py"]["calls"]}
+    assert calls_by_line[4] == ["a/mod.py"]
+    assert set(calls_by_line[5]) == {"a/mod.py", "b/svc.py"}

@@ -366,11 +366,12 @@ async def test_cluster_preserving_chunk_split_and_system1_semantic_dedup(tmp_pat
         hooks = System1Hooks(None, {})
         hooks.challenge = ChallengeTriagePlan(
             triages={u: ClaimTriage(revision=1, calibrated_severity="high") for u in uids},
-            duplicate_clusters=((uids[0], uids[1]),), search_max=0.15,
+            # Cross the default 3-claim boundary ([0,1,2] vs [3,4]) so plain chunking would split the cluster.
+            duplicate_clusters=((uids[2], uids[3]),), search_max=0.15,
         )
         chunks = chunk_challenge_claims(review, [("b00_m00.py",)], hooks, has_fast=False)
         assert len(chunks) == 2
-        assert any(uids[0] in ch and uids[1] in ch for ch in chunks)
+        assert any(uids[2] in ch and uids[3] in ch for ch in chunks)
         for u in uids[:2]:
             (cid,) = review.plan("challenge", claims=[{u: 1}])
             v = {"claims": [], "verdicts": [

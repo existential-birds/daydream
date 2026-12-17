@@ -6,6 +6,7 @@ generation can complete in one structured turn without multi-turn source explora
 """
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -54,6 +55,7 @@ _TRIVIAL_CALLER_NAMES = frozenset({
     "new", "init", "main", "open", "read", "write", "close", "call", "next", "send",
 })
 _NON_CODE_MARKERS = ("comment", "string", "literal")
+_SELF_QUALIFIER = re.compile(r"\b(?:self|this)\s*(?:\.|::)$")
 
 DIAGRAM_SKELETON_RULES = (
     f"{DIAGRAM_SEQUENCE_RULES}\n"
@@ -218,8 +220,9 @@ def _line_calls(
                 or not is_ast_call(root, line_no, text, start, match.end(1))):
             continue
         seen_syms.add(sym)
-        qualified = start > 0 and text[start - 1] == "."
-        local_only = not qualified or text[:start].rstrip().endswith(("self.", "this."))
+        prefix = text[:start].rstrip()
+        qualified = prefix.endswith((".", "::"))
+        local_only = not qualified or _SELF_QUALIFIER.search(prefix) is not None
         if (record := _call_record(ctx, line_no, sym, enc, preview, local_only=local_only)) is not None:
             found.append(record)
     return found

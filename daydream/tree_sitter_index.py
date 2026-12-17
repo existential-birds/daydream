@@ -99,7 +99,7 @@ _CANDIDATES = {".py": (".py", "/__init__.py"), ".go": (".go",), ".rs": (".rs", "
                **dict.fromkeys((".ts", ".tsx", ".jsx"), (".ts", ".tsx", ".jsx", "/index.ts", "/index.tsx",
                                                          "/index.jsx"))}
 _GRAPH_BUILD_WALL_BUDGET_S = 5.0
-CALL_EXPR = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+CALL_EXPR = re.compile(r"(?<![A-Za-z0-9_$])([A-Za-z_$][A-Za-z0-9_$]*)\s*\(")
 _CALL_IDENT_TYPES = frozenset({"identifier", "property_identifier", "field_identifier"})
 _CALL_NODE_TYPES = frozenset({"call", "call_expression", "new_expression"})
 _MEMBER_NODE_TYPES = frozenset({
@@ -111,10 +111,13 @@ def is_ast_call(root: Node | None, line_no: int, text: str, start: int, end: int
     """Return whether ``text[start:end]`` on 1-based *line_no* is an AST call callee (not comment/string/def)."""
     if root is None:
         return False
+    row = line_no - 1
     col0 = len(text[:start].encode("utf-8"))
     col1 = col0 + len(text[start:end].encode("utf-8"))
-    node = root.descendant_for_point_range((line_no - 1, col0), (line_no - 1, col1))
-    if node is None or node.type not in _CALL_IDENT_TYPES or (parent := node.parent) is None:
+    node = root.descendant_for_point_range((row, col0), (row, col1))
+    if (node is None or node.type not in _CALL_IDENT_TYPES
+            or node.start_point != (row, col0) or node.end_point != (row, col1)
+            or (parent := node.parent) is None):
         return False
     callee = parent if parent.type in _MEMBER_NODE_TYPES else node
     call = parent.parent if callee is parent else parent

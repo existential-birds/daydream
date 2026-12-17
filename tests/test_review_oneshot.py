@@ -1787,7 +1787,12 @@ def test_caller_dedup_retries_second_symbol_and_fallback_respects_file_cap(tmp_p
             review.inputs.captured.close()
 
 
-def test_old_side_removed_symbols_and_ast_verified_direct_callers(tmp_path: Path) -> None:
+def test_old_side_removed_symbols_and_ast_verified_direct_callers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as time_mod  # noqa: PLC0415
+
+    from daydream import target_context  # noqa: PLC0415
     from daydream.context_fulfillment import fulfill_context_need  # noqa: PLC0415
 
     # 1. Modified file removes legacy_helper() and OLD_FLAG on new side -> fulfillment resolves both from side="old".
@@ -1835,6 +1840,24 @@ def test_old_side_removed_symbols_and_ast_verified_direct_callers(tmp_path: Path
         )
         caller_paths = [str(m["path"]) for m, _ in blocks if m["context"] == "direct_caller"]
         assert caller_paths == ["pkg/real_call.py"]
+
+        # 3. Caller scan checks deadline lazily per match instead of eagerly confining all search hits.
+        confined_calls: list[str] = []
+        orig_safe = target_context.safe_frozen_path
+        ticks = iter([0.0, 0.0, 10.0, 10.0])
+
+        def _counting_safe(repo_p: Path, raw_p: str) -> str | None:
+            confined_calls.append(raw_p)
+            return orig_safe(repo_p, raw_p)
+
+        monkeypatch.setattr(target_context, "safe_frozen_path", _counting_safe)
+        monkeypatch.setattr(time_mod, "monotonic", lambda: next(ticks, 10.0))
+        list(target_context._caller_candidates(  # noqa: SLF001
+            review.root, "pkg/mod.py", ("active_op",),
+            lambda _w: ["pkg/real_call.py", "pkg/comment_only.py", "pkg/shadow_def.py"],
+            deadline=1.0,
+        ))
+        assert confined_calls == ["pkg/real_call.py"]
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
