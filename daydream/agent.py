@@ -110,6 +110,19 @@ def _append_guidance(instructions: str, guidance: str) -> str:
     return f"{instructions}\n\n{guidance}"
 
 
+def _dispatch_snapshot(budget: BudgetLedger, instructions: str) -> str | None:
+    if (remaining := budget.remaining_tool_calls) is None:
+        return None
+    prefix = f"{token} " if (token := host_token(instructions)) else ""
+    if budget.pooled:
+        return (f"{prefix}Reviewer dispatch-time snapshot: current spendable balance: {remaining} tool calls "
+                "(shared pool across sibling assignments; future-stage reserves and sibling minimums are "
+                "already excluded; do not subtract them again). Host tool results report live remaining capacity.")
+    return (f"{prefix}Reviewer dispatch-time snapshot: current invocation allocation: {remaining} tool calls. "
+            "Future-stage reserves are already excluded from this allocation; do not subtract them again. "
+            "Host tool results report live remaining capacity.")
+
+
 def _compose(prompt: str, budget: BudgetLedger, instructions: str | None, guidance: str | None,
              sanctioned_inputs: PreparedSanctionedInputs | None, *,
              serve_instructions: bool) -> tuple[str, str | None]:
@@ -117,12 +130,7 @@ def _compose(prompt: str, budget: BudgetLedger, instructions: str | None, guidan
     if sanctioned_inputs is not None:
         # Callers may already have rendered this suffix; move it after the budget instructions.
         prompt = prompt.removesuffix(sanctioned_inputs.render_prompt("") or "\0")
-    if instructions is not None and budget.remaining_tool_calls is not None:
-        prefix = f"{token} " if (token := host_token(instructions)) else ""
-        snapshot = (f"{prefix}Reviewer dispatch-time snapshot: current invocation allocation: "
-                    f"{budget.remaining_tool_calls} tool calls. "
-                    "Future-stage reserves are already excluded from this allocation; do not subtract them again. "
-                    "Host tool results report live remaining capacity.")
+    if instructions is not None and (snapshot := _dispatch_snapshot(budget, instructions)) is not None:
         prompt += "\n\n" + snapshot
     if guidance is not None:
         if instructions is not None and serve_instructions:

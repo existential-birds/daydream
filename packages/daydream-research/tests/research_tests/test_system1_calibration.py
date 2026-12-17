@@ -386,8 +386,11 @@ def test_frozen_claims_and_cross_assignment_use_recorded_scores_and_distinct_lab
         return {"phase": "review", "event": name, "timestamp": "2026-10-04T10:00:00Z", "metadata": metadata}
 
     events = [event("review_plan", decomposed=True, work_items=[{"targets": ["example.py"]}, {"targets": ["b"]}]),
-              event("work_dispatch", attempt_id="old"), event("work_dispatch", kind="discovery", attempt_id="d"),
-              event("work_dispatch", kind="cross_assignment", attempt_id="x")]
+              event("work_round", kind="discovery", attempt_ids=["d"], allocations=[],
+                    shared_calls=12, minimum_per_assignment=2),
+              event("work_dispatch", attempt_id="old"),
+              event("work_dispatch", kind="discovery", attempt_id="d", assignment_id="d", allocation=None),
+              event("work_dispatch", kind="cross_assignment", attempt_id="x", allocation=4)]
     run["trajectories"]["value"]["documents"] = [
         portable_document("example", session_id="example", extra={"phase_events": events})]
     store.commit_run(run)

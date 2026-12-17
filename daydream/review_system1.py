@@ -119,8 +119,9 @@ PRIORITY_MAX_RISK, UNSCORED_NEUTRAL_RISK = 5.0, 3.0
 FAST_TIER_CROSS_FILE_MAX, FAST_TIER_RISK_SCORE_MAX, SKIP_TIER_RISK_SCORE_MAX = 0.25, 2.0, 1.0
 _CANDIDATE_SCAN_WALL_BUDGET_S = 2.0
 type RiskTier = Literal["mechanical", "low", "medium", "high_critical"]
-RISK_TIER_WEIGHTS: Mapping[RiskTier, float] = {"mechanical": 1.0, "low": 1.5, "medium": 3.0, "high_critical": 5.0}
-_RISK_TIERS: Mapping[str, RiskTier] = {str(tier): tier for tier in RISK_TIER_WEIGHTS}
+_RISK_TIERS: Mapping[str, RiskTier] = {
+    "mechanical": "mechanical", "low": "low", "medium": "medium", "high_critical": "high_critical",
+}
 
 
 @dataclass(frozen=True)
@@ -214,7 +215,7 @@ def collect_supporting_candidates(
 
 @dataclass(frozen=True)
 class ReviewPrefetchHints:
-    """Advisory pre-dispatch hints and the target triages that order, weight and route discovery."""
+    """Advisory pre-dispatch hints and the target triages that order and route discovery."""
 
     historical_context: dict[str, JsonValue] | None = None
     supporting_files_by_group: Mapping[frozenset[str], tuple[dict[str, JsonValue], ...]] = field(default_factory=dict)
@@ -232,10 +233,6 @@ class ReviewPrefetchHints:
 
     def group_priority(self, targets: Sequence[str], fallback_index: int) -> tuple[float, int]:
         return (-max(map(self._risk, targets), default=0.0) if self.target_triages else 0.0, fallback_index)
-
-    def group_weight(self, targets: Sequence[str]) -> float:
-        tiers = [t.risk_tier if (t := self.target_triages.get(target)) else "medium" for target in targets]
-        return max(map(RISK_TIER_WEIGHTS.__getitem__, tiers), default=RISK_TIER_WEIGHTS["medium"])
 
     def is_fast_tier_group(self, targets: Sequence[str]) -> bool:
         return bool(targets) and all((t := self.target_triages.get(target)) is not None and t.qualifies_for_fast_tier()

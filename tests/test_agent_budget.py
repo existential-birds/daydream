@@ -273,6 +273,63 @@ async def test_host_admitted_starts_stay_charged_unless_a_retry_refunds_them(
     # Only the retried attempt's evidence records the failure class that admitted it.
     assert [summary.get("retry_failure_class") for summary in recorder.invocation_summaries()] == [
         None, "SERVER_ERROR", None]
+    await _assert_pooled_retry_and_exhaustion(tmp_path, monkeypatch)
+
+
+async def _assert_pooled_retry_and_exhaustion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pooled retries restore only their own charges and reservation; exhaustion attributes to the pool."""
+    pool = BudgetLedger("stage:pool", deadline=1_060.0, limit=5, start_floor=1)
+    assert pool.carve_pool("stage:pool/sub", 3, minimum=2) is None
+    led_a, led_b = pool.carve_pool("stage:pool/sub", 2, minimum=2) or []
+    schema: dict[str, JsonValue] = {"type": "object"}
+    prompts: list[str] = []
+    first_try = True
+
+    async def stream(_cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent]:
+        nonlocal first_try
+        host_tools = request.host_tools
+        assert host_tools is not None
+        prompts.append(request.prompt)
+        host_tools.configure_schema(schema)
+        async with host_tools.attempt(HostToolEndpoint):
+            host_tools.admit("r1", "read", None)
+            host_tools.admit("r2", "read", None)
+            if first_try:
+                first_try = False
+                raise _RetryableBackendError("transient pooled stream drop")
+            host_tools.admit("sub", "structured_output", {"ok": True}, terminal=True)
+            host_tools.submit("sub", {"ok": True})
+            host_tools.native_settled = True
+            yield ResultEvent(structured_output={"ok": True}, continuation=None)
+
+    backend = _host_backend(monkeypatch, stream, attempts=1)
+    bind_a = HostToolBinding(budget=led_a, accept=lambda payload: payload, protected_submission=True)
+    outcome = await run_agent(
+        backend, tmp_path, "review", phase=DaydreamPhase.REVIEW, budget=led_a, output_schema=schema,
+        host_tools=bind_a, review_system_instructions="Assignment",
+    )
+    led_a.release()
+    assert (stop_of(outcome), "current spendable balance: 3 tool calls (shared pool" in prompts[0],
+            "Retry dispatch-time snapshot" in prompts[1], "current spendable balance: 3 tool calls" in prompts[1],
+            pool.charged, led_b.remaining_tool_calls) == (None, True, True, True, 3, 2)
+    # Drain B's two protected starts to exhaust the pool; StopRecord on the pooled child names the parent pool.
+    assert (led_b.charge(), led_b.charge(terminal=True)) == (True, True)
+    pooled_stop = led_b.stop(TOOL)
+    led_b.release()
+    capped = BudgetLedger("stage:cap", deadline=1_060.0, limit=12, start_floor=1).carve("child")
+    assert capped.charge()
+    capped.cap_remaining(4)
+    exhausted_ledger = pool.carve("stage:pool/late")
+    late = await run_agent(
+        backend, tmp_path, "late", phase=DaydreamPhase.REVIEW, budget=exhausted_ledger, output_schema=schema,
+        host_tools=HostToolBinding(budget=exhausted_ledger, accept=lambda payload: payload, protected_submission=True),
+        review_system_instructions="Assignment",
+    )
+    stop = stop_of(late)
+    assert stop is not None
+    assert ((pooled_stop.bound, pooled_stop.limit, pooled_stop.spent), (pool.charged, pool.remaining_tool_calls),
+            (capped.limit, capped.remaining_tool_calls), (stop.code, stop.bound, stop.limit, stop.spent)) == (
+        ("stage:pool", 5, 5), (5, 0), (5, 4), (TOOL, "stage:pool", 5, 5))
 
 
 async def _expect_retryable_failure(backend: ScriptedBackend, tmp_path: Path) -> None:

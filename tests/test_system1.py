@@ -366,15 +366,6 @@ async def test_target_triage_and_prefetch_hints_ranking_and_fail_open(tmp_path: 
     assert await rs1.triage_targets(client=_s1_client(_s1_503), target_diffs=non_denied) == ({}, ())
 
 
-@pytest.mark.parametrize(("total", "weights", "shares"), [
-    (20, [], []), (20, [5.0], [20]), (10, [1.0, 5.0, 1.0, 1.0, 1.0], [2] * 5), (20, [2.0, 2.0, 2.0], [7, 7, 6]),
-    (9, [1.0, 5.0, 1.0, 1.0, 1.0], [2, 2, 2, 2, 1]), (20, [0.0, 5.0], [10, 10]),
-    (40, [5.0, 3.0, 1.5, 1.0, 1.0], [15, 10, 6, 5, 4]),
-])
-def test_weighted_call_allocation(total: int, weights: list[float], shares: list[int]) -> None:
-    assert hooks.allocate_weighted_calls(total, weights, floor=2) == shares
-
-
 def test_fast_phase_spec_precedence_and_hosted_isolation() -> None:
     """Fast-tier specs prefer host env over repository phases, and hosted review refuses non-Pi fast backends."""
     base_cfg = ModelPolicy(ModelChoice(backend="pi", model="base-model"), RepoConfig.model_validate({"phases": {
@@ -949,7 +940,7 @@ async def test_cross_gate_requires_coverage_even_when_every_target_has_a_decisio
 async def test_committed_review_system1_decomposed_risk_order_fast_tier_and_cross_pairs(
     decomposed: tuple[Path, str, RunSpec], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Risk-ordered, weighted, fast-tier discovery; follow-up inherits hints; focused cross_assignment."""
+    """Risk-ordered, pooled, fast-tier discovery; follow-up inherits hints; focused cross_assignment."""
     repo, base_sha, spec = decomposed
     _setenv(monkeypatch, FAST_REVIEW_MODEL="pi-fast-tier", FAST_REVIEW_EFFORT="low")
     reviewer = _review_agent(monkeypatch, defer_first_discovery=True)
@@ -959,8 +950,8 @@ async def test_committed_review_system1_decomposed_risk_order_fast_tier_and_cros
     full = [d for d in discovery if d["backend_model"] == "pi-full-tier"]
     fast = [d for d in discovery if d["backend_model"] == "pi-fast-tier"]
     assert (len(full), len(fast), {d["backend_effort"] for d in fast}) == (2, 4, {"low"})
-    assert (sum(d["allocation"] for d in discovery), min(d["allocation"] for d in discovery) >= 2,
-            min(d["allocation"] for d in full) > max(d["allocation"] for d in fast)) == (36, True, True)
+    assert all(d["allocation"] is None for d in discovery)
+    assert all(a["allocation"] is None for a in sealed["attempts"] if a["kind"] == "discovery")
     routes = sealed["settings"]["system1_routing"]
     assert {a["attempt_id"]: a["route"] for a in sealed["attempts"]} == routes
     # The injection-flagged and riskiest batch goes first, its targets highest risk first.

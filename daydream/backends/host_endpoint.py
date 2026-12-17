@@ -13,7 +13,7 @@ import json
 import secrets
 import socket
 from collections.abc import Awaitable, Callable, MutableMapping
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from typing import TYPE_CHECKING
 
 from daydream.host_tools import (
@@ -102,8 +102,9 @@ class McpHostEndpoint(HostToolEndpoint):
         check is left to the callback, which repeats and reports it.
         """
         tool = self.binding.host_tools.get(name) if isinstance(name, str) else None
-        if self.binding.validate is not None and (name == NATIVE_SUBMIT or (tool is not None and tool.mutating)):
-            with suppress(Exception):
+        is_submit = name == NATIVE_SUBMIT
+        if self.binding.validate is not None and (is_submit or (tool is not None and tool.mutating)):
+            with self.binding.submitting() if is_submit else nullcontext(), suppress(Exception):
                 await asyncio.to_thread(self.binding.validate)
                 self.binding.validated = True
         try:
