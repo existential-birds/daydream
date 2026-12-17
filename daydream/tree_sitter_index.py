@@ -120,7 +120,13 @@ _GO_BUILTIN_TYPES = frozenset({
 })
 _GO_TYPE_DECL_NODES = frozenset({"type_spec", "type_alias", "type_parameter_declaration"})
 _SELF_QUALIFIERS = frozenset({"self", "this", "cls", "Self"})
-_COMMENT_NODE_TYPES = frozenset({"comment", "line_comment", "block_comment", "doc_comment"})
+_NON_CODE_NODE_TYPES = frozenset({
+    "comment", "line_comment", "block_comment", "doc_comment",
+    "string", "string_content", "string_fragment", "string_literal", "raw_string_literal",
+    "interpreted_string_literal", "interpreted_string_literal_content", "raw_string_literal_content",
+    "template_string", "regex", "regex_pattern",
+})
+_INTERPOLATION_NODE_TYPES = frozenset({"interpolation", "template_substitution"})
 
 
 class CallSite(NamedTuple):
@@ -209,8 +215,8 @@ def first_call_line(root: Node | None, lines: Sequence[str], symbol: str) -> int
     return next((c.line for c in call_sites(root) if c.symbol == symbol), None)
 
 
-def is_in_ast_comment(root: Node | None, line_no: int, text: str, start: int, end: int) -> bool:
-    """Return whether ``text[start:end]`` on 1-based *line_no* lies inside a tree-sitter comment node."""
+def is_in_ast_non_code(root: Node | None, line_no: int, text: str, start: int, end: int) -> bool:
+    """Return whether ``text[start:end]`` on 1-based *line_no* lies inside a comment or string literal."""
     if root is None:
         return False
     row = line_no - 1
@@ -218,7 +224,9 @@ def is_in_ast_comment(root: Node | None, line_no: int, text: str, start: int, en
     col1 = col0 + len(text[start:end].encode("utf-8"))
     node: Node | None = root.descendant_for_point_range((row, col0), (row, col1))
     while node is not None:
-        if node.type in _COMMENT_NODE_TYPES:
+        if node.type in _INTERPOLATION_NODE_TYPES:
+            return False
+        if node.type in _NON_CODE_NODE_TYPES:
             return True
         node = node.parent
     return False

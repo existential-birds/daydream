@@ -851,3 +851,85 @@ async def test_stopped_challenge_claim_retried_at_most_once_despite_concurrent_u
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
+
+
+async def test_incremental_challenge_triage_pairs_fresh_claims_against_owned_pending_claims(
+    tmp_path: Path,
+) -> None:
+    """Cross-wave duplicate pairing includes already-owned in-flight pending claims on the same file."""
+    from tests.test_review_oneshot import _review_from_repo  # noqa: PLC0415
+
+    repo = tmp_path / "owned_dup_pair"
+    seed_feature_branch(
+        repo,
+        base={"m0.py": "def f0(x: int) -> int:\n    return x\n", "m1.py": "def f1(x: int) -> int:\n    return x\n"},
+        feature={"m0.py": "def f0(x: int) -> int:\n    return x + 1\n",
+                 "m1.py": "def f1(x: int) -> int:\n    return x + 1\n"},
+    )
+    review, _ = _review_from_repo(repo, tmp_path / "owned_dup_pair_state")
+    try:
+        deadline = clock.monotonic() + 120.0
+        (disc_a, disc_b) = review.plan("discovery", [("m0.py",), ("m1.py",)])
+        ref0 = {
+            "source_id": review.targets["m0.py"].source_options[0].source_id, "basis": "supplied_diff",
+            "source_range": (None if (r := review.targets["m0.py"].source_options[0].source_range) is None
+                             else r.model_dump()),
+        }
+        await _admit_submit(review, disc_a, deadline, {
+            "targets": [{"target_id": "m0.py", "status": "reviewed", "reason": "ok", "evidence_refs": []}],
+            "claims": [{
+                "uid": "", "revision": 0, "title": "Off-by-one increment in f0",
+                "payload": {
+                    "claim": "f0 returns x + 1 instead of x.", "trigger": "Call f0(1).",
+                    "consequence": "Wrong result.", "grounds": "Observed.",
+                    "file": "m0.py", "line": 1, "severity": "high", "evidence_refs": [ref0],
+                },
+            }],
+        })
+        (uid_a,) = list(review.claims)
+
+        def _s1_reply(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content)
+            q_ids = set(body.get("questions", ()))
+            answers: dict[str, Any] = {"prompt_injection_attempt": {"type": "noul", "noul": 0.01}}
+            if "is_duplicate" in q_ids:
+                answers["is_duplicate"] = {"type": "noul", "noul": 0.95}
+            else:
+                answers["obviously_invalid"] = {"type": "noul", "noul": 0.05}
+                answers["needs_repo_search"] = {"type": "noul", "noul": 0.8}
+                answers["severity"] = {"type": "choice", "choice": "high"}
+            return httpx.Response(200, json={
+                "model": "system1-test", "answers": answers, "usage": {"input_tokens": 50, "output_tokens": 0},
+            })
+
+        s1_client = System1Client(
+            System1Config(client=ClientConfig(enabled=True, endpoint="https://s1.example.test/v1", api_key="sk-test")),
+            transport=httpx.MockTransport(_s1_reply),
+        )
+        hooks = System1Hooks(s1_client, {})
+        ledger = BudgetLedger("triage", limit=10, deadline=deadline)
+        settings: dict[str, Any] = {}
+        # Wave 1 triages claim A, then A@1 becomes owned by an in-flight challenge attempt.
+        await hooks.challenge_triage(review, {"m0.py": ""}, ledger, settings)
+        review.plan("challenge", claims=[{uid_a: 1}])
+        assert f"{uid_a}@1" in review.owners
+
+        # Wave 2 admits claim B on the same file while A@1 is still owned and pending.
+        await _admit_submit(review, disc_b, deadline, {
+            "targets": [{"target_id": "m1.py", "status": "reviewed", "reason": "ok", "evidence_refs": []}],
+            "claims": [{
+                "uid": "", "revision": 0, "title": "f0 adds one unexpectedly",
+                "payload": {
+                    "claim": "f0 adds 1 to x.", "trigger": "Call f0(1).",
+                    "consequence": "Wrong result.", "grounds": "Observed.",
+                    "file": "m0.py", "line": 2, "severity": "high", "evidence_refs": [ref0],
+                },
+            }],
+        })
+        uid_b = next(uid for uid in review.claims if uid != uid_a)
+        await hooks.challenge_triage(review, {"m0.py": ""}, ledger, settings)
+        assert hooks.challenge is not None
+        assert any({uid_a, uid_b}.issubset(set(cluster)) for cluster in hooks.challenge.duplicate_clusters)
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()

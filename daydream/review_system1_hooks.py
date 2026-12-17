@@ -242,12 +242,13 @@ class System1Hooks:
         )
 
         prev = self.challenge
-        unowned = [c for c in review.pending() if f"{c.uid}@{c.revision}" not in review.owners]
+        all_pending = review.pending()
+        unowned = [c for c in all_pending if f"{c.uid}@{c.revision}" not in review.owners]
         pending = [c for c in unowned if prev is None or prev.matching(c.uid, c.revision) is None]
         if not pending:
             return
         pending_uids = {c.uid for c in pending}
-        prior = [c for c in unowned if c.uid not in pending_uids]
+        prior = [c for c in all_pending if c.uid not in pending_uids]
         pending_raw = [c.model_dump(mode="json") for c in pending]
         prior_raw = [c.model_dump(mode="json") for c in prior]
         async with phase_scope(DaydreamPhase.CHALLENGE, stage="system1-challenge-triage"):

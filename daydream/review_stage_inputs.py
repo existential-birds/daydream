@@ -294,13 +294,13 @@ class SourceResolver:
         """Text blobs at the side's pinned revision holding every word (case-insensitive); [] when unavailable."""
         if not words or timeout <= 0:
             return []
+        patterns = [arg for word in words for arg in ("-e", word)]
         try:
             git, revision = self.pinned(side)
+            found = git.run("grep", "-l", "-z", "-I", "-i", "-w", "-F", "--all-match", *patterns, revision, "--",
+                            timeout=timeout)
         except (_UnfrozenWorktree, GitError):
             return []
-        patterns = [arg for word in words for arg in ("-e", word)]
-        found = git.run("grep", "-l", "-z", "-I", "-i", "-w", "-F", "--all-match", *patterns, revision, "--",
-                        timeout=timeout)
         return [os.fsdecode(item).removeprefix(f"{revision}:") for item in found.stdout.split(b"\0")
                 if item and found.returncode == 0]
 

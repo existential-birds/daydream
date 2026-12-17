@@ -1995,17 +1995,24 @@ def test_match_old_overloads_and_removed_constant_prefers_old_over_new_import_or
     matched = match_old_definitions(old_defs, new_all, [new_all[1], new_all[2]], set())
     assert [(d.name, d.line, d.end_line) for d in matched] == [("parse", 2, 4), ("parse", 10, 12)]
 
-    # Removed module constants OLD_FLAG and OLD_BIG_FLAG are still mentioned in new-side imports and comments.
+    # Removed module constants OLD_FLAG, OLD_BIG_FLAG, OLD_STR_FLAG, OLD_IF_FLAG are mentioned only in
+    # new-side imports, comments, directive-like comments, or string literals.
     padding = "# " + ("p" * 98) + "\n"
     big_pad = padding * 2800
     old_blobs = {
         "pkg/mod.py": "OLD_FLAG = True\nOLD_BIG_FLAG = 42\n",
+        "pkg/extra.py": "OLD_STR_FLAG = 7\nOLD_IF_FLAG = 9\n",
     }
     new_blobs = {
-        "pkg/mod.py": "# OLD_FLAG was removed here\nx = 1  # replaced OLD_FLAG\n",
+        "pkg/mod.py": '# OLD_FLAG was removed here\nx = 1  # replaced OLD_FLAG\nmsg = "OLD_STR_FLAG removed"\n',
+        "pkg/extra.py": '"""OLD_STR_FLAG docstring"""\n',
         "consumer.py": "from pkg.mod import OLD_FLAG\n",
-        "big_comment.py": "/* OLD_BIG_FLAG removed */\n" + big_pad + "// OLD_BIG_FLAG\n",
-        "live_code.py": 'VAL = ACTIVE_FLAG  # comment\nLABEL = "/* keep" + STR_FLAG\n',
+        "big_comment.py": (
+            '/* OLD_BIG_FLAG removed */\n# if OLD_IF_FLAG\n# else OLD_IF_FLAG\nmsg = "OLD_IF_FLAG"\n'
+            + big_pad + "// OLD_BIG_FLAG\n"
+        ),
+        "live_code.py": 'VAL = ACTIVE_FLAG  # comment\nLABEL = "/* keep" + STR_FLAG\nFMT = f"v={FSTR_FLAG}"\n',
+        "defs.h": "#define C_DEF_FLAG 1\n// C_DEF_FLAG comment\n",
     }
 
     def read_side(side: str, path: str) -> str | None:
@@ -2016,17 +2023,49 @@ def test_match_old_overloads_and_removed_constant_prefers_old_over_new_import_or
         return [p for p, body in new_blobs.items() if needle in body]
 
     resolved = fulfill_context_need(
-        tmp_path, [], ["OLD_FLAG", "OLD_BIG_FLAG", "ACTIVE_FLAG", "STR_FLAG"],
-        read_side=read_side, find_files=find_files, changed_files=["pkg/mod.py"], token="tok",
+        tmp_path, [],
+        ["OLD_FLAG", "OLD_BIG_FLAG", "OLD_STR_FLAG", "OLD_IF_FLAG", "ACTIVE_FLAG", "STR_FLAG", "FSTR_FLAG",
+         "C_DEF_FLAG"],
+        read_side=read_side, find_files=find_files, changed_files=["pkg/mod.py", "pkg/extra.py"], token="tok",
     )
     assert resolved is not None
-    # Both removed constants must resolve from side="old" instead of new-side import/comment mentions.
+    # All removed constants must resolve from side="old" instead of new-side import/comment/string mentions.
     assert '"side":"old"' in resolved
     assert "OLD_FLAG = True" in resolved
     assert "OLD_BIG_FLAG = 42" in resolved
+    assert "OLD_STR_FLAG = 7" in resolved
+    assert "OLD_IF_FLAG = 9" in resolved
     assert "from pkg.mod import OLD_FLAG" not in resolved
     assert "# OLD_FLAG was removed here" not in resolved
     assert "/* OLD_BIG_FLAG removed */" not in resolved
-    # Real new-side code lines (even with inline comment or '/*' inside a string) still resolve on side="new".
+    assert "# if OLD_IF_FLAG" not in resolved
+    assert 'msg = "OLD_STR_FLAG removed"' not in resolved
+    # Real new-side code lines (inline comment, '/*' in string, f-string interpolation, C #define) resolve on new.
     assert "VAL = ACTIVE_FLAG" in resolved
     assert 'LABEL = "/* keep" + STR_FLAG' in resolved
+    assert 'FMT = f"v={FSTR_FLAG}"' in resolved
+    assert "#define C_DEF_FLAG 1" in resolved
+
+
+def test_source_resolver_files_with_all_returns_empty_on_git_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``SourceResolver.files_with_all`` degrades to ``[]`` when ``git grep`` raises ``GitTimeoutError``."""
+    from daydream.git.models import GitTimeoutError  # noqa: PLC0415
+    from daydream.review_stage_inputs import SourceResolver  # noqa: PLC0415
+
+    repo = tmp_path / "timeout_repo"
+    seed_feature_branch(repo, base={"a.py": "x = 1\n"}, feature={"a.py": "x = 2\n"})
+    review, _ = _review_from_repo(repo, tmp_path / "timeout_state")
+    try:
+        assert review.inputs.captured is not None
+        resolver = SourceResolver(review.subject, repo, {}, captured=review.inputs.captured)
+
+        def _timeout(*_a: object, **_kw: object) -> object:
+            raise GitTimeoutError("grep timed out")
+
+        monkeypatch.setattr(type(review.inputs.captured.git), "run", _timeout)
+        assert resolver.files_with_all("new", ["x"], timeout=0.05) == []
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()

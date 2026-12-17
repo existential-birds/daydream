@@ -134,28 +134,28 @@ class Schedule:
             return
         (attempt_id,) = self.review.plan("cross_assignment", [() if overlap else self.review.undecided()])
         cross_backend = self.backends.get("cross_assignment", self.backends["discovery"])
-        budget = inv.carve("committed:cross_assignment", limit=b.cross_calls - MIN_WORK_CALLS) if overlap else None
         await self._slot_dispatch(self._gate.priority_slot(cross_backend), attempt_id,
-                                  DispatchSpec(inv, b.cross_reserves, budget=budget),
-                                  recorder=recorder if overlap else None)
+                                  DispatchSpec(inv, b.cross_reserves), recorder=recorder if overlap else None)
 
-    async def _investigate_decomposed(
-        self, ordered_batches: list[list[str]], recorder: EvidenceRecorder | None, decision_signal: streaming.Signal,
-    ) -> None:
+    async def _investigate_decomposed(self, ordered_batches: list[list[str]], recorder: EvidenceRecorder | None,
+                                      decision_signal: streaming.Signal) -> None:
         b, inv = self._budgets, self._budgets.investigation
         boundary = streaming.analyze_cross_boundaries(ordered_batches, self.review, self.system1.import_graph)
         self._cross_pairs = boundary.pairs
-        cross_backend = self.backends.get("cross_assignment", self.backends["discovery"])
-        s1_blocks = (self.system1.client is not None and self.system1.client.config.gates.gate_cross_assignment
-                     and not boundary.has_edges)
+        s1, cross_backend = self.system1.client, self.backends.get("cross_assignment", self.backends["discovery"])
+        s1_blocks = s1 is not None and s1.config.gates.gate_cross_assignment and not boundary.has_edges
+        cross_started = False
         if (not s1_blocks and b.cross_calls >= 2 * MIN_WORK_CALLS
-                and self._gate.can_share(self.backends["discovery"], cross_backend)):
-            cross_started = await streaming.run_with_overlapping_cross(
-                boundary, ordered_batches, self.review, decision_signal,
-                lambda: self._local(self.review.plan("discovery", ordered_batches), recorder),
-                lambda: self._dispatch_cross(ordered_batches, recorder, overlap=True))
+                and self._gate.can_share(self.backends["discovery"], cross_backend)
+                and (reserve := inv.carve_pool("committed:recovery", 1, minimum=MIN_WORK_CALLS)) is not None):
+            try:
+                cross_started = await streaming.run_with_overlapping_cross(
+                    boundary, ordered_batches, self.review, decision_signal,
+                    lambda: self._local(self.review.plan("discovery", ordered_batches), recorder),
+                    lambda: self._dispatch_cross(ordered_batches, recorder, overlap=True))
+            finally:
+                reserve[0].release()
         else:
-            cross_started = False
             await self._local(self.review.plan("discovery", ordered_batches), recorder)
         if not cross_started:
             await self._dispatch_cross(ordered_batches, recorder, overlap=False)

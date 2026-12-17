@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import time
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 from daydream.committed_review_prompts import instruction_json
@@ -22,7 +23,7 @@ from daydream.target_context import (
     fit_whole_lines,
     safe_frozen_path,
 )
-from daydream.tree_sitter_index import direct_import_paths_for_source, index_for_path, is_in_ast_comment
+from daydream.tree_sitter_index import direct_import_paths_for_source, index_for_path, is_in_ast_non_code
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -56,13 +57,12 @@ _IMPORT_LINE = re.compile(
     r"(?:(?:const|let|var)\s+[^=]+=\s*)?require(?:_relative)?\s*[\(\"']"
     r")"
 )
-_COMMENT_OR_STRING = re.compile(
-    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*.*?\*/|/\*.*|//.*|'
-    r"#(?!\s*(?:define|if|ifdef|ifndef|elif|else|endif|undef|pragma)\b).*"
-)
+_C_PREPROCESSOR_SUFFIXES = frozenset({".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"})
+_NON_CODE_HASH = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|/\*.*?\*/|/\*.*|//.*|#.*')
+_NON_CODE_C = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*.*?\*/|/\*.*|//.*')
 
 
-def _strip_comments(line: str, *, in_block: bool) -> tuple[str, bool]:
+def _strip_non_code(line: str, *, in_block: bool, c_preproc: bool) -> tuple[str, bool]:
     if in_block:
         if (close := line.find("*/")) < 0:
             return "", True
@@ -72,30 +72,31 @@ def _strip_comments(line: str, *, in_block: bool) -> tuple[str, bool]:
     def _replace(match: re.Match[str]) -> str:
         nonlocal opened
         token = match.group(0)
-        if token[0] in "\"'":
-            return token
         if token.startswith("/*") and (len(token) < 4 or not token.endswith("*/")):
             opened = True
         return ""
 
-    return _COMMENT_OR_STRING.sub(_replace, line), opened
+    pattern = _NON_CODE_C if c_preproc else _NON_CODE_HASH
+    return pattern.sub(_replace, line), opened
 
 
 def _has_code_word(line: str, idx: int, pattern: re.Pattern[str], root: Node | None, code: str) -> bool:
     if root is not None:
-        return any(not is_in_ast_comment(root, idx, line, m.start(), m.end()) for m in pattern.finditer(line))
+        return any(not is_in_ast_non_code(root, idx, line, m.start(), m.end()) for m in pattern.finditer(line))
     return pattern.search(code) is not None
 
 
 def _symbol_line(
-    lines: list[str], symbol: str, *, root: Node | None, skip_ranges: Sequence[tuple[int, int]],
+    lines: list[str], symbol: str, *, path: str, root: Node | None, skip_ranges: Sequence[tuple[int, int]],
     allow_non_code: bool,
 ) -> int | None:
     pattern = re.compile(rf"(?<!\w){re.escape(symbol)}(?!\w)")
+    c_preproc = PurePosixPath(path).suffix.lower() in _C_PREPROCESSOR_SUFFIXES
     fallback: int | None = None
     in_block = False
     for idx, line in enumerate(lines, start=1):
-        code, in_block = ("", False) if root is not None else _strip_comments(line, in_block=in_block)
+        code, in_block = ("", False) if root is not None else _strip_non_code(
+            line, in_block=in_block, c_preproc=c_preproc)
         if symbol not in line or not pattern.search(line):
             continue
         if not any(lo <= idx <= hi for lo, hi in skip_ranges) and _has_code_word(line, idx, pattern, root, code):
@@ -172,7 +173,8 @@ def _symbol_window_block(
     index = index_for_path(path, raw) if len(raw) <= _MAX_INDEX_BLOB_BYTES else None
     skip = index.import_ranges if index is not None else _heuristic_import_ranges(lines)
     root = None if index is None else index.tree.root_node
-    if (hit := _symbol_line(lines, symbol, root=root, skip_ranges=skip, allow_non_code=allow_non_code)) is None:
+    if (hit := _symbol_line(lines, symbol, path=path, root=root, skip_ranges=skip,
+                            allow_non_code=allow_non_code)) is None:
         return None
     if any(p == path and s == side and lo <= hit <= hi for p, s, lo, hi in seen):
         return _COVERED
