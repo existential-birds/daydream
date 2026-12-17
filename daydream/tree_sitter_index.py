@@ -113,9 +113,12 @@ _GENERIC_FIELDS: Mapping[str, str] = {
     "generic_type": "type",
     "index_expression": "operand",
 }
-_LITERAL_INDEX_TYPES = frozenset({
-    "int_literal", "float_literal", "interpreted_string_literal", "raw_string_literal", "rune_literal",
+_GO_BUILTIN_TYPES = frozenset({
+    "any", "bool", "byte", "comparable", "complex64", "complex128", "error", "float32", "float64",
+    "int", "int8", "int16", "int32", "int64", "rune", "string",
+    "uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
 })
+_GO_TYPE_DECL_NODES = frozenset({"type_spec", "type_alias", "type_parameter_declaration"})
 _SELF_QUALIFIERS = frozenset({"self", "this", "cls", "Self"})
 _COMMENT_NODE_TYPES = frozenset({"comment", "line_comment", "block_comment", "doc_comment"})
 
@@ -127,6 +130,29 @@ class CallSite(NamedTuple):
     local_only: bool
 
 
+def _go_type_names(root: Node) -> frozenset[str]:
+    if root.type != "source_file" or not any(ch.type == "package_clause" for ch in root.children):
+        return frozenset()
+    names, stack = set(_GO_BUILTIN_TYPES), [root]
+    while stack:
+        node = stack.pop()
+        if node.type in _GO_TYPE_DECL_NODES:
+            names.update(_text(ch) for ch in node.children_by_field_name("name"))
+        stack.extend(node.children)
+    return frozenset(names)
+
+
+def _is_go_type_index(node: Node, go_types: frozenset[str]) -> bool:
+    if not go_types or (idx := node.child_by_field_name("index")) is None:
+        return False
+    if idx.type == "unary_expression":
+        op = idx.child_by_field_name("operator")
+        if op is None or _text(op) != "*":
+            return False
+        idx = idx.child_by_field_name("operand")
+    return idx is not None and idx.type == "identifier" and _text(idx) in go_types
+
+
 def _call_target(node: Node) -> Node | None:
     if node.type in _CALL_NODE_TYPES:
         return node.child_by_field_name("function") or node.child_by_field_name("constructor")
@@ -136,21 +162,18 @@ def _call_target(node: Node) -> Node | None:
     return None
 
 
-def _strip_generics(target: Node) -> Node | None:
+def _strip_generics(target: Node, go_types: frozenset[str]) -> Node | None:
     while target.type in _GENERIC_FIELDS:
-        if target.type == "index_expression":
-            idx_node = target.child_by_field_name("index")
-            if idx_node is not None and idx_node.type in _LITERAL_INDEX_TYPES:
-                return None
-        nxt = target.child_by_field_name(_GENERIC_FIELDS[target.type])
-        if nxt is None:
+        if target.type == "index_expression" and not _is_go_type_index(target, go_types):
+            return None
+        if (nxt := target.child_by_field_name(_GENERIC_FIELDS[target.type])) is None:
             return None
         target = nxt
     return target
 
 
-def _unwrap_callee(target: Node) -> tuple[Node, bool] | None:
-    unwrapped = _strip_generics(target)
+def _unwrap_callee(target: Node, go_types: frozenset[str]) -> tuple[Node, bool] | None:
+    unwrapped = _strip_generics(target, go_types)
     if unwrapped is None:
         return None
     target, local_only = unwrapped, True
@@ -168,12 +191,11 @@ def call_sites(root: Node | None) -> list[CallSite]:
     """Return every AST-verified call site under *root* in source order (handles generics and optional chaining)."""
     if root is None:
         return []
-    found: list[CallSite] = []
-    stack = [root]
+    go_types, found, stack = _go_type_names(root), list[CallSite](), [root]
     while stack:
         node = stack.pop()
         stack.extend(reversed(node.children))
-        if (target := _call_target(node)) is not None and (callee := _unwrap_callee(target)) is not None:
+        if (target := _call_target(node)) is not None and (callee := _unwrap_callee(target, go_types)) is not None:
             leaf, local_only = callee
             found.append(CallSite(leaf.start_point[0] + 1, leaf.start_point[1], _text(leaf), local_only))
     found.sort(key=lambda c: (c.line, c.column))

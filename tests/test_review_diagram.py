@@ -554,26 +554,35 @@ def test_ast_calls_handle_ts_go_rust_generics_and_optional_calls() -> None:
     assert first_call_line(ts_idx.tree.root_node, ts_lines, "optFn") == 6
 
     go_src = (
-        b"package p\nfunc f() {\n"
+        b"package p\ntype User struct{}\nconst KEY = 1\nfunc f[T any](handlers []func(), i int) {\n"
         b"  foo[T](x)\n"
         b"  bar[T]()\n"
+        b"  baz[User]()\n"
+        b"  qux[*User]()\n"
+        b"  quux[int]()\n"
         b"  pkg.Baz[int, string](x, y)\n"
         b"  _ = handlers[0]()\n"
+        b"  _ = handlers[i]()\n"
+        b"  _ = handlers[KEY]()\n"
         b"}\n"
     )
     go_idx = index_for_path("svc/caller.go", go_src)
     assert go_idx is not None
     go_lines = go_src.decode().splitlines()
-    assert first_call_line(go_idx.tree.root_node, go_lines, "foo") == 3
-    assert first_call_line(go_idx.tree.root_node, go_lines, "bar") == 4
-    assert first_call_line(go_idx.tree.root_node, go_lines, "Baz") == 5
+    assert first_call_line(go_idx.tree.root_node, go_lines, "foo") == 5
+    assert first_call_line(go_idx.tree.root_node, go_lines, "bar") == 6
+    assert first_call_line(go_idx.tree.root_node, go_lines, "baz") == 7
+    assert first_call_line(go_idx.tree.root_node, go_lines, "qux") == 8
+    assert first_call_line(go_idx.tree.root_node, go_lines, "quux") == 9
+    assert first_call_line(go_idx.tree.root_node, go_lines, "Baz") == 10
     assert first_call_line(go_idx.tree.root_node, go_lines, "handlers") is None
 
     rs_src = (
-        b"fn f() {\n"
+        b"fn f(handlers: &[fn()], i: usize) {\n"
         b"  load::<Item>();\n"
         b"  items.collect::<Vec<_>>();\n"
         b"  crate::store::fetch::<Row>();\n"
+        b"  handlers[i]();\n"
         b"}\n"
     )
     rs_idx = index_for_path("src/caller.rs", rs_src)
@@ -582,6 +591,7 @@ def test_ast_calls_handle_ts_go_rust_generics_and_optional_calls() -> None:
     assert first_call_line(rs_idx.tree.root_node, rs_lines, "load") == 2
     assert first_call_line(rs_idx.tree.root_node, rs_lines, "collect") == 3
     assert first_call_line(rs_idx.tree.root_node, rs_lines, "fetch") == 4
+    assert first_call_line(rs_idx.tree.root_node, rs_lines, "handlers") is None
 
     # Skeleton extraction picks up cross-file generic and optional calls across TypeScript files.
     files = {
@@ -613,3 +623,67 @@ def test_ast_calls_handle_ts_go_rust_generics_and_optional_calls() -> None:
     app_calls = {c["symbol"]: (c["line"], c["targets"]) for c in by_path["api/app.ts"]["calls"]}
     assert app_calls["decode"] == (3, ["lib/codec.ts"])
     assert app_calls["notify"] == (4, ["lib/codec.ts"])
+
+
+def test_coordinate_skeleton_preserves_outbound_external_receiver_calls_and_grounds() -> None:
+    """Outbound external-receiver calls stay in coordinate_skeleton (external=True) and ground cleanly."""
+    from daydream.review_diagram import Citation, Message, Participant, SequenceSpec  # noqa: PLC0415
+
+    files = {
+        "api/handler.py": (
+            "from svc.orders import submit_order\n\n"
+            "def handle_order(items: list[str]) -> str:\n"
+            "    if len(items) == 0:\n"
+            "        return 'empty'\n"
+            "    return submit_order(items)\n"
+        ),
+        "svc/orders.py": (
+            "def submit_order(items: list[str]) -> str:\n"
+            "    count = len(items)\n"
+            "    row = db_client.execute('INSERT', count)\n"
+            "    http_client.post('/notify', row)\n"
+            "    return str(row)\n"
+        ),
+    }
+
+    class _ExtTree:
+        def read(self, path: str) -> bytes | None:
+            return files[path].encode() if path in files else None
+
+    hunks = {"api/handler.py": [(3, 6)], "svc/orders.py": [(1, 5)]}
+    grounder = Grounder(_ExtTree(), hunks)
+    skeleton = review_diagram_skeleton.extract_coordinate_skeleton(
+        grounder, ["api/handler.py", "svc/orders.py"], {"api/handler.py": {"svc/orders.py"}}, hunks,
+    )
+    assert skeleton is not None
+    by_path = {entry["path"]: entry for entry in cast("list[dict[str, Any]]", skeleton["files"])}
+    svc_calls = {c["symbol"]: c for c in by_path["svc/orders.py"]["calls"]}
+    assert svc_calls["execute"]["line"] == 3
+    assert svc_calls["execute"]["external"] is True
+    assert svc_calls["execute"]["targets"] == []
+    assert svc_calls["post"]["line"] == 4
+    assert svc_calls["post"]["external"] is True
+    assert "len" not in svc_calls
+    assert "str" not in svc_calls
+
+    spec = SequenceSpec(
+        participants=[
+            Participant(name="Client", kind="external", files=[]),
+            Participant(name="API", kind="internal", files=["api/handler.py"]),
+            Participant(name="Orders", kind="internal", files=["svc/orders.py"]),
+            Participant(name="Database", kind="external", files=[]),
+        ],
+        messages=[
+            Message(sender="Client", receiver="API", kind="call", label="handle_order",
+                    evidence=Citation(file="api/handler.py", line=3, symbol="handle_order")),
+            Message(sender="API", receiver="Orders", kind="call", label="submit_order",
+                    evidence=Citation(file="api/handler.py", line=6, symbol="submit_order")),
+            Message(sender="Orders", receiver="Database", kind="call", label="execute",
+                    evidence=Citation(file="svc/orders.py", line=3, symbol="execute")),
+        ],
+        blocks=[],
+    )
+    grounding = grounder.ground(spec)
+    assert grounding.rejected == []
+    assert grounding.omitted == []
+    assert len(grounding.spec.messages) == 3

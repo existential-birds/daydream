@@ -53,14 +53,22 @@ _TRIVIAL_CALLER_NAMES = frozenset({
     "new", "init", "main", "open", "read", "write", "close", "call", "next", "send",
 })
 _NON_CODE_MARKERS = ("comment", "string", "literal")
+_BUILTIN_CALLS = frozenset({
+    "len", "str", "int", "float", "bool", "bytes", "list", "dict", "set", "frozenset", "tuple",
+    "range", "enumerate", "zip", "min", "max", "sum", "any", "all", "sorted", "reversed", "abs",
+    "isinstance", "issubclass", "hasattr", "getattr", "setattr", "type", "repr", "print", "super",
+    "make", "append", "cap", "copy", "delete", "new", "panic", "recover",
+    "Error", "String", "Number", "Boolean", "Array", "Object", "Promise", "Some", "None", "Ok", "Err",
+})
 
 DIAGRAM_SKELETON_RULES = (
     f"{DIAGRAM_SEQUENCE_RULES}\n"
     "The packet includes a host-verified coordinate_skeleton extracted from the captured head tree: "
-    "every file, definition, call site, return line, and branch line listed in coordinate_skeleton "
-    "is pre-verified for grounding. Produce the complete SequenceSpec directly in one structured_output "
-    "call from coordinate_skeleton and the diff excerpts without issuing repository exploration calls; "
-    "cite only verified file/line/symbol coordinates from coordinate_skeleton."
+    "every file, definition, call site (including outbound external-receiver calls marked external=true), "
+    "return line, and branch line listed in coordinate_skeleton is pre-verified for grounding. Produce "
+    "the complete SequenceSpec directly in one structured_output call from coordinate_skeleton and the "
+    "diff excerpts without issuing repository exploration calls; cite only verified file/line/symbol "
+    "coordinates from coordinate_skeleton."
 )
 
 
@@ -198,11 +206,21 @@ def _call_record(
     ctx: _ScanCtx, line_no: int, sym: str, enc: Definition | None, preview: str, *, local_only: bool,
 ) -> JsonObject | None:
     in_hunk = _in_hunks(ctx.ranges, line_no)
+    enc_changed = enc is not None and _overlaps_hunks(ctx.ranges, enc.line, enc.end_line)
     targets = _call_targets(ctx, sym, enc, in_hunk=in_hunk, local_only=local_only)
-    if not targets:
-        return None
-    return {"line": line_no, "symbol": sym, "targets": list[JsonValue](targets),
-            "enclosing": None if enc is None else enc.name, "changed": in_hunk, "text": preview}
+    if targets:
+        return {"line": line_no, "symbol": sym, "targets": list[JsonValue](targets),
+                "enclosing": None if enc is None else enc.name, "changed": in_hunk, "text": preview}
+    if (in_hunk or enc_changed) and (not local_only or (sym not in ctx.local_defs and sym not in _BUILTIN_CALLS)):
+        return {"line": line_no, "symbol": sym, "targets": [], "external": True,
+                "enclosing": None if enc is None else enc.name, "changed": in_hunk, "text": preview}
+    return None
+
+
+def _call_sort_key(path: str, call: JsonObject) -> tuple[bool, int, int]:
+    targets = call["targets"] if isinstance(call["targets"], list) else []
+    rank = 0 if any(target != path for target in targets) else (1 if call.get("external") else 2)
+    return (not bool(call["changed"]), rank, int(str(call["line"])))
 
 
 def _scan_calls(
@@ -221,9 +239,7 @@ def _scan_calls(
         preview = lines[site.line - 1].strip()[:_LINE_PREVIEW_CHARS] if 1 <= site.line <= len(lines) else ""
         if (record := _call_record(ctx, site.line, site.symbol, enc, preview, local_only=site.local_only)) is not None:
             calls.append(record)
-    calls.sort(key=lambda c: (not bool(c["changed"]),
-                              path in (c["targets"] if isinstance(c["targets"], list) else []),
-                              int(str(c["line"]))))
+    calls.sort(key=lambda c: _call_sort_key(path, c))
     kept = calls[:_MAX_CALLS_PER_FILE]
     kept.sort(key=lambda c: int(str(c["line"])))
     return kept

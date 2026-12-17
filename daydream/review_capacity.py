@@ -18,7 +18,7 @@ from daydream.review_budget import BudgetLedger
 from daydream.review_oneshot import PreparedAcceleration, ReviewAcceleration
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from daydream.backends import Backend
@@ -167,18 +167,19 @@ def _unverdicted_pending(review: Review, uid: str, rev: int) -> bool:
 
 
 def retryable_claims(
-    review: Review, prev: Sequence[str], resolve: Callable[[str], str], *, allow_stop_retry: bool,
+    review: Review, prev: Sequence[str], resolve: Callable[[str], str], *,
+    retried_stops: Collection[tuple[str, int]] = (),
 ) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
     """Return ``(progressed, stopped)`` unverdicted pending claim revisions from *prev* attempts."""
     prog, stopped = set[tuple[str, int]](), set[tuple[str, int]]()
     for aid in prev:
         resolved = resolve(aid)
         att = review.attempts[resolved]
-        if not (att.progress or (allow_stop_retry and review.stopped(resolved) is not None)):
+        if not (att.progress or review.stopped(resolved) is not None):
             continue
         target = prog if att.progress else stopped
         target.update((uid, rev) for uid, rev in att.claims.items() if _unverdicted_pending(review, uid, rev))
-    return prog, stopped - prog
+    return prog, stopped - prog - set(retried_stops)
 
 
 def round_seconds(value: float | None) -> float | None:

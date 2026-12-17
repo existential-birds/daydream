@@ -230,21 +230,21 @@ class Schedule:
     ) -> None:
         """Challenge remaining/revised claims; re-dispatch only for new revisions, progress, or once after a stop."""
         review, ledger = self.review, self._budgets.ledger
-        seen, prev, retried = set(attempted or ()), list(last or ()), False
+        seen, prev, retried_stops = set(attempted or ()), list(last or ()), set[tuple[str, int]]()
         if review.pending():
             await self.system1.challenge_triage(review, self.diff_by_file, ledger, self.settings)
         while (pending := {(claim.uid, claim.revision) for claim in review.pending()}) and not self._spent():
-            unseen = pending - seen
-            prog, retry = cap.retryable_claims(review, prev, self._resolved, allow_stop_retry=not retried)
-            if not (eligible := unseen | prog | retry):
+            prog, retry = cap.retryable_claims(review, prev, self._resolved, retried_stops=retried_stops)
+            if not (eligible := (pending - seen) | prog | retry):
                 break
             groups = streaming.chunk_challenge_claims(
-                review, self.batches, self.system1, has_fast="challenge_fast" in self.backends, allowed_pairs=eligible)
-            groups = groups[:cap.remaining_calls(ledger)]
+                review, self.batches, self.system1, has_fast="challenge_fast" in self.backends,
+                allowed_pairs=eligible)[:cap.remaining_calls(ledger)]
             if not groups:
                 break
-            retried = not unseen and not prog
-            seen |= {pair for group in groups for pair in group.items()}
+            dispatched = {pair for group in groups for pair in group.items()}
+            retried_stops |= dispatched & retry
+            seen |= dispatched
             prev = review.plan("challenge", claims=groups)
             await self._round(prev, recorder, ledger, {"finalization_s": FINALIZATION_S})
         await streaming.dedup_confirmed_claims(review, self.system1, ledger)

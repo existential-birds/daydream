@@ -761,3 +761,93 @@ def test_follow_up_groups_ignores_open_attempts_until_closed(tmp_path: Path) -> 
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
+
+
+async def test_stopped_challenge_claim_retried_at_most_once_despite_concurrent_unseen_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stopped claim revision is retried at most once even while unseen/revised claims keep _challenge looping."""
+    from daydream.review_budget import ReasonCode, StopRecord  # noqa: PLC0415
+    from daydream.review_scheduler import ReviewChange, ReviewPlan, Schedule, Window  # noqa: PLC0415
+    from tests.test_review_oneshot import _review_from_repo  # noqa: PLC0415
+
+    repo = tmp_path / "once_after_stop"
+    seed_feature_branch(
+        repo,
+        base={"m0.py": "def f0(x: int) -> int:\n    return x\n", "m1.py": "def f1(x: int) -> int:\n    return x\n"},
+        feature={"m0.py": "def f0(x: int) -> int:\n    return x + 1\n",
+                 "m1.py": "def f1(x: int) -> int:\n    return x + 1\n"},
+    )
+    review, diff_path = _review_from_repo(repo, tmp_path / "once_after_stop_state")
+    try:
+        now, deadline = clock.monotonic(), clock.monotonic() + 120.0
+        (disc_id,) = review.plan("discovery", [("m0.py", "m1.py")])
+        ref0, ref1 = (
+            {"source_id": opt.source_id, "basis": "supplied_diff",
+             "source_range": None if opt.source_range is None else opt.source_range.model_dump()}
+            for opt in (review.targets["m0.py"].source_options[0], review.targets["m1.py"].source_options[0])
+        )
+        await _admit_submit(review, disc_id, deadline, {
+            "targets": [
+                {"target_id": tid, "status": "reviewed", "reason": "ok", "evidence_refs": []}
+                for tid in ("m0.py", "m1.py")
+            ],
+            "claims": [
+                {"uid": "", "revision": 0, "title": t, "payload": {
+                    "claim": c, "trigger": tr, "consequence": co, "grounds": "Observed.",
+                    "file": f, "line": 1, "severity": "high", "evidence_refs": [r],
+                }}
+                for (t, c, tr, co), f, r in zip(_DISTINCT_FIVE_CLAIMS[:2], ("m0.py", "m1.py"), (ref0, ref1),
+                                                strict=True)
+            ],
+        })
+        uid_b, uid_c = list(review.claims)
+        # Seed a prior stopped attempt for C@1 while B@1 is still unseen.
+        (aid_c,) = review.plan("challenge", claims=[{uid_c: 1}])
+        review.finish(aid_c, StopRecord(code=ReasonCode.BACKEND_FAILURE, owner="challenge"),
+                      settled=False, allocation=4)
+        review.close(aid_c)
+
+        dispatched_history: list[list[tuple[str, int]]] = []
+
+        def _hook(_b: HostToolBinding, val: dict[str, Any], _i: int) -> dict[str, Any]:
+            pairs = [(v["uid"], v["revision"]) for v in val["verdicts"]]
+            dispatched_history.append(pairs)
+            if (uid_c, 1) in pairs:
+                raise RuntimeError("transient stop on C@1 retry")
+            if (uid_b, 1) in pairs:
+                # Revise B@1 to rev 2 so unseen work keeps the _challenge loop alive into round 2.
+                return {
+                    "verdicts": val["verdicts"],
+                    "claims": [{
+                        "uid": uid_b, "revision": 1, "title": "Refined claim B",
+                        "payload": {
+                            "claim": "Refined defect description.", "trigger": "Call f0.",
+                            "consequence": "Wrong result.", "grounds": "Verified.",
+                            "file": "m0.py", "line": 1, "severity": "high", "evidence_refs": [ref0],
+                        },
+                    }],
+                }
+            return val
+
+        from daydream.backends import create_backend  # noqa: PLC0415
+
+        install(monkeypatch, Reviewer(hooks={"challenge": _hook}))
+        fake = create_backend("claude", model="fake")
+        sched = Schedule(
+            review, {"discovery": fake, "challenge": fake},
+            {"pipeline": {"reviewer_investigation_budget_s": 120, "reviewer_tool_call_budget": 40},
+             "strategies": {"discovery": "Find defects.", "challenge": "Verify claims."}},
+            ReviewPlan(run_id=review.run_id, subject=review.subject,
+                       change=ReviewChange(diff_path, list(review.files)), started=now),
+            System1Hooks(None, {}),
+            Window(started=now, deadline=deadline, tool_calls=40, batches=[("m0.py",), ("m1.py",)]),
+        )
+        await sched._challenge(None, attempted={(uid_c, 1)}, last=[aid_c])  # noqa: SLF001
+        c_dispatches = sum(1 for batch in dispatched_history if (uid_c, 1) in batch)
+        assert c_dispatches == 1
+        assert any((uid_b, 2) in batch for batch in dispatched_history)
+        assert review.claims[uid_b].disposition == "confirmed"
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()
