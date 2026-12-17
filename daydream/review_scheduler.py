@@ -12,39 +12,38 @@ from __future__ import annotations
 import asyncio
 import secrets
 import time
-from contextlib import contextmanager
 from dataclasses import replace
 from functools import cached_property
 from typing import TYPE_CHECKING
 
 import anyio
 
-from daydream import agent, review_capacity as cap, review_oneshot as oneshot
+from daydream import agent, review_capacity as cap, review_oneshot as oneshot, review_streaming as streaming
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review_model import AttemptRecord, section
 from daydream.committed_review_prompts import instruction_json
-from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE
 from daydream.evidence.lifecycle import maybe_fork, phase_scope
 from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import get_current_recorder
-from daydream.json_utils import canonical_json
 from daydream.observability.spans import record_stop
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_capacity import MIN_WORK_CALLS, DispatchSpec, Reserves, ReviewChange, ReviewPlan, Window
 from daydream.review_dispatch_prompt import VIRTUAL_WORKSPACE_ROOT, compose_first_message
-from daydream.review_engine import LARGEST_TOOL_RESULT_BYTES, Review
 from daydream.review_enrichments import Enrichments
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Sequence
     from contextlib import AbstractAsyncContextManager
 
     from daydream.backends import Backend
+    from daydream.backends.openai_compat import OneShotHttpBackend
     from daydream.committed_review_model import Settings
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.review_admission import Attempt
+    from daydream.review_engine import Review
     from daydream.review_result import JsonObject
     from daydream.review_system1_hooks import System1Hooks
+    from daydream.system1_triage import CoupledBatchPair
 
 FANOUT_CEILING = 10
 FINALIZATION_S = cap.FINALIZATION_S
@@ -73,6 +72,15 @@ class Schedule:
         self._round_tokens: dict[str, str] = {}
         self._escalated_to: dict[str, str] = {}
         self._preinlined: dict[str, list[tuple[JsonObject, str]]] = {}
+        self._cross_pairs: tuple[CoupledBatchPair, ...] = ()
+        self._one_shot_backend: OneShotHttpBackend | None = None
+
+    def _shared_one_shot_backend(self) -> OneShotHttpBackend | None:
+        if (cfg := self.plan.prepared.one_shot) is None:
+            return None
+        if self._one_shot_backend is None:
+            self._one_shot_backend = oneshot.create_one_shot_backend(cfg, self.review, env=self.plan.system1_env)
+        return self._one_shot_backend
 
     def _resolved(self, attempt_id: str) -> str:
         while attempt_id in self._escalated_to:
@@ -100,54 +108,107 @@ class Schedule:
             if not any(isinstance(e, AttemptRecord) and e.attempt_id == attempt_id for e in self.review.log):
                 stop_ledger = dispatch.budget or dispatch.parent
                 self.review.close(attempt_id)
+                alloc = dispatch.budget.limit if dispatch.budget is not None else dispatch.allocation
                 self.review.finish(attempt_id, stop_ledger.stop(ReasonCode.INTERRUPTION), settled=False,
-                                   allocation=None if dispatch.budget is not None else dispatch.allocation)
+                                   allocation=alloc)
             raise
         finally:
             if dispatch.budget is not None:
                 dispatch.budget.release()
 
+    async def _dispatch_streamed_challenge(
+        self, slot: AbstractAsyncContextManager[None], attempt_id: str, dispatch: DispatchSpec, token: str,
+        recorder: EvidenceRecorder | None,
+    ) -> None:
+        queued = time.monotonic_ns()
+        self._round_tokens[attempt_id] = token
+        try:
+            await self._slot_dispatch(
+                slot, attempt_id, dispatch, recorder=recorder,
+                on_enter=lambda: self._queued.__setitem__(attempt_id, time.monotonic_ns() - queued))
+        finally:
+            self._round_tokens.pop(attempt_id, None)
+
+    async def _dispatch_cross(
+        self, ordered_batches: Sequence[Sequence[str]], recorder: EvidenceRecorder | None, *, overlap: bool,
+    ) -> None:
+        b = self._budgets
+        if await self.system1.cross_gate(self.review, ordered_batches, b.investigation, self.settings):
+            return
+        (attempt_id,) = self.review.plan("cross_assignment", [() if overlap else self.review.undecided()])
+        cross_backend = self.backends.get("cross_assignment", self.backends["discovery"])
+        budget = b.investigation.carve("committed:cross_assignment", limit=b.cross_calls) if overlap else None
+        await self._slot_dispatch(self._gate.priority_slot(cross_backend), attempt_id,
+                                  DispatchSpec(b.investigation, b.cross_reserves, budget=budget),
+                                  recorder=recorder if overlap else None)
+
+    async def _investigate_decomposed(
+        self, ordered_batches: list[list[str]], recorder: EvidenceRecorder | None, decision_signal: streaming.Signal,
+    ) -> None:
+        b = self._budgets
+        boundary = streaming.analyze_cross_boundaries(ordered_batches, self.review, self.system1.import_graph)
+        self._cross_pairs = boundary.pairs
+        cross_backend = self.backends.get("cross_assignment", self.backends["discovery"])
+        s1_blocks = (self.system1.client is not None and self.system1.client.config.gates.gate_cross_assignment
+                     and not boundary.has_edges)
+        if not s1_blocks and self._gate.can_share(self.backends["discovery"], cross_backend):
+            cross_started = await streaming.run_with_overlapping_cross(
+                boundary, ordered_batches, self.review, decision_signal,
+                lambda: self._local(self.review.plan("discovery", ordered_batches), recorder),
+                lambda: self._dispatch_cross(ordered_batches, recorder, overlap=True))
+        else:
+            cross_started = False
+            await self._local(self.review.plan("discovery", ordered_batches), recorder)
+        if not cross_started:
+            await self._dispatch_cross(ordered_batches, recorder, overlap=False)
+        elif (left := self.review.undecided()) and not self.review.phase_stops(("follow_up",)) and (
+                not b.investigation.expired() and cap.remaining_calls(b.investigation) >= MIN_WORK_CALLS):
+            await self._round(self.review.plan("follow_up", [self.system1.order(left, self.review)]),
+                              recorder, b.investigation, b.cross_reserves)
+
+    async def _investigate_single(self) -> None:
+        b, discovery = self._budgets, self.backends["discovery"]
+        ordered = self.system1.order([t for batch in self.batches for t in batch], self.review)
+        (attempt_id,) = self.review.plan("discovery", [ordered])
+        await self._slot_dispatch(self._gate.priority_slot(discovery), attempt_id,
+                                  DispatchSpec(b.local, b.local_reserves), on_enter=self._discovery_entered.set)
+        if (cap.capacity_stopped(self.review, self._resolved(attempt_id))
+                and (undecided := [t for t in ordered if t not in self.review.decisions])):
+            (attempt_id,) = self.review.plan("discovery", [undecided])
+            await self._slot_dispatch(self._gate.priority_slot(discovery), attempt_id,
+                                      DispatchSpec(b.local, b.local_reserves, supply=False))
+
     async def _investigate_and_challenge(self, recorder: EvidenceRecorder | None) -> None:
         b = self._budgets
-        if b.decompose:
-            ordered_batches = self.system1.order_batches(self.batches, self.review)
-            await self._local(self.review.plan("discovery", ordered_batches), recorder)
-            if not await self.system1.cross_gate(self.review, ordered_batches, b.investigation, self.settings):
-                (attempt_id,) = self.review.plan("cross_assignment", [self.review.undecided()])
-                cross_backend = self.backends.get("cross_assignment", self.backends["discovery"])
-                await self._slot_dispatch(self._gate.priority_slot(cross_backend), attempt_id,
-                                          DispatchSpec(b.investigation, b.cross_reserves))
+        ordered_batches = self.system1.order_batches(self.batches, self.review) if b.decompose else []
+        attempted, last = set[tuple[str, int]](), list[str]()
+        if b.decompose or sum(len(batch) for batch in self.batches) > 16:
+            ctx = streaming.PumpContext(
+                self.review, ordered_batches or self.batches, self.system1, self.settings, self._gate,
+                self.backends["challenge"], b.challenge, self.diff_by_file, "challenge_fast" in self.backends)
+            pump = streaming.StreamingChallengePump(
+                ctx, recorder, lambda slot, aid, spec, tok: self._dispatch_streamed_challenge(
+                    slot, aid, spec, tok, recorder))
+            decision_signal = streaming.Signal() if b.decompose else None
+            await streaming.run_streaming_stage(
+                self.review, pump, decision_signal,
+                (lambda: self._investigate_decomposed(ordered_batches, recorder, decision_signal))
+                if b.decompose and decision_signal is not None else self._investigate_single)
+            attempted, last = pump.attempted, pump.dispatched
         elif self.batches:
-            ordered = self.system1.order([t for batch in self.batches for t in batch], self.review)
-            (attempt_id,) = self.review.plan("discovery", [ordered])
-            discovery = self.backends["discovery"]
-            await self._slot_dispatch(self._gate.priority_slot(discovery), attempt_id,
-                                      DispatchSpec(b.local, b.local_reserves), on_enter=self._discovery_entered.set)
-            if (self._capacity_stopped(self._resolved(attempt_id))
-                    and (undecided := [t for t in ordered if t not in self.review.decisions])):
-                # Supplied targets cannot fit the native model: once more without them, to navigate.
-                (attempt_id,) = self.review.plan("discovery", [undecided])
-                await self._slot_dispatch(self._gate.priority_slot(discovery), attempt_id,
-                                          DispatchSpec(b.local, b.local_reserves, supply=False))
-        await self._challenge(recorder)
+            await self._investigate_single()
+        await self._challenge(recorder, attempted=attempted, last=last)
         if self.system1.routes:
             self.settings["system1_routing"] = dict(self.system1.routes)
 
     async def run(self, recorder: EvidenceRecorder | None) -> None:
         b, discovery = self._budgets, self.backends["discovery"]
-        cap.emit_schedule_event(recorder, "discovery", "review_plan", {
-            "decomposed": b.decompose, "batch_count": len(self.batches), "total_targets": len(self.review.targets),
-            "concurrency_limit": self._gate.limit(discovery),
-            "budgets": {"investigation_s": round(b.span, 3), "finalization_s": FINALIZATION_S,
-                        "tool_calls": b.ledger.limit, "local_calls": b.local.limit,
-                        "cross_calls": b.cross_calls if b.decompose else 0},
-            "work_items": [{"batch_index": i, "target_count": len(b_targets), "targets": list(b_targets)}
-                           for i, b_targets in enumerate(self.batches)]})
+        cap.emit_review_plan(recorder, b, self.batches, len(self.review.targets), self._gate.limit(discovery))
         try:
             await self.system1.prefetch(self.review, self.batches, decompose=b.decompose, ledger=b.local)
             enrichments = Enrichments(self.review, self.backends, self.settings, b.ledger, self.plan.system1_env,
                                       self.plan.requested, self.diff_by_file, self.system1.import_graph,
-                                      slot=self._gate.priority_slot)
+                                      slot=self._gate.priority_slot, one_shot_backend=self._shared_one_shot_backend())
             concurrent = ("change_summary" in self.plan.requested and bool(self.batches)
                           and self._gate.can_share(discovery, enrichments.summary_backend))
             async with cap.concurrent_summary(self._gate, enrichments.summary_backend, self._discovery_entered,
@@ -159,22 +220,36 @@ class Schedule:
                        for entry in self.review.log):
                 self.refuse("schedule", b.ledger.stop(ReasonCode.INTERRUPTION))
             raise
+        finally:
+            if self._one_shot_backend is not None:
+                with anyio.CancelScope(shield=True):
+                    await self._one_shot_backend.cancel()
 
-    async def _challenge(self, recorder: EvidenceRecorder | None) -> None:
-        """Challenge pending revisions; re-dispatch only for new revisions, after progress, or once after a stop."""
+    async def _challenge(
+        self, recorder: EvidenceRecorder | None, *,
+        attempted: set[tuple[str, int]] | None = None, last: list[str] | None = None,
+    ) -> None:
+        """Challenge remaining/revised claims; re-dispatch only for new revisions, progress, or once after a stop."""
         review, ledger = self.review, self._budgets.ledger
-        attempted, last, retried = set[tuple[str, int]](), list[str](), False
+        seen, prev, retried = set(attempted or ()), list(last or ()), False
         if review.pending():
             await self.system1.challenge_triage(review, self.diff_by_file, ledger, self.settings)
         while (pending := {(claim.uid, claim.revision) for claim in review.pending()}) and not self._spent():
-            fresh = not pending <= attempted
-            progressed = any(review.attempts[self._resolved(a)].progress for a in last)
+            fresh = not pending <= seen
+            progressed = any(review.attempts[self._resolved(a)].progress for a in prev)
             if not (fresh or progressed or (not retried and any(
-                    review.stopped(self._resolved(a)) is not None for a in last))):
-                return
-            retried, attempted = not fresh and not progressed, attempted | pending
-            last = review.plan("challenge", claims=self._challenge_groups())
-            await self._round(last, recorder, ledger, {"finalization_s": FINALIZATION_S})
+                    review.stopped(self._resolved(a)) is not None for a in prev))):
+                break
+            groups = streaming.chunk_challenge_claims(
+                review, self.batches, self.system1, has_fast="challenge_fast" in self.backends)
+            groups = groups[:cap.remaining_calls(ledger)]
+            if not groups:
+                break
+            retried = not fresh and not progressed
+            seen |= {pair for group in groups for pair in group.items()}
+            prev = review.plan("challenge", claims=groups)
+            await self._round(prev, recorder, ledger, {"finalization_s": FINALIZATION_S})
+        await streaming.dedup_confirmed_claims(review, self.system1, ledger)
 
     def _spent(self) -> bool:
         """Refuse a challenge round, as a host stop, once the review's calls or time are spent."""
@@ -185,32 +260,11 @@ class Schedule:
             return True
         return False
 
-    def _challenge_groups(self) -> list[dict[str, int]]:
-        """System 1's groups, else one challenge per allowance of batches split where it outgrows a tool result."""
-        allowance = {self.review.targets[t].file: index // REVIEWER_BATCHES_PER_ALLOWANCE
-                     for index, batch in reversed(list(enumerate(self.batches))) for t in batch}
-        available = {c.uid: c for c in self.review.pending() if f"{c.uid}@{c.revision}" not in self.review.owners}
-        allowances = {uid: allowance.get(c.payload.file, 0) for uid, c in available.items()}
-        sizes = {c.uid: len(canonical_json(c.model_dump(mode="json")).encode()) + 1 for c in self.review.pending()}
-        groups = self.system1.challenge_groups(allowances, sizes, has_fast="challenge_fast" in self.backends,
-                                               available={uid: c.revision for uid, c in available.items()},
-                                               max_bytes=LARGEST_TOOL_RESULT_BYTES)
-        if groups:
-            return groups
-        chunks, used = dict[int, list[dict[str, int]]](), dict[int, int]()
-        for uid, group in allowances.items():
-            if group not in chunks or used[group] + sizes[uid] > LARGEST_TOOL_RESULT_BYTES:
-                chunks.setdefault(group, []).append({})
-                used[group] = 1
-            chunks[group][-1][uid] = available[uid].revision
-            used[group] += sizes[uid]
-        return [chunk for group in chunks.values() for chunk in group]
-
     async def _local(self, attempt_ids: list[str], recorder: EvidenceRecorder | None) -> None:
         """Local discovery, then follow-ups of closed local work that progressed, on the local ledger."""
         local, reserves = self._budgets.local, self._budgets.local_reserves
         await self._round(attempt_ids, recorder, local, reserves)
-        while groups := self._follow_ups():
+        while groups := cap.follow_up_groups(self.review, self.system1, self._followed):
             code = (ReasonCode.HOST_WALL_BUDGET_EXHAUSTION if local.expired() else
                     ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION if cap.remaining_calls(local) < MIN_WORK_CALLS * len(groups)
                     else None)
@@ -219,39 +273,9 @@ class Schedule:
                 return
             await self._round(self.review.plan("follow_up", groups), recorder, local, reserves)
 
-    def _follow_ups(self) -> list[list[str]]:
-        groups: list[list[str]] = []
-        for attempt in list(self.review.attempts.values()):
-            if attempt.kind not in {"discovery", "follow_up"} or attempt.attempt_id in self._followed:
-                continue
-            self._followed.add(attempt.attempt_id)
-            left = [t for t in attempt.targets if t not in self.review.decisions and t not in self.review.owners]
-            if self._capacity_stopped(attempt.attempt_id) and len(left) > 1:
-                groups.extend([left[:len(left) // 2], left[len(left) // 2:]])
-            elif left and attempt.progress:
-                groups.append(self.system1.order(left, self.review))
-        return groups
-
-    def _capacity_stopped(self, attempt_id: str) -> bool:
-        attempt = self.review.attempts[attempt_id]
-        fatal = attempt.binding.fatal_error if attempt.binding is not None else None
-        return fatal is not None and fatal.code == "native_capacity" and not attempt.progress
-
     def refuse(self, kind: str, stop: StopRecord) -> None:
         record_stop(stop)
         self.review.host_stop(kind, stop)
-
-    @contextmanager
-    def _shared_round_tokens(self, kind: str, attempt_ids: Sequence[str]) -> Iterator[None]:
-        if kind not in {"discovery", "challenge"}:
-            yield
-            return
-        self._round_tokens.update(dict.fromkeys(attempt_ids, secrets.token_hex(16)))
-        try:
-            yield
-        finally:
-            for attempt_id in attempt_ids:
-                self._round_tokens.pop(attempt_id, None)
 
     async def _run_batch(
         self, attempt_ids: list[str], dispatches: list[DispatchSpec], kind: str, backend: Backend,
@@ -269,7 +293,7 @@ class Schedule:
                 unsupported.append(exc)
 
         with (self._gate.priority_batch(backend, len(attempt_ids)) as batch,
-              self._shared_round_tokens(kind, attempt_ids)):
+              cap.shared_round_tokens(self._round_tokens, kind, attempt_ids)):
             if kind == "discovery":
                 self._discovery_entered.set()
             async with anyio.create_task_group() as group:
@@ -285,33 +309,13 @@ class Schedule:
         if len(attempt_ids) == 1:
             await self._slot_dispatch(self._gate.priority_slot(backend), attempt_ids[0], DispatchSpec(parent, reserves))
             return
-        dispatches = self._plan_round(attempt_ids, kind, backend, recorder, parent, reserves)
+        dispatches = cap.plan_round(attempt_ids, kind, self._gate.limit(backend), recorder, parent, reserves)
         try:
             await self._run_batch(attempt_ids, dispatches, kind, backend, recorder)
         finally:
             for dispatch in dispatches:
                 if dispatch.budget is not None:
                     dispatch.budget.release()
-
-    def _plan_round(
-        self, attempt_ids: list[str], kind: str, backend: Backend, recorder: EvidenceRecorder | None,
-        parent: BudgetLedger, reserves: Reserves,
-    ) -> list[DispatchSpec]:
-        base_event: JsonObject = {
-            "kind": kind, "attempt_ids": list(attempt_ids), "concurrency_limit": self._gate.limit(backend),
-            "wall_remaining_s": cap.round_seconds(parent.remaining_s()),
-        }
-        if kind == "challenge":
-            allocations = cap.split_calls(cap.remaining_calls(parent), len(attempt_ids))
-            cap.emit_schedule_event(recorder, kind, "work_round", {**base_event, "allocations": list(allocations)})
-            return [DispatchSpec(parent, reserves, allocation=alloc) for alloc in allocations]
-        shared_calls = cap.remaining_calls(parent)
-        pool = parent.carve_pool(f"committed:{kind}", len(attempt_ids), minimum=MIN_WORK_CALLS)
-        assert pool is not None
-        cap.emit_schedule_event(recorder, kind, "work_round", {
-            **base_event, "allocations": [], "shared_calls": shared_calls, "minimum_per_assignment": MIN_WORK_CALLS})
-        return [DispatchSpec(parent, reserves, budget=budget, assignment_id=attempt_id)
-                for attempt_id, budget in zip(attempt_ids, pool, strict=True)]
 
     @staticmethod
     def _is_incremental(attempt: Attempt, *, supply: bool) -> bool:
@@ -336,7 +340,8 @@ class Schedule:
             attempt, token, supply=dispatch.supply, incremental=False, preinlined=preinlined)
         outcome = await oneshot.run_one_shot_attempt(
             cfg, review, attempt, instructions=instructions, prompt=prompt, budget=budget, reserves=dispatch.reserves,
-            recorded_system_prompt=self._recorded(attempt), env=self.plan.system1_env, keep_ownership=True)
+            recorded_system_prompt=self._recorded(attempt), env=self.plan.system1_env, keep_ownership=True,
+            backend=self._shared_one_shot_backend())
         oneshot.record_one_shot_settings(self.settings, cfg, outcome, attempt.kind)
         cont_budget: BudgetLedger | None = None
         try:
@@ -408,8 +413,7 @@ class Schedule:
     def _announce(self, attempt: Attempt, route: str, budget: BudgetLedger, *, supply: bool,
                   assignment_id: str | None = None) -> bool:
         """Emit the dispatch event; review_admit is exposed when one batch may not hold the work, or without supply."""
-        incremental = self._is_incremental(attempt, supply=supply)
-        recorder = get_current_recorder()
+        incremental, recorder = self._is_incremental(attempt, supply=supply), get_current_recorder()
         if recorder is not None:
             # Host callbacks run outside the attempt's task context, so they read this captured recorder.
             attempt.origin = lambda: (recorder.trajectory_id, recorder.active_invocation_id)
@@ -418,9 +422,8 @@ class Schedule:
             "trajectory_id": None if recorder is None else recorder.trajectory_id, "allocation": budget.limit,
             "wall_remaining_s": cap.round_seconds(budget.remaining_s()),
             "queue_wait_ns": self._queued.pop(attempt.attempt_id, 0), "incremental_admission": incremental,
+            **({} if assignment_id is None else {"assignment_id": assignment_id}),
         }
-        if assignment_id is not None:
-            metadata["assignment_id"] = assignment_id
         cap.emit_schedule_event(recorder, attempt.kind, "work_dispatch", metadata)
         return incremental
 
@@ -440,4 +443,5 @@ class Schedule:
         return await compose_first_message(
             self.review, self.settings, self.system1, attempt, token, self.diff_by_file, supply=supply,
             incremental=incremental, one_shot=backend is None, precompiled=self.plan.prepared.precompiled,
-            operator=self.plan.guidance.operator, preinlined=preinlined, captured_root=captured_root)
+            operator=self.plan.guidance.operator, preinlined=preinlined, captured_root=captured_root,
+            cross_pairs=self._cross_pairs)

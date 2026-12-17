@@ -33,6 +33,7 @@ MAX_BATCH_ITEMS = 128
 ADMIT_TOOL = "review_admit"
 LOOKUP_TOOL = "review_source"
 HOST_SYSTEM1_ATTEMPT = "host:system1"
+HOST_DEDUP_ATTEMPT = "host:dedup"
 INVESTIGATION_KINDS = frozenset({"discovery", "follow_up", "cross_assignment"})
 type AttemptKind = Literal["discovery", "follow_up", "cross_assignment", "challenge"]
 

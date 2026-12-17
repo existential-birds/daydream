@@ -179,9 +179,10 @@ async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
     assert (fix_events[0]["scope_id"], fix_events[1]["status"]) == (fix_events[1]["scope_id"], "succeeded")
     assert all(fix_events[0]["timestamp"] <= invocation["started_at"] <= invocation["ended_at"]
                <= fix_events[1]["timestamp"] for invocation in api_invocations)
-    # Discovery is one invocation; challenge holds the fresh challenge plus the reviewer-model confidence judge,
-    # apart from the recommendation verifier and the post-fix verifier.
+    # Discovery is one invocation; the 4 claims fan out into two 1-3 claim micro-challenge forks,
+    # while the reviewer-model confidence judge, recommendation verifier, and post-fix verifier stay on root.
     assert _qualified_invocation_counts(root, target, len(backend.calls)) == {
-        ("root", "review"): 1, ("root", "challenge"): 2, ("root", "verify"): 2,
+        ("root", "review"): 1, ("root", "challenge"): 1, ("root", "verify"): 2,
+        ("committed-attempt-2.jsonl", "challenge"): 1, ("committed-attempt-3.jsonl", "challenge"): 1,
         ("fix-api-py", "fix"): 4, ("fix-app-tsx", "fix"): 1}
     _assert_host_test_and_verify_scopes(root)

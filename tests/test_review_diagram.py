@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import copy
+import json
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
+import httpx
 import pytest
 
-from daydream import review_diagram
+from daydream import agent as real_agent, review_diagram, review_diagram_skeleton, review_enrichments
+from daydream.backends.openai_compat import OneShotConfig, OneShotHttpBackend
+from daydream.committed_review import run_committed_review
 from daydream.git.models import GitError
 from daydream.review_diagram import CapturedHead, Grounder, SequenceSpec, eligible, render_sequence
-from tests.test_committed_review import GROUNDED, LAYERED, _message
+from daydream.review_diagram_skeleton import extract_coordinate_skeleton
+from tests.harness.git_helpers import seed_feature_branch
+from tests.harness.review_agent import Reviewer, install
+from tests.test_committed_review import GROUNDED, LAYERED, _message, request_for, sealed_of
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from daydream.git.snapshot import IsolatedRepo
 
 TREE = {**LAYERED, "vendor/client.lua": "local function fetch(items)\n  return http.get(items)\nend\n",
@@ -159,3 +169,125 @@ def test_eligibility_needs_code_files_across_modules_joined_by_an_import(
 def test_code_files_exclude_tests_unindexable_and_unchanged_paths() -> None:
     hunks = {"api/a.py": [(1, 2)], "tests/test_a.py": [(1, 1)], "README.md": [(1, 1)], "api/renamed.py": []}
     assert review_diagram.code_files(hunks) == ["api/a.py"]
+
+
+def test_coordinate_skeleton_extracts_verified_coords_trims_budget_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    files = ["api/handlers.py", "service/orders.py", "store/db.py"]
+    graph = {"api/handlers.py": {"service/orders.py"}, "service/orders.py": {"store/db.py"}}
+    hunks = {"api/handlers.py": [(4, 7)], "service/orders.py": [(4, 7)], "store/db.py": [(1, 2)]}
+    skeleton = extract_coordinate_skeleton(Grounder(_Tree(), hunks), files, graph, hunks)
+    assert skeleton is not None
+    raw_files = skeleton["files"]
+    assert isinstance(raw_files, list)
+    by_path = cast(
+        "dict[str, dict[str, Any]]",
+        {entry["path"]: entry for entry in raw_files if isinstance(entry, dict)},
+    )
+    assert set(by_path) == set(files)
+    assert any(c["symbol"] == "place_order" and c["line"] == 6 for c in by_path["api/handlers.py"]["calls"])
+    assert any(b["line"] == 5 for b in by_path["api/handlers.py"]["branches"])
+    assert any(c["symbol"] == "save" and c["line"] == 6 for c in by_path["service/orders.py"]["calls"])
+    assert any(r["line"] == 2 and r["symbol"] == "save" for r in by_path["store/db.py"]["returns"])
+
+    # Tight budget triggers trimming ladder; ultra-tight ceiling returns None cleanly.
+    monkeypatch.setattr(review_diagram_skeleton, "DIAGRAM_SKELETON_MAX_BYTES", 900)
+    trimmed = extract_coordinate_skeleton(Grounder(_Tree(), hunks), files, graph, hunks)
+    assert trimmed is not None
+    assert len(json.dumps(trimmed, separators=(",", ":")).encode("utf-8")) <= 900
+    monkeypatch.setattr(review_diagram_skeleton, "DIAGRAM_SKELETON_MAX_BYTES", 80)
+    assert extract_coordinate_skeleton(Grounder(_Tree(), hunks), files, graph, hunks) is None
+
+    # Definition headers sharing a name across files must NOT be misclassified as cross-file calls!
+    class _SharedDefTree:
+        def __init__(self) -> None:
+            self._files = {
+                "a/mod.py": "def run():\n    helper()\n    return 1\n\ndef helper():\n    return 2\n",
+                "b/mod.py": "def run():\n    return 3\n",
+            }
+
+        def read(self, path: str) -> bytes | None:
+            return self._files[path].encode() if path in self._files else None
+
+    assert extract_coordinate_skeleton(
+        Grounder(_SharedDefTree(), {"a/mod.py": [(1, 6)], "b/mod.py": [(1, 2)]}),
+        ["a/mod.py", "b/mod.py"], {}, {"a/mod.py": [(1, 6)], "b/mod.py": [(1, 2)]},
+    ) is None
+    assert extract_coordinate_skeleton(Grounder(_Tree(), {}), ["store/db.py"], {}, {}) is None
+    assert extract_coordinate_skeleton(Grounder(_Tree(), {}), files, graph, {}) is None
+
+
+def _install_diagram_routing(monkeypatch: pytest.MonkeyPatch, rev: Reviewer) -> None:
+    install(monkeypatch, rev)
+    fake_enrichment_agent: Any = cast("Any", review_enrichments).agent
+
+    async def _route_enrichment(backend: object, *args: object, **kwargs: object) -> object:
+        if isinstance(backend, OneShotHttpBackend):
+            return await real_agent.run_agent(backend, *args, **kwargs)  # type: ignore[arg-type]
+        return await fake_enrichment_agent.run_agent(backend, *args, **kwargs)
+
+    monkeypatch.setattr(
+        review_enrichments, "agent",
+        SimpleNamespace(run_agent=_route_enrichment, stop_of=real_agent.stop_of),
+    )
+
+
+async def test_diagram_uses_one_shot_http_with_coordinate_skeleton_and_falls_back_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "oneshot_diagram"
+    seed_feature_branch(repo, base=dict.fromkeys(LAYERED, "# placeholder\n"), feature=LAYERED)
+    http_calls: list[dict[str, Any]] = []
+    fail_http = False
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        http_calls.append(body)
+        if fail_http:
+            return httpx.Response(500, text="upstream error")
+        return httpx.Response(200, json={
+            "id": f"diag-{len(http_calls)}",
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(GROUNDED)}}],
+            "usage": {"prompt_tokens": 80, "completion_tokens": 40},
+        })
+
+    cfg = OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model="deepseek/deepseek-v4.1-flash-1214",
+        discovery=False, challenge=False, transport=httpx.MockTransport(handler),
+    )
+
+    reviewer = Reviewer()
+    _install_diagram_routing(monkeypatch, reviewer)
+    value = sealed_of(await run_committed_review(request_for(repo, diagram=True, one_shot=cfg)))
+    assert value["diagram"]["kind"] == "sequence"
+    assert "P1->>P2: POST /orders" in value["diagram"]["mermaid"]
+    assert len(http_calls) == 1
+    assert "coordinate_skeleton" in http_calls[0]["messages"][1]["content"]
+    assert "need_more_context" not in http_calls[0]["messages"][0]["content"]
+    assert set(http_calls[0]["response_format"]["json_schema"]["schema"]["properties"]) == {
+        "participants", "messages", "blocks"
+    }
+    assert not any(call["kind"] == "diagram" for call in reviewer.calls)
+
+    # HTTP failure on 1-shot diagram (with concurrent risk fork) falls back to multi-turn without fork collision.
+    fail_http = True
+    http_fail_reviewer = Reviewer(hooks={"diagram": lambda *_: GROUNDED})
+    _install_diagram_routing(monkeypatch, http_fail_reviewer)
+    fail_val = sealed_of(await run_committed_review(request_for(repo, risk=True, diagram=True, one_shot=cfg)))
+    assert fail_val["diagram"]["kind"] == "sequence"
+    diag_after_fail = [call for call in http_fail_reviewer.calls if call["kind"] == "diagram"]
+    assert len(diag_after_fail) == 1
+    assert diag_after_fail[0]["budget"].limit == 24
+
+    # Insufficient skeleton returns None -> falls back cleanly to multi-turn framing without coordinate_skeleton.
+    fail_http = False
+    monkeypatch.setattr(review_diagram_skeleton, "extract_coordinate_skeleton", lambda *_a, **_kw: None)
+    fallback_reviewer = Reviewer(hooks={"diagram": lambda *_: GROUNDED})
+    _install_diagram_routing(monkeypatch, fallback_reviewer)
+    fallback_val = sealed_of(await run_committed_review(request_for(repo, diagram=True, one_shot=cfg)))
+    assert fallback_val["diagram"]["kind"] == "sequence"
+    diag_calls = [call for call in fallback_reviewer.calls if call["kind"] == "diagram"]
+    assert len(diag_calls) == 1
+    assert diag_calls[0]["budget"].limit == 24
+    assert "coordinate_skeleton" not in diag_calls[0]["prompt"]

@@ -354,8 +354,13 @@ async def test_target_triage_and_prefetch_hints_ranking_and_fail_open(tmp_path: 
                                                     historical_fields=historical, target_triages=triages)
     assert hints.order_targets(list(target_diffs), {tid: idx for idx, tid in enumerate(target_diffs)}) == (
         "t_auth", "t_inj", "t_flaky", "t_noul", "t_core", "t_docs")
-    assert (hints.group_priority(("t_docs",), 0), hints.group_priority(("unscored",), 1)) == (
-        (-0.2, 0), (-rs1.UNSCORED_NEUTRAL_RISK, 1))
+    assert (hints.group_priority(("t_auth",), 3, diff_bytes=10),
+            hints.group_priority(("t_inj",), 4, diff_bytes=5),
+            hints.group_priority(("t_docs",), 0, diff_bytes=50),
+            hints.group_priority(("unscored",), 1, diff_bytes=200),
+            hints.group_priority(("t_core",), 2, diff_bytes=900)) == (
+        (0, -10, -rs1.PRIORITY_MAX_RISK, 3), (0, -5, -rs1.PRIORITY_MAX_RISK, 4),
+        (1, -50, -0.2, 0), (1, -200, -rs1.UNSCORED_NEUTRAL_RISK, 1), (1, -900, -2.4, 2))
     assert hints.historical_context == {"advisory": "fetch_recommended", "fields": {
         "body": {"substantive": True, "probability": 0.88}, "title": {"substantive": False, "probability": 0.12}}}
     advisory = hints.work_advisory_hints(list(target_diffs))

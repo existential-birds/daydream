@@ -1,0 +1,273 @@
+"""Deterministic tree-sitter coordinate skeleton for 1-shot grounded sequence diagrams.
+
+Pre-extracts verified head-tree files, definitions, cross-file call sites, return statements,
+and branch statements using ``review_diagram.Grounder``'s exact line/definition rules so diagram
+generation can complete in one structured turn without multi-turn source exploration.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from typing import TYPE_CHECKING
+
+from pydantic import JsonValue
+
+from daydream.committed_review_prompts import DIAGRAM_SEQUENCE_RULES, instruction_json
+from daydream.repository_paths import is_test_path
+from daydream.review_diagram import (
+    BRANCH_LINE_RE,
+    MIN_MESSAGES,
+    MIN_PARTICIPANTS,
+    RETURN_LINE_RE,
+    Grounder,
+    module_of,
+)
+from daydream.tree_sitter_index import LANGUAGE_BY_SUFFIX, Definition, direct_import_paths_for_source
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+
+    from daydream.review_result import JsonObject
+
+DIAGRAM_SKELETON_MAX_BYTES = 16 * 1024
+_MAX_SKELETON_FILES = 10
+_MAX_CALLS_PER_FILE = 12
+_MAX_RETURNS_PER_FILE = 8
+_MAX_BRANCHES_PER_FILE = 8
+_LINE_PREVIEW_CHARS = 120
+_CALL_EXPR = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+
+DIAGRAM_SKELETON_RULES = (
+    f"{DIAGRAM_SEQUENCE_RULES}\n"
+    "The packet includes a host-verified coordinate_skeleton extracted from the captured head tree: "
+    "every file, definition, call site, return line, and branch line listed in coordinate_skeleton "
+    "is pre-verified for grounding. Produce the complete SequenceSpec directly in one structured_output "
+    "call from coordinate_skeleton and the diff excerpts without issuing repository exploration calls; "
+    "cite only verified file/line/symbol coordinates from coordinate_skeleton."
+)
+
+
+def _in_hunks(ranges: Iterable[tuple[int, int]], line: int) -> bool:
+    return any(start <= line <= end for start, end in ranges)
+
+
+def _overlaps_hunks(ranges: Iterable[tuple[int, int]], start: int, end: int) -> bool:
+    return any(low <= end and start <= high for low, high in ranges)
+
+
+def _enclosing(defs: Sequence[Definition], line_no: int) -> Definition | None:
+    around = [d for d in defs if d.line <= line_no <= d.end_line]
+    return min(around, key=lambda d: d.end_line - d.line) if around else None
+
+
+def _raw_candidates(
+    grounder: Grounder, files: Sequence[str], graph: Mapping[str, set[str]],
+) -> Iterator[str]:
+    changed_set = set(files)
+    yield from files
+    for path in files:
+        yield from sorted(graph.get(path, ()))
+    for src, dsts in sorted(graph.items()):
+        if dsts & changed_set:
+            yield src
+    for path in files:
+        data = grounder.reader.read(path)
+        if data is not None and (imports := direct_import_paths_for_source(path, data)):
+            yield from imports
+
+
+def _neighbor_candidates(
+    grounder: Grounder, files: Sequence[str], graph: Mapping[str, set[str]],
+) -> list[str]:
+    selected: list[str] = []
+    seen: set[str] = set()
+    for path in _raw_candidates(grounder, files, graph):
+        if (path in seen or PurePosixPath(path).suffix not in LANGUAGE_BY_SUFFIX
+                or is_test_path(path) or grounder.lines(path) is None):
+            continue
+        seen.add(path)
+        selected.append(path)
+        if len(selected) >= _MAX_SKELETON_FILES:
+            break
+    return selected
+
+
+@dataclass(frozen=True)
+class _ScanCtx:
+    path: str
+    local_defs: set[str]
+    ranges: Sequence[tuple[int, int]]
+    symbol_files: Mapping[str, set[str]]
+
+
+def _call_record(
+    ctx: _ScanCtx, line_no: int, sym: str, enc: Definition | None, preview: str,
+) -> JsonObject | None:
+    in_hunk = _in_hunks(ctx.ranges, line_no)
+    if targets := sorted(ctx.symbol_files.get(sym, set()) - {ctx.path}):
+        return {"line": line_no, "symbol": sym, "targets": list[JsonValue](targets),
+                "enclosing": None if enc is None else enc.name, "changed": in_hunk, "text": preview}
+    enc_changed = enc is not None and _overlaps_hunks(ctx.ranges, enc.line, enc.end_line)
+    if sym in ctx.local_defs and enc is not None and sym != enc.name and (in_hunk or enc_changed):
+        return {"line": line_no, "symbol": sym, "targets": [ctx.path],
+                "enclosing": enc.name, "changed": in_hunk, "text": preview}
+    return None
+
+
+def _line_calls(ctx: _ScanCtx, line_no: int, text: str, enc: Definition | None) -> list[JsonObject]:
+    found: list[JsonObject] = []
+    seen_syms: set[str] = set()
+    preview = text.strip()[:_LINE_PREVIEW_CHARS]
+    for match in _CALL_EXPR.finditer(text):
+        sym = match.group(1)
+        if sym in seen_syms or (enc is not None and line_no == enc.line and sym == enc.name):
+            continue
+        seen_syms.add(sym)
+        if (record := _call_record(ctx, line_no, sym, enc, preview)) is not None:
+            found.append(record)
+    return found
+
+
+def _scan_calls(
+    path: str, lines: Sequence[str], defs: Sequence[Definition],
+    ranges: Sequence[tuple[int, int]], symbol_files: Mapping[str, set[str]],
+) -> list[JsonObject]:
+    ctx = _ScanCtx(path, {d.name for d in defs}, ranges, symbol_files)
+    calls: list[JsonObject] = []
+    for line_no, text in enumerate(lines, start=1):
+        calls.extend(_line_calls(ctx, line_no, text, _enclosing(defs, line_no)))
+    calls.sort(key=lambda c: (path in (c["targets"] if isinstance(c["targets"], list) else []),
+                              not bool(c["changed"]), int(str(c["line"]))))
+    kept = calls[:_MAX_CALLS_PER_FILE]
+    kept.sort(key=lambda c: int(str(c["line"])))
+    return kept
+
+
+def _scan_returns_and_branches(
+    lines: Sequence[str], defs: Sequence[Definition], ranges: Sequence[tuple[int, int]],
+) -> tuple[list[JsonObject], list[JsonObject]]:
+    returns: list[JsonObject] = []
+    branches: list[JsonObject] = []
+    for line_no, text in enumerate(lines, start=1):
+        enc = _enclosing(defs, line_no)
+        in_hunk = _in_hunks(ranges, line_no)
+        if enc is not None and RETURN_LINE_RE.match(text):
+            returns.append({
+                "line": line_no, "symbol": enc.name, "changed": in_hunk,
+                "text": text.strip()[:_LINE_PREVIEW_CHARS],
+            })
+        elif BRANCH_LINE_RE.match(text):
+            branches.append({
+                "line": line_no, "enclosing": None if enc is None else enc.name,
+                "changed": in_hunk, "text": text.strip()[:_LINE_PREVIEW_CHARS],
+            })
+    returns.sort(key=lambda r: (not bool(r["changed"]), int(str(r["line"]))))
+    branches.sort(key=lambda b: (not bool(b["changed"]), int(str(b["line"]))))
+    kept_ret = sorted(returns[:_MAX_RETURNS_PER_FILE], key=lambda r: int(str(r["line"])))
+    kept_br = sorted(branches[:_MAX_BRANCHES_PER_FILE], key=lambda b: int(str(b["line"])))
+    return kept_ret, kept_br
+
+
+def _file_entry(
+    path: str, grounder: Grounder, defs: Sequence[Definition],
+    hunks: Mapping[str, list[tuple[int, int]]], symbol_files: Mapping[str, set[str]],
+) -> JsonObject:
+    lines = grounder.lines(path) or []
+    ranges = hunks.get(path, [])
+    calls = _scan_calls(path, lines, defs, ranges, symbol_files)
+    returns, branches = _scan_returns_and_branches(lines, defs, ranges)
+    def_rows: list[JsonValue] = [
+        {"name": d.name, "line": d.line, "end_line": d.end_line,
+         "changed": _overlaps_hunks(ranges, d.line, d.end_line)}
+        for d in defs
+    ]
+    return {
+        "path": path, "module": module_of(path), "changed": bool(ranges),
+        "definitions": def_rows,
+        "calls": list[JsonValue](calls),
+        "returns": list[JsonValue](returns),
+        "branches": list[JsonValue](branches),
+    }
+
+
+def _strip_key(entries: list[JsonObject], field: str, *, only_unchanged: bool) -> None:
+    for entry in entries:
+        items = entry.get(field)
+        if isinstance(items, list):
+            entry[field] = ([item for item in items if isinstance(item, dict) and item.get("changed")]
+                            if only_unchanged else [])
+
+
+def _dict_items(entry: JsonObject, key: str) -> list[JsonObject]:
+    raw = entry.get(key)
+    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+
+def _strip_text(entries: list[JsonObject]) -> None:
+    for entry in entries:
+        for field in ("calls", "returns", "branches"):
+            for item in _dict_items(entry, field):
+                item.pop("text", None)
+
+
+def _fit_budget(entries: list[JsonObject]) -> JsonObject | None:
+    skeleton: JsonObject = {"files": list[JsonValue](entries)}
+    steps: tuple[Callable[[], None], ...] = (
+        lambda: _strip_key(entries, "branches", only_unchanged=True),
+        lambda: _strip_key(entries, "branches", only_unchanged=False),
+        lambda: _strip_key(entries, "returns", only_unchanged=True),
+        lambda: _strip_key(entries, "definitions", only_unchanged=True),
+        lambda: _strip_text(entries),
+    )
+    if len(instruction_json(skeleton).encode("utf-8")) <= DIAGRAM_SKELETON_MAX_BYTES:
+        return skeleton
+    for trim in steps:
+        trim()
+        if not _is_sufficient(entries):
+            return None
+        skeleton = {"files": list[JsonValue](entries)}
+        if len(instruction_json(skeleton).encode("utf-8")) <= DIAGRAM_SKELETON_MAX_BYTES:
+            return skeleton
+    return None
+
+
+def _is_sufficient(entries: Sequence[JsonObject]) -> bool:
+    modules = {str(e["module"]) for e in entries if e.get("definitions")}
+    all_calls = [(str(e["path"]), c) for e in entries for c in _dict_items(e, "calls")]
+    cross_calls = sum(
+        1 for path, c in all_calls if isinstance(t := c.get("targets"), list) and path not in t
+    )
+    called_symbols = {str(c.get("symbol", "")) for _, c in all_calls}
+    return_count = sum(len(_dict_items(e, "returns")) for e in entries)
+    entrypoints = sum(
+        1 for e in entries if e.get("changed")
+        for d in _dict_items(e, "definitions") if str(d.get("name", "")) not in called_symbols
+    )
+    changed_coords = any(
+        bool(item.get("changed"))
+        for e in entries for key in ("calls", "returns", "definitions") for item in _dict_items(e, key)
+    )
+    return (len(modules) >= MIN_PARTICIPANTS and cross_calls >= 1
+            and (cross_calls + entrypoints + return_count) >= MIN_MESSAGES and changed_coords)
+
+
+def extract_coordinate_skeleton(
+    grounder: Grounder, files: Sequence[str], graph: Mapping[str, set[str]],
+    hunks: Mapping[str, list[tuple[int, int]]],
+) -> JsonObject | None:
+    """Extract a bounded, verified coordinate skeleton, or ``None`` if multi-turn exploration is needed."""
+    selected = _neighbor_candidates(grounder, files, graph)
+    if len(selected) < MIN_PARTICIPANTS:
+        return None
+    defs_by_file: dict[str, list[Definition]] = {}
+    symbol_files: dict[str, set[str]] = {}
+    for path in selected:
+        defs = grounder.definitions(path) or []
+        defs_by_file[path] = defs
+        for d in defs:
+            symbol_files.setdefault(d.name, set()).add(path)
+    entries = [_file_entry(path, grounder, defs_by_file[path], hunks, symbol_files) for path in selected]
+    if not _is_sufficient(entries):
+        return None
+    return _fit_budget(entries)

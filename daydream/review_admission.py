@@ -35,11 +35,14 @@ from daydream.host_tool_state import MAX_REJECTION_BYTES, HostToolRejected
 from daydream.redaction import redact_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
-    from daydream.committed_review_model import AttemptKind, ReviewTarget
+    from pydantic import JsonValue
+
+    from daydream.committed_review_model import AttemptKind, ReviewTarget, SealedReview
     from daydream.host_tools import HostToolBinding
     from daydream.repository_rules import RepositoryRules
+    from daydream.review_result import JsonObject
     from daydream.review_stage_inputs import SourceResolver, StageInputs
 
 
@@ -147,8 +150,9 @@ class _Validation:
     def judge(self, submitted: VerdictSubmission) -> None:
         uid, duplicate_of = submitted.uid, submitted.duplicate_of
         claim = self.review.claims.get(uid)
-        if (claim is None or uid in self.batch.verdicts or uid in self.attempt.judged
-                or self.attempt.claims.get(uid) != submitted.revision or claim.revision != submitted.revision):
+        if (claim is None or claim.disposition != "unresolved" or uid in self.batch.verdicts
+                or uid in self.attempt.judged or self.attempt.claims.get(uid) != submitted.revision
+                or claim.revision != submitted.revision):
             raise HostToolRejected("verdicts: judge each assigned uid at its current revision at most once")
         if not submitted.grounds.strip():
             raise HostToolRejected("verdicts.grounds: retain substantive counterevidence or uncertainty")
@@ -270,3 +274,56 @@ def apply_claims(review: ReviewTables, attempt: Attempt, batch: Batch, claims: d
             revised.append(uid)
         claims[uid] = existing.model_copy(update=update)
     return revised
+
+
+class ClaimProvenance:
+    """The originating ``(trajectory_id, invocation_id)`` of each claim, latest revision and verdict."""
+
+    def __init__(self) -> None:
+        self.created: dict[str, EvidenceContext] = {}
+        self.revised: dict[str, EvidenceContext] = {}
+        self.verdicts: dict[tuple[str, int, str], EvidenceContext] = {}
+
+    def record(self, origin: EvidenceContext, attempt_id: str, verdicts: Mapping[str, ChallengeVerdict],
+               claims: Mapping[str, Claim], revised: Iterable[str]) -> None:
+        for uid, verdict in verdicts.items():
+            self.verdicts[uid, verdict.revision, attempt_id] = origin
+        for uid in revised:
+            if claims[uid].revision == 1:
+                self.created[uid] = origin
+            self.revised[uid] = origin
+
+    def candidate(self, claim: Claim, *, survived: bool) -> JsonObject:
+        """One ``candidate_claims`` entry: the claim, its disposition, its verdicts and where each originated."""
+        created, revised = self.created.get(claim.uid, NO_CONTEXT), self.revised.get(claim.uid, NO_CONTEXT)
+        latest = claim.verdicts[-1] if claim.verdicts else None
+        verdicts: list[JsonValue] = []
+        for verdict in claim.verdicts:
+            origin = self.verdicts.get((claim.uid, verdict.revision, verdict.attempt_id), NO_CONTEXT)
+            verdicts.append({**verdict.model_dump(mode="json", exclude={"uid"}),
+                             "trajectory_id": origin[0], "invocation_id": origin[1]})
+        return {**claim.model_dump(mode="json", include={"uid", "item_uid", "id", "revision", "title"}),
+                **claim.payload.model_dump(mode="json"), "disposition": claim.disposition, "survived": survived,
+                "subsumed_by": [latest.duplicate_of] if isinstance(latest, DuplicateVerdict) else [],
+                "attempt_id": claim.attempt_id, "revised_by": claim.revised_by,
+                "trajectory_id": created[0], "invocation_id": created[1],
+                "revised_trajectory_id": revised[0], "revised_invocation_id": revised[1],
+                "challenge_verdicts": verdicts}
+
+
+def hosted_findings_value(items: Sequence[JsonObject], sealed: SealedReview,
+                          provenance: ClaimProvenance | None) -> JsonObject:
+    """Line-1 run-envelope ``findings.value``: canonical items, coverage, every candidate claim and scorers."""
+    known, delivered = provenance or ClaimProvenance(), {claim.uid for claim in sealed.findings}
+    value: JsonObject = {
+        "items": list(items), "terminal_coverage": sealed.terminal_result.model_dump(mode="json"),
+        "candidate_claims": [known.candidate(claim, survived=claim.uid in delivered) for claim in sealed.claims]}
+    for key in ("system1_triage", "system1_cross_assignment", "system1_challenge_triage"):
+        if isinstance(rows := sealed.settings.get(key), dict):
+            value[key] = rows
+    for name, scorer in (("confidence", sealed.confidence), ("risk", sealed.risk)):
+        dumped: JsonObject = scorer.model_dump(mode="json")
+        if isinstance(system1 := sealed.settings.get(f"system1_{name}"), dict):
+            dumped["system1"] = dict(system1)
+        value[name] = dumped
+    return value

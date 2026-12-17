@@ -16,6 +16,7 @@ from daydream.config import system1_flag_enabled
 from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase
 from daydream.redaction import redact_value
+from daydream.repository_paths import path_is_hard_denied
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -23,12 +24,13 @@ if TYPE_CHECKING:
     from pydantic import JsonValue
 
     from daydream.backends import Backend
+    from daydream.committed_review_model import Claim
     from daydream.review_admission import Attempt
     from daydream.review_budget import BudgetLedger
     from daydream.review_engine import Review
     from daydream.review_stage_inputs import StageInputs
     from daydream.review_system1 import ReviewPrefetchHints, TargetTriage
-    from daydream.system1 import DecisionUsage, System1Client, TargetDiffs
+    from daydream.system1 import DecisionUsage, GateThresholds, System1Client, TargetDiffs
     from daydream.system1_triage import ChallengeTriagePlan, CoupledBatchPair, CrossAssignmentPlan, FastPath
 
 ENABLED_FLAG = "DAYDREAM_SYSTEM1_ENABLED"
@@ -82,6 +84,29 @@ async def triage_skips(inputs: StageInputs, env: Mapping[str, str] | None, run_i
     return hooks
 
 
+def _merge_clusters(
+    prev: Sequence[tuple[str, ...]], fresh: Sequence[tuple[str, ...]],
+) -> tuple[tuple[str, ...], ...]:
+    """Merge overlapping duplicate clusters into pairwise-disjoint connected components."""
+    parent: dict[str, str] = {}
+
+    def root(uid: str) -> str:
+        while parent.setdefault(uid, uid) != uid:
+            parent[uid] = parent[parent[uid]]
+            uid = parent[uid]
+        return uid
+
+    for cluster in (*prev, *fresh):
+        if cluster:
+            head = root(cluster[0])
+            for uid in cluster[1:]:
+                parent[root(uid)] = head
+    grouped: dict[str, list[str]] = {}
+    for uid in parent:
+        grouped.setdefault(root(uid), []).append(uid)
+    return tuple(tuple(members) for members in grouped.values() if len(members) >= 2)
+
+
 @dataclass
 class System1Hooks:
     """One review's System 1 client and the advisory plans it produced."""
@@ -132,10 +157,16 @@ class System1Hooks:
         return list(self.hints.order_targets(targets, {t: i for i, t in enumerate(review.targets)}))
 
     def order_batches(self, batches: Sequence[Sequence[str]], review: Review) -> list[list[str]]:
+        """Order batches by hybrid ``(risk_tier, -diff_bytes)`` so largest/riskiest batches launch at t=0."""
         ordered = [self.order(batch, review) for batch in batches]
-        if (hints := self.hints) is None:
-            return ordered
-        return [batch for _, batch in sorted(enumerate(ordered), key=lambda p: hints.group_priority(p[1], p[0]))]
+        sizes = [sum(len(review.inputs.diffs[t].encode()) for t in batch) for batch in ordered]
+        if (hints := self.hints) is not None:
+            return [batch for _, batch in sorted(
+                enumerate(ordered), key=lambda p: hints.group_priority(p[1], p[0], diff_bytes=sizes[p[0]]))]
+        return [batch for _, batch in sorted(
+            enumerate(ordered),
+            key=lambda p: (0 if any(path_is_hard_denied(review.targets[t].file) for t in p[1]) else 1,
+                           -sizes[p[0]], p[0]))]
 
     async def cross_gate(self, review: Review, batches: Sequence[Sequence[str]], ledger: BudgetLedger,
                          settings: dict[str, JsonValue]) -> bool:
@@ -168,32 +199,52 @@ class System1Hooks:
                                                     "focused_pairs": len(plan.focused_pairs)}
         return False
 
-    async def challenge_triage(self, review: Review, diff_by_file: Mapping[str, str], ledger: BudgetLedger,
-                               settings: dict[str, JsonValue]) -> None:
-        """Triage pending claims: calibrated severities, duplicate clusters and opt-in fast rejection."""
-        if (ready := self._ready(ledger)) is None:
-            return
-        from daydream.system1_triage import FastPath, prepare_challenge_triage  # noqa: PLC0415
+    def _apply_challenge_triage(
+        self, review: Review, pending: Sequence[Claim], fresh: ChallengeTriagePlan,
+        model: str, gates: GateThresholds, settings: dict[str, JsonValue],
+    ) -> None:
+        from daydream.system1_triage import ChallengeTriagePlan, FastPath  # noqa: PLC0415
 
-        pending = review.pending()
-        async with phase_scope(DaydreamPhase.CHALLENGE, stage="system1-challenge-triage"):
-            plan = self.challenge = await prepare_challenge_triage(
-                client=ready, repo=review.root, pending_claims=[c.model_dump(mode="json") for c in pending],
-                diff_by_file=diff_by_file, session_id=review.run_id, read_side=review.source_text)
-        review.calibrated.update({(uid, t.revision): t.calibrated_severity for uid, t in plan.triages.items()
+        prev = self.challenge
+        plan = self.challenge = ChallengeTriagePlan(
+            {**(prev.triages if prev is not None else {}), **fresh.triages},
+            _merge_clusters(prev.duplicate_clusters if prev is not None else (), fresh.duplicate_clusters),
+            fresh.search_max)
+        review.calibrated.update({(uid, t.revision): t.calibrated_severity for uid, t in fresh.triages.items()
                                   if t.calibrated_severity})
-        gates, rejected = ready.config.gates, list[str]()
+        prior_raw = settings.get("system1_challenge_triage")
+        prior_rejected = prior_raw.get("fast_rejected") if isinstance(prior_raw, dict) else None
+        rejected = [uid for uid in prior_rejected if isinstance(uid, str)] if isinstance(prior_rejected, list) else []
         for claim in pending:
-            triage = plan.matching(claim.uid, claim.revision)
-            if triage is not None and isinstance(fast := triage.reject_decision(gates), FastPath):
-                review.host_reject_claim(claim.uid, fast)
+            if ((triage := fresh.matching(claim.uid, claim.revision)) is not None
+                    and isinstance(fast := triage.reject_decision(gates), FastPath)
+                    and review.host_reject_claim(claim.uid, fast) and claim.uid not in rejected):
                 rejected.append(claim.uid)
         if plan.triages:
             settings["system1_challenge_triage"] = {
-                "model": redact_value(ready.config.model), "triaged_claims": len(plan.triages),
-                "fast_rejected": [*rejected],
-                "duplicate_clusters": [[*c] for c in plan.duplicate_clusters],
-                "decisions": plan.evidence(gates)}
+                "model": redact_value(model), "triaged_claims": len(plan.triages), "fast_rejected": [*rejected],
+                "duplicate_clusters": [[*c] for c in plan.duplicate_clusters], "decisions": plan.evidence(gates)}
+
+    async def challenge_triage(self, review: Review, diff_by_file: Mapping[str, str], ledger: BudgetLedger,
+                               settings: dict[str, JsonValue]) -> None:
+        """Triage newly arrived unowned pending claims: calibrated severities, duplicate clusters and fast reject."""
+        if (ready := self._ready(ledger)) is None:
+            return
+        from daydream.system1_triage import prepare_challenge_triage  # noqa: PLC0415
+
+        prev = self.challenge
+        pending = [
+            c for c in review.pending()
+            if f"{c.uid}@{c.revision}" not in review.owners
+            and (prev is None or prev.matching(c.uid, c.revision) is None)
+        ]
+        if not pending:
+            return
+        async with phase_scope(DaydreamPhase.CHALLENGE, stage="system1-challenge-triage"):
+            fresh = await prepare_challenge_triage(
+                client=ready, repo=review.root, pending_claims=[c.model_dump(mode="json") for c in pending],
+                diff_by_file=diff_by_file, session_id=review.run_id, read_side=review.source_text)
+        self._apply_challenge_triage(review, pending, fresh, ready.config.model, ready.config.gates, settings)
 
     def challenge_groups(self, allowances: Mapping[str, int], sizes: Mapping[str, int], *, has_fast: bool,
                          available: Mapping[str, int], max_bytes: int) -> list[dict[str, int]] | None:

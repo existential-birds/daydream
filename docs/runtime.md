@@ -437,13 +437,7 @@ GitHub enforces), not the grounded spec; `generator` is `{"id": "model", "versio
 and rendering. A requested diagram is eligible when the head side changes at least 3 non-test
 files in an indexable language (Python, TypeScript, JavaScript, Go, Rust) across at least 2 top-level
 directories, with at least one changed file importing a changed file in another; the import graph
-does not resolve JavaScript imports, so a change whose only crossing import is in `.js` is not eligible. After challenge and confidence complete, one fresh read-only call on the `discovery` backend
-(or configured `diagram` backend), running concurrently with any requested `risk` and `change_summary` enrichments,
-authors a typed spec from a host-token-framed packet of the captured change (the change
-summary's diff packet, the changed code files and their head-side line ranges,
-never PR title, body or author context) and the captured head tree, which it reads with
-read-only tools; hosted Pi uses its [submission grant](#hosted-operator-policy). Each call is
-charged to the review's ledger on its own carved allowance of 24 tool calls and 180 s. No
+does not resolve JavaScript imports, so a change whose only crossing import is in `.js` is not eligible. After challenge and confidence complete, [`review_diagram_skeleton.py`](../daydream/review_diagram_skeleton.py) pre-extracts a bounded (at most 16 KiB) deterministic tree-sitter coordinate skeleton of head-tree files, definitions, cross-file call sites, return lines, and branch lines from changed files and direct callees/callers. When the skeleton satisfies the grounding floors, diagram authoring runs as a single-turn structured completion (`coordinate_skeleton` in the packet, allowance 4 calls / 120 s) — attempting the shared pooled `OneShotHttpBackend` first when `one_shot` is configured and no separate `diagram` phase override is set, then falling back cleanly to the `diagram` / `discovery` backend; when skeleton extraction is insufficient, authoring falls back to the multi-turn read-only head-tree exploration call (24 tool calls / 180 s). Diagram runs concurrently with any requested `risk` and `change_summary` enrichments, receives only the host-token-framed captured-change packet (never PR title, body or author context), and hosted Pi uses its [submission grant](#hosted-operator-policy). No
 System 1 call runs.
 
 The host grounds every element against the captured head tree through one `SourceReader`
@@ -525,19 +519,21 @@ selector still requires a UTF-8 file. Changed canonical bytes are refused, never
 
 The remaining targets pack, in canonical order, into batches of at most four files within
 64 KiB of diff, keeping directly importing changed files
-([`tree_sitter_index.py`](../daydream/tree_sitter_index.py)) adjacent. One conversation holds at
-most four batches (`REVIEWER_BATCHES_PER_ALLOWANCE`), so the review splits into one local
-discovery attempt per batch when:
+([`tree_sitter_index.py`](../daydream/tree_sitter_index.py)) adjacent. A single-batch change
+(`B == 1`) stays on the single-batch fast path; multi-batch changes split into one concurrent
+local discovery attempt per batch as soon as local capacity covers `MIN_WORK_CALLS` per batch:
 
 ```text
-split  <=>  B > 4  and  I - X >= 2 * B
+split  <=>  B >= 2  and  I - X >= 2 * B
 ```
 
 `B` is the number of batches; `I` and `X` are the discovery and cross-assignment
-allowances defined below. Otherwise one discovery attempt holds every target. A change of
+allowances defined below. Split batches are ordered by hybrid `(risk_tier, -diff_bytes)`
+(Longest-Processing-Time-first within each risk tier, prioritizing hard-denied paths first when
+System 1 is off) so the largest/riskiest batch starts at `t=0`. Otherwise one discovery attempt holds every target. A change of
 only host-decided targets plans no attempt. No setting selects another rule; a profile
 that still sets `[pipeline] assignment_policy` is refused before any review work. Split
-attempts and optional background enrichments share one review-wide `CapacityGate` bounded by
+attempts, streaming micro-challenges, and optional background enrichments share one review-wide `CapacityGate` bounded by
 `effective_fanout_concurrency(10, backend)` across active backends so priority work always
 precedes background work and aggregate concurrency stays within the active fan-out envelope
 (by default ten at a time on Pi, eight on Claude and Codex and two on Antigravity;
@@ -551,17 +547,20 @@ bytes. References to them use `basis: "supplied_diff"`, and Pi's capacity prefli
 them. If an unsplit discovery attempt stops on `native_capacity` before admitting anything,
 the host re-plans it once with nothing supplied and `review_admit` exposed, so it navigates
 with `review_source`; both attempt records are kept. Each supplied target is followed by
-bounded context the host reads from the captured head tree alone, with no model or network
-call, when its file has a tree-sitter language (`LANGUAGE_BY_SUFFIX` in
-[`tree_sitter_index.py`](../daydream/tree_sitter_index.py)): the
-innermost definition enclosing each hunk's added lines, the file's top-level import block,
-and the path of the first conventionally named test file that exists and is not a changed
-file. Each block names `target_id`, `context` and, for source lines, the `path`,
-`side: "new"` and `source_range` it holds, so a model cites it with an ordinary supporting
-selector. Context already given for the same file is not repeated; a target keeps the
-longest prefix of its blocks within 8 KiB and the message within 32 KiB
-([`first_message_context.py`](../daydream/first_message_context.py)), dropping context,
-never target bytes.
+bounded frozen-blob context the host reads without model or network calls when its file has a
+tree-sitter language (`LANGUAGE_BY_SUFFIX` in [`tree_sitter_index.py`](../daydream/tree_sitter_index.py)):
+the head-side innermost definition enclosing each hunk's added lines (`enclosing_definition`),
+the pre-change `side="old"` definition when modified (`old_definition`), the enclosing class/struct
+header (`enclosing_container`), the file's top-level import block (`imports`), up to two frozen
+direct callers (`direct_caller`), and the first conventionally named test file path plus a bounded
+matching test snippet (`matching_test_path`, `matching_test_snippet`). Each block names `target_id`,
+`context` and, for source lines, the `path`, `side` and `source_range` it holds, so a model cites
+it with an ordinary supporting selector. Context already given for the same file is not repeated;
+the per-target cap scales cleanly across the batch from 24 KiB for a single target down to 8 KiB
+for 4+ targets within the 32 KiB per-message budget
+([`target_context.py`](../daydream/target_context.py),
+[`first_message_context.py`](../daydream/first_message_context.py)), dropping context, never target
+bytes.
 
 When an embedder supplies `CommittedReviewRequest.precompiled_context` (a sequence of at most
 64 [`PrecompiledContextBlock`](../daydream/review_precompiled.py) entries of `kind`
@@ -592,23 +591,30 @@ migration paths, string literals in code included, that reaches two of the trans
 strongly locked tables in the reverse order is cited as `context` blocks holding its exact
 lines. `settings.migration_lock_diagnostics` counts the diagnostics.
 
-An embedder may also opt into a stateless single-turn fast path via
+An embedder may also opt into a stateless 1–2 turn fast path via
 `CommittedReviewRequest.one_shot` ([`OneShotConfig`](../daydream/backends/openai_compat.py);
 default `None`, leaving the multi-turn loop unchanged). `daydream/backends/openai_compat.py`
 is strictly lazy (`daydream/backends/__init__.py` never imports it and `httpx` loads only on
-execute) and requires an `https` or loopback `http` endpoint with no embedded credentials,
-query, or fragment. A dispatch uses `OneShotHttpBackend` only when it is a non-incremental
-single-batch `discovery` (`config.discovery=True`, `supply=True`, at most `<= 16` and
-`max_discovery_targets` targets, diff bytes within `max_discovery_bytes`, and no current or
-pre-rename (`diff_old_paths`) `path_is_hard_denied` file) or a non-incremental `challenge`
-(`config.challenge=True`, `1..16` assigned claims, all pre-inlined with no `omitted_claims`
-marker). The one-shot request sends one strict `json_schema` completion with zero tools and
-`ONE_SHOT_SEARCH_GUIDANCE`, streaming the HTTP response body up to
-`ONE_SHOT_MAX_RESPONSE_BYTES` (512 KiB) and recording `daydream.run.v6` evidence
-(`RequestEvent`, `UsageEvent`, `ToolStartEvent`/`ToolResultEvent`, `DiagnosticEvent`,
-`TurnEndEvent`, `ResultEvent`). Returning a non-null `need_more_context` object or a
-rejected/oversized/unparsable HTTP response leaves undecided work unaccepted (partial submissions retain admitted items and release only undecided targets/claims without
-settling the assignment), records
+execute), maintains one shared HTTP/2 connection-pooled `httpx.AsyncClient` per review (closed
+cleanly on review end), forwards optional `reasoning_effort` (`reasoning` for OpenRouter,
+`reasoning_effort` for OpenAI-compatible endpoints), and requires an `https` or loopback `http`
+endpoint with no embedded credentials, query, or fragment. A dispatch uses `OneShotHttpBackend`
+only when it is a non-incremental single-batch `discovery` (`config.discovery=True`, `supply=True`,
+at most `<= 16` and `max_discovery_targets` targets, diff bytes within `max_discovery_bytes`
+[default 32 KiB], and no current or pre-rename (`diff_old_paths`) `path_is_hard_denied` file) or a
+non-incremental `challenge` (`config.challenge=True`, `1..16` assigned claims, all pre-inlined with
+no `omitted_claims` marker). Turn 1 sends a strict `json_schema` completion with zero tools and
+`ONE_SHOT_SEARCH_GUIDANCE`, streaming up to `ONE_SHOT_MAX_RESPONSE_BYTES` (512 KiB) and recording
+`daydream.run.v6` evidence (`RequestEvent`, per-turn `UsageEvent`, `ToolStartEvent`/`ToolResultEvent`,
+`DiagnosticEvent`, `TurnEndEvent`, `ResultEvent`). When Turn 1 returns `need_more_context` with
+bounded `paths` or `symbols`, [`context_fulfillment.py`](../daydream/context_fulfillment.py)
+resolves those exact frozen blobs and tree-sitter definitions locally (enforcing path confinement,
+hard-deny exclusion, whole-line slicing, 6 KiB/block, and 24 KiB total) and sends a single stateless
+Turn 2 completion on the identical `[system, user]` message prefix (preserving KV prefix cache)
+with a host-token-framed follow-up message before escalating. Returning a non-null `need_more_context`
+on Turn 2 (or unresolvable requests) or a rejected/oversized/unparsable HTTP response leaves undecided
+work unaccepted (partial submissions retain admitted items and release only undecided targets/claims
+without settling the assignment), records
 `AttemptRecord(route="one_shot_escalated", settled=False, stop=None)`, and escalates inline to the
 multi-turn backend after atomically transferring undecided ownership and the ledger's balance,
 net charges, pooled reservation and deadline before releasing the old attempt; tool-
@@ -634,25 +640,33 @@ supplied `decided` state can be stale on a retry.
 After split local work, a closed attempt that admitted progress but left targets undecided
 gets a follow-up attempt over exactly those targets, on the local allowance; one that
 failed native-capacity preflight without progress is split in two instead. When the local
-allowance is spent, the remaining follow-ups are refused with a host stop. Then one
-`cross_assignment` attempt runs over the original captured source and full catalog, even
-when local work found nothing (unless the opt-in System 1 gate below records it as a host
-no-op), searching for defects that span assignments and deciding any target still
-undecided. Its `work.retained_conclusions` is one 16 KiB page of claim summaries (uid,
-revision, title, file, line, disposition, without their text) with `claims_omitted`
-counting the rest; no tool returns more. With one broad assignment the `cross_assignment`
-phase is a recorded host no-op.
+allowance is spent, the remaining follow-ups are refused with a host stop. On split reviews,
+[`review_streaming.py`](../daydream/review_streaming.py) pre-inlines deterministic cross-batch
+boundary excerpts (`coupled_batch_pairs`) and overlaps the `cross_assignment` attempt (carved to
+its protected `X` calls) with trailing decoupled local batches as soon as every batch participating
+in cross-batch import edges has decided its targets (or after one batch settles when no cross-batch
+edges exist, unless the opt-in System 1 cross-gate requires all local work first); otherwise
+`cross_assignment` runs sequentially after local discovery. `cross_assignment` runs over the
+original captured source and full catalog, searching for defects that span assignments (any target
+left undecided after overlapping `cross_assignment` gets a bounded follow-up pass). Its
+`work.retained_conclusions` is one 16 KiB page of claim summaries (uid, revision, title, file,
+line, disposition, without their text) with `claims_omitted` counting the rest; no tool returns
+more. With one broad assignment the `cross_assignment` phase is a recorded host no-op.
 
-Challenge then takes every pending revision no live attempt holds, in fresh contexts: one
-per four planned batches of the claims' files (a file belongs to its first batch), split
-again where one would hold over 64 KiB of claims, the preflight's largest-tool-result
-bound. Each challenge's `work.other_pending` summarizes, in one page, the pending claims
-other challenges judge, so a restatement split across challenges can be marked `duplicate`.
-Several challenges run like split discovery, concurrently on equal shares of the calls
-left. A round is re-dispatched for new revisions, after any challenge made progress, or
-once after a failure; a claim whose challenge failed stays unresolved and unfinished,
-never a finding. A round refused because the review's calls or time are spent is a host
-stop.
+Streaming micro-challenges ([`review_streaming.py`](../daydream/review_streaming.py)) run
+concurrently with investigation on the shared `CapacityGate` and the isolated challenge reserve
+(`T' - I`): as soon as discovery admits unresolved revision-1 claims, the host dispatches
+fresh-context micro-challenges of 1–3 claims (bucketed by batch, keeping System 1 duplicate
+clusters together and sharing one round-1 framing token) while enforcing strict `uid@rev`
+ownership locking via `Review.owners` so no `(uid, rev)` is ever double-challenged. After
+discovery and `cross_assignment` settle, a final challenge pass handles any remaining, newly
+admitted, or revised claims on the full remaining review ledger (re-dispatching only for new
+revisions, progress, or once after a failure; a claim whose challenge failed stays unresolved and
+unfinished, never a finding), followed by a fast confirmed-set deduplication pass (`host:dedup`)
+over confirmed claims from separate challenge attempts. Each challenge's `work.other_pending`
+summarizes, in one page, the pending claims other challenges judge, so a restatement split across
+challenges can be marked `duplicate`. A round refused because the review's calls or time are spent
+is a host stop.
 
 The sealed result keeps one `AttemptRecord` per dispatch in execution order: `attempt_id`,
 `kind` (`discovery`, `follow_up`, `cross_assignment` or `challenge`), the `targets` and

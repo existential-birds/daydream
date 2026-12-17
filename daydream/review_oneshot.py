@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 import anyio
 
 from daydream.committed_review_model import HostCachedUnchangedDecision, Settings, section
+from daydream.context_fulfillment import fulfill_context_need
 from daydream.diff_parser import diff_old_paths
 from daydream.first_message_context import preinlined_claim_blocks
 from daydream.host_tools import HostToolBinding, HostToolFatal
@@ -37,7 +38,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
     from pathlib import Path
 
-    from daydream.backends.openai_compat import OneShotConfig
+    from daydream.backends.openai_compat import ContextNeed, OneShotConfig, OneShotHttpBackend
     from daydream.host_tool_state import JsonObject
     from daydream.review_admission import Attempt
     from daydream.review_engine import Review
@@ -48,7 +49,9 @@ __all__ = [
     "OneShotOutcome",
     "PreparedAcceleration",
     "ReviewAcceleration",
+    "build_context_resolver",
     "claims_all_preinlined",
+    "create_one_shot_backend",
     "is_one_shot_eligible",
     "plan_one_shot_fallback",
     "preinlined_for_attempt",
@@ -271,21 +274,46 @@ def _finalize_attempt(
     )
 
 
+def build_context_resolver(review: Review) -> Callable[[ContextNeed, str], str | None]:
+    """Build a frozen-repo 2-shot context resolver for ``need_more_context(paths, symbols)``."""
+    changed = frozenset(review.files)
+
+    def _resolve(need: ContextNeed, token: str) -> str | None:
+        return fulfill_context_need(
+            review.root, need.paths, need.symbols,
+            read_side=review.source_text,
+            find_files=lambda words: review.files_with_all("new", words),
+            changed_files=changed, token=token,
+        )
+
+    return _resolve
+
+
+def create_one_shot_backend(
+    config: OneShotConfig, review: Review, *, env: Mapping[str, str] | None = None,
+) -> OneShotHttpBackend:
+    """Create one pooled 1-2 turn HTTP backend bound to *review*'s frozen context resolver."""
+    from daydream.backends.openai_compat import OneShotHttpBackend  # noqa: PLC0415
+
+    return OneShotHttpBackend(config, env=env, context_resolver=build_context_resolver(review))
+
+
 async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dispatch boundary
     config: OneShotConfig, review: Review, attempt: Attempt, *, instructions: str, prompt: str,
     budget: BudgetLedger, reserves: Mapping[str, float],
     recorded_system_prompt: Callable[[str], str] | None = None, env: Mapping[str, str] | None = None,
-    keep_ownership: bool = False,
+    keep_ownership: bool = False, backend: OneShotHttpBackend | None = None,
 ) -> OneShotOutcome:
-    """Execute one planned attempt through the stateless one-shot HTTP backend."""
+    """Execute one planned attempt through the stateless 1-2 turn HTTP backend."""
     from daydream import agent  # noqa: PLC0415 -- keep agent/httpx lazy until one-shot runs
-    from daydream.backends.openai_compat import ONE_SHOT_RULE_SCHEMAS, ONE_SHOT_SCHEMAS, OneShotHttpBackend  # noqa: PLC0415
+    from daydream.backends.openai_compat import ONE_SHOT_RULE_SCHEMAS, ONE_SHOT_SCHEMAS  # noqa: PLC0415
     from daydream.evidence.lifecycle import phase_scope  # noqa: PLC0415
     from daydream.evidence.models import DaydreamPhase  # noqa: PLC0415
     from daydream.evidence.recorder import get_current_recorder  # noqa: PLC0415
     from daydream.prompt_budget import SanctionedInputUnavailable  # noqa: PLC0415
 
-    backend = OneShotHttpBackend(config, env=env)
+    owned = backend is None
+    active_backend = create_one_shot_backend(config, review, env=env) if backend is None else backend
     schemas = ONE_SHOT_RULE_SCHEMAS if attempt.repository_rules is not None else ONE_SHOT_SCHEMAS
     schema = schemas["challenge" if attempt.kind == "challenge" else "discovery"]
     if (recorder := get_current_recorder()) is not None:
@@ -303,7 +331,7 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
                 "Captured review input is unavailable", code="input_unavailable", preacceptance=True)) from exc
         async with phase_scope(phase, stage=stage):
             outcome = await agent.run_agent(
-                backend, review.root, prompt, phase=phase, output_schema=schema, read_only=True,
+                active_backend, review.root, prompt, phase=phase, output_schema=schema, read_only=True,
                 persist_session=False, budget=budget, review_system_instructions=instructions,
                 review_stage_scope_id=attempt.attempt_id, host_tools=binding,
                 recorded_system_prompt=recorded_system_prompt,
@@ -316,6 +344,10 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
         raise
     except Exception as exc:  # noqa: BLE001 -- preserve fatal host stops or fail open to escalation
         stop = budget.stopped or budget.fail(exc)
+    finally:
+        if owned:
+            with anyio.CancelScope(shield=True):
+                await active_backend.cancel()
     return _finalize_attempt(review, attempt, budget, binding, stop, keep_ownership=keep_ownership)
 
 
