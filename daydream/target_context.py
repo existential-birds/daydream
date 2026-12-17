@@ -150,8 +150,19 @@ def _changed_spans(path: str, diff: str) -> list[Span]:
     added: dict[int, list[int]] = {}
     for line, (ordinal, _) in parsed.added_text.items():
         added.setdefault(ordinal, []).append(line)
-    return [(min(added[index]), max(added[index])) if index in added else (hunk.new_start, hunk.new_end)
-            for index, hunk in enumerate(parsed.hunks)]
+    spans: list[Span] = []
+    for index, hunk in enumerate(parsed.hunks):
+        if index in added:
+            spans.extend((line, line) for line in sorted(added[index]))
+        else:
+            spans.append((hunk.new_start, hunk.new_end))
+    return spans
+
+
+def _leaf_overlapping(definitions: list[Definition], low: int, high: int) -> list[Definition]:
+    overlapping = [d for d in definitions if d.line <= high and d.end_line >= low]
+    return [d for d in overlapping
+            if not any(o is not d and d.line <= o.line and o.end_line <= d.end_line for o in overlapping)]
 
 
 def _innermost_defs(definitions: list[Definition], spans: list[Span]) -> list[Definition]:
@@ -160,6 +171,9 @@ def _innermost_defs(definitions: list[Definition], spans: list[Span]) -> list[De
         if enclosing := [d for d in definitions if d.line <= low and high <= d.end_line]:
             best = min(enclosing, key=lambda d: d.end_line - d.line)
             innermost[(best.line, best.end_line)] = best
+        elif low < high:
+            for defn in _leaf_overlapping(definitions, low, high):
+                innermost[(defn.line, defn.end_line)] = defn
     return list(innermost.values())
 
 
@@ -245,7 +259,10 @@ def _slice_around_line(path: str, lines: list[str], line_no: int, max_bytes: int
             return defn.line, fitted[0], fitted[1]
     start, end = max(1, line_no - _CALLER_WINDOW_RADIUS), min(len(lines), line_no + _CALLER_WINDOW_RADIUS)
     fitted = fit_whole_lines(lines, start, end, max_bytes)
-    return None if fitted is None else (start, fitted[0], fitted[1])
+    if fitted is not None and fitted[0] >= line_no:
+        return start, fitted[0], fitted[1]
+    fitted = fit_whole_lines(lines, line_no, end, max_bytes)
+    return (line_no, fitted[0], fitted[1]) if fitted is not None and fitted[0] >= line_no else None
 
 
 def _caller_for_file(
@@ -386,16 +403,17 @@ def supplied_target_context(
         max(SUPPLIED_TARGET_CONTEXT_MAX_BYTES, SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES // len(targets)),
     )
 
-    def key(file: str, meta: JsonObject) -> tuple[str, str]:
-        return file, instruction_json([meta["context"], meta.get("path"), meta.get("side"), meta.get("source_range")])
+    def key(target_id: str, meta: JsonObject) -> tuple[str, str]:
+        fields = [meta["context"], meta.get("path"), meta.get("side"), meta.get("source_range")]
+        return target_id, instruction_json(fields)
 
     def blocks() -> Iterable[Block]:
         held: set[tuple[str, str]] = set()
         for target, diff in targets:
             raw = _target_blocks(repo, target, diff, changed_files, read_side=read_side, find_files=find_files)
-            fresh = [(meta, body) for meta, body in raw if key(target.file, meta) not in held]
+            fresh = [(meta, body) for meta, body in raw if key(target.target_id, meta) not in held]
             kept = _budget_prefix(fresh, per_target)
-            held.update(key(target.file, meta) for meta, _ in kept)
+            held.update(key(target.target_id, meta) for meta, _ in kept)
             yield from kept
 
     return _budget_prefix(blocks(), SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES)

@@ -986,7 +986,9 @@ async def test_two_shot_need_more_context_resolves_frozen_paths_and_symbols_with
             review.inputs.captured.close()
 
 
-def test_fulfill_context_need_enforces_total_byte_cap_and_fails_closed(tmp_path: Path) -> None:
+def test_fulfill_context_need_enforces_total_byte_cap_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     huge = "\n".join(f"line_{i} = {'x' * 80}" for i in range(600))
     bounded = fulfill_context_need(
         tmp_path, [f"p{i}.py" for i in range(6)], ["missing_sym"],
@@ -1001,6 +1003,88 @@ def test_fulfill_context_need_enforces_total_byte_cap_and_fails_closed(tmp_path:
         read_side=lambda _side, _path: None, find_files=lambda _words: (_ for _ in ()).throw(OSError("boom")),
         changed_files=("api.py",), token="feedfacecafebeef",
     ) is None
+
+    # Non-definition references in prioritized files must not starve find_files from locating the real definition.
+    files = {
+        "a.py": "from defs import target_sym\nval = target_sym()\n",
+        "b.py": "from defs import target_sym\nout = target_sym()\n",
+        "defs.py": "def target_sym() -> int:\n    return 42\n",
+    }
+    found_calls: list[list[str]] = []
+
+    def _find(words: object) -> list[str]:
+        assert isinstance(words, list)
+        found_calls.append(list(words))
+        return ["defs.py"]
+
+    resolved = fulfill_context_need(
+        tmp_path, [], ["target_sym"],
+        read_side=lambda side, path: files.get(path) if side == "new" else None,
+        find_files=_find, changed_files=("a.py", "b.py"), token="tok",
+    )
+    assert found_calls == [["target_sym"]]
+    assert resolved is not None
+    assert "def target_sym() -> int:" in resolved
+
+    # Expired wall budget stops _frozen_direct_imports without reading remaining changed files.
+    reads: list[str] = []
+    times = iter([100.0, 200.0, 200.0])
+    monkeypatch.setattr("daydream.context_fulfillment.time.monotonic", lambda: next(times, 200.0))
+
+    def _read_tracked(_s: str, path: str) -> str | None:
+        reads.append(path)
+        return files.get(path)
+
+    assert fulfill_context_need(
+        tmp_path, [], ["target_sym"], read_side=_read_tracked,
+        find_files=lambda _w: ["defs.py"], changed_files=("a.py", "b.py"), token="tok",
+    ) is None
+    assert reads == []
+
+
+def test_supplied_target_context_multi_function_hunk_split_parts_and_long_caller_line(tmp_path: Path) -> None:
+    repo = tmp_path / "target_ctx_edges"
+    base_mod = (
+        "import math\n\ndef first_op(x: int) -> int:\n    return x + 1\n\n"
+        "def second_op(x: int) -> int:\n    return x + 2\n"
+    )
+    feat_mod = (
+        "import math\n\ndef first_op(x: int) -> int:\n    return x * 10\n\n"
+        "def second_op(x: int) -> int:\n    return x * 20\n"
+    )
+    huge_prefix = "\n".join(f"pad_{i} = '{'x' * 400}'" for i in range(10))
+    caller = f"{huge_prefix}\nval = first_op(1)\nreturn val\n"
+    seed_feature_branch(
+        repo,
+        base={"pkg/ops.py": base_mod, "pkg/caller.py": caller},
+        feature={"pkg/ops.py": feat_mod, "pkg/caller.py": caller},
+    )
+    review, _ = _review_from_repo(repo, tmp_path / "edges_state")
+    try:
+        orig = review.targets["pkg/ops.py"]
+        diff = review.inputs.diffs["pkg/ops.py"]
+        part1 = orig.model_copy(update={"target_id": "part:000001"})
+        part2 = orig.model_copy(update={"target_id": "part:000002"})
+        blocks = supplied_target_context(
+            review.root, [(part1, diff), (part2, diff)], ("pkg/ops.py",),
+            read_side=review.source_text, find_files=lambda words: review.files_with_all("new", words),
+        )
+        # Single hunk editing both adjacent functions must emit enclosing_definition for BOTH.
+        enc_bodies = [body for meta, body in blocks if meta["target_id"] == "part:000001"
+                      and meta["context"] == "enclosing_definition"]
+        assert any("def first_op" in b for b in enc_bodies)
+        assert any("def second_op" in b for b in enc_bodies)
+        # Split hunk targets on the same file must each keep their own imports block (not cross-suppressed).
+        assert any(m["target_id"] == "part:000001" and m["context"] == "imports" for m, _ in blocks)
+        assert any(m["target_id"] == "part:000002" and m["context"] == "imports" for m, _ in blocks)
+        # Direct caller with >2 KiB preceding lines must still include the actual call line (never preceding pad only).
+        caller_blocks = [body for meta, body in blocks if meta["target_id"] == "part:000001"
+                         and meta["context"] == "direct_caller"]
+        assert len(caller_blocks) == 1
+        assert "first_op(1)" in caller_blocks[0]
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()
 
 
 async def test_reasoning_effort_wire_mapping_and_empty_context_need(tmp_path: Path) -> None:

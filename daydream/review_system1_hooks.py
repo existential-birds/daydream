@@ -12,6 +12,8 @@ import os
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING
 
+import anyio
+
 from daydream.config import system1_flag_enabled
 from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase
@@ -206,9 +208,14 @@ class System1Hooks:
         from daydream.system1_triage import ChallengeTriagePlan, FastPath  # noqa: PLC0415
 
         prev = self.challenge
+        retriaged = set(fresh.triages)
+        retained = tuple(
+            kept for cluster in (prev.duplicate_clusters if prev is not None else ())
+            if len(kept := tuple(uid for uid in cluster if uid not in retriaged)) >= 2
+        )
         plan = self.challenge = ChallengeTriagePlan(
             {**(prev.triages if prev is not None else {}), **fresh.triages},
-            _merge_clusters(prev.duplicate_clusters if prev is not None else (), fresh.duplicate_clusters),
+            _merge_clusters(retained, fresh.duplicate_clusters),
             fresh.search_max)
         review.calibrated.update({(uid, t.revision): t.calibrated_severity for uid, t in fresh.triages.items()
                                   if t.calibrated_severity})
@@ -230,21 +237,45 @@ class System1Hooks:
         """Triage newly arrived unowned pending claims: calibrated severities, duplicate clusters and fast reject."""
         if (ready := self._ready(ledger)) is None:
             return
-        from daydream.system1_triage import prepare_challenge_triage  # noqa: PLC0415
+        from daydream.system1_triage import (  # noqa: PLC0415
+            ChallengeTriagePlan,
+            duplicate_claim_pairs,
+            prepare_challenge_triage,
+        )
 
         prev = self.challenge
-        pending = [
-            c for c in review.pending()
-            if f"{c.uid}@{c.revision}" not in review.owners
-            and (prev is None or prev.matching(c.uid, c.revision) is None)
-        ]
+        unowned = [c for c in review.pending() if f"{c.uid}@{c.revision}" not in review.owners]
+        pending = [c for c in unowned if prev is None or prev.matching(c.uid, c.revision) is None]
         if not pending:
             return
-        async with phase_scope(DaydreamPhase.CHALLENGE, stage="system1-challenge-triage"):
-            fresh = await prepare_challenge_triage(
-                client=ready, repo=review.root, pending_claims=[c.model_dump(mode="json") for c in pending],
-                diff_by_file=diff_by_file, session_id=review.run_id, read_side=review.source_text)
-        self._apply_challenge_triage(review, pending, fresh, ready.config.model, ready.config.gates, settings)
+        pending_uids = {c.uid for c in pending}
+        prior = [c for c in unowned if c.uid not in pending_uids]
+        pending_raw = [c.model_dump(mode="json") for c in pending]
+        prior_raw = [c.model_dump(mode="json") for c in prior]
+        cross_clusters: tuple[tuple[str, ...], ...] = ()
+        fresh_plan: list[ChallengeTriagePlan] = []
+
+        async def _run_triage() -> None:
+            fresh_plan.append(await prepare_challenge_triage(
+                client=ready, repo=review.root, pending_claims=pending_raw,
+                diff_by_file=diff_by_file, session_id=review.run_id, read_side=review.source_text))
+
+        async def _run_cross_pairs() -> None:
+            nonlocal cross_clusters
+            cross_clusters = await duplicate_claim_pairs(
+                client=ready, fresh_claims=pending_raw, prior_claims=prior_raw, session_id=review.run_id)
+
+        async with (
+            phase_scope(DaydreamPhase.CHALLENGE, stage="system1-challenge-triage"),
+            anyio.create_task_group() as group,
+        ):
+            group.start_soon(_run_triage)
+            if prior_raw:
+                group.start_soon(_run_cross_pairs)
+        base = fresh_plan[0]
+        combined = ChallengeTriagePlan(
+            base.triages, _merge_clusters(base.duplicate_clusters, cross_clusters), base.search_max)
+        self._apply_challenge_triage(review, pending, combined, ready.config.model, ready.config.gates, settings)
 
     def challenge_groups(self, allowances: Mapping[str, int], sizes: Mapping[str, int], *, has_fast: bool,
                          available: Mapping[str, int], max_bytes: int) -> list[dict[str, int]] | None:

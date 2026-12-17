@@ -71,8 +71,7 @@ class Signal:
 
 
 async def _run_guarded(
-    work: Callable[[], Awaitable[None]],
-    unsupported: list[UnsupportedHostedPolicy],
+    work: Callable[[], Awaitable[None]], unsupported: list[UnsupportedHostedPolicy],
     on_finally: Callable[[], None] | None = None,
 ) -> None:
     try:
@@ -258,6 +257,7 @@ class StreamingChallengePump:
         self.dispatched: list[str] = []
         self.unsupported: list[UnsupportedHostedPolicy] = []
         self._active: set[BudgetLedger] = set()
+        self._workers: anyio.abc.TaskGroup | None = None
         self._drain_on_stop = True
         self._signal = Signal()
 
@@ -292,7 +292,12 @@ class StreamingChallengePump:
         finally:
             self._active.discard(worker_budget)
             worker_budget.release()
-            self.notify()
+            if self.unsupported:
+                self.stop(drain=False)
+                if self._workers is not None:
+                    self._workers.cancel_scope.cancel()
+            else:
+                self.notify()
 
     async def _drain_wave(self, workers: anyio.abc.TaskGroup) -> None:
         ctx = self._ctx
@@ -322,10 +327,12 @@ class StreamingChallengePump:
     async def run(self) -> None:
         """Pump revision-1 micro-challenges until ``stop()`` and all spawned workers finish."""
         async with anyio.create_task_group() as workers:
+            self._workers = workers
             while await self._signal.wait_unless(lambda: bool(self._ready_pairs()) and self._budget_open()):
                 await self._drain_wave(workers)
             if self._drain_on_stop:
                 await self._drain_wave(workers)
+        self._workers = None
         if self.unsupported:
             raise self.unsupported[0]
 
@@ -340,9 +347,13 @@ async def run_streaming_stage(
     review.on_decisions_admitted = None if decision_signal is None else decision_signal.notify
     try:
         async with anyio.create_task_group() as group:
-            group.start_soon(
-                _run_guarded, investigate, unsupported, lambda: pump.stop(drain=not unsupported))
-            group.start_soon(_run_guarded, pump.run, unsupported)
+            async def _guarded(fn: Callable[[], Awaitable[None]], on_end: Callable[[], None] | None = None) -> None:
+                await _run_guarded(fn, unsupported, on_end)
+                if unsupported:
+                    group.cancel_scope.cancel()
+
+            group.start_soon(_guarded, investigate, lambda: pump.stop(drain=not unsupported))
+            group.start_soon(_guarded, pump.run)
     finally:
         review.on_claims_admitted = None
         review.on_decisions_admitted = None
@@ -387,11 +398,8 @@ async def dedup_confirmed_claims(review: Review, system1: System1Hooks, ledger: 
     keepers: list[Claim] = []
     for candidate in confirmed:
         cand_attempt = _confirmed_attempt(candidate)
-        dup_of = next(
-            (keeper for keeper in keepers
-             if _confirmed_attempt(keeper) != cand_attempt and _is_text_duplicate(keeper, candidate)),
-            None,
-        )
+        dup_of = next((k for k in keepers if _confirmed_attempt(k) != cand_attempt
+                       and _is_text_duplicate(k, candidate)), None)
         if dup_of is not None:
             review.host_dedup_claim(
                 candidate.uid, duplicate_of=dup_of.uid,
@@ -424,15 +432,12 @@ async def _dedup_confirmed_system1(
     from daydream.system1_triage import CLAIM_DUPLICATE_QUESTIONS, MAX_DUPLICATE_PAIRS  # noqa: PLC0415
 
     capped = pairs[:MAX_DUPLICATE_PAIRS]
-    items = [
-        ({"file": left.payload.file,
-          "claim_a": {"title": left.title, "line": left.payload.line, "claim": left.payload.claim,
-                      "trigger": left.payload.trigger},
-          "claim_b": {"title": right.title, "line": right.payload.line, "claim": right.payload.claim,
-                      "trigger": right.payload.trigger}},
-         CLAIM_DUPLICATE_QUESTIONS)
-        for left, right in capped
-    ]
+    items = [({"file": left.payload.file,
+               "claim_a": {"title": left.title, "line": left.payload.line, "claim": left.payload.claim,
+                           "trigger": left.payload.trigger},
+               "claim_b": {"title": right.title, "line": right.payload.line, "claim": right.payload.claim,
+                           "trigger": right.payload.trigger}}, CLAIM_DUPLICATE_QUESTIONS)
+             for left, right in capped]
     async with phase_scope(DaydreamPhase.CHALLENGE, stage="system1-confirmed-dedup"):
         outcomes = await ready.evaluate_many(items, phase=DaydreamPhase.CHALLENGE, session_id=review.run_id)
     for (keeper, candidate), outcome in zip(capped, outcomes, strict=True):

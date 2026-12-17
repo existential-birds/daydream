@@ -65,16 +65,14 @@ def _resolve_requested_path(
               "source_range": {"start": 1, "end": fitted[0]}}, fitted[1])]
 
 
-def _resolve_symbol_in_file(
+def _symbol_window_block(
     path: str, side: Side, lines: list[str], symbol: str, seen: set[tuple[str, Side, int, int]],
 ) -> Block | None:
-    if matched := _matched_symbol_blocks(path, side, lines, (symbol,), seen):
-        return matched[0]
     if (hit := word_line(lines, symbol)) is None:
         return None
     start, end = max(1, hit - _SYMBOL_WINDOW_RADIUS), min(len(lines), hit + _SYMBOL_WINDOW_RADIUS)
     fitted = fit_whole_lines(lines, start, end, FULFILL_BLOCK_MAX_BYTES)
-    if fitted is None or (path, side, start, fitted[0]) in seen:
+    if fitted is None or fitted[0] < hit or (path, side, start, fitted[0]) in seen:
         return None
     seen.add((path, side, start, fitted[0]))
     return ({"context": "requested_symbol", "symbol": symbol, "path": path, "side": side,
@@ -130,19 +128,28 @@ class _FulfillCollector:
                 if not self.add(block):
                     return
 
-    def _try_symbol_path(self, symbol: str, raw_path: str) -> bool:
-        if (loaded := self.load(raw_path)) is None:
-            return False
-        block = _resolve_symbol_in_file(loaded[0], loaded[1], loaded[2], symbol, self.seen)
-        return block is not None and self.add(block)
-
-    def _scan_symbol_paths(self, symbol: str, paths: Sequence[str], tried: set[str], hits: int) -> int:
+    def _scan_definitions(self, symbol: str, paths: Sequence[str], tried: set[str], hits: int) -> int:
         for raw_path in paths:
             if hits >= _MAX_FILES_PER_SYMBOL or self.stop():
                 break
-            if raw_path not in tried:
-                tried.add(raw_path)
-                hits += int(self._try_symbol_path(symbol, raw_path))
+            if raw_path in tried:
+                continue
+            tried.add(raw_path)
+            if (loaded := self.load(raw_path)) is None:
+                continue
+            if matched := _matched_symbol_blocks(loaded[0], loaded[1], loaded[2], (symbol,), self.seen):
+                hits += int(self.add(matched[0]))
+        return hits
+
+    def _scan_windows(self, symbol: str, paths: Sequence[str], hits: int) -> int:
+        for raw_path in dict.fromkeys(paths):
+            if hits >= _MAX_FILES_PER_SYMBOL or self.stop():
+                break
+            if (loaded := self.load(raw_path)) is None:
+                continue
+            block = _symbol_window_block(loaded[0], loaded[1], loaded[2], symbol, self.seen)
+            if block is not None:
+                hits += int(self.add(block))
         return hits
 
     def add_symbols(self, symbols: Sequence[str], prioritized: Sequence[str], find_files: FileSearcher) -> None:
@@ -150,19 +157,23 @@ class _FulfillCollector:
             if self.stop():
                 return
             tried: set[str] = set()
-            hits = self._scan_symbol_paths(symbol, prioritized, tried, 0)
-            if hits >= _MAX_FILES_PER_SYMBOL or self.stop():
-                continue
-            try:
-                found = find_files([symbol])
-            except (GitError, OSError):
-                found = []
-            self._scan_symbol_paths(symbol, found, tried, hits)
+            hits = self._scan_definitions(symbol, prioritized, tried, 0)
+            found: list[str] = []
+            if hits < _MAX_FILES_PER_SYMBOL and not self.stop():
+                try:
+                    found = find_files([symbol])
+                except (GitError, OSError):
+                    found = []
+                hits = self._scan_definitions(symbol, found, tried, hits)
+            if hits == 0 and not self.stop():
+                self._scan_windows(symbol, [*prioritized, *found], 0)
 
 
-def _frozen_direct_imports(changed_files: Collection[str], read_side: SideReader) -> list[str]:
+def _frozen_direct_imports(changed_files: Collection[str], read_side: SideReader, *, deadline: float) -> list[str]:
     imports: list[str] = []
     for changed in changed_files:
+        if time.monotonic() > deadline:
+            break
         if path_is_hard_denied(changed):
             continue
         text = read_side("new", changed)
@@ -177,11 +188,14 @@ def fulfill_context_need(  # noqa: PLR0913 -- frozen-repo bounded 2-shot context
 ) -> str | None:
     """Resolve requested ``paths`` and ``symbols`` from frozen blobs into a host-framed turn-2 prompt."""
     clean_symbols = list(dict.fromkeys(s.strip() for s in symbols if len(s.strip()) >= 2))
-    collector = _FulfillCollector(repo, read_side, deadline=time.monotonic() + _FULFILL_WALL_BUDGET_S)
+    deadline = time.monotonic() + _FULFILL_WALL_BUDGET_S
+    collector = _FulfillCollector(repo, read_side, deadline=deadline)
     collector.add_paths(paths, set(clean_symbols))
     if clean_symbols and not collector.stop():
-        prioritized = list(dict.fromkeys([*changed_files, *_frozen_direct_imports(changed_files, read_side)]))
-        collector.add_symbols(clean_symbols, prioritized, find_files)
+        direct = _frozen_direct_imports(changed_files, read_side, deadline=deadline)
+        if not collector.stop():
+            prioritized = list(dict.fromkeys([*changed_files, *direct]))
+            collector.add_symbols(clean_symbols, prioritized, find_files)
     if not collector.blocks:
         return None
     prefix = f"{token} " if token else ""

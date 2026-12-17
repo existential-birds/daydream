@@ -218,7 +218,8 @@ class Review(ReviewTables):
         seen: set[str] = set()
         for targets, held in planned:
             keys = [*targets, *(_key(uid, rev) for uid, rev in held.items())]
-            if not self._valid_items(targets, held, owner=None) or any(k in seen for k in keys):
+            if (len(set(keys)) != len(keys) or not self._valid_items(targets, held, owner=None)
+                    or any(k in seen for k in keys)):
                 raise ValueError("attempts take only undecided targets and pending revisions no live work holds")
             seen.update(keys)
         return [self._register_attempt(kind, targets, held) for targets, held in planned]
@@ -227,7 +228,7 @@ class Review(ReviewTables):
                          claims: Mapping[str, int] | None = None) -> str:
         """Transfer undecided ownership from *attempt_id* to a new continuation before closing the old attempt."""
         held, items = dict(claims or {}), tuple(targets)
-        if self.sealed or not self._valid_items(items, held, owner=attempt_id):
+        if self.sealed or len(set(items)) != len(items) or not self._valid_items(items, held, owner=attempt_id):
             raise ValueError("continuation takes only undecided targets and pending revisions held by the attempt")
         continuation_id = self._register_attempt(self.attempts[attempt_id].kind, items, held)
         self.close(attempt_id)

@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from daydream.host_tools import HostToolBinding
+    from daydream.review_engine import Review
 
 type Handler = (Callable[[httpx.Request], httpx.Response]
                | Callable[[httpx.Request], Coroutine[None, None, httpx.Response]])
@@ -1070,3 +1071,79 @@ async def test_hosted_policy_fast_phase_overrides_and_env_fallback(
         with pytest.raises(UnsupportedHostedPolicy, match=match):
             await run_committed_review(CommittedReviewRequest(repo, base_sha, hosted_policy=bad_policy))
         assert (len(reviewer.calls), bad_policy.output_dir.exists()) == (before, False)
+
+
+async def _submit_review_payload(review: Review, aid: str, deadline: float, payload: dict[str, Any]) -> None:
+    from daydream.host_tools import HostToolEndpoint  # noqa: PLC0415
+    from daydream.review_budget import BudgetLedger  # noqa: PLC0415
+
+    b, _ = review.open(
+        aid, budget=BudgetLedger("d", limit=4, deadline=deadline), reserves={}, incremental=False)
+    async with b.attempt(HostToolEndpoint):
+        b.admit(f"s-{aid}", "structured_output", payload, terminal=True)
+        b.submit(f"s-{aid}", payload)
+    review.close(aid)
+
+
+async def test_incremental_challenge_triage_pairs_cross_wave_claims_and_evicts_stale_clusters(
+    tmp_path: Path,
+) -> None:
+    from daydream import clock  # noqa: PLC0415
+    from daydream.review_budget import BudgetLedger  # noqa: PLC0415
+    from tests.test_review_oneshot import _review_from_repo  # noqa: PLC0415
+
+    repo = tmp_path / "inc_triage"
+    seed_feature_branch(repo, base={"a.py": "def f(x: int) -> int:\n    return x + 1\n"},
+                        feature={"a.py": "def f(x: int) -> int:\n    return x / 0\n"})
+    review, _ = _review_from_repo(repo, tmp_path / "inc_state")
+    try:
+        deadline = clock.monotonic() + 30.0
+        opt = review.targets["a.py"].source_options[0]
+        ref = {"source_id": opt.source_id, "basis": "supplied_diff",
+               "source_range": None if opt.source_range is None else opt.source_range.model_dump()}
+
+        def _claim_sub(title: str, claim_text: str, *, uid: str = "", rev: int = 0) -> dict[str, Any]:
+            return {"uid": uid, "revision": rev, "title": title, "payload": {
+                "claim": claim_text, "trigger": "Call f.", "consequence": "Crash.", "grounds": "Diff.",
+                "file": "a.py", "line": 1, "severity": "high", "evidence_refs": [ref],
+            }}
+
+        dup_prob = 0.92
+        pair_requests: list[dict[str, Any]] = []
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content)
+            if "is_duplicate" in body.get("questions", {}):
+                pair_requests.append(body)
+                return _s1_response({"is_duplicate": _noul(dup_prob), **_GUARD_OK})
+            return _s1_response({"obviously_invalid": _noul(0.05), "needs_repo_search": _noul(0.8),
+                                 "severity": _choice("high"), **_GUARD_OK})
+
+        s1_hooks = hooks.System1Hooks(_s1_client(_handler), {})
+        ledger = BudgetLedger("triage", limit=10, deadline=deadline)
+        settings: dict[str, Any] = {}
+        (a1,) = review.plan("discovery", [("a.py",)])
+        await _submit_review_payload(review, a1, deadline, {"targets": [], "claims": [_claim_sub("Bug A", "Div0.")]})
+        await s1_hooks.challenge_triage(review, review.inputs.diffs, ledger, settings)
+        assert s1_hooks.challenge is not None
+        assert (len(review.claims), s1_hooks.challenge.duplicate_clusters) == (1, ())
+
+        # Wave 2: second claim arrives while first is still pending -> cross-wave duplicate pair is evaluated.
+        (a2,) = review.plan("cross_assignment", [()])
+        await _submit_review_payload(review, a2, deadline, {"targets": [], "claims": [_claim_sub("Bug B", "Zero.")]})
+        await s1_hooks.challenge_triage(review, review.inputs.diffs, ledger, settings)
+        uids = list(review.claims)
+        assert (len(pair_requests), s1_hooks.challenge.duplicate_clusters) == (1, (tuple(sorted(uids)),))
+
+        # Wave 3: revise uids[0] to revision 2 with low dup probability -> stale cluster evicted.
+        dup_prob = 0.05
+        (c1,) = review.plan("challenge", claims=[{uids[0]: 1}])
+        await _submit_review_payload(
+            review, c1, deadline,
+            {"claims": [_claim_sub("Bug A v2", "Overflow wrap.", uid=uids[0], rev=1)], "verdicts": []},
+        )
+        await s1_hooks.challenge_triage(review, review.inputs.diffs, ledger, settings)
+        assert s1_hooks.challenge.duplicate_clusters == ()
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()

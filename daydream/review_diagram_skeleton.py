@@ -101,18 +101,27 @@ class _ScanCtx:
     symbol_files: Mapping[str, set[str]]
 
 
+def _call_targets(
+    ctx: _ScanCtx, sym: str, enc: Definition | None, *, in_hunk: bool, local_only: bool,
+) -> list[str]:
+    enc_changed = enc is not None and _overlaps_hunks(ctx.ranges, enc.line, enc.end_line)
+    is_local = sym in ctx.local_defs and enc is not None and sym != enc.name and (in_hunk or enc_changed)
+    if local_only and sym in ctx.local_defs:
+        return [ctx.path] if is_local else []
+    if external := sorted(ctx.symbol_files.get(sym, set()) - {ctx.path}):
+        return [*([ctx.path] if is_local else []), *external]
+    return [ctx.path] if is_local else []
+
+
 def _call_record(
-    ctx: _ScanCtx, line_no: int, sym: str, enc: Definition | None, preview: str,
+    ctx: _ScanCtx, line_no: int, sym: str, enc: Definition | None, preview: str, *, local_only: bool,
 ) -> JsonObject | None:
     in_hunk = _in_hunks(ctx.ranges, line_no)
-    if targets := sorted(ctx.symbol_files.get(sym, set()) - {ctx.path}):
-        return {"line": line_no, "symbol": sym, "targets": list[JsonValue](targets),
-                "enclosing": None if enc is None else enc.name, "changed": in_hunk, "text": preview}
-    enc_changed = enc is not None and _overlaps_hunks(ctx.ranges, enc.line, enc.end_line)
-    if sym in ctx.local_defs and enc is not None and sym != enc.name and (in_hunk or enc_changed):
-        return {"line": line_no, "symbol": sym, "targets": [ctx.path],
-                "enclosing": enc.name, "changed": in_hunk, "text": preview}
-    return None
+    targets = _call_targets(ctx, sym, enc, in_hunk=in_hunk, local_only=local_only)
+    if not targets:
+        return None
+    return {"line": line_no, "symbol": sym, "targets": list[JsonValue](targets),
+            "enclosing": None if enc is None else enc.name, "changed": in_hunk, "text": preview}
 
 
 def _line_calls(ctx: _ScanCtx, line_no: int, text: str, enc: Definition | None) -> list[JsonObject]:
@@ -124,7 +133,10 @@ def _line_calls(ctx: _ScanCtx, line_no: int, text: str, enc: Definition | None) 
         if sym in seen_syms or (enc is not None and line_no == enc.line and sym == enc.name):
             continue
         seen_syms.add(sym)
-        if (record := _call_record(ctx, line_no, sym, enc, preview)) is not None:
+        start = match.start(1)
+        qualified = start > 0 and text[start - 1] == "."
+        local_only = not qualified or text[:start].rstrip().endswith(("self.", "this."))
+        if (record := _call_record(ctx, line_no, sym, enc, preview, local_only=local_only)) is not None:
             found.append(record)
     return found
 

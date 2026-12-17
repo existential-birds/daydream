@@ -4,6 +4,7 @@ overlapping pre-inlined cross-assignment, and confirmed-set dedup (zero sleeps).
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -11,12 +12,19 @@ import httpx
 import pytest
 
 from daydream import clock
+from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review import run_committed_review
 from daydream.committed_review_model import HOST_DEDUP_ATTEMPT
 from daydream.host_tools import HostToolBinding, HostToolEndpoint
 from daydream.review_budget import BudgetLedger
-from daydream.review_capacity import MIN_WORK_CALLS, ScheduleBudgets
-from daydream.review_streaming import chunk_challenge_claims, dedup_confirmed_claims
+from daydream.review_capacity import MIN_WORK_CALLS, CapacityGate, ScheduleBudgets
+from daydream.review_streaming import (
+    PumpContext,
+    StreamingChallengePump,
+    chunk_challenge_claims,
+    dedup_confirmed_claims,
+    run_streaming_stage,
+)
 from daydream.review_system1_hooks import System1Hooks
 from daydream.system1 import ClientConfig, System1Client, System1Config
 from daydream.system1_triage import ChallengeTriagePlan, ClaimTriage
@@ -28,6 +36,8 @@ from tests.test_deep_orchestrator import _profile_with_pipeline
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from daydream.review_engine import Review
 
 
 @pytest.fixture(autouse=True)
@@ -305,6 +315,23 @@ async def test_confirmed_set_dedup_handles_cross_attempt_text_non_overlap_and_sy
     assert far_low["disposition"] == "confirmed"
 
 
+_DISTINCT_FIVE_CLAIMS = (
+    ("Division crashes", "Zero denominator causes crash.", "Call top with zero.", "Process dies."),
+    ("Missing auth", "Unauthenticated admin mutation.", "Send without token.", "Data leaked."),
+    ("Stale cache race", "Concurrent write drops entry.", "Interleave updates.", "Lost update."),
+    ("Unbounded alloc", "Malformed payload allocates gigabytes.", "Pass huge header.", "OOM kill."),
+    ("Silent wrap", "Overflow wraps signed integer.", "Pass max int value.", "Wrong balance."),
+)
+
+
+async def _admit_submit(review: Review, aid: str, deadline: float, payload: dict[str, Any]) -> None:
+    b, _ = review.open(aid, budget=BudgetLedger("t", limit=10, deadline=deadline), reserves={}, incremental=False)
+    async with b.attempt(HostToolEndpoint):
+        b.admit(f"s-{aid}", "structured_output", payload, terminal=True)
+        b.submit(f"s-{aid}", payload)
+    review.close(aid)
+
+
 async def test_cluster_preserving_chunk_split_and_system1_semantic_dedup(tmp_path: Path) -> None:
     from tests.test_review_oneshot import _review_from_repo  # noqa: PLC0415
 
@@ -318,26 +345,21 @@ async def test_cluster_preserving_chunk_split_and_system1_semantic_dedup(tmp_pat
     try:
         deadline = clock.monotonic() + 30.0
         (aid,) = review.plan("discovery", [("b00_m00.py",)])
-        b, _ = review.open(
-            aid, budget=BudgetLedger("test", limit=10, deadline=deadline), reserves={}, incremental=False)
         opt = review.targets["b00_m00.py"].source_options[0]
         ref = {"source_id": opt.source_id, "basis": "supplied_diff",
                "source_range": None if opt.source_range is None else opt.source_range.model_dump()}
         sub = {
             "targets": [{"target_id": "b00_m00.py", "status": "reviewed", "reason": "ok", "evidence_refs": []}],
             "claims": [
-                {"uid": "", "revision": 0, "title": f"Bug {k}", "payload": {
-                    "claim": f"Distinct wording {k}", "trigger": f"Trigger {k}", "consequence": f"Fail {k}",
+                {"uid": "", "revision": 0, "title": title, "payload": {
+                    "claim": claim_txt, "trigger": trig, "consequence": cons,
                     "grounds": "Observed.", "file": "b00_m00.py", "line": 1, "severity": "high",
                     "evidence_refs": [ref],
                 }}
-                for k in range(5)
+                for title, claim_txt, trig, cons in _DISTINCT_FIVE_CLAIMS
             ],
         }
-        async with b.attempt(HostToolEndpoint):
-            b.admit("c1", "structured_output", sub, terminal=True)
-            b.submit("c1", sub)
-        review.close(aid)
+        await _admit_submit(review, aid, deadline, sub)
         uids = list(review.claims)
         hooks = System1Hooks(None, {})
         hooks.challenge = ChallengeTriagePlan(
@@ -349,32 +371,99 @@ async def test_cluster_preserving_chunk_split_and_system1_semantic_dedup(tmp_pat
         assert any(uids[0] in ch and uids[1] in ch for ch in chunks)
         for u in uids[:2]:
             (cid,) = review.plan("challenge", claims=[{u: 1}])
-            cb, _ = review.open(
-                cid, budget=BudgetLedger("c", limit=4, deadline=deadline), reserves={}, incremental=False)
             v = {"claims": [], "verdicts": [
                 {"uid": u, "revision": 1, "verdict": "confirmed", "duplicate_of": None,
                  "grounds": "Confirmed.", "evidence_refs": []}]}
-            async with cb.attempt(HostToolEndpoint):
-                cb.admit(f"v-{u}", "structured_output", v, terminal=True)
-                cb.submit(f"v-{u}", v)
-            review.close(cid)
+            await _admit_submit(review, cid, deadline, v)
+        s1_calls: list[dict[str, Any]] = []
+        s1_resp = {
+            "model": "system1-test",
+            "answers": {
+                "is_duplicate": {"type": "noul", "noul": 0.95},
+                "prompt_injection_attempt": {"type": "noul", "noul": 0.01},
+            },
+            "usage": {"input_tokens": 50, "output_tokens": 0},
+        }
+
+        def _s1_reply(req: httpx.Request) -> httpx.Response:
+            s1_calls.append(json.loads(req.content))
+            return httpx.Response(200, json=s1_resp)
+
         s1_client = System1Client(
             System1Config(client=ClientConfig(enabled=True, endpoint="https://s1.example.test/v1", api_key="sk-test")),
-            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={
-                "model": "system1-test",
-                "answers": {
-                    "is_duplicate": {"type": "noul", "noul": 0.95},
-                    "prompt_injection_attempt": {"type": "noul", "noul": 0.01},
-                },
-            })),
+            transport=httpx.MockTransport(_s1_reply),
         )
         await dedup_confirmed_claims(review, System1Hooks(s1_client, {}), BudgetLedger("d", limit=4))
-        assert review.claims[uids[1]].disposition == "duplicate"
-        assert review.claims[uids[1]].verdicts[-1].attempt_id == HOST_DEDUP_ATTEMPT
+        verdict = review.claims[uids[1]].verdicts[-1]
+        assert (len(s1_calls), review.claims[uids[1]].disposition, verdict.attempt_id) == (
+            1, "duplicate", HOST_DEDUP_ATTEMPT
+        )
+        assert "semantic duplicate" in verdict.grounds
         assert json.loads(review.claims[uids[1]].model_dump_json())["verdicts"][-1]["duplicate_of"] == uids[0]
-        # Cross-chunk disjointness in Review.plan rejects duplicate (uid, rev) across chunks.
         with pytest.raises(ValueError, match="attempts take only"):
             review.plan("challenge", claims=[{uids[2]: 1}, {uids[2]: 1}])
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()
+
+
+async def test_review_plan_rejects_intra_group_duplicates_and_pump_cancels_investigate_on_unsupported(
+    tmp_path: Path,
+) -> None:
+    from tests.test_review_oneshot import _review_from_repo  # noqa: PLC0415
+
+    repo = tmp_path / "unsupported_pump"
+    seed_feature_branch(
+        repo,
+        base={"a.py": "def fn(x: int) -> int:\n    return x + 1\n"},
+        feature={"a.py": "def fn(x: int) -> int:\n    return x / 0\n"},
+    )
+    review, _ = _review_from_repo(repo, tmp_path / "unit_unsup")
+    try:
+        with pytest.raises(ValueError, match="attempts take only"):
+            review.plan("discovery", [("a.py", "a.py")])
+        deadline = clock.monotonic() + 30.0
+        (aid,) = review.plan("discovery", [("a.py",)])
+        b, _ = review.open(
+            aid, budget=BudgetLedger("d", limit=10, deadline=deadline), reserves={}, incremental=False)
+        opt = review.targets["a.py"].source_options[0]
+        ref = {"source_id": opt.source_id, "basis": "supplied_diff",
+               "source_range": None if opt.source_range is None else opt.source_range.model_dump()}
+        sub = {
+            "targets": [{"target_id": "a.py", "status": "reviewed", "reason": "ok", "evidence_refs": []}],
+            "claims": [{"uid": "", "revision": 0, "title": "Div0", "payload": {
+                "claim": "Zero division.", "trigger": "Call fn.", "consequence": "Crash.",
+                "grounds": "Observed.", "file": "a.py", "line": 1, "severity": "high", "evidence_refs": [ref],
+            }}],
+        }
+        async with b.attempt(HostToolEndpoint):
+            b.admit("c1", "structured_output", sub, terminal=True)
+            b.submit("c1", sub)
+        review.close(aid)
+
+        investigate_cancelled = False
+
+        async def blocked_investigate() -> None:
+            nonlocal investigate_cancelled
+            try:
+                await anyio.sleep_forever()
+            except anyio.get_cancelled_exc_class():
+                investigate_cancelled = True
+                raise
+
+        async def fail_dispatch(_slot: object, _attempt: str, _spec: object, _tok: str) -> None:
+            raise UnsupportedHostedPolicy("unregistered challenge model")
+
+        budget = BudgetLedger("chal", limit=8, deadline=deadline)
+        fake_backend = SimpleNamespace(capabilities=SimpleNamespace(fanout_concurrency=2))
+        ctx = PumpContext(
+            review=review, batches=[["a.py"]], system1=System1Hooks(None, {}), settings={},
+            gate=CapacityGate(2), backend=fake_backend, budget=budget, diff_by_file={}, has_fast=False,
+        )
+        pump = StreamingChallengePump(ctx, None, fail_dispatch)
+        with anyio.fail_after(3.0), pytest.raises(UnsupportedHostedPolicy, match="unregistered challenge model"):
+            await run_streaming_stage(review, pump, None, blocked_investigate)
+        assert investigate_cancelled is True
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()

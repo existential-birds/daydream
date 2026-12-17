@@ -199,20 +199,21 @@ def test_coordinate_skeleton_extracts_verified_coords_trims_budget_and_falls_bac
     monkeypatch.setattr(review_diagram_skeleton, "DIAGRAM_SKELETON_MAX_BYTES", 80)
     assert extract_coordinate_skeleton(Grounder(_Tree(), hunks), files, graph, hunks) is None
 
-    # Definition headers sharing a name across files must NOT be misclassified as cross-file calls!
+    # Definition headers sharing a name across files must NOT be misclassified as cross-file calls,
+    # and a bare local call to a locally defined symbol must target the local file even if another file defines it!
     class _SharedDefTree:
         def __init__(self) -> None:
             self._files = {
                 "a/mod.py": "def run():\n    helper()\n    return 1\n\ndef helper():\n    return 2\n",
-                "b/mod.py": "def run():\n    return 3\n",
+                "b/mod.py": "def run():\n    return 3\n\ndef helper():\n    return 4\n",
             }
 
         def read(self, path: str) -> bytes | None:
             return self._files[path].encode() if path in self._files else None
 
     assert extract_coordinate_skeleton(
-        Grounder(_SharedDefTree(), {"a/mod.py": [(1, 6)], "b/mod.py": [(1, 2)]}),
-        ["a/mod.py", "b/mod.py"], {}, {"a/mod.py": [(1, 6)], "b/mod.py": [(1, 2)]},
+        Grounder(_SharedDefTree(), {"a/mod.py": [(1, 6)], "b/mod.py": [(1, 6)]}),
+        ["a/mod.py", "b/mod.py"], {}, {"a/mod.py": [(1, 6)], "b/mod.py": [(1, 6)]},
     ) is None
     assert extract_coordinate_skeleton(Grounder(_Tree(), {}), ["store/db.py"], {}, {}) is None
     assert extract_coordinate_skeleton(Grounder(_Tree(), {}), files, graph, {}) is None

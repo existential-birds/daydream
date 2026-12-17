@@ -303,6 +303,32 @@ async def prepare_challenge_triage(
     return ChallengeTriagePlan(triages, _connected_clusters(matched), client.config.gates.local_challenge_search_max)
 
 
+async def duplicate_claim_pairs(
+    *, client: System1Client, fresh_claims: Sequence[Mapping[str, object]],
+    prior_claims: Sequence[Mapping[str, object]], session_id: str | None = None,
+) -> tuple[tuple[str, ...], ...]:
+    """Evaluate bounded same-file duplicate pairs between newly triaged and previously pending claims."""
+    fresh = [ClaimView.model_validate(claim) for claim in fresh_claims]
+    prior = [ClaimView.model_validate(claim) for claim in prior_claims]
+    pairs = list(islice(
+        ((left, right) for left in prior for right in fresh
+         if left.uid != right.uid and left.payload.file == right.payload.file),
+        MAX_DUPLICATE_PAIRS,
+    ))
+    if not pairs:
+        return ()
+    items: list[DecisionItem] = [
+        ({"file": left.payload.file, "claim_a": _claim_brief(left), "claim_b": _claim_brief(right)},
+         CLAIM_DUPLICATE_QUESTIONS)
+        for left, right in pairs
+    ]
+    outcomes = await client.evaluate_many(items, phase=DaydreamPhase.CHALLENGE, session_id=session_id)
+    matched = [(left.uid, right.uid) for (left, right), outcome in zip(pairs, outcomes, strict=True)
+               if (decided := usable(outcome)) is not None
+               and (decided.noul("is_duplicate") or 0.0) >= CLAIM_DUPLICATE_THRESHOLD]
+    return _connected_clusters(matched)
+
+
 # --- Cross-assignment gating (#1973): the host noop fails closed on any doubt ---
 
 
