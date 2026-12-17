@@ -65,12 +65,9 @@ class Schedule:
         settings["assignment_policy"] = {
             "name": "broad", "decomposed": self._budgets.decompose, "planned_assignments": self.planned_assignments,
             "cross_assignment": "required" if self._budgets.decompose else "not_applicable"}
-        self._gate = cap.CapacityGate(FANOUT_CEILING)
-        self._discovery_entered = anyio.Event()
-        self._followed: set[str] = set()
-        self._queued: dict[str, int] = {}
-        self._round_tokens: dict[str, str] = {}
-        self._escalated_to: dict[str, str] = {}
+        self._gate, self._discovery_entered = cap.CapacityGate(FANOUT_CEILING), anyio.Event()
+        self._followed, self._unsupplied = set[str](), set[str]()
+        self._queued, self._round_tokens, self._escalated_to = dict[str, int](), dict[str, str](), dict[str, str]()
         self._preinlined: dict[str, list[tuple[JsonObject, str]]] = {}
         self._cross_pairs: tuple[CoupledBatchPair, ...] = ()
         self._one_shot_backend: OneShotHttpBackend | None = None
@@ -164,7 +161,8 @@ class Schedule:
         elif (left := self.review.undecided()) and not self.review.phase_stops(("follow_up",)) and (
                 not b.investigation.expired() and cap.remaining_calls(b.investigation) >= MIN_WORK_CALLS):
             await self._round(self.review.plan("follow_up", [self.system1.order(left, self.review)]),
-                              recorder, b.investigation, b.cross_reserves)
+                              recorder, b.investigation, b.cross_reserves,
+                              supplies=[not any(t in self._unsupplied for t in left)])
 
     async def _investigate_single(self) -> None:
         b, discovery = self._budgets, self.backends["discovery"]
@@ -264,14 +262,15 @@ class Schedule:
         """Local discovery, then follow-ups of closed local work that progressed, on the local ledger."""
         local, reserves = self._budgets.local, self._budgets.local_reserves
         await self._round(attempt_ids, recorder, local, reserves)
-        while groups := cap.follow_up_groups(self.review, self.system1, self._followed):
+        while groups := cap.follow_up_groups(self.review, self.system1, self._followed, self._unsupplied):
             code = (ReasonCode.HOST_WALL_BUDGET_EXHAUSTION if local.expired() else
                     ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION if cap.remaining_calls(local) < MIN_WORK_CALLS * len(groups)
                     else None)
             if code is not None:
                 self.refuse("follow_up", local.stop(code))
                 return
-            await self._round(self.review.plan("follow_up", groups), recorder, local, reserves)
+            await self._round(self.review.plan("follow_up", [targets for targets, _ in groups]), recorder, local,
+                              reserves, supplies=[supply for _, supply in groups])
 
     def refuse(self, kind: str, stop: StopRecord) -> None:
         record_stop(stop)
@@ -303,13 +302,17 @@ class Schedule:
             raise unsupported[0]
 
     async def _round(self, attempt_ids: list[str], recorder: EvidenceRecorder | None, parent: BudgetLedger,
-                     reserves: Reserves) -> None:
+                     reserves: Reserves, *, supplies: Sequence[bool] | None = None) -> None:
         kind = self.review.attempts[attempt_ids[0]].kind
         backend = self.backends["challenge" if kind == "challenge" else "discovery"]
+        flags = list(supplies) if supplies is not None else [True] * len(attempt_ids)
         if len(attempt_ids) == 1:
-            await self._slot_dispatch(self._gate.priority_slot(backend), attempt_ids[0], DispatchSpec(parent, reserves))
+            await self._slot_dispatch(self._gate.priority_slot(backend), attempt_ids[0],
+                                      DispatchSpec(parent, reserves, supply=flags[0]))
             return
-        dispatches = cap.plan_round(attempt_ids, kind, self._gate.limit(backend), recorder, parent, reserves)
+        dispatches = [replace(spec, supply=flag) for spec, flag in zip(
+            cap.plan_round(attempt_ids, kind, self._gate.limit(backend), recorder, parent, reserves),
+            flags, strict=True)]
         try:
             await self._run_batch(attempt_ids, dispatches, kind, backend, recorder)
         finally:

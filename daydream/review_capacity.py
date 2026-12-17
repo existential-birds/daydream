@@ -204,18 +204,33 @@ def capacity_stopped(review: Review, attempt_id: str) -> bool:
     return fatal is not None and fatal.code == "native_capacity" and not attempt.progress
 
 
-def follow_up_groups(review: Review, system1: System1Hooks, followed: set[str]) -> list[list[str]]:
-    """Collect follow-up target groups from closed local attempts that progressed or hit native capacity."""
-    groups: list[list[str]] = []
+def _attempt_follow_ups(
+    review: Review, system1: System1Hooks, attempt_id: str, unsupplied: set[str],
+) -> list[tuple[list[str], bool]]:
+    attempt = review.attempts[attempt_id]
+    left = [t for t in attempt.targets if t not in review.decisions and t not in review.owners]
+    if not left:
+        return []
+    if capacity_stopped(review, attempt_id):
+        if len(left) > 1:
+            return [(left[:len(left) // 2], True), (left[len(left) // 2:], True)]
+        if left[0] not in unsupplied:
+            unsupplied.add(left[0])
+            return [(left, False)]
+        return []
+    return [(system1.order(left, review), True)] if attempt.progress else []
+
+
+def follow_up_groups(
+    review: Review, system1: System1Hooks, followed: set[str], unsupplied: set[str],
+) -> list[tuple[list[str], bool]]:
+    """Collect ``(targets, supply)`` follow-up groups from closed local attempts that progressed or hit capacity."""
+    groups: list[tuple[list[str], bool]] = []
     for attempt in list(review.attempts.values()):
         if attempt.kind not in {"discovery", "follow_up"} or attempt.attempt_id in followed:
             continue
         followed.add(attempt.attempt_id)
-        left = [t for t in attempt.targets if t not in review.decisions and t not in review.owners]
-        if capacity_stopped(review, attempt.attempt_id) and len(left) > 1:
-            groups.extend([left[:len(left) // 2], left[len(left) // 2:]])
-        elif left and attempt.progress:
-            groups.append(system1.order(left, review))
+        groups.extend(_attempt_follow_ups(review, system1, attempt.attempt_id, unsupplied))
     return groups
 
 

@@ -280,8 +280,7 @@ class OneShotHttpBackend:
         client = self._ensure_client()
         started_ns = time.monotonic_ns()
         try:
-            async with client.stream("POST", self._endpoint_url(), json=body,
-                                     headers=self._request_headers(api_key),
+            async with client.stream("POST", self._endpoint_url(), json=body, headers=self._request_headers(api_key),
                                      timeout=min(self._config.timeout_s, remaining_s)) as response:
                 raw = await read_bounded_body(response, ONE_SHOT_MAX_RESPONSE_BYTES)
         except httpx.HTTPError as exc:
@@ -297,34 +296,40 @@ class OneShotHttpBackend:
         except ValidationError as exc:
             return self._safe_error(f"Invalid JSON response: {exc}", api_key), elapsed
 
+    @staticmethod
+    async def _validate_binding(binding: HostToolBinding) -> None:
+        if binding.validate is None:
+            return
+        try:
+            await anyio.to_thread.run_sync(binding.validate)
+        except Exception as exc:
+            raise binding.fail(exc if isinstance(exc, HostToolFatal) else HostToolFatal(
+                "Captured review input is unavailable", code="input_unavailable", preacceptance=True)) from exc
+        binding.validated = True
+
     async def _admit_submission(  # noqa: PLR0913 -- mirrors terminal event metadata
         self, binding: HostToolBinding, submission_payload: JsonObject, *, msg_id: str,
         finish_reason: str | None, turn_ms: float, total_ms: float, usage: core.UsageEvent | None = None,
     ) -> AsyncGenerator[core.AgentEvent]:
-        if binding.validate is not None:
-            try:
-                await anyio.to_thread.run_sync(binding.validate)
-            except Exception as exc:
-                if usage is not None:
-                    yield usage
-                fatal = exc if isinstance(exc, HostToolFatal) else HostToolFatal(
-                    "Captured review input is unavailable", code="input_unavailable", preacceptance=True)
-                raise binding.fail(fatal) from exc
-            binding.validated = True
-        call_id = f"oneshot:{uuid.uuid4().hex[:16]}"
-        yield core.ToolStartEvent(id=call_id, name=NATIVE_SUBMIT, input=submission_payload)
-        admitted: JsonObject | None = None
-        diag: core.DiagnosticEvent | None = None
+        admitted, diag = None, None
         try:
-            binding.admit(call_id, NATIVE_SUBMIT, submission_payload, terminal=True)
-            admitted = binding.submit(call_id, submission_payload)
-        except (HostToolRejected, ValidationError) as exc:
-            yield core.ToolResultEvent(id=call_id, output=str(exc), is_error=True)
-            diag = core.DiagnosticEvent(code="one_shot_rejected", message=str(exc))
-        else:
-            yield core.ToolResultEvent(id=call_id, output=canonical_json(admitted), is_error=False)
-        finally:
-            binding.validated = False
+            await self._validate_binding(binding)
+            call_id = f"oneshot:{uuid.uuid4().hex[:16]}"
+            yield core.ToolStartEvent(id=call_id, name=NATIVE_SUBMIT, input=submission_payload)
+            try:
+                binding.admit(call_id, NATIVE_SUBMIT, submission_payload, terminal=True)
+                admitted = binding.submit(call_id, submission_payload)
+            except (HostToolRejected, ValidationError) as exc:
+                yield core.ToolResultEvent(id=call_id, output=str(exc), is_error=True)
+                diag = core.DiagnosticEvent(code="one_shot_rejected", message=str(exc))
+            else:
+                yield core.ToolResultEvent(id=call_id, output=canonical_json(admitted), is_error=False)
+            finally:
+                binding.validated = False
+        except Exception:
+            if usage is not None:
+                yield usage
+            raise
         for ev in self._terminal_events(binding, msg_id=msg_id, finish_reason=finish_reason, turn_ms=turn_ms,
                                         total_ms=total_ms, structured_output=admitted, diagnostic=diag, usage=usage):
             yield ev
@@ -404,14 +409,11 @@ class OneShotHttpBackend:
 
     async def _run_turns(
         self, request: core.AgentRequest, binding: HostToolBinding, schema: JsonObject, api_key: str | None,
+        *, system_prompt: str,
     ) -> AsyncGenerator[core.AgentEvent]:
         state = _TurnState(
             request=request, binding=binding, schema=schema, api_key=api_key,
-            messages=[
-                {"role": "system", "content": system_instructions_for_schema(
-                    request.instructions, schema, ONE_SHOT_SEARCH_GUIDANCE)},
-                {"role": "user", "content": request.prompt},
-            ],
+            messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": request.prompt}],
         )
         for turn in (1, 2):
             state.continue_turn = False
@@ -433,15 +435,16 @@ class OneShotHttpBackend:
                        ) -> AsyncGenerator[core.AgentEvent]:
         if (lifecycle := current_lifecycle()) is not None:
             lifecycle.activate("one_shot_http")
-        binding.prompt_bytes = len(f"{request.instructions or ''}{request.prompt}".encode())
+        system_prompt = system_instructions_for_schema(request.instructions, schema, ONE_SHOT_SEARCH_GUIDANCE)
+        binding.prompt_bytes = len(f"{system_prompt}{request.prompt}".encode())
         yield core.RequestEvent(
-            prompt=request.prompt, system_prompt=request.instructions, model_name=self.model,
-            provider_name=self._config.provider, reasoning_effort=self._config.reasoning_effort,
-            output_schema=schema, tools=[],
+            prompt=request.prompt, system_prompt=None if request.instructions is None else system_prompt,
+            model_name=self.model, provider_name=self._config.provider,
+            reasoning_effort=self._config.reasoning_effort, output_schema=schema, tools=[],
             controls=core.RequestControls(backend="one_shot_http", read_only=True, persist_session=False,
                                           tool_count=0, native_schema=True, host_tools=True))
         api_key = self._config.resolve_api_key(self._env)
         async with binding.attempt(HostToolEndpoint) as endpoint:
             endpoint.ready = True
-            async for ev in self._run_turns(request, binding, schema, api_key):
+            async for ev in self._run_turns(request, binding, schema, api_key, system_prompt=system_prompt):
                 yield ev

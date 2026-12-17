@@ -49,7 +49,7 @@ from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import commit, git, init_repo, seed_feature_branch, write_and_stage
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Sequence
     from pathlib import Path
 
     from daydream.host_tool_state import JsonObject
@@ -1189,6 +1189,194 @@ def test_enriched_supplied_target_context_includes_old_def_container_caller_and_
         assert "assert Ledger().compute_tax(100) == 5" in next(
             body for meta, body in blocks if meta["context"] == "matching_test_snippet"
         )
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()
+
+
+async def test_one_shot_emits_usage_on_fatal_admit_and_records_replaced_system_prompt(tmp_path: Path) -> None:
+    from daydream.backends import RequestEvent, UsageEvent  # noqa: PLC0415
+    from daydream.backends.openai_compat import ONE_SHOT_SEARCH_GUIDANCE  # noqa: PLC0415
+    from daydream.host_tools import HostToolFatal  # noqa: PLC0415
+
+    # 1. HostToolFatal raised during binding.submit must still emit the completed turn's UsageEvent.
+    def fatal_accept(_payload: dict[str, Any]) -> dict[str, Any]:
+        raise HostToolFatal("authority closed", code="authority_closed")
+
+    cfg = OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model=_MODEL,
+        transport=httpx.MockTransport(lambda _r: _chat_response(
+            {"targets": [], "claims": [], "need_more_context": None},
+            usage={"prompt_tokens": 111, "completion_tokens": 22},
+        )),
+    )
+    backend = OneShotHttpBackend(cfg)
+    binding = HostToolBinding(accept=fatal_accept, deadline=clock.monotonic() + 30.0)
+    usages: list[UsageEvent] = []
+
+    async def _drain() -> None:
+        async for ev in backend.execute(
+            tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], binding)),
+        ):
+            if isinstance(ev, UsageEvent):
+                usages.extend([ev])
+
+    try:
+        with pytest.raises(HostToolFatal, match="authority closed"):
+            await _drain()
+    finally:
+        await backend.cancel()
+    assert len(usages) == 1
+    assert (usages[0].usage.input_tokens, usages[0].usage.output_tokens) == (111, 22)
+
+    # 2. Non-need_more_context schema records the transformed system_prompt in RequestEvent and prompt_bytes.
+    plain_schema: dict[str, Any] = {
+        "type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"],
+        "additionalProperties": False,
+    }
+    sent_bodies: list[dict[str, Any]] = []
+
+    def plain_handler(req: httpx.Request) -> httpx.Response:
+        sent_bodies.append(json.loads(req.content))
+        return _chat_response({"answer": "ok"})
+
+    plain_backend = OneShotHttpBackend(OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model=_MODEL, transport=httpx.MockTransport(plain_handler),
+    ))
+    plain_binding = HostToolBinding(accept=lambda v: v, deadline=clock.monotonic() + 30.0)
+    raw_instructions = f"Review packet.\n{ONE_SHOT_SEARCH_GUIDANCE}"
+    try:
+        events = [ev async for ev in plain_backend.execute(
+            tmp_path, AgentRequest(
+                "go", instructions=raw_instructions, output=HostToolOutput(plain_schema, plain_binding),
+            ),
+        )]
+    finally:
+        await plain_backend.cancel()
+    req_ev = next(ev for ev in events if isinstance(ev, RequestEvent))
+    sent_sys = sent_bodies[0]["messages"][0]["content"]
+    assert req_ev.system_prompt == sent_sys
+    assert "need_more_context" not in (req_ev.system_prompt or "")
+    assert plain_binding.prompt_bytes == len(f"{sent_sys}go".encode())
+
+
+def test_target_context_fits_huge_defs_preserves_deleted_files_and_pure_deletions(tmp_path: Path) -> None:
+    huge_lines = "\n".join(f"        step_{i} = x + {i}  # {'p' * 95}" for i in range(90))
+    base: dict[str, str | bytes] = {
+        "pkg/big.py": (
+            "import math\n\nclass Engine:\n    scale: int = 2\n\n"
+            f"    def compute_big(self, x: int) -> int:\n{huge_lines}\n        return math.floor(x)\n"
+        ),
+        "pkg/gone.py": (
+            "import os\n\nclass Legacy:\n    def retired_op(self, v: int) -> int:\n        return len(os.sep) + v\n"
+        ),
+        "pkg/trim.py": (
+            "import sys\n\nclass Trimmer:\n    def shrink_me(self, n: int) -> int:\n"
+            "        dead_a = n + 1\n        dead_b = n + 2\n        return n + len(sys.argv)\n"
+        ),
+        "pkg/caller.py": (
+            "from pkg.big import Engine\nfrom pkg.gone import Legacy\nfrom pkg.trim import Trimmer\n"
+            "A = Engine().compute_big(1)\nB = Legacy().retired_op(2)\nC = Trimmer().shrink_me(3)\n"
+        ),
+    }
+    feature: dict[str, str | bytes] = {
+        "pkg/big.py": (
+            "import math\n\nclass Engine:\n    scale: int = 2\n\n"
+            f"    def compute_big(self, x: int) -> int:\n{huge_lines}\n        return math.ceil(x)\n"
+        ),
+        "pkg/trim.py": (
+            "import sys\n\nclass Trimmer:\n    def shrink_me(self, n: int) -> int:\n"
+            "        return n + len(sys.argv)\n"
+        ),
+        "pkg/caller.py": base["pkg/caller.py"],
+    }
+    seed_feature_branch(tmp_path / "edge_ctx", base=base, feature=feature)
+    git(tmp_path / "edge_ctx", "rm", "pkg/gone.py")
+    commit(tmp_path / "edge_ctx", "delete pkg/gone.py")
+    review, _ = _review_from_repo(tmp_path / "edge_ctx", tmp_path / "edge_ctx_state")
+    try:
+        # 1. Huge enclosing_definition (>8 KiB) in a 4-target batch truncates to whole lines without aborting context.
+        big_t = review.targets["pkg/big.py"]
+        dummies = [big_t.model_copy(update={"target_id": f"pad:{i}"}) for i in range(3)]
+        big_blocks = supplied_target_context(
+            review.root, [(big_t, review.inputs.diffs["pkg/big.py"]), *((d, "") for d in dummies)], ("pkg/big.py",),
+            read_side=review.source_text, find_files=lambda w: review.files_with_all("new", w),
+        )
+        assert {"enclosing_definition", "old_definition"} <= {
+            str(m["context"]) for m, _ in big_blocks if m["target_id"] == "pkg/big.py"
+        }
+        enc_meta, enc_body = next((m, b) for m, b in big_blocks if m["context"] == "enclosing_definition")
+        assert len(enc_body.encode()) <= 4 * 1024
+        assert isinstance(enc_meta["source_range"], dict)
+        assert enc_meta["source_range"]["start"] == 6
+
+        # 2. Deleted-file target receives side="old" definition, container, imports, and surviving caller.
+        gone_blocks = supplied_target_context(
+            review.root, [(review.targets["pkg/gone.py"], review.inputs.diffs["pkg/gone.py"])], ("pkg/gone.py",),
+            read_side=review.source_text, find_files=lambda w: review.files_with_all("new", w),
+        )
+        assert {"old_definition", "enclosing_container", "imports", "direct_caller"} <= {
+            str(m["context"]) for m, _ in gone_blocks
+        }
+        assert any(
+            m["side"] == "old" and "def retired_op" in b
+            for m, b in gone_blocks if m["context"] == "old_definition"
+        )
+
+        # 3. Pure-deletion zero-context hunk (@@ -5,2 +4,0 @@) still emits enclosing, old, container, and caller blocks.
+        zero_ctx_diff = (
+            "diff --git a/pkg/trim.py b/pkg/trim.py\n--- a/pkg/trim.py\n+++ b/pkg/trim.py\n"
+            "@@ -5,2 +4,0 @@\n-        dead_a = n + 1\n-        dead_b = n + 2\n"
+        )
+        trim_blocks = supplied_target_context(
+            review.root, [(review.targets["pkg/trim.py"], zero_ctx_diff)], ("pkg/trim.py",),
+            read_side=review.source_text, find_files=lambda w: review.files_with_all("new", w),
+        )
+        assert {"enclosing_definition", "old_definition", "enclosing_container", "direct_caller"} <= {
+            str(m["context"]) for m, _ in trim_blocks
+        }
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()
+
+
+def test_symbol_window_fallback_and_cached_bounded_files_with_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daydream.context_fulfillment import fulfill_context_need  # noqa: PLC0415
+    from daydream.review_stage_inputs import SourceResolver  # noqa: PLC0415
+
+    long_const = "\n".join(f"PAD_{i} = '{'z' * 750}'" for i in range(10)) + "\nTARGET_CONST = 42\n"
+    seed_feature_branch(
+        tmp_path / "cache_ctx",
+        base={"pkg/a.py": "x = 1\n", "pkg/long_const.py": long_const},
+        feature={"pkg/a.py": "x = 2\n", "pkg/long_const.py": long_const},
+    )
+    review, _ = _review_from_repo(tmp_path / "cache_ctx", tmp_path / "cache_ctx_state")
+    try:
+        fulfilled = fulfill_context_need(
+            review.root, (), ("TARGET_CONST",),
+            read_side=review.source_text, find_files=lambda _w: ["pkg/long_const.py"],
+            changed_files=("pkg/a.py",), token="tok",
+        )
+        assert fulfilled is not None
+        assert "TARGET_CONST = 42" in fulfilled
+
+        grep_calls: list[tuple[str, tuple[str, ...], float]] = []
+        real_fwa = SourceResolver.files_with_all
+
+        def spy_fwa(self: SourceResolver, side: str, words: Sequence[str], *, timeout: float = 60.0) -> list[str]:
+            grep_calls.append((side, tuple(words), timeout))
+            return real_fwa(self, side, words, timeout=timeout)
+
+        monkeypatch.setattr(SourceResolver, "files_with_all", spy_fwa)
+        assert review.files_with_all("new", ["TARGET_CONST"], timeout=0.0) == []
+        assert grep_calls == []
+        first = review.files_with_all("new", ["TARGET_CONST"], timeout=1.25)
+        second = review.files_with_all("new", ["target_const"], timeout=1.25)
+        assert first == second == ["pkg/long_const.py"]
+        assert len(grep_calls) == 1
+        assert grep_calls[0][2] == 1.25
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()

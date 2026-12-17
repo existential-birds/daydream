@@ -10,13 +10,14 @@ completion. Budget exhaustion, interruption, and captured-source integrity failu
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import anyio
 
 from daydream.committed_review_model import HostCachedUnchangedDecision, Settings, section
-from daydream.context_fulfillment import fulfill_context_need
+from daydream.context_fulfillment import FULFILL_WALL_BUDGET_S, fulfill_context_need
 from daydream.diff_parser import diff_old_paths
 from daydream.first_message_context import preinlined_claim_blocks
 from daydream.host_tools import HostToolBinding, HostToolFatal
@@ -279,10 +280,11 @@ def build_context_resolver(review: Review) -> Callable[[ContextNeed, str], str |
     changed = frozenset(review.files)
 
     def _resolve(need: ContextNeed, token: str) -> str | None:
+        deadline = time.monotonic() + FULFILL_WALL_BUDGET_S
         return fulfill_context_need(
             review.root, need.paths, need.symbols,
             read_side=review.source_text,
-            find_files=lambda words: review.files_with_all("new", words),
+            find_files=lambda words: review.files_with_all("new", words, timeout=max(0.0, deadline - time.monotonic())),
             changed_files=changed, token=token,
         )
 

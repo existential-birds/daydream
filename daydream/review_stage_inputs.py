@@ -290,15 +290,17 @@ class SourceResolver:
         """Read one frozen source blob without live fallback; raises ``_UnfrozenWorktree`` or ``GitError``."""
         return read_blob(*self.pinned(side), path)
 
-    def files_with_all(self, side: str, words: Sequence[str]) -> list[str]:
+    def files_with_all(self, side: str, words: Sequence[str], *, timeout: float = 60.0) -> list[str]:
         """Text blobs at the side's pinned revision holding every word (case-insensitive); [] when unavailable."""
+        if not words or timeout <= 0:
+            return []
         try:
             git, revision = self.pinned(side)
         except (_UnfrozenWorktree, GitError):
             return []
         patterns = [arg for word in words for arg in ("-e", word)]
         found = git.run("grep", "-l", "-z", "-I", "-i", "-w", "-F", "--all-match", *patterns, revision, "--",
-                        timeout=60)
+                        timeout=timeout)
         return [os.fsdecode(item).removeprefix(f"{revision}:") for item in found.stdout.split(b"\0")
                 if item and found.returncode == 0]
 

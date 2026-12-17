@@ -467,3 +467,53 @@ async def test_review_plan_rejects_intra_group_duplicates_and_pump_cancels_inves
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
+
+
+async def test_single_target_native_capacity_stop_in_decomposed_review_retries_unsupplied_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daydream.host_tools import HostToolFatal  # noqa: PLC0415
+
+    # 5 files produce 2 batches (4 files + 1 solo file `z_solo.py`) in a decomposed review.
+    repo = tmp_path / "cap_single_retry"
+    base = {f"m{i}.py": f"def f{i}(x: int) -> int:\n    return x\n" for i in range(4)}
+    base["z_solo.py"] = "def solo(x: int) -> int:\n    return x\n"
+    feature = {f"m{i}.py": f"def f{i}(x: int) -> int:\n    return x + 1\n" for i in range(4)}
+    feature["z_solo.py"] = "def solo(x: int) -> int:\n    return x + 2\n"
+    seed_feature_branch(repo, base=base, feature=feature)
+    solo_calls: list[bool] = []
+
+    def fail_supplied_solo(binding: HostToolBinding, work: dict[str, Any], _idx: int) -> dict[str, Any]:
+        targets = tuple(t["target_id"] for t in work["targets"])
+        if targets == ("z_solo.py",):
+            incremental = "review_admit" in binding.host_tools
+            solo_calls.append(incremental)
+            if not incremental:
+                raise binding.fail(HostToolFatal("context overflow", code="native_capacity", preacceptance=True))
+        return work
+
+    reviewer = Reviewer(hooks={"discovery": fail_supplied_solo, "follow_up": fail_supplied_solo})
+    install(monkeypatch, reviewer)
+    profile = _profile_with_pipeline(reviewer_investigation_budget_s=120, reviewer_tool_call_budget=60)
+    sealed = sealed_of(await run_committed_review(request_for(repo, profile=profile)))
+    assert sealed["terminal_result"]["analysis_state"] == "complete"
+    assert sealed["terminal_result"]["targets"]["reviewed"] == 5
+    assert solo_calls == [False, True]
+    assert [a["kind"] for a in sealed["attempts"] if a["targets"] == ["z_solo.py"]] == ["discovery", "follow_up"]
+
+    # If the supply=False retry ALSO stops on native_capacity, it stops cleanly without an infinite loop.
+    always_calls: list[bool] = []
+
+    def always_cap(binding: HostToolBinding, work: dict[str, Any], _idx: int) -> dict[str, Any]:
+        if tuple(t["target_id"] for t in work["targets"]) == ("z_solo.py",):
+            always_calls.append("review_admit" in binding.host_tools)
+            raise binding.fail(HostToolFatal("still too large", code="native_capacity", preacceptance=True))
+        return work
+
+    loop_reviewer = Reviewer(hooks={"discovery": always_cap, "follow_up": always_cap})
+    install(monkeypatch, loop_reviewer)
+    sealed_stop = sealed_of(await run_committed_review(request_for(repo, profile=profile)))
+    assert sealed_stop["terminal_result"]["analysis_state"] == "incomplete"
+    assert always_calls[0] is False
+    assert always_calls[1] is True
+    assert len(always_calls) <= 3

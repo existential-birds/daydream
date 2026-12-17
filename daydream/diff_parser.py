@@ -197,6 +197,49 @@ def select_cited_hunks(file_diff: str, cited_ranges: Sequence[tuple[Literal["old
     return _render_hunks([hunk for hunk, dist in scored if dist == best])
 
 
+def _hunk_tail(
+    deleted: list[int], added: list[tuple[int, int]], new_start: int, new_count: int,
+) -> tuple[list[int], list[tuple[int, int]], list[int]]:
+    if not added and new_count > 0:
+        added.append((new_start, new_start + new_count - 1))
+    return deleted, added, ([new_start] if new_count == 0 and new_start > 0 else [])
+
+
+def _scan_hunk(
+    lines: Sequence[str], start: int, header: tuple[int, int, int, int],
+) -> tuple[list[int], list[tuple[int, int]], list[int]]:
+    old_ln, old_rem, new_ln, new_rem = header
+    deleted, added = list[int](), list[tuple[int, int]]()
+    for line in lines[start:]:
+        if old_rem + new_rem <= 0 or line.startswith("@@ "):
+            break
+        prefix = line[:1]
+        if prefix == "-" and old_rem > 0:
+            deleted.append(old_ln)
+            old_ln, old_rem = old_ln + 1, old_rem - 1
+        elif prefix == "+" and new_rem > 0:
+            added.append((new_ln, new_ln))
+            new_ln, new_rem = new_ln + 1, new_rem - 1
+        elif prefix in {"", " "}:
+            step_old, step_new = int(old_rem > 0), int(new_rem > 0)
+            old_ln, old_rem = old_ln + step_old, old_rem - step_old
+            new_ln, new_rem = new_ln + step_new, new_rem - step_new
+    return _hunk_tail(deleted, added, header[2], header[3])
+
+
+def diff_hunk_lines(diff: str) -> tuple[list[int], list[tuple[int, int]], list[int]]:
+    """Return ``(deleted_old_lines, new_spans, zero_new_delete_anchors)`` across every hunk in *diff*."""
+    lines, deleted, spans, anchors = diff.splitlines(), list[int](), list[tuple[int, int]](), list[int]()
+    for idx, line in enumerate(lines):
+        if (m := HUNK_HEADER.match(line)) is not None:
+            header = (int(m[1]), int(m[2] or "1"), int(m[3]), int(m[4] or "1"))
+            d_old, n_spans, d_anc = _scan_hunk(lines, idx + 1, header)
+            deleted.extend(d_old)
+            spans.extend(n_spans)
+            anchors.extend(d_anc)
+    return deleted, spans, anchors
+
+
 def diff_old_paths(file_diff: str) -> set[str]:
     """Old-side paths declared in *file_diff* block headers (``--- a/...`` and ``rename from ...``)."""
     paths: set[str] = set()

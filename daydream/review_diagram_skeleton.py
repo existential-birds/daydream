@@ -228,9 +228,9 @@ def _fit_budget(entries: list[JsonObject]) -> JsonObject | None:
     steps: tuple[Callable[[], None], ...] = (
         lambda: _strip_key(entries, "branches", only_unchanged=True),
         lambda: _strip_key(entries, "branches", only_unchanged=False),
+        lambda: _strip_text(entries),
         lambda: _strip_key(entries, "returns", only_unchanged=True),
         lambda: _strip_key(entries, "definitions", only_unchanged=True),
-        lambda: _strip_text(entries),
     )
     if len(instruction_json(skeleton).encode("utf-8")) <= DIAGRAM_SKELETON_MAX_BYTES:
         return skeleton

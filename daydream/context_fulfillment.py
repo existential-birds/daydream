@@ -32,7 +32,7 @@ FULFILL_BLOCK_MAX_BYTES = 6 * 1024
 FULFILL_TOTAL_MAX_BYTES = 24 * 1024
 _SYMBOL_WINDOW_RADIUS = 12
 _MAX_FILES_PER_SYMBOL = 2
-_FULFILL_WALL_BUDGET_S = 1.5
+FULFILL_WALL_BUDGET_S = 1.5
 
 
 def _matched_symbol_blocks(
@@ -72,6 +72,8 @@ def _symbol_window_block(
         return None
     start, end = max(1, hit - _SYMBOL_WINDOW_RADIUS), min(len(lines), hit + _SYMBOL_WINDOW_RADIUS)
     fitted = fit_whole_lines(lines, start, end, FULFILL_BLOCK_MAX_BYTES)
+    if fitted is None or fitted[0] < hit:
+        start, fitted = hit, fit_whole_lines(lines, hit, end, FULFILL_BLOCK_MAX_BYTES)
     if fitted is None or fitted[0] < hit or (path, side, start, fitted[0]) in seen:
         return None
     seen.add((path, side, start, fitted[0]))
@@ -188,7 +190,7 @@ def fulfill_context_need(  # noqa: PLR0913 -- frozen-repo bounded 2-shot context
 ) -> str | None:
     """Resolve requested ``paths`` and ``symbols`` from frozen blobs into a host-framed turn-2 prompt."""
     clean_symbols = list(dict.fromkeys(s.strip() for s in symbols if len(s.strip()) >= 2))
-    deadline = time.monotonic() + _FULFILL_WALL_BUDGET_S
+    deadline = time.monotonic() + FULFILL_WALL_BUDGET_S
     collector = _FulfillCollector(repo, read_side, deadline=deadline)
     collector.add_paths(paths, set(clean_symbols))
     if clean_symbols and not collector.stop():

@@ -60,11 +60,7 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
-    from daydream.committed_review_model import (
-        HostCachedUnchangedDecision,
-        HostNonBehavioralDecision,
-        Side,
-    )
+    from daydream.committed_review_model import HostCachedUnchangedDecision, HostNonBehavioralDecision, Side
     from daydream.repository_rules import RepositoryRules
     from daydream.review_budget import BudgetLedger, StopRecord
     from daydream.review_diagram import DiagramResult
@@ -138,6 +134,8 @@ class Review(ReviewTables):
         self._check_lock, self._source_lock = threading.Lock(), threading.Lock()
         self._inflight: tuple[threading.Event, list[BaseException]] | None = None
         self._source_cache: dict[tuple[Side, str, str | None], str | None] = {}
+        self._files_cache: dict[tuple[Side, tuple[str, ...], str | None], list[str]] = {}
+        self._resolver_cache: tuple[str | None, SourceResolver] | None = None
 
     def check(self) -> None:
         """The complete input check, coalescing concurrent worker threads into one flight."""
@@ -160,28 +158,39 @@ class Review(ReviewTables):
                 self._inflight = None
             flight[0].set()
 
+    def _resolver(self) -> SourceResolver:
+        snap = self.worktree_snapshot
+        with self._source_lock:
+            if self._resolver_cache is None or self._resolver_cache[0] != snap:
+                self._resolver_cache = (snap, SourceResolver(
+                    self.subject, self.root, {}, captured=self.inputs.captured, worktree_snapshot=snap))
+            return self._resolver_cache[1]
+
+    def _cached[K, V](self, cache: dict[K, V], key: K, compute: Callable[[], V]) -> V:
+        with self._source_lock:
+            if key in cache:
+                return cache[key]
+        value = compute()
+        with self._source_lock:
+            if key not in cache:
+                if len(cache) >= _SOURCE_CACHE_MAX_ENTRIES:
+                    cache.pop(next(iter(cache)))
+                cache[key] = value
+        return value
+
     def source_text(self, side: Side, path: str) -> str | None:
         """Frozen UTF-8 regular blob text for *path* on *side* (cached per snapshot), or ``None`` if unavailable."""
-        key = (side, path, self.worktree_snapshot)
-        with self._source_lock:
-            if key in self._source_cache:
-                return self._source_cache[key]
-        sources = SourceResolver(self.subject, self.root, {}, captured=self.inputs.captured,
-                                 worktree_snapshot=self.worktree_snapshot)
-        text = sources.read_utf8(side, path)
-        with self._source_lock:
-            if key not in self._source_cache:
-                if len(self._source_cache) >= _SOURCE_CACHE_MAX_ENTRIES:
-                    self._source_cache.pop(next(iter(self._source_cache)))
-                self._source_cache[key] = text
-        return text
+        return self._cached(self._source_cache, (side, path, self.worktree_snapshot),
+                            lambda: self._resolver().read_utf8(side, path))
 
-    def files_with_all(self, side: Side, words: Sequence[str]) -> list[str]:
-        """Frozen text blobs on *side* holding every word; returns [] if frozen search fails."""
-        sources = SourceResolver(self.subject, self.root, {}, captured=self.inputs.captured,
-                                 worktree_snapshot=self.worktree_snapshot)
+    def files_with_all(self, side: Side, words: Sequence[str], *, timeout: float = 60.0) -> list[str]:
+        """Frozen text blobs on *side* holding every word (cached per snapshot); [] if frozen search fails."""
+        norm = tuple(sorted({word.casefold() for word in words}))
+        if not norm or timeout <= 0:
+            return []
         try:
-            return sources.files_with_all(side, words)
+            return [*self._cached(self._files_cache, (side, norm, self.worktree_snapshot),
+                                  lambda: list(self._resolver().files_with_all(side, words, timeout=timeout)))]
         except (GitError, OSError):
             return []
 
@@ -395,8 +404,7 @@ class Review(ReviewTables):
         size = 2
         for claim in claims:
             row: JsonObject = {"uid": claim.uid, "revision": claim.revision, "title": claim.title,
-                               "file": claim.payload.file, "line": claim.payload.line,
-                               "disposition": claim.disposition}
+                               "file": claim.payload.file, "line": claim.payload.line, "disposition": claim.disposition}
             size += len(canonical_json(row).encode()) + 1
             if page and size > limit:
                 break
@@ -406,17 +414,16 @@ class Review(ReviewTables):
     def context(self, attempt_id: str) -> JsonObject:
         """Bounded host context for one dispatch: its responsibilities and, by kind, retained conclusions."""
         attempt = self.attempts[attempt_id]
-        context: JsonObject = {"attempt_id": attempt_id, "kind": attempt.kind,
-                               "targets": {"total": len(attempt.targets), "ids": list(attempt.targets[:256])}}
+        ctx: JsonObject = {"attempt_id": attempt_id, "kind": attempt.kind,
+                           "targets": {"total": len(attempt.targets), "ids": list(attempt.targets[:256])}}
         if attempt.kind == "cross_assignment":
-            summaries = self.summaries(self.claims.values())
-            context["retained_conclusions"] = {"claims": summaries,
-                                               "claims_omitted": len(self.claims) - len(summaries)}
+            s = self.summaries(self.claims.values())
+            ctx["retained_conclusions"] = {"claims": s, "claims_omitted": len(self.claims) - len(s)}
         elif attempt.kind == "challenge":
             others = [c for c in self.pending() if attempt.claims.get(c.uid) != c.revision]
-            summaries = self.summaries(others)
-            context["other_pending"] = {"claims": summaries, "omitted": len(others) - len(summaries)}
-        return context
+            s = self.summaries(others)
+            ctx["other_pending"] = {"claims": s, "omitted": len(others) - len(s)}
+        return ctx
 
     def admitted(self, attempt_id: str) -> JsonObject:
         """What earlier tries of one attempt installed, as its retry's first message shows it."""

@@ -292,3 +292,46 @@ async def test_diagram_uses_one_shot_http_with_coordinate_skeleton_and_falls_bac
     assert len(diag_calls) == 1
     assert diag_calls[0]["budget"].limit == 24
     assert "coordinate_skeleton" not in diag_calls[0]["prompt"]
+
+
+def test_coordinate_skeleton_strips_text_before_structural_trims_that_break_sufficiency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    files = {
+        "api/handler.py": (
+            "from svc.worker import execute_job\n\n"
+            "def handle_request(payload: str) -> str:\n"
+            "    return execute_job(payload + '" + "x" * 90 + "')\n"
+        ),
+        "svc/worker.py": (
+            "def execute_job(item: str) -> str:\n"
+            "    return item + '" + "y" * 90 + "'\n"
+        ),
+    }
+
+    class _MiniTree:
+        def read(self, path: str) -> bytes | None:
+            return files[path].encode() if path in files else None
+
+    grounder = Grounder(_MiniTree(), {"api/handler.py": [(3, 4)]})
+    full = review_diagram_skeleton.extract_coordinate_skeleton(
+        grounder, ["api/handler.py"], {"api/handler.py": {"svc/worker.py"}}, {"api/handler.py": [(3, 4)]},
+    )
+    assert full is not None
+    full_bytes = len(json.dumps(full, separators=(",", ":")).encode("utf-8"))
+    # Cap tightly below full bytes so structural trims of svc/worker's unchanged returns/definitions
+    # would break sufficiency, and only stripping `text` previews fits while preserving sufficiency.
+    monkeypatch.setattr(review_diagram_skeleton, "DIAGRAM_SKELETON_MAX_BYTES", full_bytes - 40)
+    fitted = review_diagram_skeleton.extract_coordinate_skeleton(
+        grounder, ["api/handler.py"], {"api/handler.py": {"svc/worker.py"}}, {"api/handler.py": [(3, 4)]},
+    )
+    assert fitted is not None
+    fitted_files = fitted["files"]
+    assert isinstance(fitted_files, list)
+    assert len(fitted_files) == 2
+    for entry in fitted_files:
+        assert isinstance(entry, dict)
+        for key in ("calls", "returns"):
+            items = entry.get(key)
+            assert isinstance(items, list)
+            assert all(isinstance(item, dict) and "text" not in item for item in items)
