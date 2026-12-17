@@ -6,7 +6,6 @@ generation can complete in one structured turn without multi-turn source explora
 """
 from __future__ import annotations
 
-import re
 import time
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -26,13 +25,12 @@ from daydream.review_diagram import (
     module_of,
 )
 from daydream.tree_sitter_index import (
-    CALL_EXPR,
     LANGUAGE_BY_SUFFIX,
     Definition,
+    call_sites,
     direct_import_paths_for_source,
     first_call_line,
     index_for_path,
-    is_ast_call,
 )
 
 if TYPE_CHECKING:
@@ -55,7 +53,6 @@ _TRIVIAL_CALLER_NAMES = frozenset({
     "new", "init", "main", "open", "read", "write", "close", "call", "next", "send",
 })
 _NON_CODE_MARKERS = ("comment", "string", "literal")
-_SELF_QUALIFIER = re.compile(r"\b(?:self|this)\s*(?:\.|::)$")
 
 DIAGRAM_SKELETON_RULES = (
     f"{DIAGRAM_SEQUENCE_RULES}\n"
@@ -208,34 +205,22 @@ def _call_record(
             "enclosing": None if enc is None else enc.name, "changed": in_hunk, "text": preview}
 
 
-def _line_calls(
-    ctx: _ScanCtx, root: Node | None, line_no: int, text: str, enc: Definition | None,
-) -> list[JsonObject]:
-    found: list[JsonObject] = []
-    seen_syms: set[str] = set()
-    preview = text.strip()[:_LINE_PREVIEW_CHARS]
-    for match in CALL_EXPR.finditer(text):
-        sym, start = match.group(1), match.start(1)
-        if (sym in seen_syms or (enc is not None and line_no == enc.line and sym == enc.name)
-                or not is_ast_call(root, line_no, text, start, match.end(1))):
-            continue
-        seen_syms.add(sym)
-        prefix = text[:start].rstrip()
-        qualified = prefix.endswith((".", "::"))
-        local_only = not qualified or _SELF_QUALIFIER.search(prefix) is not None
-        if (record := _call_record(ctx, line_no, sym, enc, preview, local_only=local_only)) is not None:
-            found.append(record)
-    return found
-
-
 def _scan_calls(
     path: str, lines: Sequence[str], defs: Sequence[Definition],
     ranges: Sequence[tuple[int, int]], symbol_files: Mapping[str, set[str]], root: Node | None,
 ) -> list[JsonObject]:
     ctx = _ScanCtx(path, {d.name for d in defs}, ranges, symbol_files)
     calls: list[JsonObject] = []
-    for line_no, text in enumerate(lines, start=1):
-        calls.extend(_line_calls(ctx, root, line_no, text, _enclosing(defs, line_no)))
+    seen: set[tuple[int, str]] = set()
+    for site in call_sites(root):
+        key = (site.line, site.symbol)
+        enc = _enclosing(defs, site.line)
+        if key in seen or (enc is not None and site.line == enc.line and site.symbol == enc.name):
+            continue
+        seen.add(key)
+        preview = lines[site.line - 1].strip()[:_LINE_PREVIEW_CHARS] if 1 <= site.line <= len(lines) else ""
+        if (record := _call_record(ctx, site.line, site.symbol, enc, preview, local_only=site.local_only)) is not None:
+            calls.append(record)
     calls.sort(key=lambda c: (not bool(c["changed"]),
                               path in (c["targets"] if isinstance(c["targets"], list) else []),
                               int(str(c["line"]))))

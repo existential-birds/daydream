@@ -21,13 +21,14 @@ from daydream.target_context import (
     SideReader,
     fit_whole_lines,
     safe_frozen_path,
-    word_line,
 )
-from daydream.tree_sitter_index import direct_import_paths_for_source, index_for_path
+from daydream.tree_sitter_index import direct_import_paths_for_source, index_for_path, is_in_ast_comment
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
     from pathlib import Path
+
+    from tree_sitter import Node
 
     from daydream.review_result import JsonObject
 
@@ -37,6 +38,13 @@ _MAX_INDEX_BLOB_BYTES = 256 * 1024
 _SYMBOL_WINDOW_RADIUS = 12
 _MAX_FILES_PER_SYMBOL = 2
 FULFILL_WALL_BUDGET_S = 1.5
+
+
+class _Covered:
+    pass
+
+
+_COVERED = _Covered()
 _STRIP_LITERALS = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//.*|#.*')
 _IMPORT_LINE = re.compile(
     r"^\s*(?:"
@@ -48,6 +56,52 @@ _IMPORT_LINE = re.compile(
     r"(?:(?:const|let|var)\s+[^=]+=\s*)?require(?:_relative)?\s*[\(\"']"
     r")"
 )
+_COMMENT_OR_STRING = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*.*?\*/|/\*.*|//.*|'
+    r"#(?!\s*(?:define|if|ifdef|ifndef|elif|else|endif|undef|pragma)\b).*"
+)
+
+
+def _strip_comments(line: str, *, in_block: bool) -> tuple[str, bool]:
+    if in_block:
+        if (close := line.find("*/")) < 0:
+            return "", True
+        line, in_block = line[close + 2:], False
+    opened = False
+
+    def _replace(match: re.Match[str]) -> str:
+        nonlocal opened
+        token = match.group(0)
+        if token[0] in "\"'":
+            return token
+        if token.startswith("/*") and (len(token) < 4 or not token.endswith("*/")):
+            opened = True
+        return ""
+
+    return _COMMENT_OR_STRING.sub(_replace, line), opened
+
+
+def _has_code_word(line: str, idx: int, pattern: re.Pattern[str], root: Node | None, code: str) -> bool:
+    if root is not None:
+        return any(not is_in_ast_comment(root, idx, line, m.start(), m.end()) for m in pattern.finditer(line))
+    return pattern.search(code) is not None
+
+
+def _symbol_line(
+    lines: list[str], symbol: str, *, root: Node | None, skip_ranges: Sequence[tuple[int, int]],
+    allow_non_code: bool,
+) -> int | None:
+    pattern = re.compile(rf"(?<!\w){re.escape(symbol)}(?!\w)")
+    fallback: int | None = None
+    in_block = False
+    for idx, line in enumerate(lines, start=1):
+        code, in_block = ("", False) if root is not None else _strip_comments(line, in_block=in_block)
+        if symbol not in line or not pattern.search(line):
+            continue
+        if not any(lo <= idx <= hi for lo, hi in skip_ranges) and _has_code_word(line, idx, pattern, root, code):
+            return idx
+        fallback = idx if fallback is None else fallback
+    return fallback if allow_non_code else None
 
 
 def _delim_delta(line: str) -> int:
@@ -112,21 +166,24 @@ def _resolve_requested_path(
 
 def _symbol_window_block(
     path: str, side: Side, lines: list[str], symbol: str, seen: Collection[tuple[str, Side, int, int]],
-    *, allow_imports: bool = True,
-) -> Block | None:
+    *, allow_non_code: bool = True,
+) -> Block | _Covered | None:
     raw = "\n".join(lines).encode("utf-8")
     index = index_for_path(path, raw) if len(raw) <= _MAX_INDEX_BLOB_BYTES else None
     skip = index.import_ranges if index is not None else _heuristic_import_ranges(lines)
-    if (hit := word_line(lines, symbol, skip_ranges=skip, allow_skipped=allow_imports)) is None:
+    root = None if index is None else index.tree.root_node
+    if (hit := _symbol_line(lines, symbol, root=root, skip_ranges=skip, allow_non_code=allow_non_code)) is None:
         return None
     if any(p == path and s == side and lo <= hit <= hi for p, s, lo, hi in seen):
-        return None
+        return _COVERED
     start, end = max(1, hit - _SYMBOL_WINDOW_RADIUS), min(len(lines), hit + _SYMBOL_WINDOW_RADIUS)
     fitted = fit_whole_lines(lines, start, end, FULFILL_BLOCK_MAX_BYTES)
     if fitted is None or fitted[0] < hit:
         start, fitted = hit, fit_whole_lines(lines, hit, end, FULFILL_BLOCK_MAX_BYTES)
-    if fitted is None or fitted[0] < hit or (path, side, start, fitted[0]) in seen:
+    if fitted is None or fitted[0] < hit:
         return None
+    if (path, side, start, fitted[0]) in seen:
+        return _COVERED
     return ({"context": "requested_symbol", "symbol": symbol, "path": path, "side": side,
              "source_range": {"start": start, "end": fitted[0]}}, fitted[1])
 
@@ -237,35 +294,35 @@ class _FulfillCollector:
 
     def _scan_windows(  # noqa: PLR0913 -- bounded single-pass window scanner with side selection
         self, symbol: str, paths: Sequence[str], hits: int, *, limit: int, picked: set[str],
-        allow_imports: bool = True, side: Side | None = None,
+        allow_non_code: bool = True, side: Side | None = None,
     ) -> int:
         for raw_path in dict.fromkeys(paths):
             if hits >= limit or self.stop():
                 break
             if (loaded := self.load(raw_path, side=side)) is None or loaded[0] in picked:
                 continue
-            block = _symbol_window_block(
-                loaded[0], loaded[1], loaded[2], symbol, self.seen, allow_imports=allow_imports)
-            if block is not None and self.add(block):
+            res = _symbol_window_block(
+                loaded[0], loaded[1], loaded[2], symbol, self.seen, allow_non_code=allow_non_code)
+            if isinstance(res, _Covered) or (res is not None and self.add(res)):
                 picked.add(loaded[0])
                 hits += 1
         return hits
 
     def _fill_fallback_pass(
         self, symbol: str, buckets: Sequence[Sequence[str]], picked: set[str], *,
-        allow_imports: bool, side: Side | None = None,
+        allow_non_code: bool, side: Side | None = None,
     ) -> int:
         hits = 0
         for bucket in buckets:
             if hits >= _MAX_FILES_PER_SYMBOL or self.stop():
                 return hits
             hits = self._scan_windows(
-                symbol, bucket, hits, limit=hits + 1, picked=picked, allow_imports=allow_imports, side=side)
+                symbol, bucket, hits, limit=hits + 1, picked=picked, allow_non_code=allow_non_code, side=side)
         for bucket in buckets:
             if hits >= _MAX_FILES_PER_SYMBOL or self.stop():
                 return hits
             hits = self._scan_windows(
-                symbol, bucket, hits, limit=_MAX_FILES_PER_SYMBOL, picked=picked, allow_imports=allow_imports,
+                symbol, bucket, hits, limit=_MAX_FILES_PER_SYMBOL, picked=picked, allow_non_code=allow_non_code,
                 side=side)
         return hits
 
@@ -275,14 +332,15 @@ class _FulfillCollector:
     ) -> None:
         unseen_found = [p for p in dict.fromkeys(found) if p not in prioritized_set]
         buckets = (changed, unseen_found, direct_only)
-        picked: set[str] = set()
-        hits = self._fill_fallback_pass(symbol, buckets, picked, allow_imports=False)
+        fallback_old = old_paths or list(dict.fromkeys([*changed, *self._requested_paths]))
+        picked_new, picked_old = set[str](), set[str]()
+        hits = self._fill_fallback_pass(symbol, buckets, picked_new, allow_non_code=False)
         if hits == 0 and not self.stop():
-            hits = self._fill_fallback_pass(symbol, buckets, picked, allow_imports=True)
+            hits = self._fill_fallback_pass(symbol, (fallback_old,), picked_old, allow_non_code=False, side="old")
         if hits == 0 and not self.stop():
-            fallback_old = old_paths or list(dict.fromkeys([*changed, *self._requested_paths]))
-            if self._fill_fallback_pass(symbol, (fallback_old,), set(), allow_imports=False, side="old") == 0:
-                self._fill_fallback_pass(symbol, (fallback_old,), set(), allow_imports=True, side="old")
+            hits = self._fill_fallback_pass(symbol, buckets, picked_new, allow_non_code=True)
+        if hits == 0 and not self.stop():
+            self._fill_fallback_pass(symbol, (fallback_old,), picked_old, allow_non_code=True, side="old")
 
     def _add_one_symbol(
         self, symbol: str, changed: Sequence[str], direct_only: Sequence[str], *,

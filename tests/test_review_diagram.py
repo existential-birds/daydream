@@ -529,3 +529,87 @@ def test_ast_call_handles_dollar_ts_identifiers_and_whitespace_around_dot() -> N
     calls_by_line = {c["line"]: c["targets"] for c in by_path["a/mod.py"]["calls"]}
     assert calls_by_line[4] == ["a/mod.py"]
     assert set(calls_by_line[5]) == {"a/mod.py", "b/svc.py"}
+
+
+def test_ast_calls_handle_ts_go_rust_generics_and_optional_calls() -> None:
+    """AST call extraction detects TS/Go/Rust generic and optional calls without matching literal indexing."""
+    from daydream.tree_sitter_index import first_call_line, index_for_path  # noqa: PLC0415
+
+    ts_src = (
+        b"function run(obj: any, cb?: () => void) {\n"
+        b"  useQuery<Data>(req);\n"
+        b"  obj.parse<User>(x);\n"
+        b"  new Map<string, number>();\n"
+        b"  cb?.();\n"
+        b"  obj.optFn?.<Data>(req);\n"
+        b"}\n"
+    )
+    ts_idx = index_for_path("web/caller.ts", ts_src)
+    assert ts_idx is not None
+    ts_lines = ts_src.decode().splitlines()
+    assert first_call_line(ts_idx.tree.root_node, ts_lines, "useQuery") == 2
+    assert first_call_line(ts_idx.tree.root_node, ts_lines, "parse") == 3
+    assert first_call_line(ts_idx.tree.root_node, ts_lines, "Map") == 4
+    assert first_call_line(ts_idx.tree.root_node, ts_lines, "cb") == 5
+    assert first_call_line(ts_idx.tree.root_node, ts_lines, "optFn") == 6
+
+    go_src = (
+        b"package p\nfunc f() {\n"
+        b"  foo[T](x)\n"
+        b"  bar[T]()\n"
+        b"  pkg.Baz[int, string](x, y)\n"
+        b"  _ = handlers[0]()\n"
+        b"}\n"
+    )
+    go_idx = index_for_path("svc/caller.go", go_src)
+    assert go_idx is not None
+    go_lines = go_src.decode().splitlines()
+    assert first_call_line(go_idx.tree.root_node, go_lines, "foo") == 3
+    assert first_call_line(go_idx.tree.root_node, go_lines, "bar") == 4
+    assert first_call_line(go_idx.tree.root_node, go_lines, "Baz") == 5
+    assert first_call_line(go_idx.tree.root_node, go_lines, "handlers") is None
+
+    rs_src = (
+        b"fn f() {\n"
+        b"  load::<Item>();\n"
+        b"  items.collect::<Vec<_>>();\n"
+        b"  crate::store::fetch::<Row>();\n"
+        b"}\n"
+    )
+    rs_idx = index_for_path("src/caller.rs", rs_src)
+    assert rs_idx is not None
+    rs_lines = rs_src.decode().splitlines()
+    assert first_call_line(rs_idx.tree.root_node, rs_lines, "load") == 2
+    assert first_call_line(rs_idx.tree.root_node, rs_lines, "collect") == 3
+    assert first_call_line(rs_idx.tree.root_node, rs_lines, "fetch") == 4
+
+    # Skeleton extraction picks up cross-file generic and optional calls across TypeScript files.
+    files = {
+        "api/app.ts": (
+            "import { decode, notify } from '../lib/codec';\n"
+            "export function handle(raw: string, cb?: () => void) {\n"
+            "  const item = decode<User>(raw);\n"
+            "  notify?.(item);\n"
+            "  return item;\n"
+            "}\n"
+        ),
+        "lib/codec.ts": (
+            "export function decode<T>(raw: string): T { return JSON.parse(raw); }\n"
+            "export function notify(v: unknown): void {}\n"
+        ),
+    }
+
+    class _TsTree:
+        def read(self, path: str) -> bytes | None:
+            return files[path].encode() if path in files else None
+
+    skeleton = review_diagram_skeleton.extract_coordinate_skeleton(
+        Grounder(_TsTree(), {"api/app.ts": [(2, 6)], "lib/codec.ts": [(1, 2)]}),
+        ["api/app.ts", "lib/codec.ts"], {"api/app.ts": {"lib/codec.ts"}},
+        {"api/app.ts": [(2, 6)], "lib/codec.ts": [(1, 2)]},
+    )
+    assert skeleton is not None
+    by_path = {entry["path"]: entry for entry in cast("list[dict[str, Any]]", skeleton["files"])}
+    app_calls = {c["symbol"]: (c["line"], c["targets"]) for c in by_path["api/app.ts"]["calls"]}
+    assert app_calls["decode"] == (3, ["lib/codec.ts"])
+    assert app_calls["notify"] == (4, ["lib/codec.ts"])

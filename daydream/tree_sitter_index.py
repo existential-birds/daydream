@@ -8,7 +8,6 @@ an unknown name invalidates the whole query. JS uses the TS grammar and JSX uses
 from __future__ import annotations
 
 import importlib
-import re
 import time
 from dataclasses import dataclass, replace
 from functools import cache, cached_property, lru_cache
@@ -99,44 +98,108 @@ _CANDIDATES = {".py": (".py", "/__init__.py"), ".go": (".go",), ".rs": (".rs", "
                **dict.fromkeys((".ts", ".tsx", ".jsx"), (".ts", ".tsx", ".jsx", "/index.ts", "/index.tsx",
                                                          "/index.jsx"))}
 _GRAPH_BUILD_WALL_BUDGET_S = 5.0
-CALL_EXPR = re.compile(r"(?<![A-Za-z0-9_$])([A-Za-z_$][A-Za-z0-9_$]*)\s*\(")
-_CALL_IDENT_TYPES = frozenset({"identifier", "property_identifier", "field_identifier"})
 _CALL_NODE_TYPES = frozenset({"call", "call_expression", "new_expression"})
-_MEMBER_NODE_TYPES = frozenset({
-    "attribute", "member_expression", "selector_expression", "field_expression", "scoped_identifier",
+_CALL_LEAF_TYPES = frozenset({"identifier", "property_identifier", "field_identifier", "type_identifier"})
+_MEMBER_FIELDS: Mapping[str, tuple[str, str]] = {
+    "attribute": ("attribute", "object"),
+    "member_expression": ("property", "object"),
+    "selector_expression": ("field", "operand"),
+    "qualified_type": ("name", "package"),
+    "field_expression": ("field", "value"),
+    "scoped_identifier": ("name", "path"),
+}
+_GENERIC_FIELDS: Mapping[str, str] = {
+    "generic_function": "function",
+    "generic_type": "type",
+    "index_expression": "operand",
+}
+_LITERAL_INDEX_TYPES = frozenset({
+    "int_literal", "float_literal", "interpreted_string_literal", "raw_string_literal", "rune_literal",
 })
+_SELF_QUALIFIERS = frozenset({"self", "this", "cls", "Self"})
+_COMMENT_NODE_TYPES = frozenset({"comment", "line_comment", "block_comment", "doc_comment"})
 
 
-def is_ast_call(root: Node | None, line_no: int, text: str, start: int, end: int) -> bool:
-    """Return whether ``text[start:end]`` on 1-based *line_no* is an AST call callee (not comment/string/def)."""
+class CallSite(NamedTuple):
+    line: int
+    column: int
+    symbol: str
+    local_only: bool
+
+
+def _call_target(node: Node) -> Node | None:
+    if node.type in _CALL_NODE_TYPES:
+        return node.child_by_field_name("function") or node.child_by_field_name("constructor")
+    if node.type == "type_conversion_expression":
+        tp = node.child_by_field_name("type")
+        return tp if tp is not None and tp.type == "generic_type" else None
+    return None
+
+
+def _strip_generics(target: Node) -> Node | None:
+    while target.type in _GENERIC_FIELDS:
+        if target.type == "index_expression":
+            idx_node = target.child_by_field_name("index")
+            if idx_node is not None and idx_node.type in _LITERAL_INDEX_TYPES:
+                return None
+        nxt = target.child_by_field_name(_GENERIC_FIELDS[target.type])
+        if nxt is None:
+            return None
+        target = nxt
+    return target
+
+
+def _unwrap_callee(target: Node) -> tuple[Node, bool] | None:
+    unwrapped = _strip_generics(target)
+    if unwrapped is None:
+        return None
+    target, local_only = unwrapped, True
+    if target.type in _MEMBER_FIELDS:
+        leaf_field, qual_field = _MEMBER_FIELDS[target.type]
+        qual, leaf = target.child_by_field_name(qual_field), target.child_by_field_name(leaf_field)
+        if leaf is None:
+            return None
+        local_only = ("" if qual is None else _text(qual).strip()) in _SELF_QUALIFIERS
+        target = leaf
+    return (target, local_only) if target.type in _CALL_LEAF_TYPES else None
+
+
+def call_sites(root: Node | None) -> list[CallSite]:
+    """Return every AST-verified call site under *root* in source order (handles generics and optional chaining)."""
+    if root is None:
+        return []
+    found: list[CallSite] = []
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        stack.extend(reversed(node.children))
+        if (target := _call_target(node)) is not None and (callee := _unwrap_callee(target)) is not None:
+            leaf, local_only = callee
+            found.append(CallSite(leaf.start_point[0] + 1, leaf.start_point[1], _text(leaf), local_only))
+    found.sort(key=lambda c: (c.line, c.column))
+    return found
+
+
+def first_call_line(root: Node | None, lines: Sequence[str], symbol: str) -> int | None:
+    """Return the first 1-based line containing an AST-verified call to *symbol*, or ``None``."""
+    if root is None or not any(symbol in text for text in lines):
+        return None
+    return next((c.line for c in call_sites(root) if c.symbol == symbol), None)
+
+
+def is_in_ast_comment(root: Node | None, line_no: int, text: str, start: int, end: int) -> bool:
+    """Return whether ``text[start:end]`` on 1-based *line_no* lies inside a tree-sitter comment node."""
     if root is None:
         return False
     row = line_no - 1
     col0 = len(text[:start].encode("utf-8"))
     col1 = col0 + len(text[start:end].encode("utf-8"))
-    node = root.descendant_for_point_range((row, col0), (row, col1))
-    if (node is None or node.type not in _CALL_IDENT_TYPES
-            or node.start_point != (row, col0) or node.end_point != (row, col1)
-            or (parent := node.parent) is None):
-        return False
-    callee = parent if parent.type in _MEMBER_NODE_TYPES else node
-    call = parent.parent if callee is parent else parent
-    return call is not None and call.type in _CALL_NODE_TYPES and (
-        call.child_by_field_name("function") == callee or call.child_by_field_name("constructor") == callee
-    )
-
-
-def first_call_line(root: Node | None, lines: Sequence[str], symbol: str) -> int | None:
-    """Return the first 1-based line containing an AST-verified call to *symbol*, or ``None``."""
-    if root is None:
-        return None
-    for line_no, text in enumerate(lines, start=1):
-        if symbol in text and any(
-            m.group(1) == symbol and is_ast_call(root, line_no, text, m.start(1), m.end(1))
-            for m in CALL_EXPR.finditer(text)
-        ):
-            return line_no
-    return None
+    node: Node | None = root.descendant_for_point_range((row, col0), (row, col1))
+    while node is not None:
+        if node.type in _COMMENT_NODE_TYPES:
+            return True
+        node = node.parent
+    return False
 
 
 def enclosing_container(definitions: Sequence[Definition], inner: Definition) -> Definition | None:
@@ -157,16 +220,19 @@ def match_old_definitions(
     old_defs: Sequence[Definition], new_all: Sequence[Definition], new_targets: Sequence[Definition],
     seen_spans: set[tuple[int, int]],
 ) -> list[Definition]:
-    """Match each target definition in *new_targets* to its closest same-owner counterpart in *old_defs*."""
+    """Match each target definition in *new_targets* to its closest unseen same-owner counterpart in *old_defs*."""
     matched: list[Definition] = []
     for target in new_targets:
         owner = _owner_chain(new_all, target)
-        cands = [od for od in old_defs if od.name == target.name and _owner_chain(old_defs, od) == owner]
+        cands = [
+            od for od in old_defs
+            if (od.line, od.end_line) not in seen_spans and od.name == target.name
+            and _owner_chain(old_defs, od) == owner
+        ]
         if cands:
             best = min(cands, key=lambda od: abs(od.line - target.line))
-            if (span := (best.line, best.end_line)) not in seen_spans:
-                seen_spans.add(span)
-                matched.append(best)
+            seen_spans.add((best.line, best.end_line))
+            matched.append(best)
     return matched
 
 

@@ -1983,3 +1983,50 @@ def test_large_and_unindexed_import_only_files_do_not_crowd_out_real_symbol_wind
     # Malformed unclosed import does not mask subsequent usage lines.
     assert "big_unclosed.py" in resolved
     assert "RESULT = UNCLOSED_MARKER + 1" in resolved
+
+
+def test_match_old_overloads_and_removed_constant_prefers_old_over_new_import_or_comment(tmp_path: Path) -> None:
+    """Overloads match unseen old spans, and removed constants resolve side='old' ahead of new imports/comments."""
+    from daydream.tree_sitter_index import Definition, match_old_definitions  # noqa: PLC0415
+
+    # Two overloads in the same class where the second target is closer to the first old span than to the second.
+    old_defs = [Definition("Parser", 1, 12), Definition("parse", 2, 4), Definition("parse", 10, 12)]
+    new_all = [Definition("Parser", 1, 12), Definition("parse", 2, 4), Definition("parse", 5, 7)]
+    matched = match_old_definitions(old_defs, new_all, [new_all[1], new_all[2]], set())
+    assert [(d.name, d.line, d.end_line) for d in matched] == [("parse", 2, 4), ("parse", 10, 12)]
+
+    # Removed module constants OLD_FLAG and OLD_BIG_FLAG are still mentioned in new-side imports and comments.
+    padding = "# " + ("p" * 98) + "\n"
+    big_pad = padding * 2800
+    old_blobs = {
+        "pkg/mod.py": "OLD_FLAG = True\nOLD_BIG_FLAG = 42\n",
+    }
+    new_blobs = {
+        "pkg/mod.py": "# OLD_FLAG was removed here\nx = 1  # replaced OLD_FLAG\n",
+        "consumer.py": "from pkg.mod import OLD_FLAG\n",
+        "big_comment.py": "/* OLD_BIG_FLAG removed */\n" + big_pad + "// OLD_BIG_FLAG\n",
+        "live_code.py": 'VAL = ACTIVE_FLAG  # comment\nLABEL = "/* keep" + STR_FLAG\n',
+    }
+
+    def read_side(side: str, path: str) -> str | None:
+        return (old_blobs if side == "old" else new_blobs).get(path)
+
+    def find_files(needles: Sequence[str]) -> list[str]:
+        needle = needles[0]
+        return [p for p, body in new_blobs.items() if needle in body]
+
+    resolved = fulfill_context_need(
+        tmp_path, [], ["OLD_FLAG", "OLD_BIG_FLAG", "ACTIVE_FLAG", "STR_FLAG"],
+        read_side=read_side, find_files=find_files, changed_files=["pkg/mod.py"], token="tok",
+    )
+    assert resolved is not None
+    # Both removed constants must resolve from side="old" instead of new-side import/comment mentions.
+    assert '"side":"old"' in resolved
+    assert "OLD_FLAG = True" in resolved
+    assert "OLD_BIG_FLAG = 42" in resolved
+    assert "from pkg.mod import OLD_FLAG" not in resolved
+    assert "# OLD_FLAG was removed here" not in resolved
+    assert "/* OLD_BIG_FLAG removed */" not in resolved
+    # Real new-side code lines (even with inline comment or '/*' inside a string) still resolve on side="new".
+    assert "VAL = ACTIVE_FLAG" in resolved
+    assert 'LABEL = "/* keep" + STR_FLAG' in resolved

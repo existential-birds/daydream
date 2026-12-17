@@ -7,7 +7,6 @@ imports, direct callers, and matching test snippets, scaling per-target caps acr
 from __future__ import annotations
 
 import codecs
-import re
 import time
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
@@ -102,19 +101,6 @@ def fit_whole_lines(lines: list[str], start: int, end: int, max_bytes: int) -> t
     if fitted < lo:
         return None
     return fitted, "\n".join(lines[lo - 1:fitted])
-
-
-def word_line(lines: list[str], symbol: str, *,
-              skip_ranges: Sequence[Span] = (), allow_skipped: bool = True) -> int | None:
-    """Return the first 1-based line containing *symbol* as a whole word (preferring lines outside *skip_ranges*)."""
-    pattern = re.compile(rf"(?<!\w){re.escape(symbol)}(?!\w)")
-    fallback: int | None = None
-    for idx, line in enumerate(lines, start=1):
-        if symbol in line and pattern.search(line):
-            if not any(lo <= idx <= hi for lo, hi in skip_ranges):
-                return idx
-            fallback = idx if fallback is None else fallback
-    return fallback if allow_skipped else None
 
 
 def safe_frozen_path(repo: Path, raw_path: str) -> str | None:
