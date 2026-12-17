@@ -87,7 +87,8 @@ backends without host tools are refused before source preparation. `local=True` 
 base-to-final-working change described below. Committed capture excludes working-tree
 edits, external diff drivers and text conversion; inert materialization supplies raw
 Git blobs even when the original checkout uses filters/EOL conversion. The request also
-takes `hosted_policy`, `immutable_input`/`immutable_bundle`, opt-in `change_summary`,
+takes `hosted_policy`, `immutable_input`/`immutable_bundle` (or a caller-prepared
+`prepared_source`), opt-in `change_summary`,
 `risk` and [`diagram`](#sequence-diagram), [`operator_instructions`](#operator-instructions),
 [`repository_rules`](#repository-rules), and opt-in acceleration seams (`precompiled_context`,
 `prior_decisions`, and `one_shot`; see [assignment policy](#assignment-policy-and-work)).
@@ -127,12 +128,12 @@ dispatch is one native conversation:
   snapshots (which travel in the user prompt tail, while host tool results report live
   remaining capacity) and do not grow with the change (under 10 KiB with the default profile
   and no operator instructions), since Codex and Claude pass them as one command-line
-  argument ([Codex](#codex-host-tools)). Parallel sibling `discovery` dispatches share a
-  fresh per-round host token, and those with the same dispatch options
+  argument ([Codex](#codex-host-tools)). Parallel sibling `discovery` and `challenge` dispatches
+  share a fresh per-round host token, and those within the same round and dispatch options
   (`incremental_admission`, `supplied`, `advisory_hints`, `focused_cross`, and optional
   `operator_instructions`) produce byte-identical system prompts for KV prefix caching (with
   `advisory_hints` enabled uniformly across sibling discovery batches whenever System 1
-  prefetch ran), while `follow_up`, `cross_assignment`, and each `challenge` attempt mint
+  prefetch ran), while `follow_up`, `cross_assignment`, and separate challenge rounds mint
   fresh tokens; independent runs with the same profile and dispatch options share a
   byte-identical prefix up to the final host-token line. Prompt-tail dispatch and retry
   allocation snapshots are prefixed with the active host token. A `Limits:` paragraph states
@@ -141,7 +142,9 @@ dispatch is one native conversation:
   first message begins with it, and only the instructions announce it, so text a backend
   places before the message cannot claim it. One host line holds the assignment as
   canonical JSON with DEL, U+0085, U+2028 and U+2029 escaped: `kind`, `run_id`,
-  `analyzed_revision`, `captured_root`, the first catalog page, the work's
+  `analyzed_revision`, `captured_root` (a constant canonical root — `/workspace` for virtualized
+  and one-shot backends, `.` otherwise — keeping the host's ephemeral capture path internal to
+  host tools and scrubbers), the first catalog page, the work's
   responsibilities (`work`), its pending `claims` and the model-facing profile subset
   (`profile_name`, `profile_digest`, `profile_source`, `permissions`, `limits`, `navigation`,
   `assignment_policy`, and optional `historical_context` / `operator_instructions` /
@@ -403,7 +406,7 @@ may start concurrently during discovery in a forked trajectory (`committed-summa
 a spare slot is available with no discovery or challenge work waiting, on a standalone
 bounded ledger (four calls, at most 120 s within the review deadline) reconciled onto the
 review ledger when `Enrichments` adopts the result before sealing; otherwise it runs
-serially after risk and before diagrams. One fresh read-only invocation on the `change_summary`
+after confidence, concurrently with any other requested post-confidence enrichments (`risk` and `diagram`) in isolated evidence forks. One fresh read-only invocation on the `change_summary`
 (or `discovery`, `[phases.review]`) backend reads a
 token-framed packet of those files' diff excerpts (24 KiB water-filled, never PR
 title/body/context) and answers through `structured_output`: `overview` (1–600
@@ -434,8 +437,8 @@ GitHub enforces), not the grounded spec; `generator` is `{"id": "model", "versio
 and rendering. A requested diagram is eligible when the head side changes at least 3 non-test
 files in an indexable language (Python, TypeScript, JavaScript, Go, Rust) across at least 2 top-level
 directories, with at least one changed file importing a changed file in another; the import graph
-does not resolve JavaScript imports, so a change whose only crossing import is in `.js` is not eligible. After the
-challenge and the other enrichments, one fresh read-only call on the `discovery` backend
+does not resolve JavaScript imports, so a change whose only crossing import is in `.js` is not eligible. After challenge and confidence complete, one fresh read-only call on the `discovery` backend
+(or configured `diagram` backend), running concurrently with any requested `risk` and `change_summary` enrichments,
 authors a typed spec from a host-token-framed packet of the captured change (the change
 summary's diff packet, the changed code files and their head-side line ranges,
 never PR title, body or author context) and the captured head tree, which it reads with
@@ -802,11 +805,14 @@ A complete capture check costs time in proportion to the repository, so an admis
 (`review_admit` or the final submission) on Pi and Codex runs it on a worker thread when
 the request arrives, while the loop keeps serving other assignments; the synchronous
 callback then resolves the batch, reading each cited supporting blob, and installs
-without a second complete check. If the check failed, the callback repeats it on the loop
-and the admission fails `input_unavailable` with nothing installed. A change during that
-one callback's own resolution is therefore caught at sealing, not at that admission. These
-worker-thread checks, and the one each dispatch starts with, run one at a time under one
-lock. A lookup is not checked. A final submission rejected on its reserved start has still
+without a second complete check. If the off-loop check failed, the callback propagates that
+captured failure without re-running the check on the loop, and the admission fails
+`input_unavailable` with nothing installed. A change during that one callback's own resolution
+is therefore caught at sealing, not at that admission. Concurrent worker-thread checks, and
+the ones dispatches start with, coalesce in single-flight so callers within the same epoch
+share one in-flight validation while subsequent calls still run a fresh check; unchanged
+canonical `diff.patch` stat identity (`dev`, `ino`, `size`, `mtime_ns`) avoids re-hashing the
+patch on every check. A lookup is not checked. A final submission rejected on its reserved start has still
 paid for one check, so an assignment can pay for up to 32 of them beyond its charged
 starts. Direct binding callers run the check inside the callback, on the loop.
 
@@ -1055,7 +1061,11 @@ an empty `.git` directory, with which stock `grep` applies the tree's `.gitignor
 host materializes it (Daydream ships no materializer) without running a native or model
 process and without leaving Git storage behind. The review restores the bundle into private Git storage under
 `private_base/immutable-inputs/`, checks the identities below, and verifies that
-`source` holds exactly that tree, all before resolving a backend. It then reviews
+`source` holds exactly that tree, all before resolving a backend; embedders that already
+unpacked and verified the bundle into an `IsolatedRepo` under `private_base` may pass it as
+`prepared_source` (mutually exclusive with `immutable_bundle`) so `run_committed_review`
+revalidates confinement, inert environment, commit/tree identities, `review_diff_key`, and
+live tree integrity once without re-unbundling, leaving storage teardown to the caller. It then reviews
 `source` itself, never writing, renaming or removing anything in it or in its parent,
 and verifies it again before sealing; a change is recorded as an unfinished
 `source_integrity` stop, as for a [captured source](#captured-local-source). The
@@ -1297,11 +1307,9 @@ A binding may also declare charged nonterminal host tools (`HostTool`). Every ad
 serves them from one shared loopback endpoint (`backends/host_endpoint.py`): MCP over
 streamable HTTP at `/mcp` for Claude, Codex and Antigravity, and three JSON routes for Pi's single
 extension (`pi_extension.ts`). Pi registers
-them with `executionMode: "sequential"`, so the supported Pi
-version runs every tool call of a generation that calls one in order, stock reads
-included: one host request is open at a time, the endpoint's bound of three connections
-is never reached, and no request waits behind a host callback past its transport
-allowance. `/call` charges and serves each host call exactly once under its native
+read-only non-mutating host tools (`review_source`) with `executionMode: "parallel"` so
+independent lookups in a generation run concurrently, while mutating and terminal host tools
+(`review_admit`, `structured_output`) stay strictly `"sequential"`. `/call` charges and serves each host call exactly once under its native
 identity, and `/admit` charges every other native start, under the same readiness,
 authority, deadline and correlation rules. Read-only tools never mutate domain state; mutating tools
 install at the same synchronous boundary as acceptance, and their unexpected

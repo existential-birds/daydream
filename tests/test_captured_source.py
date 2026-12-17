@@ -2,28 +2,45 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import os
 import shutil
+import subprocess
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
 
+from daydream.git import blob_reader
+from daydream.git.blob_reader import close_reader
 from daydream.git.models import (
+    BinarySource,
     FrozenSourceRejected,
     GitError,
+    MissingSource,
     PathAbsentError,
     SnapshotPreparationError,
+    TextSource,
     TooLargeSource,
     blob_bytes,
 )
 from daydream.git.repo import GitRepo
-from daydream.git.snapshot import capture_source
+from daydream.git.snapshot import (
+    capture_source,
+    inert_env,
+    prepare_immutable_source,
+    read_blob,
+    validate_prepared_immutable_source,
+)
 from daydream.git.worktree_state import writable_copy
+from daydream.review_result import ImmutableReviewInput
 from tests.harness.git_helpers import commit, git, init_repo, write_and_stage
 
 if TYPE_CHECKING:
-    import subprocess
     from pathlib import Path
+
+    from daydream.git.snapshot import IsolatedRepo
 
 
 @pytest.fixture
@@ -276,14 +293,298 @@ def test_local_capture_requires_materialized_skip_worktree_contents(
         before, b"value = 2\n", False)
 
 
-def test_capture_allows_native_index_stat_refresh(source: tuple[Path, str, str], tmp_path: Path) -> None:
+def test_capture_allows_native_index_stat_refresh(
+    source: tuple[Path, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Allowed native Git inspection may refresh index stat/cache bytes without changing source."""
     repo, base, head = source
     before = _source_state(repo)
     captured = capture_source(repo, tmp_path / "captured", base_sha=base, head_sha=head, local=True)
+    ls_files_calls = 0
+    real_run = GitRepo.run
+
+    def counting_run(self: GitRepo, *args: str, input: bytes | None = None, timeout: float | None = 30,
+                     retries: int = 0, check: str | None = None) -> subprocess.CompletedProcess[bytes]:
+        nonlocal ls_files_calls
+        if args and args[0] == "ls-files":
+            ls_files_calls += 1
+        return real_run(self, *args, input=input, timeout=timeout, retries=retries, check=check)
+
+    monkeypatch.setattr(GitRepo, "run", counting_run)
+    # Unchanged .git/index bytes skip spawning git ls-files on repeated validate() calls.
+    captured.validate()
+    captured.validate()
+    assert ls_files_calls == 0
     inventory = git(captured.root, "ls-files", "-t", "-v", "--stage", "-z")
+    # Force an index stat refresh by touching mtime without altering bytes, then running git status.
+    subject = captured.root / "subject.py"
+    info = subject.stat()
+    os.utime(subject, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
     assert git(captured.root, "status", "--porcelain", env={"GIT_OPTIONAL_LOCKS": "1"}) == ""
     assert (git(captured.root, "ls-files", "-t", "-v", "--stage", "-z"),
             blob_bytes(captured.read("new", "subject.py"))[1]) == (inventory, b"value = 1\n")
     captured.validate()
+    assert ls_files_calls == 1
+    captured.validate()
+    assert ls_files_calls == 1
+    captured.close()
     assert (_source_state(repo), (repo / "subject.py").read_bytes()) == (before, b"value = 1\n")
+
+
+def _build_immutable_input(repo: Path, base: str, head: str, *, bundle_sha256: str | None = None,
+                           head_tree_override: str | None = None) -> ImmutableReviewInput:
+    env = inert_env(repo)
+    diff = GitRepo(repo, env).run(
+        f"--attr-source={head}", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+        "--src-prefix=a/", "--dst-prefix=b/", base, head, "--", check="diff failed",
+    ).stdout.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return ImmutableReviewInput({
+        "schema_version": 1,
+        "provenance": {
+            "repository": "acme/widget", "pr_number": 7, "head_sha": head,
+            "requested_base_sha": base, "comparison_base_sha": base,
+            "title": "Fix bug", "body": "", "context": "",
+        },
+        "materialization": {
+            "kind": "exact", "head_sha": head, "requested_base_sha": base, "comparison_base_sha": base,
+            "head_tree_sha": head_tree_override or git(repo, "rev-parse", f"{head}^{{tree}}"),
+            "comparison_tree_sha": git(repo, "rev-parse", f"{base}^{{tree}}"),
+            "review_diff_key": hashlib.sha256(diff.encode()).hexdigest(),
+            "bundle_sha256": bundle_sha256,
+        },
+    })
+
+
+class _StubBatchProc:
+    def __init__(self, payload: bytes = b"") -> None:
+        self.stdin = io.BytesIO()
+        self.stdout = io.BytesIO(payload)
+        self.stderr = io.BytesIO(b"")
+
+    def poll(self) -> int | None:
+        return None
+
+    def kill(self) -> None:
+        pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        del timeout
+        return 0
+
+
+def _assert_blob_classifications(captured: IsolatedRepo, max_blob: int) -> None:
+    text = captured.read("new", "subject.py")
+    empty = captured.read("new", "empty.txt")
+    exe = captured.read("new", "run.sh")
+    old_text = captured.read("old", "subject.py")
+    binary = captured.read("new", "bin.dat")
+    oversized = captured.read("new", "huge.bin")
+    assert isinstance(text, TextSource)
+    assert isinstance(empty, TextSource)
+    assert isinstance(exe, TextSource)
+    assert isinstance(old_text, TextSource)
+    assert isinstance(binary, BinarySource)
+    assert isinstance(oversized, TooLargeSource)
+    assert (text.content, text.mode, empty.content, exe.mode, old_text.content, binary.content, oversized.size) == (
+        b"value = 1\n", "100644", b"", "100755", b"value = 0\n", b"\x80\xff\x00", max_blob + 1)
+    assert (captured.read("new", "unchanged"), captured.read("new", "missing.py"),
+            captured.read("new", "link.py"), captured.read("new", "submod")) == (
+        MissingSource(absent=False), MissingSource(absent=True),
+        MissingSource(absent=False), MissingSource(absent=False))
+    with pytest.raises(GitError, match="invalid frozen source revision"):
+        read_blob(captured.git, "not-a-sha", "subject.py")
+    with pytest.raises(FrozenSourceRejected, match="invalid frozen source selector"):
+        captured.read("new", "../subject.py")
+
+
+def _seed_blob_variety(repo: Path, base: str, max_blob: int) -> str:
+    files: dict[str, str | bytes] = {"bin.dat": b"\x80\xff\x00", "empty.txt": "", "run.sh": "#!/bin/sh\necho hi\n",
+                                     "huge.bin": bytes(max_blob + 1)}
+    write_and_stage(repo, files)
+    git(repo, "update-index", "--chmod=+x", "run.sh")
+    (repo / "link.py").symlink_to("subject.py")
+    git(repo, "add", "link.py")
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{base},submod")
+    return commit(repo, "blob variety")
+
+
+def _assert_batch_protocol_edges(direct: GitRepo, head: str, oid: str, max_blob: int,
+                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    real_popen = subprocess.Popen
+    for payload in (b"", f"{oid} missing\n".encode(), f"{oid} tree 10\n".encode(), f"{oid} blob 10\nshort".encode()):
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, _p=payload, **kw: (
+            _StubBatchProc(_p) if a and isinstance(a[0], list) and "cat-file" in a[0] else real_popen(*a, **kw)))
+        with pytest.raises(GitError, match="frozen source blob unavailable"):
+            read_blob(direct, head, "subject.py")
+    over = f"{oid} blob {max_blob + 1}\n".encode()
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: (
+        _StubBatchProc(over) if a and isinstance(a[0], list) and "cat-file" in a[0] else real_popen(*a, **kw)))
+    too_large = read_blob(direct, head, "subject.py")
+    assert isinstance(too_large, TooLargeSource)
+    assert (too_large.oid, too_large.size) == (oid, max_blob + 1)
+
+
+def _assert_prepared_worker_isolation(prepared: IsolatedRepo, monkeypatch: pytest.MonkeyPatch) -> None:
+    spawn_kwargs: list[dict[str, object]] = []
+    real_popen = subprocess.Popen
+
+    def spy_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        if args and isinstance(args[0], list) and "cat-file" in args[0]:
+            spawn_kwargs.append(dict(kwargs))
+        proc: subprocess.Popen[bytes] = real_popen(*args, **kwargs)  # type: ignore[call-overload]
+        return proc
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(subprocess, "Popen", spy_popen)
+        assert isinstance(prepared.read("new", "subject.py"), TextSource)
+    assert len(spawn_kwargs) == 1
+    assert spawn_kwargs[0]["cwd"] == os.sep
+    child_env = spawn_kwargs[0]["env"]
+    assert isinstance(child_env, dict)
+    assert "GIT_DIR" in child_env
+    assert "GIT_WORK_TREE" not in child_env
+
+
+def _assert_flaky_retry_and_protocol_edges(
+    repo: Path, head: str, max_blob: int, monkeypatch: pytest.MonkeyPatch,
+    spy_popen: object, ls_tree_calls_fn: object,
+) -> None:
+    real_popen = subprocess.Popen
+    eof_remaining = 1
+    direct = GitRepo(repo)
+
+    def flaky_popen(*args: object, **kwargs: object) -> object:
+        nonlocal eof_remaining
+        if args and isinstance(args[0], list) and "cat-file" in args[0] and eof_remaining > 0:
+            eof_remaining -= 1
+            return _StubBatchProc()
+        assert callable(spy_popen)
+        return spy_popen(*args, **kwargs)
+
+    try:
+        monkeypatch.setattr(subprocess, "Popen", flaky_popen)
+        retried = read_blob(direct, head, "subject.py")
+        assert isinstance(retried, TextSource)
+        assert callable(ls_tree_calls_fn)
+        assert (retried.content, ls_tree_calls_fn()) == (b"value = 1\n", 1)
+        monkeypatch.setattr(subprocess, "Popen", real_popen)
+        close_reader(direct)
+        _assert_batch_protocol_edges(direct, head, retried.oid, max_blob, monkeypatch)
+    finally:
+        close_reader(direct)
+
+
+def test_blob_reader_caches_trees_reuses_and_recovers_batch_worker(
+    source: tuple[Path, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """read_blob caches ls-tree per revision, reuses one cat-file --batch worker, recovers EOF, and closes cleanly."""
+    repo, base, _ = source
+    max_blob = 64
+    monkeypatch.setattr(blob_reader, "MAX_BLOB_BYTES", max_blob)
+    head = _seed_blob_variety(repo, base, max_blob)
+    captured = capture_source(repo, tmp_path / "captured", base_sha=base, head_sha=head, local=False)
+
+    ls_tree_calls = 0
+    real_run, real_popen = GitRepo.run, subprocess.Popen
+    procs: list[subprocess.Popen[bytes]] = []
+
+    def spy_run(self: GitRepo, *args: str, input: bytes | None = None, timeout: float | None = 30,
+                retries: int = 0, check: str | None = None) -> subprocess.CompletedProcess[bytes]:
+        nonlocal ls_tree_calls
+        if args and args[0] == "ls-tree":
+            ls_tree_calls += 1
+        return real_run(self, *args, input=input, timeout=timeout, retries=retries, check=check)
+
+    def spy_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        proc: subprocess.Popen[bytes] = real_popen(*args, **kwargs)  # type: ignore[call-overload]
+        if args and isinstance(args[0], list) and "cat-file" in args[0]:
+            procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(GitRepo, "run", spy_run)
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
+
+    # Trees were seeded during capture: multiple blob reads spawn 0 ls-tree calls and 1 cat-file --batch worker.
+    _assert_blob_classifications(captured, max_blob)
+    assert (ls_tree_calls, len(procs)) == (0, 1)
+
+    # Killing the worker between reads cleanly restarts it on the next read.
+    procs[0].kill()
+    procs[0].wait(timeout=5)
+    recovered = captured.read("new", "helper.py")
+    assert isinstance(recovered, TextSource)
+    assert (recovered.content, len(procs)) == (b"helper = 0\n", 2)
+
+    # Mid-flight EOF retries cleanly; persistent EOF and protocol edge cases fail closed on one reused GitRepo.
+    _assert_flaky_retry_and_protocol_edges(repo, head, max_blob, monkeypatch, spy_popen, lambda: ls_tree_calls)
+
+    # IsolatedRepo.close() terminates and reaps the live worker and is idempotent.
+    captured.close()
+    assert procs[1].poll() is not None
+    captured.close()
+
+
+def _assert_prepared_rejections(
+    prepared: IsolatedRepo, source: tuple[Path, str, str], identity: ImmutableReviewInput,
+    private_base: Path, tmp_path: Path,
+) -> None:
+    repo, base, head = source
+    other_private = tmp_path / "other-private"
+    other_private.mkdir()
+    base_env = prepared.git.env or {}
+    wrong_tree = _build_immutable_input(repo, base, head, head_tree_override="0" * 40)
+    cases: list[tuple[object, ImmutableReviewInput, Path, str]] = [
+        ("bad", identity, private_base, "IsolatedRepo"),
+        (prepared, identity, other_private, "not confined"),
+        (replace(prepared, git=GitRepo(prepared.root, None)), identity, private_base, "not inert"),
+        (replace(prepared, git=GitRepo(prepared.root, {**base_env, "GIT_CONFIG_NOSYSTEM": "0"})),
+         identity, private_base, "not inert"),
+        (replace(prepared, git=GitRepo(prepared.root, {**base_env, "LC_ALL": "en_US.UTF-8"})),
+         identity, private_base, "not inert"),
+        (replace(prepared, git=GitRepo(prepared.root, {**base_env, "GIT_CONFIG_PARAMETERS": "'core.fsmonitor=true'"})),
+         identity, private_base, "not inert"),
+        (replace(prepared, git=GitRepo(tmp_path, base_env)), identity, private_base, "do not match storage"),
+        (replace(prepared, diff=prepared.diff + "\n"), identity, private_base, "identity mismatch"),
+        (replace(prepared, source_id="a" * 64), identity, private_base, "identity mismatch"),
+        (replace(prepared, files=()), identity, private_base, "tree, commit, or file identity mismatch"),
+        (prepared, wrong_tree, private_base, "tree, commit, or file identity mismatch"),
+    ]
+    for candidate, ident, pbase, pattern in cases:
+        with pytest.raises(GitError, match=pattern):
+            validate_prepared_immutable_source(candidate, repo, ident, private_base=pbase)  # type: ignore[arg-type]
+    (prepared.root / "subject.py").write_text("value = 999\n")
+    with pytest.raises(GitError, match="changed"):
+        validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
+
+
+def test_validate_prepared_immutable_source(
+    source: tuple[Path, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """validate_prepared_immutable_source accepts valid prepared repos, isolates worker cwd, and fails closed."""
+    repo, base, head = source
+    private_base = tmp_path / "private"
+    private_base.mkdir()
+    identity = _build_immutable_input(repo, base, head)
+    with prepare_immutable_source(repo, identity, private_base / "immutable-inputs" / "non-bundle") as prepared:
+        validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
+        _assert_prepared_worker_isolation(prepared, monkeypatch)
+        _assert_prepared_rejections(prepared, source, identity, private_base, tmp_path)
+
+    # Bundle mode: in-place materialized tree with empty .git passes, non-empty .git fails closed.
+    bundle_path = tmp_path / "input.bundle"
+    git(repo, "bundle", "create", str(bundle_path), "HEAD", base)
+    bundle_identity = _build_immutable_input(
+        repo, base, head, bundle_sha256=hashlib.sha256(bundle_path.read_bytes()).hexdigest())
+    materialized = tmp_path / "materialized"
+    materialized.mkdir()
+    for rel in git(repo, "ls-tree", "-r", "--name-only", head).splitlines():
+        target = materialized / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((repo / rel).read_bytes())
+    (materialized / ".git").mkdir()
+    with prepare_immutable_source(materialized, bundle_identity, private_base / "immutable-inputs" / "bundled",
+                                  bundle=bundle_path) as bundled:
+        validate_prepared_immutable_source(bundled, materialized, bundle_identity, private_base=private_base)
+        (materialized / ".git/stray").write_text("x")
+        with pytest.raises(GitError, match=r"empty \.git"):
+            validate_prepared_immutable_source(bundled, materialized, bundle_identity, private_base=private_base)

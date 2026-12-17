@@ -98,19 +98,24 @@ class McpHostEndpoint(HostToolEndpoint):
     async def admitted[T](self, name: object, callback: Callable[[], T]) -> T:
         """Serve one call synchronously on the loop, after the binding's slow check for a mutating one.
 
-        The check runs on a worker thread, so the loop serves other requests meanwhile. A failed
-        check is left to the callback, which repeats and reports it.
+        The check runs on a worker thread, so the loop serves other requests meanwhile. Any failure
+        is captured on ``binding.validation_error`` for the callback to consume without re-running on the loop.
         """
         tool = self.binding.host_tools.get(name) if isinstance(name, str) else None
         is_submit = name == NATIVE_SUBMIT
-        if self.binding.validate is not None and (is_submit or (tool is not None and tool.mutating)):
-            with self.binding.submitting() if is_submit else nullcontext(), suppress(Exception):
-                await asyncio.to_thread(self.binding.validate)
-                self.binding.validated = True
+        if (validate := self.binding.validate) is not None and (is_submit or (tool is not None and tool.mutating)):
+            with self.binding.submitting() if is_submit else nullcontext():
+                try:
+                    await asyncio.to_thread(validate)
+                except Exception as exc:  # noqa: BLE001 -- consumed synchronously by the callback on the loop
+                    self.binding.validation_error = exc
+                else:
+                    self.binding.validated = True
         try:
             return callback()
         finally:
             self.binding.validated = False
+            self.binding.validation_error = None
 
     def description(self, name: str) -> str:
         """Model-facing summary of one served tool; the instructions carry its contract."""

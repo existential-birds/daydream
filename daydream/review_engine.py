@@ -142,19 +142,15 @@ class Review(ReviewTables):
         historical: Mapping[str, str] | None = None,
         non_behavioral: Mapping[str, HostNonBehavioralDecision] | None = None,
         cached: Mapping[str, HostCachedUnchangedDecision] | None = None,
-        skipped: Mapping[str, FastPath] | None = None,
-        repository_rules: RepositoryRules | None = None,
+        skipped: Mapping[str, FastPath] | None = None, repository_rules: RepositoryRules | None = None,
     ) -> None:
-        self.inputs, self.run_id, self.subject, self.root = inputs, run_id, subject, root
+        self.inputs, self.run_id, self.subject, self.root, self.repository_rules = (
+            inputs, run_id, subject, root, repository_rules)
         self.worktree_snapshot: str | None = None
-        self.repository_rules = repository_rules
         self.allowed_rule_ids = frozenset() if repository_rules is None else repository_rules.ids
         self.targets = {target.target_id: target for target in inputs.targets}
-        self.files = {target.file for target in inputs.targets}
-        self.decisions: dict[str, TargetDecision] = {}
-        non_behavioral = non_behavioral or {}
-        cached = cached or {}
-        skipped = skipped or {}
+        self.files, self.decisions = {target.file for target in inputs.targets}, dict[str, TargetDecision]()
+        non_behavioral, cached, skipped = non_behavioral or {}, cached or {}, skipped or {}
         for target in inputs.targets:
             refs: list[SourceRef] = list(target.source_options[:MAX_REFS])
             if target.binary:
@@ -168,27 +164,39 @@ class Review(ReviewTables):
                     model=fast.model, p_non_behavioral=fast.probability, p_cross_file=fast.secondary,
                     threshold=fast.threshold, evidence_refs=refs)
         self.claims: dict[str, Claim] = {}
-        self.attempts: dict[str, Attempt] = {}
-        self.log: list[AttemptRecord | HostStop] = []
-        self.owners: dict[str, str] = {}
-        self.calibrated: dict[tuple[str, int], str] = {}
+        self.attempts, self.log = dict[str, Attempt](), list[AttemptRecord | HostStop]()
+        self.owners, self.calibrated = dict[str, str](), dict[tuple[str, int], str]()
         self.cross_noop: JsonObject | None = None
         self.allowed_tools: frozenset[str] | None = None
         self.confidence: ConfidenceResult | None = None
         self.risk: RiskResult | None = None
         self.change_summary: ChangeSummaryResult | None = None
         self.diagram: DiagramResult | None = None
-        self.sealed = False
-        self.provenance = ClaimProvenance()
-        self.navigator = Navigator(self, historical or {})
-        self._checking = threading.Lock()
-        self._source_lock = threading.Lock()
+        self.sealed, self.provenance, self.navigator = False, ClaimProvenance(), Navigator(self, historical or {})
+        self._check_lock, self._source_lock = threading.Lock(), threading.Lock()
+        self._inflight: tuple[threading.Event, list[BaseException]] | None = None
         self._source_cache: dict[tuple[Side, str, str | None], str | None] = {}
 
     def check(self) -> None:
-        """The complete input check, one worker thread at a time."""
-        with self._checking:
+        """The complete input check, coalescing concurrent worker threads into one flight."""
+        with self._check_lock:
+            if leader := (flight := self._inflight) is None:
+                self._inflight = flight = (threading.Event(), [])
+        if not leader:
+            flight[0].wait()
+            if flight[1]:
+                err = flight[1][0]
+                raise SanctionedInputUnavailable(str(err)) if isinstance(err, SanctionedInputUnavailable) else err
+            return
+        try:
             self.inputs.revalidate()
+        except BaseException as exc:
+            flight[1].append(exc)
+            raise
+        finally:
+            with self._check_lock:
+                self._inflight = None
+            flight[0].set()
 
     def source_text(self, side: Side, path: str) -> str | None:
         """Frozen UTF-8 regular blob text for *path* on *side* (cached per snapshot), or ``None`` if unavailable."""
@@ -267,25 +275,20 @@ class Review(ReviewTables):
             raise ValueError("cross_assignment can be skipped only after every local target is covered")
         self.cross_noop = meta
 
-    def _match_attempt_rules(
-        self, kind: AttemptKind, targets: Sequence[str], claim_uids: Iterable[str]
-    ) -> RepositoryRules | None:
+    def _match_attempt_rules(self, kind: AttemptKind, targets: Sequence[str],
+                             claim_uids: Iterable[str]) -> RepositoryRules | None:
         """Snapshot repository rules whose scope matches at least one changed file assigned to an attempt."""
         if self.repository_rules is None:
             return None
         if kind == "challenge":
             claims = [self.claims[uid] for uid in claim_uids if uid in self.claims]
             files = {c.payload.file for c in claims} | {
-                ref.path for c in claims for ref in c.payload.evidence_refs if isinstance(ref, AssignedRef)
-            }
+                ref.path for c in claims for ref in c.payload.evidence_refs if isinstance(ref, AssignedRef)}
         else:
             files = {self.targets[t].file for t in targets}
             if kind == "cross_assignment":
-                files |= {
-                    target.file
-                    for tid, target in self.targets.items()
-                    if (decision := self.decisions.get(tid)) is None or decision.status not in HOST_STATUSES
-                }
+                files |= {target.file for tid, target in self.targets.items()
+                          if (d := self.decisions.get(tid)) is None or d.status not in HOST_STATUSES}
         return self.repository_rules.for_files(files)
 
     def open(self, attempt_id: str, *, budget: BudgetLedger, reserves: Mapping[str, float] | None,
@@ -310,6 +313,12 @@ class Review(ReviewTables):
         attempt.binding = binding
         return binding, schema
 
+    def _check_binding(self, binding: HostToolBinding) -> None:
+        if binding.validation_error is not None:
+            raise binding.validation_error
+        if not binding.validated:
+            self.check()
+
     def _admit(self, attempt: Attempt, value: JsonObject, *, final: bool) -> JsonObject:
         binding = attempt.bound()
         binding.ensure_open()
@@ -325,8 +334,7 @@ class Review(ReviewTables):
                                  worktree_snapshot=self.worktree_snapshot)
         batch = validate(self, attempt, model.model_validate(value, strict=False), sources)
         try:
-            if not binding.validated:
-                self.inputs.revalidate()
+            self._check_binding(binding)
         except SanctionedInputUnavailable as exc:
             raise HostToolFatal("Captured review input is unavailable", code="input_unavailable") from exc
         return self._install(attempt, batch, final=final)
@@ -439,5 +447,4 @@ class Review(ReviewTables):
         return bool(self.executed() & INVESTIGATION_KINDS)
 
     def phase_stops(self, kinds: Iterable[str]) -> list[StopRecord]:
-        wanted = set(kinds)
-        return [entry.stop for entry in self.log if entry.stop is not None and entry.kind in wanted]
+        return [entry.stop for entry in self.log if entry.stop is not None and entry.kind in set(kinds)]

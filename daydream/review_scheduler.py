@@ -31,7 +31,7 @@ from daydream.json_utils import canonical_json
 from daydream.observability.spans import record_stop
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_capacity import MIN_WORK_CALLS, DispatchSpec, Reserves, ReviewChange, ReviewPlan, Window
-from daydream.review_dispatch_prompt import compose_first_message
+from daydream.review_dispatch_prompt import VIRTUAL_WORKSPACE_ROOT, compose_first_message
 from daydream.review_engine import LARGEST_TOOL_RESULT_BYTES, Review
 from daydream.review_enrichments import Enrichments
 
@@ -146,7 +146,8 @@ class Schedule:
         try:
             await self.system1.prefetch(self.review, self.batches, decompose=b.decompose, ledger=b.local)
             enrichments = Enrichments(self.review, self.backends, self.settings, b.ledger, self.plan.system1_env,
-                                      self.plan.requested, self.diff_by_file, self.system1.import_graph)
+                                      self.plan.requested, self.diff_by_file, self.system1.import_graph,
+                                      slot=self._gate.priority_slot)
             concurrent = ("change_summary" in self.plan.requested and bool(self.batches)
                           and self._gate.can_share(discovery, enrichments.summary_backend))
             async with cap.concurrent_summary(self._gate, enrichments.summary_backend, self._discovery_entered,
@@ -241,8 +242,8 @@ class Schedule:
         self.review.host_stop(kind, stop)
 
     @contextmanager
-    def _discovery_tokens(self, kind: str, attempt_ids: Sequence[str]) -> Iterator[None]:
-        if kind != "discovery":
+    def _shared_round_tokens(self, kind: str, attempt_ids: Sequence[str]) -> Iterator[None]:
+        if kind not in {"discovery", "challenge"}:
             yield
             return
         self._round_tokens.update(dict.fromkeys(attempt_ids, secrets.token_hex(16)))
@@ -268,7 +269,7 @@ class Schedule:
                 unsupported.append(exc)
 
         with (self._gate.priority_batch(backend, len(attempt_ids)) as batch,
-              self._discovery_tokens(kind, attempt_ids)):
+              self._shared_round_tokens(kind, attempt_ids)):
             if kind == "discovery":
                 self._discovery_entered.set()
             async with anyio.create_task_group() as group:
@@ -330,9 +331,9 @@ class Schedule:
             return False
         budget = dispatch.budget or dispatch.parent.carve(f"committed:{attempt.kind}", limit=dispatch.allocation)
         self._announce(attempt, "one_shot", budget, supply=dispatch.supply, assignment_id=dispatch.assignment_id)
-        token = self._round_tokens.pop(attempt.attempt_id, secrets.token_hex(16))
+        token = self._round_tokens.pop(attempt.attempt_id, None) or secrets.token_hex(16)
         instructions, prompt = await self._first_message(
-            attempt, token, supply=dispatch.supply, incremental=False, one_shot=True, preinlined=preinlined)
+            attempt, token, supply=dispatch.supply, incremental=False, preinlined=preinlined)
         outcome = await oneshot.run_one_shot_attempt(
             cfg, review, attempt, instructions=instructions, prompt=prompt, budget=budget, reserves=dispatch.reserves,
             recorded_system_prompt=self._recorded(attempt), env=self.plan.system1_env, keep_ownership=True)
@@ -366,7 +367,7 @@ class Schedule:
 
     async def _dispatch_multi(self, attempt_id: str, dispatch: DispatchSpec) -> None:
         review, attempt = self.review, self.review.attempts[attempt_id]
-        token = self._round_tokens.pop(attempt_id, secrets.token_hex(16))
+        token = self._round_tokens.pop(attempt_id, None) or secrets.token_hex(16)
         preinlined = self._preinlined.pop(attempt_id, None)
         route, backend = self.system1.route(attempt, self.backends)
         budget = self._multi_budget(attempt, route, dispatch)
@@ -380,7 +381,7 @@ class Schedule:
         try:
             await anyio.to_thread.run_sync(review.check)
             instructions, prompt = await self._first_message(
-                attempt, token, supply=dispatch.supply, incremental=incremental, preinlined=preinlined)
+                attempt, token, supply=dispatch.supply, incremental=incremental, backend=backend, preinlined=preinlined)
             phase = DaydreamPhase.CHALLENGE if attempt.kind == "challenge" else DaydreamPhase.REVIEW
             async with phase_scope(phase, stage=f"committed-{attempt.kind.replace('_', '-')}"):
                 stop = agent.stop_of(await agent.run_agent(
@@ -433,9 +434,10 @@ class Schedule:
                            route=route if self.system1.routed else None)
 
     async def _first_message(self, attempt: Attempt, token: str, *, supply: bool, incremental: bool,
-                             one_shot: bool = False,
+                             backend: Backend | None = None,
                              preinlined: Sequence[tuple[JsonObject, str]] | None = None) -> tuple[str, str]:
+        captured_root = VIRTUAL_WORKSPACE_ROOT if backend is None or backend.capabilities.captured_source_reads else "."
         return await compose_first_message(
             self.review, self.settings, self.system1, attempt, token, self.diff_by_file, supply=supply,
-            incremental=incremental, one_shot=one_shot, precompiled=self.plan.prepared.precompiled,
-            operator=self.plan.guidance.operator, preinlined=preinlined)
+            incremental=incremental, one_shot=backend is None, precompiled=self.plan.prepared.precompiled,
+            operator=self.plan.guidance.operator, preinlined=preinlined, captured_root=captured_root)

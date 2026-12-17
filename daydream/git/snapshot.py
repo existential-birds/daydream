@@ -1,6 +1,4 @@
-"""``IsolatedRepo``: fresh Git storage under an inert environment (no system/global config, hooks or filters;
-raw checkout reads attributes from the empty tree), built from copied objects (committed capture, operator
-checkout), a frozen bundle (immutable input) or a stable synthetic working-tree commit (local capture)."""
+"""``IsolatedRepo``: fresh inert Git storage built from copied objects, a frozen bundle, or a local snapshot."""
 
 from __future__ import annotations
 
@@ -16,33 +14,32 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel
 
+from daydream.git.blob_reader import MAX_BLOB_BYTES, close_reader, reader_for
 from daydream.git.models import (
     FULL_SHA_RE,
-    BinarySource,
-    CapturedFile,
     FrozenSourceRejected,
     GitError,
-    MissingSource,
     SnapshotPreparationError,
     SourceTooLargeError,
-    TextSource,
-    TooLargeSource,
     source_git_dir,
     source_head,
 )
 from daydream.git.object_store import RERUN, SourceUnstable, copy_object_store
-from daydream.git.repo import GitRepo, decode_diff, is_runtime_artifact, literal, require_confined
+from daydream.git.repo import GitRepo, decode_diff, is_runtime_artifact, require_confined
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
 
+    from daydream.git.models import CapturedFile
     from daydream.review_result import ImmutableReviewInput
 
-MAX_BLOB_BYTES = 8 * 1024 * 1024
 _MAX_SOURCE_BYTES = 256 * 1024 * 1024
 _MAX_OBJECT_BYTES = 2 * 1024 * 1024 * 1024
 _MAX_FILES = 100_000
 _REGULAR = frozenset({"100644", "100755"})
+_INERT_REQUIRED = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_NO_REPLACE_OBJECTS": "1",
+                   "GIT_TERMINAL_PROMPT": "0", "GIT_ATTR_NOSYSTEM": "1", "LC_ALL": "C"}
+_PREPARED_ENV_KEYS = frozenset({"PATH", "HOME", "XDG_CONFIG_HOME", "GIT_DIR", "GIT_WORK_TREE", *_INERT_REQUIRED})
 _DIFF = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/")
 _EXCLUDES = ("--", ".", ":(exclude).daydream", ":(exclude).review-output.md")
 _EMPTY_TREE = {40: "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
@@ -54,12 +51,8 @@ _SYNTHETIC = {f"GIT_{who}_{key}": value for who in ("AUTHOR", "COMMITTER")
 def inert_env(home: Path, *, base: Mapping[str, str] | None = None, git_dir: Path | None = None,
               work_tree: Path | None = None) -> dict[str, str]:
     """A clean Git environment: only ``PATH`` survives from ``base``; storage may be named explicitly."""
-    env = {
-        "PATH": (os.environ if base is None else base).get("PATH", os.defpath), "HOME": str(home),
-        "XDG_CONFIG_HOME": str(home / ".inert-config"), "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0",
-        "GIT_ATTR_NOSYSTEM": "1", "LC_ALL": "C",
-    }
+    env = {"PATH": (os.environ if base is None else base).get("PATH", os.defpath), "HOME": str(home),
+           "XDG_CONFIG_HOME": str(home / ".inert-config"), **_INERT_REQUIRED}
     if git_dir is not None:
         env |= {"GIT_DIR": str(git_dir), "GIT_WORK_TREE": str(work_tree or git_dir.parent)}
     return env
@@ -68,8 +61,8 @@ def inert_env(home: Path, *, base: Mapping[str, str] | None = None, git_dir: Pat
 def _init(root: Path, sha: str, base: Mapping[str, str] | None = None) -> GitRepo:
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     git = GitRepo(root, inert_env(root, base=base))
-    algorithm = "sha256" if len(sha) == 64 else "sha1"
-    git.run("init", "--quiet", "--template=", f"--object-format={algorithm}", ".", check="git init failed")
+    git.run("init", "--quiet", "--template=", f"--object-format={'sha256' if len(sha) == 64 else 'sha1'}", ".",
+            check="git init failed")
     (root / ".git" / "info").mkdir()
     (root / ".git" / "info" / "exclude").write_text(".daydream/\n.review-output.md\n")
     return git
@@ -78,30 +71,16 @@ def _init(root: Path, sha: str, base: Mapping[str, str] | None = None) -> GitRep
 def _inventory(git: GitRepo, revision: str, max_blob: int = _MAX_SOURCE_BYTES) -> list[tuple[str, str, str]]:
     """Bounded ``(mode, oid, path)`` entries of a commit; size limits apply to blobs only."""
     entries = git.entries("ls-tree", "-r", "-l", revision)
-    if len(entries) > _MAX_FILES or sum(entry.size or 0 for entry in entries) > _MAX_SOURCE_BYTES or any(
-            (entry.size or 0) > max_blob for entry in entries):
+    if (len(entries) > _MAX_FILES or sum(e.size or 0 for e in entries) > _MAX_SOURCE_BYTES
+            or any((e.size or 0) > max_blob for e in entries)):
         raise SourceTooLargeError("source files exceed the supported size or count")
+    reader_for(git).seed_tree(revision, entries)
     return [(entry.mode, entry.oid, entry.path) for entry in entries]
 
 
 def read_blob(git: GitRepo, revision: str, path: str) -> CapturedFile:
     """Classify one exact path at a full commit ID, reading bytes only for bounded regular blobs."""
-    if not FULL_SHA_RE.fullmatch(revision):
-        raise GitError("invalid frozen source revision")
-    if not path or path.startswith("/") or "\\" in path or "\0" in path or {"", ".", ".."} & set(path.split("/")):
-        raise FrozenSourceRejected("invalid frozen source selector")
-    found = [e for e in git.entries("ls-tree", "-l", revision, "--", literal(path)) if e.path == path]
-    if not found or found[0].mode not in _REGULAR:
-        under = found if found else git.entries("ls-tree", revision, "--", literal(path + "/"))
-        return MissingSource(absent=not under)
-    if ((entry := found[0]).size or 0) > MAX_BLOB_BYTES:
-        return TooLargeSource(oid=entry.oid, size=entry.size or 0)
-    body = git.run("cat-file", "blob", entry.oid, retries=2, check="frozen source blob unavailable").stdout
-    try:
-        body.decode("utf-8")
-    except UnicodeDecodeError:
-        return BinarySource(oid=entry.oid, content=body)
-    return TextSource(oid=entry.oid, content=body, mode=entry.mode)
+    return reader_for(git).read_blob(revision, path)
 
 
 @dataclass(frozen=True)
@@ -116,6 +95,7 @@ class IsolatedRepo:
     files: tuple[str, ...]
     source_id: str | None = None
     _metadata: tuple[bytes, ...] = field(default=(), repr=False)
+    _index_cache: list[bytes] = field(default_factory=list, repr=False, compare=False)
 
     def revision_for(self, side: str) -> str:
         """The identity label refs use: base for ``old``; captured working identity or head for ``new``."""
@@ -127,21 +107,33 @@ class IsolatedRepo:
         self.revision_for(side)
         return read_blob(self.git, self.base_sha if side == "old" else self.revision, path)
 
-    def validate(self) -> None:
-        """Reject reviewed-tree or storage changes; ignored output passes only under the accepted rules."""
+    def close(self) -> None:
+        close_reader(self.git)
+
+    def _verify_metadata(self) -> None:
         try:
-            metadata = _metadata(self.git)
+            head_files, index_bytes = _storage_bytes(self.git)
+            if len(self._metadata) != 4 or head_files != self._metadata[:3]:
+                raise GitError("isolated source Git metadata integrity failed")
+            if not self._index_cache or index_bytes != self._index_cache[0]:
+                flags = self.git.run("ls-files", "-t", "-v", "--stage", "-z", check="isolated index unavailable").stdout
+                if flags != self._metadata[-1]:
+                    raise GitError("isolated source Git metadata integrity failed")
+                if (_storage(self.git) / "index").read_bytes() == index_bytes:
+                    self._index_cache[:] = [index_bytes]
         except OSError as exc:
             raise GitError("isolated source storage is unavailable") from exc
-        if metadata != self._metadata:
-            raise GitError("isolated source Git metadata integrity failed")
-        status = self.git.run(f"--attr-source={_EMPTY_TREE[len(self.head_sha)]}", "status", "--porcelain=v1", "-z",
-                              "--untracked-files=all", "--ignored=matching", "--ignore-submodules=all",
-                              check="isolated source status unavailable").stdout
+
+    def validate(self) -> None:
+        """Reject reviewed-tree or storage changes; ignored output passes only under the accepted rules."""
+        self._verify_metadata()
+        status = self.git.run("--no-optional-locks", f"--attr-source={_EMPTY_TREE[len(self.head_sha)]}",
+                              "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching",
+                              "--ignore-submodules=all", check="isolated source status unavailable").stdout
         changed = sorted(os.fsdecode(item[3:]) for item in status.split(b"\0") if item and (
             not item.startswith(b"!! ") or item.rstrip(b"/").rsplit(b"/", 1)[-1] in {b"!! .gitignore", b".gitignore"}))
         # Metadata-only entries (skip-worktree) are never materialized; anything at their path is a change.
-        changed += [os.fsdecode(path) for flag, _, path in (record.partition(b"\t") for record in metadata[-1]
+        changed += [os.fsdecode(path) for flag, _, path in (record.partition(b"\t") for record in self._metadata[-1]
                     .split(b"\0")) if flag[:2] == b"S " and os.path.lexists(self.root / os.fsdecode(path))]
         if changed:
             raise GitError(f"captured native source population changed at {changed[0]!r}")
@@ -151,10 +143,9 @@ def _storage(git: GitRepo) -> Path:
     return Path(git.env["GIT_DIR"]) if git.env and "GIT_DIR" in git.env else git.root / ".git"
 
 
-def _metadata(git: GitRepo) -> tuple[bytes, ...]:
-    """Storage files plus the index inventory with its flags (stat refreshes may rewrite the index)."""
-    flags = git.run("ls-files", "-t", "-v", "--stage", "-z", check="isolated index unavailable").stdout
-    return (*((_storage(git) / name).read_bytes() for name in ("HEAD", "config", "info/exclude")), flags)
+def _storage_bytes(git: GitRepo) -> tuple[tuple[bytes, ...], bytes]:
+    s = _storage(git)
+    return tuple((s / name).read_bytes() for name in ("HEAD", "config", "info/exclude")), (s / "index").read_bytes()
 
 
 def _nul(paths: Sequence[str]) -> bytes:
@@ -166,11 +157,14 @@ def _materialize(git: GitRepo, revision: str, *, write: bool = True) -> None:
     inventory = _inventory(git, revision)
     git.run("read-tree", revision, check="isolated read-tree failed")
     written = {p for mode, _, p in inventory if mode in _REGULAR or (not write and mode == "120000")}
-    if write:
-        git.run(f"--attr-source={_EMPTY_TREE[len(revision)]}", "checkout-index", "-z", "--stdin",
-                input=_nul(sorted(written)), check="isolated checkout failed")
     if hidden := [p for _, _, p in inventory if p not in written]:
         git.run("update-index", "-z", "--skip-worktree", "--stdin", input=_nul(hidden), check="index update failed")
+    attrs = f"--attr-source={_EMPTY_TREE[len(revision)]}"
+    if write:
+        git.run(attrs, "checkout-index", "-u", "-z", "--stdin", input=_nul(sorted(written)),
+                check="isolated checkout failed")
+    else:
+        git.run(attrs, "update-index", "-q", "--refresh", "--ignore-submodules")
     (_storage(git) / "HEAD").write_text(revision + "\n")
 
 
@@ -179,11 +173,13 @@ def _accept(git: GitRepo, base: str, head: str, revision: str, *, exclude: Seque
     """Materialize ``revision`` (or adopt a tree in place) and freeze its diff; ``exclude=None`` is immutable."""
     _materialize(git, revision, write=write)
     paths = ["--"] if exclude is None else [*_EXCLUDES, *(f":(exclude){path}" for path in exclude)]
-    diff = _review_diff(git, base, revision, paths)
-    files = git.paths("diff", "--name-only", base, revision, *paths)
+    diff, files = _review_diff(git, base, revision, paths), git.paths("diff", "--name-only", base, revision, *paths)
     source_id = None if revision == head else hashlib.sha256(json.dumps(
         {"version": 2, "base": base, "revision": revision, "exclude": list(exclude or ())}).encode()).hexdigest()
-    accepted = IsolatedRepo(git.root, git, base, head, revision, diff, tuple(files), source_id, _metadata(git))
+    head_files, index_bytes = _storage_bytes(git)
+    flags = git.run("ls-files", "-t", "-v", "--stage", "-z", check="isolated index unavailable").stdout
+    accepted = IsolatedRepo(git.root, git, base, head, revision, diff, tuple(files), source_id,
+                            (*head_files, flags), [index_bytes])
     accepted.validate()
     return accepted
 
@@ -251,11 +247,8 @@ def _local_revision(git: GitRepo, source: Path, head_sha: str) -> str:
     before = {path: _fingerprint(source / path) for path in population}
     if sum((source / p).lstat().st_size for p, fp in before.items() if fp and stat.S_ISREG(fp[0])) > _MAX_SOURCE_BYTES:
         raise SourceTooLargeError("captured source population exceeds the supported 256 MiB limit")
-    lines = []
-    for path in population:
-        entry = _native_entry(git, source, path, gitlinks)
-        if entry is not None:
-            lines.append(f"{entry[0]} {entry[1]}\t{path}".encode("utf-8", "surrogateescape") + b"\0")
+    lines = [f"{entry[0]} {entry[1]}\t{path}".encode("utf-8", "surrogateescape") + b"\0"
+             for path in population if (entry := _native_entry(git, source, path, gitlinks)) is not None]
     if _population(user)[0] != population or user.head_sha() != head_sha or any(
             _fingerprint(source / path) != fingerprint for path, fingerprint in before.items()):
         raise SourceUnstable(RERUN)
@@ -277,8 +270,8 @@ def _refuse_tracked_artifacts(git: GitRepo, *revisions: str) -> None:
 def _capture_once(source: Path, destination: Path, base_sha: str, head_sha: str, scope: Sequence[str], *,
                   local: bool) -> IsolatedRepo:
     git = _init(destination, head_sha)
-    copy_object_store(source_git_dir(source)[1], destination / ".git", max_files=_MAX_FILES,
-                      max_bytes=_MAX_OBJECT_BYTES)
+    copy_object_store(source_git_dir(source)[1], destination / ".git",
+                      max_files=_MAX_FILES, max_bytes=_MAX_OBJECT_BYTES)
     _require_commits(git, base_sha, head_sha)
     _refuse_tracked_artifacts(git, base_sha, head_sha)
     revision = _local_revision(git, source, head_sha) if local else head_sha
@@ -365,15 +358,10 @@ def _restore_identity(git: GitRepo, local: _Materialization, bundle: bytes | Non
 def prepare_immutable_source(source: Path, identity: ImmutableReviewInput, destination: Path, *,
                              bundle: Path | None = None,
                              environment: Mapping[str, str] | None = None) -> Iterator[IsolatedRepo]:
-    """Prove the supplied identity and yield the reviewed isolated source; storage is removed on exit.
-
-    With a bundle, ``source`` must be exactly its materialized head tree (raw blobs, modes and symlinks
-    plus an empty ``.git``) and is reviewed in place. Without one, the operator checkout supplies objects
-    and refs (read under the inert environment), must hold the head tree's raw bytes, and a private copy
-    is reviewed.
-    """
+    """Prove *identity* and yield the reviewed isolated source (in place with a bundle, else a private copy)."""
     local = _Materialization.model_validate(identity.to_dict()["materialization"])
-    data, marker, head = local.frozen_bundle(bundle), source / ".git", local.head_sha
+    data, head = local.frozen_bundle(bundle), local.head_sha
+    isolated: IsolatedRepo | None = None
     try:
         _init(destination, head, environment)
         work_tree = source if bundle is not None else destination
@@ -385,18 +373,78 @@ def prepare_immutable_source(source: Path, identity: ImmutableReviewInput, desti
             if source_head(git_dir, common) != head:
                 raise GitError("immutable source checkout HEAD differs from requested local head")
         _restore_identity(git, local, data)
+        del data
         if bundle is None:
             checkout = GitRepo(source, {**env, "GIT_WORK_TREE": str(source)})
-            checkout.run("read-tree", head, check="immutable source head unavailable")
             attrs = f"--attr-source={_EMPTY_TREE[len(head)]}"
+            checkout.run("read-tree", head, check="immutable source head unavailable")
             checkout.run(attrs, "update-index", "-q", "--refresh", "--ignore-submodules")
             if checkout.run(attrs, "diff-files", "--quiet", "--ignore-submodules=all").returncode != 0:
                 raise GitError("immutable source checkout differs from captured raw bytes or modes")
-        elif marker.is_symlink() or not marker.is_dir() or any(marker.iterdir()):
+        elif not _empty_git_marker(source):
             raise GitError("an in-place source must be the materialized head tree with an empty .git")
         isolated = _accept(git, local.comparison_base_sha, head, head, exclude=None, write=bundle is None)
         if hashlib.sha256(isolated.diff.encode()).hexdigest() != local.review_diff_key:
             raise GitError("immutable review diff identity mismatch")
         yield isolated
     finally:
+        if isolated is not None:
+            isolated.close()
         shutil.rmtree(destination, ignore_errors=True)
+
+
+def _empty_git_marker(source: Path) -> bool:
+    marker = source / ".git"
+    with suppress(OSError):
+        return not marker.is_symlink() and marker.is_dir() and not any(marker.iterdir())
+    return False
+
+
+def _check_prepared_env(git: GitRepo, storage_dir: Path, resolved_root: Path) -> None:
+    env = git.env
+    if (env is None or set(env) != _PREPARED_ENV_KEYS
+            or any(env.get(key) != expected for key, expected in _INERT_REQUIRED.items())):
+        raise GitError("prepared immutable source environment is not inert")
+    try:
+        paths = tuple(Path(p).resolve(strict=True) for p in (env["GIT_DIR"], env["GIT_WORK_TREE"], git.root))
+    except OSError as exc:
+        raise GitError("prepared immutable source environment paths are invalid") from exc
+    if paths != (storage_dir, resolved_root, resolved_root):
+        raise GitError("prepared immutable source environment paths do not match storage")
+
+
+def _check_prepared_root(local: _Materialization, storage_dir: Path, root: Path, source: Path, private: Path) -> None:
+    if not storage_dir.is_relative_to(private) or storage_dir == private:
+        raise GitError("prepared immutable source storage is not confined to private_base")
+    if local.bundle_sha256 is None:
+        if not root.is_relative_to(private) or root == private:
+            raise GitError("prepared immutable source root is not confined to private_base")
+    elif root != source or not _empty_git_marker(source):
+        raise GitError("an in-place source must be the materialized head tree with an empty .git")
+
+
+def validate_prepared_immutable_source(prepared: IsolatedRepo, source: Path, identity: ImmutableReviewInput, *,
+                                       private_base: Path) -> None:
+    """Verify a caller-prepared ``IsolatedRepo`` matches *identity*, stays confined, and passes live validation."""
+    if not isinstance(prepared, IsolatedRepo):
+        raise GitError("prepared immutable source must be an IsolatedRepo")
+    local = _Materialization.model_validate(identity.to_dict()["materialization"])
+    try:
+        resolved_source, resolved_private = source.resolve(strict=True), private_base.resolve(strict=True)
+        storage_dir, resolved_root = _storage(prepared.git).resolve(strict=True), prepared.root.resolve(strict=True)
+    except OSError as exc:
+        raise GitError("prepared immutable source paths are unavailable") from exc
+    _check_prepared_root(local, storage_dir, resolved_root, resolved_source, resolved_private)
+    _check_prepared_env(prepared.git, storage_dir, resolved_root)
+    if ((prepared.base_sha, prepared.head_sha, prepared.revision, prepared.source_id)
+            != (local.comparison_base_sha, local.head_sha, local.head_sha, None)
+            or hashlib.sha256(prepared.diff.encode()).hexdigest() != local.review_diff_key):
+        raise GitError("prepared immutable source identity mismatch")
+    oids = prepared.git.read(
+        "rev-parse", "HEAD", f"{local.head_sha}^{{tree}}", f"{local.comparison_base_sha}^{{tree}}",
+        f"{local.requested_base_sha}^{{commit}}", check="prepared immutable commits unavailable").splitlines()
+    if (oids != [local.head_sha, local.head_tree_sha, local.comparison_tree_sha, local.requested_base_sha]
+            or tuple(prepared.git.paths("diff", "--name-only", local.comparison_base_sha, local.head_sha, "--"))
+            != prepared.files):
+        raise GitError("prepared immutable source tree, commit, or file identity mismatch")
+    prepared.validate()

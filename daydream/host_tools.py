@@ -62,6 +62,7 @@ class HostToolBinding:
         self.calls = self.rejections = self.denied_starts = self.prompt_bytes = self._submitting = 0
         self.protected_submission = options.get("protected_submission", False)
         self.validate, self.validated = options.get("validate"), False
+        self.validation_error: Exception | None = None
         self.state: state.BindingState[HostToolFatal] = state.Closed()
         self.native_settled = self.cleanup_complete = self._session_active = self._cleanup_failed = False
         self._final_charged = False

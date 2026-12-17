@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import uuid
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
@@ -69,6 +70,7 @@ _DEFAULT_PROVIDER = "nous"
 _HOSTED_FLAGS = ("--no-approve", "--no-mcp", "--no-prompt-templates", "--no-themes")
 _API_KEY_ENV = {"openrouter": "OPENROUTER_API_KEY", "zai": "ZAI_API_KEY", "nous": "NOUS_API_KEY"}
 _AUTH = TypeAdapter(dict[str, Soft[dict[object, JsonValue]]])
+_VERSION_CACHE: dict[tuple[str, str, int, int, int, int, str], str] = {}
 _PREAMBLE = """\
 You are an efficient coding agent.
 Each call must resolve a specific unanswered question; every allowance is a ceiling, not a target.
@@ -158,6 +160,20 @@ def _digest(path: Path) -> str | None:
         return hashlib.sha256(path.read_bytes()).hexdigest()
     except FileNotFoundError:
         return None
+
+
+def _version_cache_key(command: str, env: dict[str, str]) -> tuple[str, str, int, int, int, int, str] | None:
+    """Stat-keyed identity of *command* on *env*'s PATH, or None when unresolvable."""
+    path_env = env.get("PATH", "")
+    found = shutil.which(command, path=path_env)
+    if found is None or not Path(found).is_absolute():
+        return None
+    try:
+        resolved = Path(found).resolve(strict=True)
+        info = resolved.stat()
+    except OSError:
+        return None
+    return (command, str(resolved), info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size, path_env)
 
 
 @dataclass(frozen=True)
@@ -253,12 +269,17 @@ class PiBackend:
     async def _mismatch(self, command: str, expected: str, env: dict[str, str], cwd: Path,
                         deadline: float) -> str | None:
         """What ``command --version`` reported, unless exactly *expected*."""
+        key = _version_cache_key(command, env)
+        if key is not None and (cached := _VERSION_CACHE.get(key)) is not None:
+            return None if cached == expected else repr(cached[:64])
         timeout = max(0.0, min(host_policy.SETUP_TIMEOUT_S, deadline - clock.monotonic()))
         try:
             code, lines = await self._driver.probe([command, "--version"], env, cwd=cwd, timeout_s=timeout)
         except (OSError, ValueError) as exc:
             return f"failed to start ({type(exc).__name__})"
         if code == 0 and lines == [expected]:
+            if key is not None:
+                _VERSION_CACHE[key] = expected
             return None
         return "timed out" if code is None else f"exit {code}" if code else repr(" ".join(lines)[:64])
 
@@ -299,8 +320,10 @@ class PiBackend:
         packet: dict[str, object] = {}
         if endpoint is not None:
             schemas, allowed = endpoint.schemas(), endpoint.binding.allowed_tools
+            parallel = sorted(name for name, tool in endpoint.binding.host_tools.items() if not tool.mutating)
             packet.update(schemas=schemas, descriptions={name: endpoint.description(name) for name in schemas},
                           host={"url": endpoint.url, "authorization": "Bearer " + endpoint.token},
+                          parallel_tools=parallel,
                           **({} if allowed is None else {"allowed_tools": sorted(allowed)}))
         elif isinstance(request.output, JsonOutput) and request.output.validate and request.schema is not None:
             packet.update(schemas={"structured_output": request.schema}, descriptions={

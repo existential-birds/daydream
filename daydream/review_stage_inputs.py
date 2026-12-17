@@ -84,7 +84,7 @@ class StageInputs:
                 self.captured.validate()
             except (GitError, OSError) as exc:
                 raise inputs.SanctionedInputUnavailable(f"captured source changed or is unavailable: {exc}") from exc
-        if inputs.capture_diff_reference(self.canonical.label, self.canonical.path) != self.canonical:
+        if not self.canonical.unchanged():
             raise inputs.SanctionedInputUnavailable("sanctioned canonical diff changed after capture")
 
     def options(self) -> dict[str, AssignedRef]:
@@ -201,6 +201,7 @@ class SourceResolver:
         self.subject, self.root, self.options, self.captured = subject, root, options, captured
         self.worktree_snapshot = worktree_snapshot
         self._lines: dict[tuple[str, str], int] = {}
+        self._repo: GitRepo | None = None
 
     def resolve(self, selectors: list[AssignedSelector | SupportingSelector], *, own: frozenset[str] | None = None,
                 require_assigned: bool = True) -> list[SourceRef]:
@@ -281,7 +282,9 @@ class SourceResolver:
             if self.worktree_snapshot is None:
                 raise _UnfrozenWorktree
             revision = self.worktree_snapshot
-        return GitRepo(self.root), revision
+        if self._repo is None:
+            self._repo = GitRepo(self.root)
+        return self._repo, revision
 
     def read_captured(self, side: str, path: str) -> CapturedFile:
         """Read one frozen source blob without live fallback; raises ``_UnfrozenWorktree`` or ``GitError``."""
