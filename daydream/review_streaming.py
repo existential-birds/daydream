@@ -213,17 +213,18 @@ def analyze_cross_boundaries(
 
 async def run_with_overlapping_cross(
     boundary: CrossBoundary, batches: Sequence[Sequence[str]], review: Review, signal: Signal,
-    run_local: Callable[[], Awaitable[None]], run_cross: Callable[[], Awaitable[None]],
+    run_local: Callable[[], Awaitable[None]], run_cross: Callable[[], Awaitable[bool]],
 ) -> bool:
     """Run local discovery alongside an overlapping cross-assignment once boundary targets settle."""
-    started = False
-    unsupported: list[UnsupportedHostedPolicy] = []
+    started, unsupported = False, list[UnsupportedHostedPolicy]()
 
     async def cross_task(scope: anyio.CancelScope) -> None:
-        nonlocal started
+        async def _dispatch() -> None:
+            nonlocal started
+            started = await run_cross()
+
         if await signal.wait_unless(lambda: boundary.ready_for_overlap(batches, review)):
-            started = True
-            await _run_guarded(run_cross, unsupported, scope=scope)
+            await _run_guarded(_dispatch, unsupported, scope=scope)
 
     async with anyio.create_task_group() as group:
         group.start_soon(partial(_run_guarded, run_local, unsupported, signal.close, scope=group.cancel_scope))

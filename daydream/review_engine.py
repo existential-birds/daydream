@@ -190,7 +190,7 @@ class Review(ReviewTables):
             return []
         try:
             return [*self._cached(self._files_cache, (side, norm, self.worktree_snapshot),
-                                  lambda: list(self._resolver().files_with_all(side, words, timeout=timeout)))]
+                                  lambda: self._resolver().require_files_with_all(side, words, timeout=timeout))]
         except (GitError, OSError):
             return []
 

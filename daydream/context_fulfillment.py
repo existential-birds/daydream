@@ -41,42 +41,64 @@ _MAX_FILES_PER_SYMBOL = 2
 FULFILL_WALL_BUDGET_S = 1.5
 
 
-class _Covered:
-    pass
+class _Covered: ...
 
 
 _COVERED = _Covered()
-_STRIP_LITERALS = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//.*|#.*')
+_Q1 = r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
+_TDQ, _TSQ = r'"""(?:\\.|[^\\])*?"""|(?P<open_tdq>""".*)', r"'''(?:\\.|[^\\])*?'''|(?P<open_tsq>'''.*)"
+_BT, _BLK = r'`(?:\\.|[^`\\])*`|(?P<open_bt>`.*)', r'/\*.*?\*/|(?P<open_blk>/\*.*)|//.*'
+_STRIP_LITERALS = re.compile(f"{_Q1}|//.*|#.*")
 _IMPORT_LINE = re.compile(
-    r"^\s*(?:"
-    r"import(?:\s|\{|\()|"
-    r"from\s+\S+\s+import\b|"
-    r"(?:pub(?:\([^)]*\))?\s+)?use\s+[\w:.\\{]|"
-    r"using\s+[\w:.]|"
-    r"#\s*include\b|"
-    r"(?:(?:const|let|var)\s+[^=]+=\s*)?require(?:_relative)?\s*[\(\"']"
-    r")"
+    r"^\s*(?:import(?:\s|\{|\()|from\s+\S+\s+import\b|(?:pub(?:\([^)]*\))?\s+)?use\s+[\w:.\\{]|"
+    r"using\s+[\w:.]|#\s*include\b|(?:(?:const|let|var)\s+[^=]+=\s*)?require(?:_relative)?\s*[\(\"'])"
 )
-_C_PREPROCESSOR_SUFFIXES = frozenset({".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"})
-_NON_CODE_HASH = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|/\*.*?\*/|/\*.*|//.*|#.*')
-_NON_CODE_C = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*.*?\*/|/\*.*|//.*')
+_PY_SUFFIXES = frozenset({".py", ".pyi"})
+_SLASH_ONLY_SUFFIXES = frozenset({
+    ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".kt", ".swift", ".cs", ".dart", ".scala",
+})
+_NON_CODE_PY = re.compile(f"{_TDQ}|{_TSQ}|{_Q1}|#.*")
+_NON_CODE_SLASH = re.compile(f"{_TDQ}|{_Q1}|{_BT}|{_BLK}")
+_NON_CODE_GO = re.compile(f"{_Q1}|`[^`]*`|(?P<open_bt>`.*)|{_BLK}")
+_NON_CODE_MIXED = re.compile(f"{_TDQ}|{_TSQ}|{_Q1}|{_BT}|{_BLK}|#.*")
+_OPEN_DELIM = {"open_tdq": '"""', "open_tsq": "'''", "open_bt": "`", "open_blk": "*/"}
 
 
-def _strip_non_code(line: str, *, in_block: bool, c_preproc: bool) -> tuple[str, bool]:
-    if in_block:
-        if (close := line.find("*/")) < 0:
-            return "", True
-        line, in_block = line[close + 2:], False
-    opened = False
+def _non_code_pattern(path: str) -> tuple[re.Pattern[str], bool]:
+    suffix = PurePosixPath(path).suffix.lower()
+    if suffix == ".go":
+        return _NON_CODE_GO, True
+    if suffix in _PY_SUFFIXES:
+        return _NON_CODE_PY, False
+    return (_NON_CODE_SLASH if suffix in _SLASH_ONLY_SUFFIXES else _NON_CODE_MIXED), False
+
+
+def _find_close(line: str, delim: str, *, raw_backtick: bool) -> int:
+    if delim == "*/" or (delim == "`" and raw_backtick):
+        return line.find(delim)
+    idx, end = 0, len(line)
+    while idx < end:
+        if line.startswith(delim, idx):
+            return idx
+        idx += 2 if line[idx] == "\\" else 1
+    return -1
+
+
+def _strip_non_code(
+    line: str, *, state: str | None, pattern: re.Pattern[str], raw_backtick: bool,
+) -> tuple[str, str | None]:
+    if state is not None:
+        if (close := _find_close(line, state, raw_backtick=raw_backtick)) < 0:
+            return "", state
+        line = line[close + len(state):]
+    opened: str | None = None
 
     def _replace(match: re.Match[str]) -> str:
         nonlocal opened
-        token = match.group(0)
-        if token.startswith("/*") and (len(token) < 4 or not token.endswith("*/")):
-            opened = True
+        opened = _OPEN_DELIM.get(match.lastgroup or "", opened)
         return ""
 
-    pattern = _NON_CODE_C if c_preproc else _NON_CODE_HASH
     return pattern.sub(_replace, line), opened
 
 
@@ -90,16 +112,16 @@ def _symbol_line(
     lines: list[str], symbol: str, *, path: str, root: Node | None, skip_ranges: Sequence[tuple[int, int]],
     allow_non_code: bool,
 ) -> int | None:
-    pattern = re.compile(rf"(?<!\w){re.escape(symbol)}(?!\w)")
-    c_preproc = PurePosixPath(path).suffix.lower() in _C_PREPROCESSOR_SUFFIXES
+    word = re.compile(rf"(?<!\w){re.escape(symbol)}(?!\w)")
+    strip_re, raw_bt = _non_code_pattern(path)
     fallback: int | None = None
-    in_block = False
+    state: str | None = None
     for idx, line in enumerate(lines, start=1):
-        code, in_block = ("", False) if root is not None else _strip_non_code(
-            line, in_block=in_block, c_preproc=c_preproc)
-        if symbol not in line or not pattern.search(line):
+        code, state = ("", None) if root is not None else _strip_non_code(
+            line, state=state, pattern=strip_re, raw_backtick=raw_bt)
+        if symbol not in line or not word.search(line):
             continue
-        if not any(lo <= idx <= hi for lo, hi in skip_ranges) and _has_code_word(line, idx, pattern, root, code):
+        if not any(lo <= idx <= hi for lo, hi in skip_ranges) and _has_code_word(line, idx, word, root, code):
             return idx
         fallback = idx if fallback is None else fallback
     return fallback if allow_non_code else None
@@ -134,41 +156,50 @@ def _heuristic_import_ranges(lines: Sequence[str]) -> list[tuple[int, int]]:
     return ranges
 
 
+def _body_cap(meta: JsonObject, prefix: str) -> int:
+    overhead = f"\n{prefix}Fulfilled context block:\n{prefix}{instruction_json(meta)}\n"
+    return FULFILL_BLOCK_MAX_BYTES - len(overhead.encode("utf-8"))
+
+
 def _matched_symbol_blocks(
     path: str, side: Side, lines: list[str], symbols: Collection[str], seen: Collection[tuple[str, Side, int, int]],
+    *, prefix: str = "",
 ) -> list[Block]:
     raw = "\n".join(lines).encode("utf-8") if symbols else b""
     index = index_for_path(path, raw) if raw and len(raw) <= _MAX_INDEX_BLOB_BYTES else None
     if index is None:
         return []
     out, emitted = list[Block](), set[tuple[str, Side, int, int]]()
-    for d in index.definitions:
-        if (d.name in symbols
-                and (fitted := fit_whole_lines(lines, d.line, d.end_line, FULFILL_BLOCK_MAX_BYTES)) is not None):
-            span = (path, side, d.line, fitted[0])
-            if span not in seen and span not in emitted:
-                emitted.add(span)
-                out.append(({"context": "requested_symbol", "symbol": d.name, "path": path, "side": side,
-                             "source_range": {"start": d.line, "end": fitted[0]}}, fitted[1]))
+    for d in (defn for defn in index.definitions if defn.name in symbols):
+        meta: JsonObject = {"context": "requested_symbol", "symbol": d.name, "path": path, "side": side,
+                            "source_range": {"start": d.line, "end": d.end_line}}
+        if (fitted := fit_whole_lines(lines, d.line, d.end_line, _body_cap(meta, prefix))) is None:
+            continue
+        if (span := (path, side, d.line, fitted[0])) not in seen and span not in emitted:
+            emitted.add(span)
+            out.append(({**meta, "source_range": {"start": d.line, "end": fitted[0]}}, fitted[1]))
     return out
 
 
 def _resolve_requested_path(
     path: str, side: Side, lines: list[str], symbols: Collection[str], seen: Collection[tuple[str, Side, int, int]],
+    *, prefix: str = "",
 ) -> list[Block]:
-    if matched := _matched_symbol_blocks(path, side, lines, symbols, seen):
+    if matched := _matched_symbol_blocks(path, side, lines, symbols, seen, prefix=prefix):
         return matched
-    fitted = fit_whole_lines(lines, 1, len(lines), FULFILL_BLOCK_MAX_BYTES)
+    meta: JsonObject = {"context": "requested_path", "path": path, "side": side,
+                        "source_range": {"start": 1, "end": len(lines)}}
+    fitted = fit_whole_lines(lines, 1, len(lines), _body_cap(meta, prefix))
     if fitted is None or (path, side, 1, fitted[0]) in seen:
         return []
-    return [({"context": "requested_path", "path": path, "side": side,
-              "source_range": {"start": 1, "end": fitted[0]}}, fitted[1])]
+    return [({**meta, "source_range": {"start": 1, "end": fitted[0]}}, fitted[1])]
 
 
 def _symbol_window_block(
-    path: str, side: Side, lines: list[str], symbol: str, seen: Collection[tuple[str, Side, int, int]],
-    *, allow_non_code: bool = True,
+    loaded: tuple[str, Side, list[str]], symbol: str, seen: Collection[tuple[str, Side, int, int]],
+    *, allow_non_code: bool = True, prefix: str = "",
 ) -> Block | _Covered | None:
+    path, side, lines = loaded
     raw = "\n".join(lines).encode("utf-8")
     index = index_for_path(path, raw) if len(raw) <= _MAX_INDEX_BLOB_BYTES else None
     skip = index.import_ranges if index is not None else _heuristic_import_ranges(lines)
@@ -179,15 +210,18 @@ def _symbol_window_block(
     if any(p == path and s == side and lo <= hit <= hi for p, s, lo, hi in seen):
         return _COVERED
     start, end = max(1, hit - _SYMBOL_WINDOW_RADIUS), min(len(lines), hit + _SYMBOL_WINDOW_RADIUS)
-    fitted = fit_whole_lines(lines, start, end, FULFILL_BLOCK_MAX_BYTES)
+    meta: JsonObject = {"context": "requested_symbol", "symbol": symbol, "path": path, "side": side,
+                        "source_range": {"start": start, "end": end}}
+    fitted = fit_whole_lines(lines, start, end, _body_cap(meta, prefix))
     if fitted is None or fitted[0] < hit:
-        start, fitted = hit, fit_whole_lines(lines, hit, end, FULFILL_BLOCK_MAX_BYTES)
+        start = hit
+        meta = {**meta, "source_range": {"start": hit, "end": end}}
+        fitted = fit_whole_lines(lines, hit, end, _body_cap(meta, prefix))
     if fitted is None or fitted[0] < hit:
         return None
     if (path, side, start, fitted[0]) in seen:
         return _COVERED
-    return ({"context": "requested_symbol", "symbol": symbol, "path": path, "side": side,
-             "source_range": {"start": start, "end": fitted[0]}}, fitted[1])
+    return ({**meta, "source_range": {"start": start, "end": fitted[0]}}, fitted[1])
 
 
 def _block_span(meta: JsonObject) -> tuple[str, Side, int, int] | None:
@@ -250,6 +284,8 @@ class _FulfillCollector:
             return True
         chunk = f"\n{self._prefix}Fulfilled context block:\n{self._prefix}{instruction_json(meta)}\n{body}"
         size = len(chunk.encode("utf-8"))
+        if size > FULFILL_BLOCK_MAX_BYTES:
+            return False
         if self._used + size > FULFILL_TOTAL_MAX_BYTES:
             self.exhausted = True
             return False
@@ -279,7 +315,8 @@ class _FulfillCollector:
                 continue
             seen_paths.add(loaded[0])
             self._requested_paths.append(loaded[0])
-            self._add_all(_resolve_requested_path(loaded[0], loaded[1], loaded[2], symbol_set, self.seen))
+            self._add_all(_resolve_requested_path(
+                loaded[0], loaded[1], loaded[2], symbol_set, self.seen, prefix=self._prefix))
 
     def _scan_definitions(
         self, symbol: str, paths: Sequence[str], tried: set[str], hits: int, *, side: Side | None = None,
@@ -290,7 +327,8 @@ class _FulfillCollector:
             if (loaded := self.load(raw_path, side=side)) is None or loaded[0] in tried:
                 continue
             tried.add(loaded[0])
-            if matched := _matched_symbol_blocks(loaded[0], loaded[1], loaded[2], (symbol,), self.seen):
+            if matched := _matched_symbol_blocks(
+                    loaded[0], loaded[1], loaded[2], (symbol,), self.seen, prefix=self._prefix):
                 hits += int(self._add_all(matched))
         return hits
 
@@ -304,7 +342,7 @@ class _FulfillCollector:
             if (loaded := self.load(raw_path, side=side)) is None or loaded[0] in picked:
                 continue
             res = _symbol_window_block(
-                loaded[0], loaded[1], loaded[2], symbol, self.seen, allow_non_code=allow_non_code)
+                loaded, symbol, self.seen, allow_non_code=allow_non_code, prefix=self._prefix)
             if isinstance(res, _Covered) or (res is not None and self.add(res)):
                 picked.add(loaded[0])
                 hits += 1

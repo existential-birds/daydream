@@ -290,19 +290,28 @@ class SourceResolver:
         """Read one frozen source blob without live fallback; raises ``_UnfrozenWorktree`` or ``GitError``."""
         return read_blob(*self.pinned(side), path)
 
+    def require_files_with_all(self, side: str, words: Sequence[str], *, timeout: float = 60.0) -> list[str]:
+        """Text blobs at the side's pinned revision holding every word; raises ``GitError`` if unavailable/timed out."""
+        if not words or timeout <= 0:
+            raise GitError("frozen grep unavailable")
+        patterns = [arg for word in words for arg in ("-e", word)]
+        try:
+            git, revision = self.pinned(side)
+        except _UnfrozenWorktree as exc:
+            raise GitError("unfrozen worktree") from exc
+        found = git.run("grep", "-l", "-z", "-I", "-i", "-w", "-F", "--all-match", *patterns, revision, "--",
+                        timeout=timeout)
+        return [os.fsdecode(item).removeprefix(f"{revision}:") for item in found.stdout.split(b"\0")
+                if item and found.returncode == 0]
+
     def files_with_all(self, side: str, words: Sequence[str], *, timeout: float = 60.0) -> list[str]:
         """Text blobs at the side's pinned revision holding every word (case-insensitive); [] when unavailable."""
         if not words or timeout <= 0:
             return []
-        patterns = [arg for word in words for arg in ("-e", word)]
         try:
-            git, revision = self.pinned(side)
-            found = git.run("grep", "-l", "-z", "-I", "-i", "-w", "-F", "--all-match", *patterns, revision, "--",
-                            timeout=timeout)
-        except (_UnfrozenWorktree, GitError):
+            return self.require_files_with_all(side, words, timeout=timeout)
+        except GitError:
             return []
-        return [os.fsdecode(item).removeprefix(f"{revision}:") for item in found.stdout.split(b"\0")
-                if item and found.returncode == 0]
 
     def _contents(self, side: str, path: str) -> bytes:
         return blob_bytes(self.read_captured(side, path))[1]

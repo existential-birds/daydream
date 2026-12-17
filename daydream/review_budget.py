@@ -114,13 +114,11 @@ def _error_facts(exc: BaseException) -> _ErrorFacts:
     """A backend failure's content-free facts; a value that is not a bounded identifier is not recorded."""
     decision = classify_failure(exc)
     category, status = getattr(exc, "category", None), getattr(exc, "status", None)
-    return {
-        "type": name if _NAME.fullmatch(name := type(exc).__name__) else "Exception",
-        "failure_class": decision.failure_class.value,
-        "category": category if isinstance(category, str) and _CATEGORY.fullmatch(category) else None,
-        "status": status if type(status) is int and 100 <= status <= 599 else None,
-        "retryable": decision.retries_allowed,
-    }
+    return {"type": name if _NAME.fullmatch(name := type(exc).__name__) else "Exception",
+            "failure_class": decision.failure_class.value,
+            "category": category if isinstance(category, str) and _CATEGORY.fullmatch(category) else None,
+            "status": status if type(status) is int and 100 <= status <= 599 else None,
+            "retryable": decision.retries_allowed}
 
 
 class StopRecord(StrictModel):
@@ -192,8 +190,7 @@ class BudgetLedger:
         self.charged = self.attempts = 0
         self.started: float | None = None
         self.stopped: StopRecord | None = None
-        self.deadline_owner: BudgetLedger = self
-        self.limit_owner: BudgetLedger = self
+        self.deadline_owner = self.limit_owner = self
         self.transferred_to: BudgetLedger | None = None
         self.reserve: _Reserve = _Reserve(threading.RLock() if parent is None else parent.reserve.lock)
 
@@ -237,11 +234,8 @@ class BudgetLedger:
     def _spendable(self, *, refund: int = 0) -> int | None:
         amount = min(max(0, refund), self.charged)
         own = self.reserve.own
-        return min(
-            (max(0, ledger.limit - (ledger.charged - amount) - (ledger.reserve.subtree - own))
-             for ledger in self._chain() if ledger.limit is not None),
-            default=None,
-        )
+        return min((max(0, ledger.limit - (ledger.charged - amount) - (ledger.reserve.subtree - own))
+                    for ledger in self._chain() if ledger.limit is not None), default=None)
 
     def _child(self, owner: str, *, limit: int | None, limit_owner: BudgetLedger | None,
                deadline: float | None = None, start_floor: int | None = None) -> BudgetLedger:
@@ -282,11 +276,9 @@ class BudgetLedger:
             self.anchor()
             remaining = self._spendable()
             inherits_limit = remaining is not None and (limit is None or remaining < limit)
-            return self._child(
-                owner, limit=remaining if inherits_limit else limit,
-                limit_owner=self.limit_owner if inherits_limit else None,
-                deadline=deadline, start_floor=start_floor,
-            )
+            return self._child(owner, limit=remaining if inherits_limit else limit,
+                               limit_owner=self.limit_owner if inherits_limit else None,
+                               deadline=deadline, start_floor=start_floor)
 
     def carve_pool(self, owner: str, count: int, *, minimum: int) -> list[BudgetLedger] | None:
         """Atomically reserve *minimum* starts for each of *count* pooled siblings, or return None."""
@@ -309,6 +301,19 @@ class BudgetLedger:
                     ledger.reserve.subtree += minimum
                 siblings.append(child)
             return siblings
+
+    def carve_isolated(self, owner: str, sibling: BudgetLedger, *, limit: int, reserve: int) -> BudgetLedger | None:
+        """Atomically cap *sibling* and carve a non-overlapping child (keeping *reserve*), or None if tight."""
+        with self.reserve.lock:
+            self.anchor()
+            if (avail := self._spendable()) is None:
+                return self._child(owner, limit=limit, limit_owner=None)
+            if (alloc := min(limit, avail - reserve)) < reserve:
+                return None
+            cap = sibling.charged + sibling.reserve.subtree + (avail - alloc - reserve)
+            if sibling.limit is None or cap < sibling.limit:
+                sibling.limit, sibling.limit_owner = cap, sibling
+            return self._child(owner, limit=alloc, limit_owner=None)
 
     def cap_remaining(self, max_remaining: int) -> None:
         """Tighten an unpooled ledger's limit so at most *max_remaining* calls remain."""
@@ -397,24 +402,20 @@ class BudgetLedger:
             self.anchor()
             child = BudgetLedger(owner, deadline=self.deadline, limit=self.limit, parent=self.parent,
                                  start_floor=self.start_floor)
-            child.started = self.started
-            child.charged = self.charged
+            child.started, child.charged = self.started, self.charged
             child.deadline_owner = child if self.deadline_owner is self else self.deadline_owner
             child.limit_owner = child if self.limit_owner is self else self.limit_owner
             child.reserve.minimum = self.reserve.minimum
             child.reserve.own = child.reserve.subtree = self.reserve.own
             self.reserve.subtree -= self.reserve.own
-            self.reserve.own = 0
-            self.reserve.released = True
-            self.reserve.held_last_terminal = False
+            self.reserve.own, self.reserve.released, self.reserve.held_last_terminal = 0, True, False
             self.transferred_to = child
             return child
 
     def _bound(self, code: ReasonCode) -> _Bound:
         with self.reserve.lock:
             if code is ReasonCode.HOST_WALL_BUDGET_EXHAUSTION and self.deadline is not None:
-                bound = self.deadline_owner
-                now = clock.monotonic()
+                bound, now = self.deadline_owner, clock.monotonic()
                 started = now if bound.started is None else bound.started
                 limit = None if bound.deadline is None else round(max(0.0, bound.deadline - started), 3)
                 return bound.owner, limit, round(now - started, 3)

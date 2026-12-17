@@ -1363,13 +1363,13 @@ def test_symbol_window_fallback_and_cached_bounded_files_with_all(
         assert "TARGET_CONST = 42" in fulfilled
 
         grep_calls: list[tuple[str, tuple[str, ...], float]] = []
-        real_fwa = SourceResolver.files_with_all
+        real_fwa = SourceResolver.require_files_with_all
 
         def spy_fwa(self: SourceResolver, side: str, words: Sequence[str], *, timeout: float = 60.0) -> list[str]:
             grep_calls.append((side, tuple(words), timeout))
             return real_fwa(self, side, words, timeout=timeout)
 
-        monkeypatch.setattr(SourceResolver, "files_with_all", spy_fwa)
+        monkeypatch.setattr(SourceResolver, "require_files_with_all", spy_fwa)
         assert review.files_with_all("new", ["TARGET_CONST"], timeout=0.0) == []
         assert grep_calls == []
         first = review.files_with_all("new", ["TARGET_CONST"], timeout=1.25)
@@ -2007,10 +2007,8 @@ def test_match_old_overloads_and_removed_constant_prefers_old_over_new_import_or
         "pkg/mod.py": '# OLD_FLAG was removed here\nx = 1  # replaced OLD_FLAG\nmsg = "OLD_STR_FLAG removed"\n',
         "pkg/extra.py": '"""OLD_STR_FLAG docstring"""\n',
         "consumer.py": "from pkg.mod import OLD_FLAG\n",
-        "big_comment.py": (
-            '/* OLD_BIG_FLAG removed */\n# if OLD_IF_FLAG\n# else OLD_IF_FLAG\nmsg = "OLD_IF_FLAG"\n'
-            + big_pad + "// OLD_BIG_FLAG\n"
-        ),
+        "big_comment.ts": "/* OLD_BIG_FLAG removed */\n" + big_pad.replace("# ", "// ") + "// OLD_BIG_FLAG\n",
+        "big_py_if.py": '# if OLD_IF_FLAG\n# else OLD_IF_FLAG\nmsg = "OLD_IF_FLAG"\n' + big_pad,
         "live_code.py": 'VAL = ACTIVE_FLAG  # comment\nLABEL = "/* keep" + STR_FLAG\nFMT = f"v={FSTR_FLAG}"\n',
         "defs.h": "#define C_DEF_FLAG 1\n// C_DEF_FLAG comment\n",
     }
@@ -2050,22 +2048,92 @@ def test_match_old_overloads_and_removed_constant_prefers_old_over_new_import_or
 def test_source_resolver_files_with_all_returns_empty_on_git_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``SourceResolver.files_with_all`` degrades to ``[]`` when ``git grep`` raises ``GitTimeoutError``."""
+    """``SourceResolver.files_with_all`` returns ``[]`` on timeout and ``Review.files_with_all`` does not cache it."""
     from daydream.git.models import GitTimeoutError  # noqa: PLC0415
     from daydream.review_stage_inputs import SourceResolver  # noqa: PLC0415
 
     repo = tmp_path / "timeout_repo"
-    seed_feature_branch(repo, base={"a.py": "x = 1\n"}, feature={"a.py": "x = 2\n"})
+    seed_feature_branch(repo, base={"a.py": "alpha = 1\n"}, feature={"a.py": "alpha = 2\n"})
     review, _ = _review_from_repo(repo, tmp_path / "timeout_state")
     try:
         assert review.inputs.captured is not None
+        git_cls = type(review.inputs.captured.git)
+        real_run = git_cls.run
         resolver = SourceResolver(review.subject, repo, {}, captured=review.inputs.captured)
+        calls = 0
 
-        def _timeout(*_a: object, **_kw: object) -> object:
-            raise GitTimeoutError("grep timed out")
+        def _timeout_once(self: object, *args: object, **kwargs: object) -> object:
+            nonlocal calls
+            calls += 1
+            if calls in {1, 2}:
+                raise GitTimeoutError("grep timed out")
+            return real_run(self, *args, **kwargs)  # type: ignore[arg-type]
 
-        monkeypatch.setattr(type(review.inputs.captured.git), "run", _timeout)
-        assert resolver.files_with_all("new", ["x"], timeout=0.05) == []
+        monkeypatch.setattr(git_cls, "run", _timeout_once)
+        assert resolver.files_with_all("new", ["alpha"], timeout=0.05) == []
+        # Timed-out Review.files_with_all returns [] without caching so the next call retries and succeeds.
+        assert review.files_with_all("new", ["alpha"], timeout=0.05) == []
+        assert review.files_with_all("new", ["alpha"], timeout=5.0) == ["a.py"]
+        assert calls == 3
+        # Subsequent lookup hits the cached completed result without invoking git grep again.
+        assert review.files_with_all("new", ["alpha"], timeout=5.0) == ["a.py"]
+        assert calls == 3
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
+
+
+def test_fulfill_large_multiline_strings_floor_division_and_strict_block_cap(tmp_path: Path) -> None:
+    """Large-file scanning skips multiline strings, keeps Python ``//`` code, and enforces 6 KiB total block cap."""
+    from daydream.context_fulfillment import FULFILL_BLOCK_MAX_BYTES  # noqa: PLC0415
+
+    pad = ("# " + ("p" * 98) + "\n") * 2800
+    old_blobs = {"pkg/mod.py": "DOC_FLAG = 1\nTPL_FLAG = 2\n"}
+    new_blobs = {
+        "pkg/mod.py": "pass\n",
+        "big_py.py": (
+            '"""Module docstring\n'
+            "DOC_FLAG mentioned inside multiline docstring\n"
+            '"""\n'
+            + pad
+            + "QUOT = total // DIV_FLAG\n"
+        ),
+        "big_ts.ts": (
+            "const note = `multiline template\n"
+            "TPL_FLAG inside template\n"
+            "`;\n"
+            + pad.replace("# ", "// ")
+            + "const LIVE_TS = 1;\n"
+        ),
+        "very/long/nested/path/for/block_cap_check.py": "".join(
+            f"LINE_{i:04d} = " + ("x" * 90) + "\n" for i in range(120)
+        ),
+    }
+
+    def read_side(side: str, path: str) -> str | None:
+        return (old_blobs if side == "old" else new_blobs).get(path)
+
+    def find_files(needles: Sequence[str]) -> list[str]:
+        needle = needles[0]
+        return [p for p, body in new_blobs.items() if needle in body]
+
+    token = "t" * 32
+    resolved = fulfill_context_need(
+        tmp_path, ["very/long/nested/path/for/block_cap_check.py"], ["DOC_FLAG", "TPL_FLAG", "DIV_FLAG"],
+        read_side=read_side, find_files=find_files, changed_files=["pkg/mod.py"], token=token,
+    )
+    assert resolved is not None
+    # Multiline docstring & template mentions must NOT preempt side="old" definitions.
+    assert "DOC_FLAG = 1" in resolved
+    assert "TPL_FLAG = 2" in resolved
+    assert "DOC_FLAG mentioned inside multiline docstring" not in resolved
+    assert "TPL_FLAG inside template" not in resolved
+    # Python floor division ``//`` must NOT be stripped as a comment.
+    assert "QUOT = total // DIV_FLAG" in resolved
+    # Every emitted block chunk (framing + metadata + body) must strictly stay <= FULFILL_BLOCK_MAX_BYTES.
+    marker = f"\n{token} Fulfilled context block:\n"
+    parts = resolved.split(marker)[1:]
+    assert len(parts) >= 2
+    for part in parts:
+        chunk = marker + part
+        assert len(chunk.encode("utf-8")) <= FULFILL_BLOCK_MAX_BYTES

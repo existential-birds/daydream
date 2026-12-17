@@ -548,7 +548,7 @@ async def test_overlapping_cross_unsupported_policy_cancels_local_discovery(tmp_
                 local_cancelled = True
                 raise
 
-        async def bad_cross() -> None:
+        async def bad_cross() -> bool:
             raise UnsupportedHostedPolicy("unsupported cross model")
 
         with anyio.fail_after(3.0), pytest.raises(UnsupportedHostedPolicy, match="unsupported cross model"):
@@ -584,33 +584,67 @@ def test_uncommitted_calls_tracks_transferred_continuation_without_double_counti
     cont.release()
     assert uncommitted_calls(parent, active) == 17
 
+    # BudgetLedger.carve_isolated returns None when headroom < reserve, and otherwise isolates local/cross/recovery.
+    tight_inv = BudgetLedger("inv", limit=6)
+    tight_local = tight_inv.carve("local", limit=4)
+    tight_pool = tight_local.carve_pool("disc", 2, minimum=2)
+    assert tight_pool is not None
+    assert tight_inv.carve_isolated("cross", tight_local, limit=2, reserve=2) is None
+    assert tight_local.limit == 4
+    for child in tight_pool:
+        child.release()
+
+    inv = BudgetLedger("inv", limit=16)
+    local = inv.carve("local", limit=12)
+    pool = local.carve_pool("disc", 2, minimum=2)
+    assert pool is not None
+    assert pool[0].charge() is True
+    pool[0].release()
+    cross = inv.carve_isolated("cross", local, limit=4, reserve=2)
+    assert cross is not None
+    assert (cross.limit, local.limit) == (4, 10)
+    # Exhausting both cross (4) and local (9 more) still leaves exactly reserve=2 on inv.
+    assert sum(cross.charge() for _ in range(10)) == 4
+    assert sum(pool[1].charge() for _ in range(20)) == 9
+    pool[1].release()
+    assert inv.remaining_tool_calls == 2
+
 
 async def test_overlapping_cross_runs_investigation_followup_after_local_followup_refusal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1. Normal budget (tool_calls=32 -> inv=16, cross_calls=4, local=12): overlap cross runs with limit=2 while
-    #    leaving MIN_WORK_CALLS=2 on b.investigation so inherited cross_assignment finishes trailing undecided target.
+    # 1. Normal budget (tool_calls=32 -> inv=16, cross_calls=4, local_overlap=10, recovery=2): overlap cross gets full
+    #    limit=4 (never starved below MIN_WORK_CALLS) while local is capped at 10 so even if BOTH exhaust their budgets,
+    #    MIN_WORK_CALLS=2 remain on b.investigation for the trailing undecided target.
     repo = tmp_path / "overlap_followup"
     base = {f"m{i}.py": f"def f{i}(x: int) -> int:\n    return x\n" for i in range(5)}
     feature = {f"m{i}.py": f"def f{i}(x: int) -> int:\n    return x + 1\n" for i in range(5)}
     seed_feature_branch(repo, base=base, feature=feature)
     dropped_once = False
+    cross_limits: list[int | None] = []
 
     def drop_one_and_burn(binding: HostToolBinding, work: dict[str, Any], _idx: int) -> dict[str, Any]:
         nonlocal dropped_once
         tids = [t["target_id"] for t in work["targets"]]
         if not dropped_once and len(tids) > 1:
             dropped_once = True
-            for idx in range(9):
+            for idx in range(7):
                 binding.admit(f"rd-{idx}", "read", None)
             return {**work, "targets": work["targets"][:-1]}
         return work
 
-    install(monkeypatch, Reviewer(hooks={"discovery": drop_one_and_burn}))
+    def burn_overlap_cross(binding: HostToolBinding, work: dict[str, Any], _idx: int) -> dict[str, Any]:
+        cross_limits.append(binding.budget.limit)
+        for idx in range(0 if work["targets"] else 3):
+            binding.admit(f"cx-{idx}", "read", None)
+        return work
+
+    install(monkeypatch, Reviewer(hooks={"discovery": drop_one_and_burn, "cross_assignment": burn_overlap_cross}))
     profile = _profile_with_pipeline(reviewer_investigation_budget_s=120, reviewer_tool_call_budget=32)
     sealed = sealed_of(await run_committed_review(request_for(repo, profile=profile)))
     assert sealed["terminal_result"]["analysis_state"] == "complete"
     assert sealed["terminal_result"]["targets"]["reviewed"] == 5
+    assert cross_limits[0] == 4
     assert any(hs["kind"] == "follow_up" for hs in sealed["host_stops"])
     assert any(a["kind"] == "cross_assignment" and a["targets"] == [] for a in sealed["attempts"])
     assert any(a["kind"] == "cross_assignment" and len(a["targets"]) == 1 for a in sealed["attempts"])
