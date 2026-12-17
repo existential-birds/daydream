@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import secrets
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
 import anyio
@@ -72,12 +73,14 @@ class Signal:
 
 async def _run_guarded(
     work: Callable[[], Awaitable[None]], unsupported: list[UnsupportedHostedPolicy],
-    on_finally: Callable[[], None] | None = None,
+    on_finally: Callable[[], None] | None = None, *, scope: anyio.CancelScope | None = None,
 ) -> None:
     try:
         await work()
     except UnsupportedHostedPolicy as exc:
         unsupported.append(exc)
+        if scope is not None:
+            scope.cancel()
     finally:
         if on_finally is not None:
             on_finally()
@@ -216,15 +219,15 @@ async def run_with_overlapping_cross(
     started = False
     unsupported: list[UnsupportedHostedPolicy] = []
 
-    async def cross_task() -> None:
+    async def cross_task(scope: anyio.CancelScope) -> None:
         nonlocal started
         if await signal.wait_unless(lambda: boundary.ready_for_overlap(batches, review)):
             started = True
-            await _run_guarded(run_cross, unsupported)
+            await _run_guarded(run_cross, unsupported, scope=scope)
 
     async with anyio.create_task_group() as group:
-        group.start_soon(_run_guarded, run_local, unsupported, signal.close)
-        group.start_soon(cross_task)
+        group.start_soon(partial(_run_guarded, run_local, unsupported, signal.close, scope=group.cancel_scope))
+        group.start_soon(cross_task, group.cancel_scope)
     if unsupported:
         raise unsupported[0]
     return started
@@ -347,13 +350,9 @@ async def run_streaming_stage(
     review.on_decisions_admitted = None if decision_signal is None else decision_signal.notify
     try:
         async with anyio.create_task_group() as group:
-            async def _guarded(fn: Callable[[], Awaitable[None]], on_end: Callable[[], None] | None = None) -> None:
-                await _run_guarded(fn, unsupported, on_end)
-                if unsupported:
-                    group.cancel_scope.cancel()
-
-            group.start_soon(_guarded, investigate, lambda: pump.stop(drain=not unsupported))
-            group.start_soon(_guarded, pump.run)
+            group.start_soon(partial(_run_guarded, investigate, unsupported,
+                                     lambda: pump.stop(drain=not unsupported), scope=group.cancel_scope))
+            group.start_soon(partial(_run_guarded, pump.run, unsupported, scope=group.cancel_scope))
     finally:
         review.on_claims_admitted = None
         review.on_decisions_admitted = None

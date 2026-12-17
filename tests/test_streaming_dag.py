@@ -517,3 +517,42 @@ async def test_single_target_native_capacity_stop_in_decomposed_review_retries_u
     assert always_calls[0] is False
     assert always_calls[1] is True
     assert len(always_calls) <= 3
+
+
+async def test_overlapping_cross_unsupported_policy_cancels_local_discovery(tmp_path: Path) -> None:
+    from daydream.committed_review_model import ReviewedDecision  # noqa: PLC0415
+    from daydream.review_streaming import CrossBoundary, Signal, run_with_overlapping_cross  # noqa: PLC0415
+    from tests.test_review_oneshot import _review_from_repo  # noqa: PLC0415
+
+    repo = tmp_path / "cross_cancel"
+    seed_feature_branch(
+        repo,
+        base={"a.py": "x = 1\n", "b.py": "y = 1\n"},
+        feature={"a.py": "x = 2\n", "b.py": "y = 2\n"},
+    )
+    review, _ = _review_from_repo(repo, tmp_path / "cross_cancel_state")
+    try:
+        review.decisions["a.py"] = ReviewedDecision(
+            reason="done", attempt_id="a1", evidence_refs=[review.targets["a.py"].source_options[0]],
+        )
+        local_cancelled = False
+
+        async def slow_local() -> None:
+            nonlocal local_cancelled
+            try:
+                await anyio.sleep_forever()
+            except anyio.get_cancelled_exc_class():
+                local_cancelled = True
+                raise
+
+        async def bad_cross() -> None:
+            raise UnsupportedHostedPolicy("unsupported cross model")
+
+        with anyio.fail_after(3.0), pytest.raises(UnsupportedHostedPolicy, match="unsupported cross model"):
+            await run_with_overlapping_cross(
+                CrossBoundary((), frozenset()), [["a.py"], ["b.py"]], review, Signal(), slow_local, bad_cross,
+            )
+        assert local_cancelled is True
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()

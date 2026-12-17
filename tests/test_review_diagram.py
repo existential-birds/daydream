@@ -198,6 +198,7 @@ def test_coordinate_skeleton_extracts_verified_coords_trims_budget_and_falls_bac
     assert len(json.dumps(trimmed, separators=(",", ":")).encode("utf-8")) <= 900
     monkeypatch.setattr(review_diagram_skeleton, "DIAGRAM_SKELETON_MAX_BYTES", 80)
     assert extract_coordinate_skeleton(Grounder(_Tree(), hunks), files, graph, hunks) is None
+    monkeypatch.setattr(review_diagram_skeleton, "DIAGRAM_SKELETON_MAX_BYTES", 16 * 1024)
 
     # Definition headers sharing a name across files must NOT be misclassified as cross-file calls,
     # and a bare local call to a locally defined symbol must target the local file even if another file defines it!
@@ -215,6 +216,27 @@ def test_coordinate_skeleton_extracts_verified_coords_trims_budget_and_falls_bac
         Grounder(_SharedDefTree(), {"a/mod.py": [(1, 6)], "b/mod.py": [(1, 6)]}),
         ["a/mod.py", "b/mod.py"], {}, {"a/mod.py": [(1, 6)], "b/mod.py": [(1, 6)]},
     ) is None
+
+    # Mixed [local, external] qualified calls count as cross-file, and recursive calls stay recorded as local.
+    class _MixedRecursiveTree:
+        def __init__(self) -> None:
+            self._files = {
+                "a/mod.py": "def calc(n):\n    if n > 0:\n        return calc(n - 1)\n    return svc.calc(n)\n",
+                "b/svc.py": "def calc(n):\n    return n + 1\n",
+            }
+
+        def read(self, path: str) -> bytes | None:
+            return self._files[path].encode() if path in self._files else None
+
+    mixed = extract_coordinate_skeleton(
+        Grounder(_MixedRecursiveTree(), {"a/mod.py": [(1, 4)]}),
+        ["a/mod.py"], {"a/mod.py": {"b/svc.py"}}, {"a/mod.py": [(1, 4)]},
+    )
+    assert mixed is not None
+    mixed_files = {entry["path"]: entry for entry in cast("list[dict[str, Any]]", mixed["files"])}
+    a_calls = {c["line"]: c["targets"] for c in mixed_files["a/mod.py"]["calls"]}
+    assert a_calls[3] == ["a/mod.py"]
+    assert set(a_calls[4]) == {"a/mod.py", "b/svc.py"}
     assert extract_coordinate_skeleton(Grounder(_Tree(), {}), ["store/db.py"], {}, {}) is None
     assert extract_coordinate_skeleton(Grounder(_Tree(), {}), files, graph, {}) is None
 

@@ -1499,3 +1499,91 @@ def test_diff_hunk_lines_lf_only_and_candidate_clears_stale_subsumed_by() -> Non
     prov = ClaimProvenance()
     assert prov.candidate(revised_claim, survived=False)["subsumed_by"] == []
     assert prov.candidate(dup_claim, survived=False)["subsumed_by"] == ["c1"]
+
+
+async def test_cancel_during_context_resolution_skips_turn2(tmp_path: Path) -> None:
+    import threading  # noqa: PLC0415
+
+    import anyio  # noqa: PLC0415
+
+    # cancel() racing turn-1 context_resolver must NOT proceed to turn 2 or reopen an HTTP client.
+    resolver_entered = threading.Event()
+    resolver_release = threading.Event()
+    http_calls = 0
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal http_calls
+        http_calls += 1
+        return _chat_response({
+            "targets": [], "claims": [],
+            "need_more_context": {"reason": "need helper", "paths": ["pkg/h.py"], "symbols": []},
+        })
+
+    def slow_resolver(_need: object, _tok: str) -> str:
+        resolver_entered.set()
+        resolver_release.wait(timeout=5.0)
+        return "fulfilled context"
+
+    cfg = OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model=_MODEL, transport=httpx.MockTransport(handler),
+    )
+    backend = OneShotHttpBackend(cfg, context_resolver=slow_resolver)
+    binding = HostToolBinding(accept=lambda v: v, deadline=clock.monotonic() + 30.0)
+
+    async def _run() -> list[Any]:
+        return [ev async for ev in backend.execute(
+            tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], binding)),
+        )]
+
+    task = asyncio.create_task(_run())
+    await anyio.to_thread.run_sync(resolver_entered.wait, 5.0)
+    await backend.cancel()
+    resolver_release.set()
+    await task
+    assert http_calls == 1
+
+
+def test_direct_caller_skips_import_scales_beyond_four_targets_and_dedups_normalized_paths(tmp_path: Path) -> None:
+    from daydream.context_fulfillment import fulfill_context_need  # noqa: PLC0415
+
+    # Direct caller skips import line to select actual call site; >4 targets share 32 KiB without starving #5/#6.
+    pad = "\n".join(f"    v_{i} = x + {i}  # {'k' * 75}" for i in range(60))
+    base: dict[str, str | bytes] = {
+        "pkg/calc.py": "def compute_tax(x: int) -> int:\n    return x\n",
+        "pkg/use_tax.py": (
+            "from pkg.calc import compute_tax\n" + "\n".join(f"X_{i} = {i}" for i in range(25))
+            + "\ndef invoke_tax(v: int) -> int:\n    return compute_tax(v)\n"
+        ),
+        **{f"pkg/m{i}.py": f"def fn_{i}(x: int) -> int:\n{pad}\n    return x\n" for i in range(6)},
+    }
+    feature: dict[str, str | bytes] = {
+        **base,
+        "pkg/calc.py": "def compute_tax(x: int) -> int:\n    return x + 1\n",
+        **{f"pkg/m{i}.py": f"def fn_{i}(x: int) -> int:\n{pad}\n    return x + 1\n" for i in range(6)},
+    }
+    seed_feature_branch(tmp_path / "scale6", base=base, feature=feature)
+    review, _ = _review_from_repo(tmp_path / "scale6", tmp_path / "scale6_state")
+    try:
+        calc_blocks = supplied_target_context(
+            review.root, [(review.targets["pkg/calc.py"], review.inputs.diffs["pkg/calc.py"])], ("pkg/calc.py",),
+            read_side=review.source_text, find_files=lambda w: review.files_with_all("new", w),
+        )
+        caller_body = next(b for m, b in calc_blocks if m["context"] == "direct_caller")
+        assert "def invoke_tax" in caller_body
+        six_pairs = [(review.targets[f"pkg/m{i}.py"], review.inputs.diffs[f"pkg/m{i}.py"]) for i in range(6)]
+        six_blocks = supplied_target_context(
+            review.root, six_pairs, tuple(f"pkg/m{i}.py" for i in range(6)), read_side=review.source_text,
+        )
+        assert {str(m["target_id"]) for m, _ in six_blocks} == {f"pkg/m{i}.py" for i in range(6)}
+
+        # 3. Duplicate normalized paths (pkg/calc.py and ./pkg/calc.py) do NOT re-emit the whole file.
+        dedup = fulfill_context_need(
+            review.root, ("pkg/calc.py", "./pkg/calc.py"), ("compute_tax",),
+            read_side=review.source_text, find_files=lambda _w: [], changed_files=("pkg/calc.py",), token="tok",
+        )
+        assert dedup is not None
+        assert dedup.count("Fulfilled context block:") == 1
+        assert '"context":"requested_path"' not in dedup
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()

@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 FULFILL_BLOCK_MAX_BYTES = 6 * 1024
 FULFILL_TOTAL_MAX_BYTES = 24 * 1024
+_MAX_INDEX_BLOB_BYTES = 256 * 1024
 _SYMBOL_WINDOW_RADIUS = 12
 _MAX_FILES_PER_SYMBOL = 2
 FULFILL_WALL_BUDGET_S = 1.5
@@ -40,7 +41,8 @@ FULFILL_WALL_BUDGET_S = 1.5
 def _matched_symbol_blocks(
     path: str, side: Side, lines: list[str], symbols: Collection[str], seen: Collection[tuple[str, Side, int, int]],
 ) -> list[Block]:
-    index = index_for_path(path, "\n".join(lines).encode("utf-8")) if symbols else None
+    raw = "\n".join(lines).encode("utf-8") if symbols else b""
+    index = index_for_path(path, raw) if raw and len(raw) <= _MAX_INDEX_BLOB_BYTES else None
     if index is None:
         return []
     out, emitted = list[Block](), set[tuple[str, Side, int, int]]()
@@ -122,15 +124,14 @@ class _FulfillCollector:
         return self.exhausted or self.expired()
 
     def load(self, raw_path: str) -> tuple[str, Side, list[str]] | None:
-        norm = safe_frozen_path(self._repo, raw_path)
-        if norm is None:
+        if self.expired() or (norm := safe_frozen_path(self._repo, raw_path)) is None:
             return None
         if norm not in self._cache:
             side: Side = "new"
             text = self._read_side("new", norm)
-            if text is None:
+            if text is None and not self.expired():
                 side, text = "old", self._read_side("old", norm)
-            self._cache[norm] = None if text is None else (side, file_lines(text))
+            self._cache[norm] = None if text is None or self.expired() else (side, file_lines(text))
         entry = self._cache[norm]
         return (norm, entry[0], entry[1]) if entry is not None and entry[1] else None
 
@@ -162,11 +163,13 @@ class _FulfillCollector:
         return added
 
     def add_paths(self, paths: Sequence[str], symbol_set: set[str]) -> None:
+        seen_paths: set[str] = set()
         for raw_path in dict.fromkeys(paths):
             if self.stop():
                 return
-            if (loaded := self.load(raw_path)) is None:
+            if (loaded := self.load(raw_path)) is None or loaded[0] in seen_paths:
                 continue
+            seen_paths.add(loaded[0])
             self._add_all(_resolve_requested_path(loaded[0], loaded[1], loaded[2], symbol_set, self.seen))
 
     def _scan_definitions(self, symbol: str, paths: Sequence[str], tried: set[str], hits: int) -> int:
@@ -229,7 +232,10 @@ def _frozen_direct_imports(changed_files: Sequence[str], read_side: SideReader, 
         if path_is_hard_denied(changed):
             continue
         text = read_side("new", changed)
-        if text is not None and (found := direct_import_paths_for_source(changed, text.encode("utf-8"))):
+        if text is None or time.monotonic() > deadline:
+            continue
+        raw = text.encode("utf-8")
+        if len(raw) <= _MAX_INDEX_BLOB_BYTES and (found := direct_import_paths_for_source(changed, raw)):
             imports.extend(found)
     return imports
 

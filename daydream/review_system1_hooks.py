@@ -12,8 +12,6 @@ import os
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING
 
-import anyio
-
 from daydream.config import system1_flag_enabled
 from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase
@@ -252,27 +250,13 @@ class System1Hooks:
         prior = [c for c in unowned if c.uid not in pending_uids]
         pending_raw = [c.model_dump(mode="json") for c in pending]
         prior_raw = [c.model_dump(mode="json") for c in prior]
-        cross_clusters: tuple[tuple[str, ...], ...] = ()
-        fresh_plan: list[ChallengeTriagePlan] = []
-
-        async def _run_triage() -> None:
-            fresh_plan.append(await prepare_challenge_triage(
+        async with phase_scope(DaydreamPhase.CHALLENGE, stage="system1-challenge-triage"):
+            base = await prepare_challenge_triage(
                 client=ready, repo=review.root, pending_claims=pending_raw,
-                diff_by_file=diff_by_file, session_id=review.run_id, read_side=review.source_text))
-
-        async def _run_cross_pairs() -> None:
-            nonlocal cross_clusters
+                diff_by_file=diff_by_file, session_id=review.run_id, read_side=review.source_text)
             cross_clusters = await duplicate_claim_pairs(
-                client=ready, fresh_claims=pending_raw, prior_claims=prior_raw, session_id=review.run_id)
-
-        async with (
-            phase_scope(DaydreamPhase.CHALLENGE, stage="system1-challenge-triage"),
-            anyio.create_task_group() as group,
-        ):
-            group.start_soon(_run_triage)
-            if prior_raw:
-                group.start_soon(_run_cross_pairs)
-        base = fresh_plan[0]
+                client=ready, fresh_claims=pending_raw, prior_claims=prior_raw, session_id=review.run_id,
+            ) if prior_raw else ()
         combined = ChallengeTriagePlan(
             base.triages, _merge_clusters(base.duplicate_clusters, cross_clusters), base.search_max)
         self._apply_challenge_triage(review, pending, combined, ready.config.model, ready.config.gates, settings)

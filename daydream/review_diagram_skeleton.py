@@ -105,7 +105,7 @@ def _call_targets(
     ctx: _ScanCtx, sym: str, enc: Definition | None, *, in_hunk: bool, local_only: bool,
 ) -> list[str]:
     enc_changed = enc is not None and _overlaps_hunks(ctx.ranges, enc.line, enc.end_line)
-    is_local = sym in ctx.local_defs and enc is not None and sym != enc.name and (in_hunk or enc_changed)
+    is_local = sym in ctx.local_defs and enc is not None and (in_hunk or enc_changed)
     if local_only and sym in ctx.local_defs:
         return [ctx.path] if is_local else []
     if external := sorted(ctx.symbol_files.get(sym, set()) - {ctx.path}):
@@ -248,7 +248,7 @@ def _is_sufficient(entries: Sequence[JsonObject]) -> bool:
     modules = {str(e["module"]) for e in entries if e.get("definitions")}
     all_calls = [(str(e["path"]), c) for e in entries for c in _dict_items(e, "calls")]
     cross_calls = sum(
-        1 for path, c in all_calls if isinstance(t := c.get("targets"), list) and path not in t
+        1 for path, c in all_calls if isinstance(t := c.get("targets"), list) and any(target != path for target in t)
     )
     called_symbols = {str(c.get("symbol", "")) for _, c in all_calls}
     return_count = sum(len(_dict_items(e, "returns")) for e in entries)

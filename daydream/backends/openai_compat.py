@@ -194,7 +194,6 @@ class OneShotHttpBackend:
                 limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
                 follow_redirects=False,
             )
-            self._closed = False
         return self._client
 
     async def cancel(self) -> None:
@@ -277,6 +276,8 @@ class OneShotHttpBackend:
         }
         apply_reasoning_effort(body, provider=self._config.provider, endpoint_url=self._config.endpoint_url,
                                effort=self._config.reasoning_effort)
+        if self._closed:
+            return "One-shot HTTP client closed", 0.0
         client = self._ensure_client()
         started_ns = time.monotonic_ns()
         try:
@@ -357,7 +358,7 @@ class OneShotHttpBackend:
         if not (need.paths or need.symbols):
             return None
         followup = await anyio.to_thread.run_sync(self._context_resolver, need, extract_dispatch_token(instructions))
-        return (need, content, followup) if followup else None
+        return (need, content, followup) if followup and not self._closed else None
 
     def _fulfill_events(
         self, need: ContextNeed, followup: str, *, msg_id: str, finish: str | None,
@@ -413,8 +414,7 @@ class OneShotHttpBackend:
     ) -> AsyncGenerator[core.AgentEvent]:
         state = _TurnState(
             request=request, binding=binding, schema=schema, api_key=api_key,
-            messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": request.prompt}],
-        )
+            messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": request.prompt}])
         for turn in (1, 2):
             state.continue_turn = False
             result, duration_ms = await self._post_completion(state.messages, schema, binding, api_key)

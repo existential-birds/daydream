@@ -107,13 +107,16 @@ def fit_whole_lines(lines: list[str], start: int, end: int, max_bytes: int) -> t
     return fitted, "\n".join(lines[lo - 1:fitted])
 
 
-def word_line(lines: list[str], symbol: str) -> int | None:
-    """Return the first 1-based line containing *symbol* as a whole identifier word."""
+def word_line(lines: list[str], symbol: str, *, skip_ranges: Sequence[Span] = ()) -> int | None:
+    """Return the first 1-based line containing *symbol* as a whole word (preferring lines outside *skip_ranges*)."""
     pattern = re.compile(rf"(?<!\w){re.escape(symbol)}(?!\w)")
+    fallback: int | None = None
     for idx, line in enumerate(lines, start=1):
         if symbol in line and pattern.search(line):
-            return idx
-    return None
+            if not any(lo <= idx <= hi for lo, hi in skip_ranges):
+                return idx
+            fallback = idx if fallback is None else fallback
+    return fallback
 
 
 def safe_frozen_path(repo: Path, raw_path: str) -> str | None:
@@ -207,29 +210,23 @@ def _make_import_blocks(
             for start, end in _import_blocks(ranges, lines)]
 
 
-def _fitted_def_blocks(
-    target_id: str, path: str, lines: list[str], defs: Sequence[Definition], max_bytes: int,
+def _fitted_def_blocks(  # noqa: PLR0913 -- shared head/base fitted definition block builder
+    target_id: str, path: str, lines: list[str], defs: Sequence[Definition], max_bytes: int, *,
+    context: str = "enclosing_definition", side: Side = "new", skip_bodies: Collection[str] = (),
 ) -> list[Block]:
     return [
-        ({"target_id": target_id, "context": "enclosing_definition", "path": path, "side": "new",
+        ({"target_id": target_id, "context": context, "path": path, "side": side,
           "source_range": {"start": d.line, "end": fitted[0]}}, fitted[1])
-        for d in defs if (fitted := fit_whole_lines(lines, d.line, d.end_line, max_bytes)) is not None
+        for d in defs
+        if (fitted := fit_whole_lines(lines, d.line, d.end_line, max_bytes)) is not None
+        and fitted[1] not in skip_bodies
     ]
-
-
-def _old_block(
-    target_id: str, old_path: str, old_lines: list[str], defn: Definition, skip_bodies: Collection[str],
-) -> Block | None:
-    fitted = fit_whole_lines(old_lines, defn.line, defn.end_line, SUPPLIED_TARGET_CONTEXT_MAX_BYTES // 2)
-    if fitted is None or fitted[1] in skip_bodies:
-        return None
-    return ({"target_id": target_id, "context": "old_definition", "path": old_path, "side": "old",
-             "source_range": {"start": defn.line, "end": fitted[0]}}, fitted[1])
 
 
 def _old_side_context(  # noqa: PLR0913 -- gathers old-side definitions, containers, and imports in one pass
     repo: Path, target: ReviewTarget, diff: str, deleted_old: Sequence[int],
-    new_defs: Sequence[Definition], new_bodies: Collection[str], *, read_side: SideReader | None,
+    new_defs: Sequence[Definition], new_bodies: Collection[str], *,
+    max_bytes: int, read_side: SideReader | None,
 ) -> tuple[list[Definition], list[Block], list[Block], list[Block]]:
     if read_side is None or (not deleted_old and not new_defs):
         return [], [], [], []
@@ -246,8 +243,10 @@ def _old_side_context(  # noqa: PLR0913 -- gathers old-side definitions, contain
     seen_spans, wanted = {(d.line, d.end_line) for d in del_defs}, {d.name for d in new_defs}
     named_defs = [d for d in old_index.definitions if d.name in wanted and (d.line, d.end_line) not in seen_spans]
     old_blocks = [
-        *[b for d in del_defs if (b := _old_block(target.target_id, old_path, old_lines, d, ())) is not None],
-        *[b for d in named_defs if (b := _old_block(target.target_id, old_path, old_lines, d, new_bodies)) is not None],
+        *_fitted_def_blocks(target.target_id, old_path, old_lines, del_defs, max_bytes,
+                            context="old_definition", side="old"),
+        *_fitted_def_blocks(target.target_id, old_path, old_lines, named_defs, max_bytes,
+                            context="old_definition", side="old", skip_bodies=new_bodies),
     ]
     old_defs = [*del_defs, *named_defs]
     old_containers = _container_signature_blocks(
@@ -280,10 +279,10 @@ def _container_signature_blocks(
     return blocks
 
 
-def _slice_around_line(path: str, lines: list[str], line_no: int, max_bytes: int) -> tuple[int, int, str] | None:
-    index = index_for_path(path, "\n".join(lines).encode("utf-8"))
-    enclosing = [d for d in (index.definitions if index else ()) if d.line <= line_no <= d.end_line]
-    if enclosing:
+def _slice_around_line(
+    definitions: Sequence[Definition], lines: list[str], line_no: int, max_bytes: int,
+) -> tuple[int, int, str] | None:
+    if enclosing := [d for d in definitions if d.line <= line_no <= d.end_line]:
         defn = min(enclosing, key=lambda d: d.end_line - d.line)
         fitted = fit_whole_lines(lines, defn.line, defn.end_line, max_bytes)
         if fitted is not None and fitted[0] >= line_no:
@@ -300,9 +299,12 @@ def _caller_for_file(
     repo: Path, target_id: str, norm: str, sym: str, read_side: SideReader | None,
 ) -> Block | None:
     text = _read_text(repo, "new", norm, read_side)
-    lines = [] if text is None else file_lines(text)
-    hit = word_line(lines, sym) if lines else None
-    sliced = None if hit is None else _slice_around_line(norm, lines, hit, _CALLER_BLOCK_MAX_BYTES)
+    if text is None or not (lines := file_lines(text)):
+        return None
+    index = index_for_path(norm, text.encode("utf-8"))
+    hit = word_line(lines, sym, skip_ranges=index.import_ranges if index else ())
+    sliced = None if hit is None else _slice_around_line(
+        index.definitions if index else (), lines, hit, _CALLER_BLOCK_MAX_BYTES)
     if sliced is None:
         return None
     return ({"target_id": target_id, "context": "direct_caller", "path": norm, "side": "new",
@@ -399,8 +401,10 @@ def _target_blocks(  # noqa: PLR0913 -- orchestrates head/base/caller/test block
     lines = [] if text is None else file_lines(text)
     inner_defs = _innermost_defs(index.definitions, new_spans) if index is not None else []
     new_blocks = _fitted_def_blocks(target.target_id, path, lines, inner_defs, def_cap) if inner_defs else []
+    old_cap = min(def_cap, SUPPLIED_TARGET_CONTEXT_MAX_BYTES // 2)
     old_defs, old_blocks, old_containers, old_imports = _old_side_context(
-        repo, target, diff, deleted_old, inner_defs, {body for _, body in new_blocks}, read_side=read_side)
+        repo, target, diff, deleted_old, inner_defs, {body for _, body in new_blocks},
+        max_bytes=old_cap, read_side=read_side)
     extra = _deletion_new_defs(
         index.definitions if index is not None else (), delete_anchors, {d.name for d in old_defs}, inner_defs)
     inner_defs.extend(extra)
@@ -426,10 +430,7 @@ def supplied_target_context(
     """Bounded context for ``(target, diff)`` pairs in target order, scaling per-target cap across the batch."""
     if not targets:
         return []
-    per_target = min(
-        SUPPLIED_TARGET_SINGLE_MAX_BYTES,
-        max(SUPPLIED_TARGET_CONTEXT_MAX_BYTES, SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES // len(targets)),
-    )
+    per_target = min(SUPPLIED_TARGET_SINGLE_MAX_BYTES, max(1, SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES // len(targets)))
     caller_deadline = time.monotonic() + CALLER_SCAN_WALL_BUDGET_S
 
     def key(target_id: str, meta: JsonObject) -> tuple[str, str]:
