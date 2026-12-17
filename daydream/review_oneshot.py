@@ -277,7 +277,7 @@ def _finalize_attempt(
 
 def build_context_resolver(review: Review) -> Callable[[ContextNeed, str], str | None]:
     """Build a frozen-repo 2-shot context resolver for ``need_more_context(paths, symbols)``."""
-    changed = frozenset(review.files)
+    changed = tuple(sorted(review.files))
 
     def _resolve(need: ContextNeed, token: str) -> str | None:
         deadline = time.monotonic() + FULFILL_WALL_BUDGET_S

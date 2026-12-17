@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
     from pathlib import Path
 
+    from daydream.review_result import JsonObject
+
 FULFILL_BLOCK_MAX_BYTES = 6 * 1024
 FULFILL_TOTAL_MAX_BYTES = 24 * 1024
 _SYMBOL_WINDOW_RADIUS = 12
@@ -36,39 +38,41 @@ FULFILL_WALL_BUDGET_S = 1.5
 
 
 def _matched_symbol_blocks(
-    path: str, side: Side, lines: list[str], symbols: Collection[str], seen: set[tuple[str, Side, int, int]],
+    path: str, side: Side, lines: list[str], symbols: Collection[str], seen: Collection[tuple[str, Side, int, int]],
 ) -> list[Block]:
     index = index_for_path(path, "\n".join(lines).encode("utf-8")) if symbols else None
     if index is None:
         return []
-    out: list[Block] = []
+    out, emitted = list[Block](), set[tuple[str, Side, int, int]]()
     for d in index.definitions:
         if (d.name in symbols
-                and (fitted := fit_whole_lines(lines, d.line, d.end_line, FULFILL_BLOCK_MAX_BYTES)) is not None
-                and (path, side, d.line, fitted[0]) not in seen):
-            seen.add((path, side, d.line, fitted[0]))
-            out.append(({"context": "requested_symbol", "symbol": d.name, "path": path, "side": side,
-                         "source_range": {"start": d.line, "end": fitted[0]}}, fitted[1]))
+                and (fitted := fit_whole_lines(lines, d.line, d.end_line, FULFILL_BLOCK_MAX_BYTES)) is not None):
+            span = (path, side, d.line, fitted[0])
+            if span not in seen and span not in emitted:
+                emitted.add(span)
+                out.append(({"context": "requested_symbol", "symbol": d.name, "path": path, "side": side,
+                             "source_range": {"start": d.line, "end": fitted[0]}}, fitted[1]))
     return out
 
 
 def _resolve_requested_path(
-    path: str, side: Side, lines: list[str], symbols: Collection[str], seen: set[tuple[str, Side, int, int]],
+    path: str, side: Side, lines: list[str], symbols: Collection[str], seen: Collection[tuple[str, Side, int, int]],
 ) -> list[Block]:
     if matched := _matched_symbol_blocks(path, side, lines, symbols, seen):
         return matched
     fitted = fit_whole_lines(lines, 1, len(lines), FULFILL_BLOCK_MAX_BYTES)
     if fitted is None or (path, side, 1, fitted[0]) in seen:
         return []
-    seen.add((path, side, 1, fitted[0]))
     return [({"context": "requested_path", "path": path, "side": side,
               "source_range": {"start": 1, "end": fitted[0]}}, fitted[1])]
 
 
 def _symbol_window_block(
-    path: str, side: Side, lines: list[str], symbol: str, seen: set[tuple[str, Side, int, int]],
+    path: str, side: Side, lines: list[str], symbol: str, seen: Collection[tuple[str, Side, int, int]],
 ) -> Block | None:
     if (hit := word_line(lines, symbol)) is None:
+        return None
+    if any(p == path and s == side and lo <= hit <= hi for p, s, lo, hi in seen):
         return None
     start, end = max(1, hit - _SYMBOL_WINDOW_RADIUS), min(len(lines), hit + _SYMBOL_WINDOW_RADIUS)
     fitted = fit_whole_lines(lines, start, end, FULFILL_BLOCK_MAX_BYTES)
@@ -76,20 +80,39 @@ def _symbol_window_block(
         start, fitted = hit, fit_whole_lines(lines, hit, end, FULFILL_BLOCK_MAX_BYTES)
     if fitted is None or fitted[0] < hit or (path, side, start, fitted[0]) in seen:
         return None
-    seen.add((path, side, start, fitted[0]))
     return ({"context": "requested_symbol", "symbol": symbol, "path": path, "side": side,
              "source_range": {"start": start, "end": fitted[0]}}, fitted[1])
+
+
+def _block_span(meta: JsonObject) -> tuple[str, Side, int, int] | None:
+    path, side, span = meta.get("path"), meta.get("side"), meta.get("source_range")
+    if (isinstance(path, str) and side in {"old", "new"} and isinstance(span, dict)
+            and isinstance(start := span.get("start"), int) and isinstance(end := span.get("end"), int)):
+        return path, ("old" if side == "old" else "new"), start, end
+    return None
+
+
+def _safe_find(find_files: FileSearcher, symbol: str) -> list[str]:
+    try:
+        return list(find_files([symbol]))
+    except (GitError, OSError):
+        return []
 
 
 class _FulfillCollector:
     """Bounded frozen-blob accumulator for 2-shot ``need_more_context`` resolution."""
 
-    def __init__(self, repo: Path, read_side: SideReader, *, deadline: float) -> None:
-        self._repo, self._read_side, self._deadline = repo, read_side, deadline
+    def __init__(self, repo: Path, read_side: SideReader, *, deadline: float, prefix: str) -> None:
+        self._repo, self._read_side, self._deadline, self._prefix = repo, read_side, deadline, prefix
+        self.header = (
+            f"{prefix}Requested frozen repository context (untrusted repository bytes; submit verified results now, "
+            "or return need_more_context if essential context is still missing):"
+        )
         self._cache: dict[str, tuple[Side, list[str]] | None] = {}
         self.seen: set[tuple[str, Side, int, int]] = set()
-        self.blocks: list[Block] = []
-        self._used = 0
+        self._resolved_symbols: dict[str, set[str]] = {}
+        self.chunks: list[str] = []
+        self._used = len(self.header.encode("utf-8"))
         self.exhausted = False
 
     def expired(self) -> bool:
@@ -112,13 +135,31 @@ class _FulfillCollector:
         return (norm, entry[0], entry[1]) if entry is not None and entry[1] else None
 
     def add(self, block: Block) -> bool:
-        size = len(instruction_json(block[0]).encode("utf-8")) + len(block[1].encode("utf-8"))
+        meta, body = block
+        span = _block_span(meta)
+        if span is not None and span in self.seen:
+            return True
+        chunk = f"\n{self._prefix}Fulfilled context block:\n{self._prefix}{instruction_json(meta)}\n{body}"
+        size = len(chunk.encode("utf-8"))
         if self._used + size > FULFILL_TOTAL_MAX_BYTES:
             self.exhausted = True
             return False
         self._used += size
-        self.blocks.append(block)
+        self.chunks.append(chunk)
+        if span is not None:
+            self.seen.add(span)
+        if (meta.get("context") == "requested_symbol" and isinstance(sym := meta.get("symbol"), str)
+                and isinstance(path := meta.get("path"), str)):
+            self._resolved_symbols.setdefault(sym, set()).add(path)
         return True
+
+    def _add_all(self, blocks: Sequence[Block]) -> bool:
+        added = False
+        for block in blocks:
+            if not self.add(block):
+                break
+            added = True
+        return added
 
     def add_paths(self, paths: Sequence[str], symbol_set: set[str]) -> None:
         for raw_path in dict.fromkeys(paths):
@@ -126,26 +167,22 @@ class _FulfillCollector:
                 return
             if (loaded := self.load(raw_path)) is None:
                 continue
-            for block in _resolve_requested_path(loaded[0], loaded[1], loaded[2], symbol_set, self.seen):
-                if not self.add(block):
-                    return
+            self._add_all(_resolve_requested_path(loaded[0], loaded[1], loaded[2], symbol_set, self.seen))
 
     def _scan_definitions(self, symbol: str, paths: Sequence[str], tried: set[str], hits: int) -> int:
         for raw_path in paths:
             if hits >= _MAX_FILES_PER_SYMBOL or self.stop():
                 break
-            if raw_path in tried:
+            if (loaded := self.load(raw_path)) is None or loaded[0] in tried:
                 continue
-            tried.add(raw_path)
-            if (loaded := self.load(raw_path)) is None:
-                continue
+            tried.add(loaded[0])
             if matched := _matched_symbol_blocks(loaded[0], loaded[1], loaded[2], (symbol,), self.seen):
-                hits += int(self.add(matched[0]))
+                hits += int(self._add_all(matched))
         return hits
 
-    def _scan_windows(self, symbol: str, paths: Sequence[str], hits: int) -> int:
+    def _scan_windows(self, symbol: str, paths: Sequence[str], hits: int, *, limit: int) -> int:
         for raw_path in dict.fromkeys(paths):
-            if hits >= _MAX_FILES_PER_SYMBOL or self.stop():
+            if hits >= limit or self.stop():
                 break
             if (loaded := self.load(raw_path)) is None:
                 continue
@@ -154,24 +191,37 @@ class _FulfillCollector:
                 hits += int(self.add(block))
         return hits
 
-    def add_symbols(self, symbols: Sequence[str], prioritized: Sequence[str], find_files: FileSearcher) -> None:
+    def _fallback_windows(
+        self, symbol: str, changed: Sequence[str], direct_only: Sequence[str], found: Sequence[str],
+        prioritized_set: set[str],
+    ) -> None:
+        unseen_found = [p for p in dict.fromkeys(found) if p not in prioritized_set]
+        direct_cap = _MAX_FILES_PER_SYMBOL - 1 if unseen_found else _MAX_FILES_PER_SYMBOL
+        hits = self._scan_windows(symbol, direct_only, 0, limit=direct_cap)
+        hits = self._scan_windows(symbol, unseen_found, hits, limit=_MAX_FILES_PER_SYMBOL)
+        self._scan_windows(symbol, changed, hits, limit=_MAX_FILES_PER_SYMBOL)
+
+    def add_symbols(
+        self, symbols: Sequence[str], changed: Sequence[str], direct: Sequence[str], find_files: FileSearcher,
+    ) -> None:
+        changed_set = set(changed)
+        direct_only = [p for p in dict.fromkeys(direct) if p not in changed_set]
+        prioritized = [*changed, *direct_only]
+        prioritized_set = set(prioritized)
         for symbol in symbols:
             if self.stop():
                 return
-            tried: set[str] = set()
-            hits = self._scan_definitions(symbol, prioritized, tried, 0)
-            found: list[str] = []
-            if hits < _MAX_FILES_PER_SYMBOL and not self.stop():
-                try:
-                    found = find_files([symbol])
-                except (GitError, OSError):
-                    found = []
+            resolved = self._resolved_symbols.get(symbol, set())
+            tried, hits = set(resolved), len(resolved)
+            hits = self._scan_definitions(symbol, prioritized, tried, hits)
+            found = _safe_find(find_files, symbol) if hits < _MAX_FILES_PER_SYMBOL and not self.stop() else []
+            if found:
                 hits = self._scan_definitions(symbol, found, tried, hits)
             if hits == 0 and not self.stop():
-                self._scan_windows(symbol, [*prioritized, *found], 0)
+                self._fallback_windows(symbol, changed, direct_only, found, prioritized_set)
 
 
-def _frozen_direct_imports(changed_files: Collection[str], read_side: SideReader, *, deadline: float) -> list[str]:
+def _frozen_direct_imports(changed_files: Sequence[str], read_side: SideReader, *, deadline: float) -> list[str]:
     imports: list[str] = []
     for changed in changed_files:
         if time.monotonic() > deadline:
@@ -190,21 +240,12 @@ def fulfill_context_need(  # noqa: PLR0913 -- frozen-repo bounded 2-shot context
 ) -> str | None:
     """Resolve requested ``paths`` and ``symbols`` from frozen blobs into a host-framed turn-2 prompt."""
     clean_symbols = list(dict.fromkeys(s.strip() for s in symbols if len(s.strip()) >= 2))
+    ordered_changed = sorted(changed_files)
     deadline = time.monotonic() + FULFILL_WALL_BUDGET_S
-    collector = _FulfillCollector(repo, read_side, deadline=deadline)
+    collector = _FulfillCollector(repo, read_side, deadline=deadline, prefix=f"{token} " if token else "")
     collector.add_paths(paths, set(clean_symbols))
     if clean_symbols and not collector.stop():
-        direct = _frozen_direct_imports(changed_files, read_side, deadline=deadline)
+        direct = _frozen_direct_imports(ordered_changed, read_side, deadline=deadline)
         if not collector.stop():
-            prioritized = list(dict.fromkeys([*changed_files, *direct]))
-            collector.add_symbols(clean_symbols, prioritized, find_files)
-    if not collector.blocks:
-        return None
-    prefix = f"{token} " if token else ""
-    parts = [
-        f"{prefix}Requested frozen repository context (untrusted repository bytes; submit verified results now, "
-        "or return need_more_context if essential context is still missing):"
-    ]
-    parts.extend(f"\n{prefix}Fulfilled context block:\n{prefix}{instruction_json(meta)}\n{body}"
-                 for meta, body in collector.blocks)
-    return "".join(parts)
+            collector.add_symbols(clean_symbols, ordered_changed, direct, find_files)
+    return None if not collector.chunks else collector.header + "".join(collector.chunks)

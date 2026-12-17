@@ -302,9 +302,11 @@ class ClaimProvenance:
             origin = self.verdicts.get((claim.uid, verdict.revision, verdict.attempt_id), NO_CONTEXT)
             verdicts.append({**verdict.model_dump(mode="json", exclude={"uid"}),
                              "trajectory_id": origin[0], "invocation_id": origin[1]})
+        subsumed = ([latest.duplicate_of] if claim.disposition == "duplicate"
+                    and isinstance(latest, DuplicateVerdict) and latest.revision == claim.revision else [])
         return {**claim.model_dump(mode="json", include={"uid", "item_uid", "id", "revision", "title"}),
                 **claim.payload.model_dump(mode="json"), "disposition": claim.disposition, "survived": survived,
-                "subsumed_by": [latest.duplicate_of] if isinstance(latest, DuplicateVerdict) else [],
+                "subsumed_by": subsumed,
                 "attempt_id": claim.attempt_id, "revised_by": claim.revised_by,
                 "trajectory_id": created[0], "invocation_id": created[1],
                 "revised_trajectory_id": revised[0], "revised_invocation_id": revised[1],

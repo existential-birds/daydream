@@ -229,7 +229,7 @@ def _scan_hunk(
 
 def diff_hunk_lines(diff: str) -> tuple[list[int], list[tuple[int, int]], list[int]]:
     """Return ``(deleted_old_lines, new_spans, zero_new_delete_anchors)`` across every hunk in *diff*."""
-    lines, deleted, spans, anchors = diff.splitlines(), list[int](), list[tuple[int, int]](), list[int]()
+    lines, deleted, spans, anchors = diff.split("\n"), list[int](), list[tuple[int, int]](), list[int]()
     for idx, line in enumerate(lines):
         if (m := HUNK_HEADER.match(line)) is not None:
             header = (int(m[1]), int(m[2] or "1"), int(m[3]), int(m[4] or "1"))

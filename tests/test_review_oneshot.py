@@ -1380,3 +1380,122 @@ def test_symbol_window_fallback_and_cached_bounded_files_with_all(
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
+
+
+def test_fulfill_overloads_dedup_framing_budget_determinism_and_find_files_slot(tmp_path: Path) -> None:
+    from daydream.context_fulfillment import FULFILL_TOTAL_MAX_BYTES, fulfill_context_need  # noqa: PLC0415
+
+    overloaded = (
+        "from typing import overload\n\n"
+        "@overload\ndef parse_val(raw: str) -> str: ...\n\n"
+        "@overload\ndef parse_val(raw: int) -> int: ...\n\n"
+        "def parse_val(raw: str | int) -> str | int:\n    return raw\n"
+    )
+    files = {
+        "pkg/overloads.py": overloaded,
+        "pkg/ch_a.py": "from pkg.imp1 import helper_one\nfrom pkg.imp2 import helper_two\nX = SHARED_LIMIT + 1\n",
+        "pkg/ch_b.py": "Y = SHARED_LIMIT + 2\n",
+        "pkg/imp1.py": "def helper_one() -> int:\n    return SHARED_LIMIT\n",
+        "pkg/imp2.py": "def helper_two() -> int:\n    return SHARED_LIMIT\n",
+        "pkg/consts.py": "SHARED_LIMIT = 99\n",
+        "pkg/big1.py": "\n".join(f"L1_{i} = '{'a' * 100}'" for i in range(60)) + "\n",
+        "pkg/big2.py": "\n".join(f"L2_{i} = '{'b' * 100}'" for i in range(60)) + "\n",
+        "pkg/big3.py": "\n".join(f"L3_{i} = '{'c' * 100}'" for i in range(60)) + "\n",
+        "pkg/big4.py": "\n".join(f"L4_{i} = '{'d' * 100}'" for i in range(60)) + "\n",
+        "pkg/big5.py": "\n".join(f"L5_{i} = '{'e' * 100}'" for i in range(60)) + "\n",
+    }
+    seed_feature_branch(
+        tmp_path / "fulfill_r3", base=files,
+        feature={**files, "pkg/ch_a.py": files["pkg/ch_a.py"] + "# changed\n"},
+    )
+    repo = tmp_path / "fulfill_r3"
+
+    def reader(side: str, path: str) -> str | None:
+        return files.get(path) if side == "new" else None
+
+    # 1. Multiple same-name definitions (overload stubs + impl) in one file are ALL emitted by _scan_definitions.
+    ov = fulfill_context_need(
+        repo, (), ("parse_val",), read_side=reader, find_files=lambda _w: ["pkg/overloads.py"],
+        changed_files=("pkg/ch_a.py",), token="tok",
+    )
+    assert ov is not None
+    assert "return raw" in ov
+    assert ov.count('"symbol":"parse_val"') == 3
+
+    # 2. Requesting BOTH path and symbol already defined in that path does NOT emit a duplicate window block.
+    both = fulfill_context_need(
+        repo, ("pkg/overloads.py",), ("parse_val",), read_side=reader,
+        find_files=lambda _w: ["pkg/overloads.py"], changed_files=("pkg/ch_a.py",), token="tok",
+    )
+    assert both is not None
+    assert both.count("Fulfilled context block:") == 3
+
+    # 3. Rendered turn-2 prompt strictly respects FULFILL_TOTAL_MAX_BYTES including header & token framing.
+    framed = fulfill_context_need(
+        repo, ("pkg/big1.py", "pkg/big2.py", "pkg/big3.py", "pkg/big4.py", "pkg/big5.py"), (),
+        read_side=reader, find_files=lambda _w: [], changed_files=("pkg/ch_a.py",), token="t" * 48,
+    )
+    assert framed is not None
+    assert len(framed.encode("utf-8")) <= FULFILL_TOTAL_MAX_BYTES
+
+    # 4. Window fallback reserves capacity for find_files defining file even when 2 prioritized files reference symbol.
+    win_a = fulfill_context_need(
+        repo, (), ("SHARED_LIMIT",), read_side=reader,
+        find_files=lambda _w: ["pkg/ch_a.py", "pkg/imp1.py", "pkg/consts.py"],
+        changed_files=("pkg/ch_b.py", "pkg/ch_a.py"), token="tok",
+    )
+    win_b = fulfill_context_need(
+        repo, (), ("SHARED_LIMIT",), read_side=reader,
+        find_files=lambda _w: ["pkg/ch_a.py", "pkg/imp1.py", "pkg/consts.py"],
+        changed_files=("pkg/ch_a.py", "pkg/ch_b.py"), token="tok",
+    )
+    assert win_a is not None
+    assert "SHARED_LIMIT = 99" in win_a
+    # 5. Deterministic regardless of changed_files input order.
+    assert win_a == win_b
+
+
+def test_diff_hunk_lines_lf_only_and_candidate_clears_stale_subsumed_by() -> None:
+    from daydream.committed_review_model import (  # noqa: PLC0415
+        AssignedRef,
+        Claim,
+        ClaimPayload,
+        DuplicateVerdict,
+        LineRange,
+    )
+    from daydream.diff_parser import diff_hunk_lines  # noqa: PLC0415
+    from daydream.review_admission import ClaimProvenance  # noqa: PLC0415
+
+    # Embedded Unicode line breaks (\f, \u2028) inside diff lines must not split lines or forge @@ headers.
+    diff = (
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-old_line = 'a\x0c@@ -99,1 +99,1 @@'\n"
+        "+new_line = 'b\u2028+fake'\n"
+        " keep = 1\n"
+    )
+    assert diff_hunk_lines(diff) == ([1], [(1, 1)], [])
+
+    # Stale DuplicateVerdict from revision 1 must not populate subsumed_by on unresolved revision 2.
+    ref = AssignedRef(
+        source_id="s1", target_id="a.py", path="a.py", side="new",
+        source_range=LineRange(start=1, end=1), basis="supplied_diff",
+    )
+    payload = ClaimPayload(
+        claim="Bug.", trigger="Call.", consequence="Fail.", grounds="Seen.",
+        file="a.py", line=1, severity="medium", evidence_refs=[ref],
+    )
+    dup_v = DuplicateVerdict(
+        uid="c2", revision=1, duplicate_of="c1", grounds="same", attempt_id="a1", evidence_refs=[ref],
+    )
+    revised_claim = Claim(
+        uid="c2", item_uid="item:c2", id=2, revision=2, title="T", payload=payload,
+        attempt_id="a1", revised_by="a2", disposition="unresolved", verdicts=[dup_v],
+    )
+    dup_claim = Claim(
+        uid="c2", item_uid="item:c2", id=2, revision=1, title="T", payload=payload,
+        attempt_id="a1", revised_by="a1", disposition="duplicate", verdicts=[dup_v],
+    )
+    prov = ClaimProvenance()
+    assert prov.candidate(revised_claim, survived=False)["subsumed_by"] == []
+    assert prov.candidate(dup_claim, survived=False)["subsumed_by"] == ["c1"]
