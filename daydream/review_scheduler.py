@@ -129,14 +129,14 @@ class Schedule:
     async def _dispatch_cross(
         self, ordered_batches: Sequence[Sequence[str]], recorder: EvidenceRecorder | None, *, overlap: bool,
     ) -> None:
-        b = self._budgets
-        if await self.system1.cross_gate(self.review, ordered_batches, b.investigation, self.settings):
+        b, inv = self._budgets, self._budgets.investigation
+        if await self.system1.cross_gate(self.review, ordered_batches, inv, self.settings):
             return
         (attempt_id,) = self.review.plan("cross_assignment", [() if overlap else self.review.undecided()])
         cross_backend = self.backends.get("cross_assignment", self.backends["discovery"])
-        budget = b.investigation.carve("committed:cross_assignment", limit=b.cross_calls) if overlap else None
+        budget = inv.carve("committed:cross_assignment", limit=b.cross_calls - MIN_WORK_CALLS) if overlap else None
         await self._slot_dispatch(self._gate.priority_slot(cross_backend), attempt_id,
-                                  DispatchSpec(b.investigation, b.cross_reserves, budget=budget),
+                                  DispatchSpec(inv, b.cross_reserves, budget=budget),
                                   recorder=recorder if overlap else None)
 
     async def _investigate_decomposed(
@@ -148,7 +148,8 @@ class Schedule:
         cross_backend = self.backends.get("cross_assignment", self.backends["discovery"])
         s1_blocks = (self.system1.client is not None and self.system1.client.config.gates.gate_cross_assignment
                      and not boundary.has_edges)
-        if not s1_blocks and self._gate.can_share(self.backends["discovery"], cross_backend):
+        if (not s1_blocks and b.cross_calls >= 2 * MIN_WORK_CALLS
+                and self._gate.can_share(self.backends["discovery"], cross_backend)):
             cross_started = await streaming.run_with_overlapping_cross(
                 boundary, ordered_batches, self.review, decision_signal,
                 lambda: self._local(self.review.plan("discovery", ordered_batches), recorder),

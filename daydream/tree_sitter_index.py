@@ -139,6 +139,37 @@ def first_call_line(root: Node | None, lines: Sequence[str], symbol: str) -> int
     return None
 
 
+def enclosing_container(definitions: Sequence[Definition], inner: Definition) -> Definition | None:
+    """Return the innermost definition starting before and enclosing *inner*, or ``None``."""
+    outers = [d for d in definitions if d.line < inner.line and d.end_line >= inner.end_line]
+    return min(outers, key=lambda d: d.end_line - d.line) if outers else None
+
+
+def _owner_chain(definitions: Sequence[Definition], inner: Definition) -> tuple[str, ...]:
+    outers = sorted(
+        (d for d in definitions if d.line < inner.line and d.end_line >= inner.end_line),
+        key=lambda d: (d.line, -d.end_line),
+    )
+    return tuple(d.name for d in outers)
+
+
+def match_old_definitions(
+    old_defs: Sequence[Definition], new_all: Sequence[Definition], new_targets: Sequence[Definition],
+    seen_spans: set[tuple[int, int]],
+) -> list[Definition]:
+    """Match each target definition in *new_targets* to its closest same-owner counterpart in *old_defs*."""
+    matched: list[Definition] = []
+    for target in new_targets:
+        owner = _owner_chain(new_all, target)
+        cands = [od for od in old_defs if od.name == target.name and _owner_chain(old_defs, od) == owner]
+        if cands:
+            best = min(cands, key=lambda od: abs(od.line - target.line))
+            if (span := (best.line, best.end_line)) not in seen_spans:
+                seen_spans.add(span)
+                matched.append(best)
+    return matched
+
+
 @cache
 def get_parser(language_id: str) -> Parser | None:
     """A cached ``Parser`` for *language_id*, or None when unknown or its grammar is unloadable."""

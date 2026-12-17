@@ -588,9 +588,8 @@ def test_uncommitted_calls_tracks_transferred_continuation_without_double_counti
 async def test_overlapping_cross_runs_investigation_followup_after_local_followup_refusal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 5 files -> 2 batches (4 + 1) in a decomposed review with cross_calls=2, local=8 (tool_calls=20 -> inv=10).
-    # Batch 0 burns calls and leaves one target undecided; _local refuses follow_up on local tool-budget exhaustion
-    # (recording a follow_up host stop), while b.investigation still has spendable calls -> fallback follow_up finishes.
+    # 1. Normal budget (tool_calls=32 -> inv=16, cross_calls=4, local=12): overlap cross runs with limit=2 while
+    #    leaving MIN_WORK_CALLS=2 on b.investigation so inherited cross_assignment finishes trailing undecided target.
     repo = tmp_path / "overlap_followup"
     base = {f"m{i}.py": f"def f{i}(x: int) -> int:\n    return x\n" for i in range(5)}
     feature = {f"m{i}.py": f"def f{i}(x: int) -> int:\n    return x + 1\n" for i in range(5)}
@@ -602,21 +601,40 @@ async def test_overlapping_cross_runs_investigation_followup_after_local_followu
         tids = [t["target_id"] for t in work["targets"]]
         if not dropped_once and len(tids) > 1:
             dropped_once = True
-            # Burn local calls so remaining local calls < MIN_WORK_CALLS after both batches submit.
-            for idx in range(5):
+            for idx in range(9):
                 binding.admit(f"rd-{idx}", "read", None)
             return {**work, "targets": work["targets"][:-1]}
         return work
 
-    reviewer = Reviewer(hooks={"discovery": drop_one_and_burn})
-    install(monkeypatch, reviewer)
-    profile = _profile_with_pipeline(reviewer_investigation_budget_s=120, reviewer_tool_call_budget=20)
+    install(monkeypatch, Reviewer(hooks={"discovery": drop_one_and_burn}))
+    profile = _profile_with_pipeline(reviewer_investigation_budget_s=120, reviewer_tool_call_budget=32)
     sealed = sealed_of(await run_committed_review(request_for(repo, profile=profile)))
     assert sealed["terminal_result"]["analysis_state"] == "complete"
     assert sealed["terminal_result"]["targets"]["reviewed"] == 5
     assert any(hs["kind"] == "follow_up" for hs in sealed["host_stops"])
     assert any(a["kind"] == "cross_assignment" and a["targets"] == [] for a in sealed["attempts"])
     assert any(a["kind"] == "cross_assignment" and len(a["targets"]) == 1 for a in sealed["attempts"])
+
+    # 2. Tight budget (tool_calls=12 -> inv=6, cross_calls=2, local=4): overlap stays off so sequential cross owns
+    #    the trailing undecided target directly instead of spending cross calls on an empty-target attempt.
+    tight_dropped = False
+
+    def drop_one_tight(binding: HostToolBinding, work: dict[str, Any], _idx: int) -> dict[str, Any]:
+        nonlocal tight_dropped
+        tids = [t["target_id"] for t in work["targets"]]
+        if not tight_dropped and len(tids) > 1:
+            tight_dropped = True
+            binding.admit("rd-tight", "read", None)
+            return {**work, "targets": work["targets"][:-1]}
+        return work
+
+    install(monkeypatch, Reviewer(hooks={"discovery": drop_one_tight}))
+    tight = _profile_with_pipeline(reviewer_investigation_budget_s=120, reviewer_tool_call_budget=12)
+    tight_sealed = sealed_of(await run_committed_review(request_for(repo, profile=tight)))
+    assert tight_sealed["terminal_result"]["analysis_state"] == "complete"
+    assert tight_sealed["terminal_result"]["targets"]["reviewed"] == 5
+    assert not any(a["kind"] == "cross_assignment" and a["targets"] == [] for a in tight_sealed["attempts"])
+    assert any(a["kind"] == "cross_assignment" and len(a["targets"]) == 1 for a in tight_sealed["attempts"])
 
 
 async def test_final_challenge_pass_does_not_rechallenge_already_unresolved_revision(

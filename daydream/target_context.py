@@ -12,6 +12,7 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
 
+from daydream import tree_sitter_index as tsi
 from daydream.committed_review_prompts import instruction_json
 from daydream.diff_parser import diff_hunk_lines, diff_old_paths
 from daydream.git.models import GitError
@@ -23,13 +24,13 @@ from daydream.repository_paths import (
     valid_repository_file_path,
 )
 from daydream.review_precompiled import file_lines
-from daydream.tree_sitter_index import LANGUAGE_BY_SUFFIX, Definition, first_call_line, index_for_path
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Sequence
 
     from daydream.committed_review_model import ReviewTarget
     from daydream.review_result import JsonObject
+    from daydream.tree_sitter_index import Definition
 
 SUPPLIED_TARGET_CONTEXT_MAX_BYTES = 8 * 1024
 SUPPLIED_TARGET_SINGLE_MAX_BYTES = 24 * 1024
@@ -223,22 +224,22 @@ def _fitted_def_blocks(  # noqa: PLR0913 -- shared head/base fitted definition b
 def _old_side_context(  # noqa: PLR0913 -- gathers old-side definitions, containers, and imports in one pass
     repo: Path, target: ReviewTarget, diff: str, deleted_old: Sequence[int],
     new_defs: Sequence[Definition], new_bodies: Collection[str], *,
-    max_bytes: int, read_side: SideReader | None,
+    new_all: Sequence[Definition], max_bytes: int, read_side: SideReader | None,
 ) -> tuple[list[Definition], list[Block], list[Block], list[Block]]:
     if read_side is None or (not deleted_old and not new_defs):
         return [], [], [], []
     old_paths = sorted(diff_old_paths(diff))
     old_path = old_paths[0] if old_paths else target.file
-    if Path(old_path).suffix not in LANGUAGE_BY_SUFFIX or not git_observed_path_is_confined(repo, old_path):
+    if Path(old_path).suffix not in tsi.LANGUAGE_BY_SUFFIX or not git_observed_path_is_confined(repo, old_path):
         return [], [], [], []
     old_text = read_side("old", old_path)
-    old_index = None if old_text is None else index_for_path(old_path, old_text.encode())
+    old_index = None if old_text is None else tsi.index_for_path(old_path, old_text.encode())
     if old_text is None or old_index is None:
         return [], [], [], []
     old_lines = file_lines(old_text)
     del_defs = _innermost_defs(old_index.definitions, [(ln, ln) for ln in deleted_old])
-    seen_spans, wanted = {(d.line, d.end_line) for d in del_defs}, {d.name for d in new_defs}
-    named_defs = [d for d in old_index.definitions if d.name in wanted and (d.line, d.end_line) not in seen_spans]
+    named_defs = tsi.match_old_definitions(
+        old_index.definitions, new_all, new_defs, {(d.line, d.end_line) for d in del_defs})
     old_blocks = [
         *_fitted_def_blocks(target.target_id, old_path, old_lines, del_defs, max_bytes,
                             context="old_definition", side="old"),
@@ -258,10 +259,8 @@ def _container_signature_blocks(
 ) -> list[Block]:
     seen, blocks = set[Span](), list[Block]()
     for inner in inner_defs:
-        outers = [d for d in definitions if d.line < inner.line and d.end_line >= inner.end_line]
-        if not outers:
+        if (container := tsi.enclosing_container(definitions, inner)) is None:
             continue
-        container = min(outers, key=lambda d: d.end_line - d.line)
         first_child = min((d.line for d in definitions if container.line < d.line <= container.end_line),
                           default=container.end_line + 1)
         sig_end = min(container.end_line, first_child - 1, container.line + _CONTAINER_HEADER_MAX_LINES - 1)
@@ -298,8 +297,8 @@ def _caller_for_file(
     text = _read_text(repo, "new", norm, read_side)
     if text is None or not (lines := file_lines(text)):
         return None
-    index = index_for_path(norm, text.encode("utf-8"))
-    hit = None if index is None else first_call_line(index.tree.root_node, lines, sym)
+    index = tsi.index_for_path(norm, text.encode("utf-8"))
+    hit = None if index is None else tsi.first_call_line(index.tree.root_node, lines, sym)
     sliced = None if hit is None or index is None else _slice_around_line(
         index.definitions, lines, hit, _CALLER_BLOCK_MAX_BYTES)
     return None if sliced is None else (
@@ -312,7 +311,7 @@ def _symbol_callers(repo: Path, path: str, matches: Sequence[str], deadline: flo
     for rel in matches:
         if time.monotonic() > deadline:
             return
-        if (Path(rel).suffix in LANGUAGE_BY_SUFFIX and (norm := safe_frozen_path(repo, rel))
+        if (Path(rel).suffix in tsi.LANGUAGE_BY_SUFFIX and (norm := safe_frozen_path(repo, rel))
                 and norm not in seen and not is_test_path(norm)):
             seen.add(norm)
             yield norm
@@ -376,12 +375,13 @@ def _matching_test_blocks(
     text = preloaded if preloaded is not None else _read_text(repo, "new", test, read_side)
     if text is None or not (lines := file_lines(text)):
         return blocks
-    idx = index_for_path(test, text.encode("utf-8"))
+    idx = tsi.index_for_path(test, text.encode("utf-8"))
     symbols = _non_trivial_symbols(modified_names)
     start, end = 1, min(len(lines), _TEST_HEAD_LINES)
     if idx is not None and idx.definitions:
-        chosen = next((d for d in idx.definitions
-                       if any(sym in "\n".join(lines[d.line - 1:d.end_line]) for sym in symbols)), idx.definitions[0])
+        matched = [d for d in idx.definitions
+                   if any(sym in "\n".join(lines[d.line - 1:d.end_line]) for sym in symbols)]
+        chosen = min(matched, key=lambda d: (d.end_line - d.line, d.line)) if matched else idx.definitions[0]
         start, end = chosen.line, chosen.end_line
     if (fitted := fit_whole_lines(lines, start, end, _TEST_SNIPPET_MAX_BYTES)) is not None:
         blocks.append(({"target_id": target_id, "context": "matching_test_snippet", "path": test, "side": "new",
@@ -395,25 +395,25 @@ def _target_blocks(  # noqa: PLR0913 -- orchestrates head/base/caller/test block
 ) -> list[Block]:
     path, def_cap = target.file, per_target // 2
     deleted_old, new_spans, delete_anchors = diff_hunk_lines(diff)
-    text = _read_text(repo, "new", path, read_side) if Path(path).suffix in LANGUAGE_BY_SUFFIX else None
-    index = None if text is None else index_for_path(path, text.encode("utf-8"))
+    text = _read_text(repo, "new", path, read_side) if Path(path).suffix in tsi.LANGUAGE_BY_SUFFIX else None
+    index = None if text is None else tsi.index_for_path(path, text.encode("utf-8"))
     lines = [] if text is None else file_lines(text)
-    inner_defs = _innermost_defs(index.definitions, new_spans) if index is not None else []
-    new_blocks = _fitted_def_blocks(target.target_id, path, lines, inner_defs, def_cap) if inner_defs else []
+    new_defs = index.definitions if index is not None else []
+    inner_defs = _innermost_defs(new_defs, new_spans)
+    new_blocks = _fitted_def_blocks(target.target_id, path, lines, inner_defs, def_cap)
     old_cap = min(def_cap, SUPPLIED_TARGET_CONTEXT_MAX_BYTES // 2)
     old_defs, old_blocks, old_containers, old_imports = _old_side_context(
         repo, target, diff, deleted_old, inner_defs, {body for _, body in new_blocks},
-        max_bytes=old_cap, read_side=read_side)
-    extra = _deletion_new_defs(
-        index.definitions if index is not None else (), delete_anchors, {d.name for d in old_defs}, inner_defs)
+        new_all=new_defs, max_bytes=old_cap, read_side=read_side)
+    extra = _deletion_new_defs(new_defs, delete_anchors, {d.name for d in old_defs}, inner_defs)
     inner_defs.extend(extra)
     new_blocks.extend(_fitted_def_blocks(target.target_id, path, lines, extra, def_cap))
     if index is None and not (old_blocks or old_containers or old_imports):
         return []
-    containers = (_container_signature_blocks(target.target_id, path, index.definitions, inner_defs, lines)
-                  if index is not None else []) or old_containers
-    imports = (_make_import_blocks(target.target_id, path, index.import_ranges, lines)
-               if index is not None else old_imports)
+    containers = _container_signature_blocks(target.target_id, path, new_defs, inner_defs, lines) or old_containers
+    new_imports = _make_import_blocks(target.target_id, path, index.import_ranges if index is not None else [], lines)
+    seen_imports = {body for _, body in new_imports}
+    imports = [*new_imports, *(b for b in old_imports if b[1] not in seen_imports)]
     modified_names = [*(d.name for d in inner_defs), *(d.name for d in old_defs)]
     return [
         *new_blocks, *old_blocks, *containers, *imports,

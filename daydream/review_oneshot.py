@@ -278,6 +278,7 @@ def _finalize_attempt(
 def build_context_resolver(review: Review) -> Callable[[ContextNeed, str], str | None]:
     """Build a frozen-repo 2-shot context resolver for ``need_more_context(paths, symbols)``."""
     changed = tuple(sorted(review.files))
+    old_files = tuple(sorted({p for diff in review.inputs.diffs.values() for p in diff_old_paths(diff)}))
 
     def _resolve(need: ContextNeed, token: str) -> str | None:
         deadline = time.monotonic() + FULFILL_WALL_BUDGET_S
@@ -285,7 +286,7 @@ def build_context_resolver(review: Review) -> Callable[[ContextNeed, str], str |
             review.root, need.paths, need.symbols,
             read_side=review.source_text,
             find_files=lambda words: review.files_with_all("new", words, timeout=max(0.0, deadline - time.monotonic())),
-            changed_files=changed, token=token,
+            changed_files=changed, old_files=old_files, token=token,
         )
 
     return _resolve

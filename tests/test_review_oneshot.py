@@ -1861,3 +1861,81 @@ def test_old_side_removed_symbols_and_ast_verified_direct_callers(
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
+
+
+def test_rename_old_symbol_same_name_owner_matching_test_method_and_old_imports(tmp_path: Path) -> None:
+    from daydream.backends.openai_compat import ContextNeed  # noqa: PLC0415
+    from daydream.review_oneshot import build_context_resolver  # noqa: PLC0415
+
+    # 1. File with two classes defining render() edits ONLY Alpha.render and drops `import decimal`.
+    # 2. Matching test file wraps test_alpha_render inside a large class (>3 KiB of earlier setup/methods).
+    # 3. Renamed file pkg/legacy_mod.py -> pkg/renamed_mod.py removes dropped_in_rename() and DROPPED_CONST.
+    big_setup = "\n".join(f"        self.slot_{i} = '{'z' * 75}'" for i in range(45))
+    base: dict[str, str | bytes] = {
+        "pkg/render.py": (
+            "import decimal\nimport math\n\n"
+            "class Alpha:\n"
+            "    def render(self, x: int) -> int:\n"
+            "        return int(decimal.Decimal(x))\n\n"
+            "class Beta:\n"
+            "    def render(self, x: int) -> int:\n"
+            "        return math.floor(x)\n"
+        ),
+        "tests/test_render.py": (
+            "from pkg.render import Alpha\n\n"
+            "class TestRender:\n"
+            f"    def setUp(self) -> None:\n{big_setup}\n\n"
+            "    def test_alpha_render(self) -> None:\n"
+            "        assert Alpha().render(5) == 6\n"
+        ),
+        "pkg/legacy_mod.py": (
+            "DROPPED_CONST = 12\n\n"
+            "def dropped_in_rename(v: int) -> int:\n    return v + DROPPED_CONST\n\n"
+            "def kept_fn(v: int) -> int:\n    return v\n"
+        ),
+    }
+    feature: dict[str, str | bytes] = {
+        "pkg/render.py": (
+            "import math\n\n"
+            "class Alpha:\n"
+            "    def render(self, x: int) -> int:\n"
+            "        bonus = 1\n"
+            "        return x + bonus\n\n"
+            "class Beta:\n"
+            "    def render(self, x: int) -> int:\n"
+            "        return math.floor(x)\n"
+        ),
+        "tests/test_render.py": base["tests/test_render.py"],
+        "pkg/renamed_mod.py": "def kept_fn(v: int) -> int:\n    return v + 1\n",
+    }
+    repo = tmp_path / "r10_ctx"
+    seed_feature_branch(repo, base=base, feature=feature)
+    git(repo, "rm", "pkg/legacy_mod.py")
+    commit(repo, "remove pre-rename file")
+    review, _ = _review_from_repo(repo, tmp_path / "r10_state")
+    try:
+        blocks = supplied_target_context(
+            review.root, [(review.targets["pkg/render.py"], review.inputs.diffs["pkg/render.py"])],
+            ("pkg/render.py", "pkg/renamed_mod.py"), read_side=review.source_text,
+        )
+        old_defs = [b for m, b in blocks if m["context"] == "old_definition"]
+        assert len(old_defs) == 1
+        assert "decimal.Decimal" in old_defs[0]
+        assert "math.floor" not in old_defs[0]
+        old_imports = [b for m, b in blocks if m["context"] == "imports" and m.get("side") == "old"]
+        assert any("import decimal" in b for b in old_imports)
+        test_snip = next(b for m, b in blocks if m["context"] == "matching_test_snippet")
+        assert "def test_alpha_render" in test_snip
+        assert "self.slot_0" not in test_snip
+
+        resolver = build_context_resolver(review)
+        resolved = resolver(
+            ContextNeed(reason="need removed defs", paths=[], symbols=["dropped_in_rename", "DROPPED_CONST"]), "tok",
+        )
+        assert resolved is not None
+        assert "pkg/legacy_mod.py" in resolved
+        assert "def dropped_in_rename" in resolved
+        assert "DROPPED_CONST = 12" in resolved
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()

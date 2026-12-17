@@ -230,7 +230,7 @@ class _FulfillCollector:
 
     def _fallback_windows(
         self, symbol: str, changed: Sequence[str], direct_only: Sequence[str], found: Sequence[str],
-        prioritized_set: set[str],
+        prioritized_set: set[str], *, old_paths: Sequence[str] = (),
     ) -> None:
         unseen_found = [p for p in dict.fromkeys(found) if p not in prioritized_set]
         buckets = (changed, unseen_found, direct_only)
@@ -239,9 +239,9 @@ class _FulfillCollector:
         if hits == 0 and not self.stop():
             hits = self._fill_fallback_pass(symbol, buckets, picked, allow_imports=True)
         if hits == 0 and not self.stop():
-            old_paths = list(dict.fromkeys([*changed, *self._requested_paths]))
-            if self._fill_fallback_pass(symbol, (old_paths,), set(), allow_imports=False, side="old") == 0:
-                self._fill_fallback_pass(symbol, (old_paths,), set(), allow_imports=True, side="old")
+            fallback_old = old_paths or list(dict.fromkeys([*changed, *self._requested_paths]))
+            if self._fill_fallback_pass(symbol, (fallback_old,), set(), allow_imports=False, side="old") == 0:
+                self._fill_fallback_pass(symbol, (fallback_old,), set(), allow_imports=True, side="old")
 
     def _add_one_symbol(
         self, symbol: str, changed: Sequence[str], direct_only: Sequence[str], *,
@@ -257,14 +257,15 @@ class _FulfillCollector:
         if hits == 0 and not self.stop():
             hits = self._scan_definitions(symbol, old_paths, set(), hits, side="old")
         if hits == 0 and not self.stop():
-            self._fallback_windows(symbol, changed, direct_only, found, set(prioritized))
+            self._fallback_windows(symbol, changed, direct_only, found, set(prioritized), old_paths=old_paths)
 
     def add_symbols(
-        self, symbols: Sequence[str], changed: Sequence[str], direct: Sequence[str], find_files: FileSearcher,
+        self, symbols: Sequence[str], changed: Sequence[str], direct: Sequence[str], find_files: FileSearcher, *,
+        old_files: Sequence[str] = (),
     ) -> None:
         changed_set = set(changed)
         direct_only = [p for p in dict.fromkeys(direct) if p not in changed_set]
-        old_paths = list(dict.fromkeys([*changed, *self._requested_paths]))
+        old_paths = list(dict.fromkeys([*changed, *old_files, *self._requested_paths]))
         for symbol in symbols:
             if self.stop():
                 return
@@ -290,6 +291,7 @@ def _frozen_direct_imports(changed_files: Sequence[str], read_side: SideReader, 
 def fulfill_context_need(  # noqa: PLR0913 -- frozen-repo bounded 2-shot context resolver
     repo: Path, paths: Sequence[str], symbols: Sequence[str], *,
     read_side: SideReader, find_files: FileSearcher, changed_files: Collection[str], token: str,
+    old_files: Collection[str] = (),
 ) -> str | None:
     """Resolve requested ``paths`` and ``symbols`` from frozen blobs into a host-framed turn-2 prompt."""
     clean_symbols = list(dict.fromkeys(s.strip() for s in symbols if len(s.strip()) >= 2))
@@ -300,5 +302,5 @@ def fulfill_context_need(  # noqa: PLR0913 -- frozen-repo bounded 2-shot context
     if clean_symbols and not collector.stop():
         direct = _frozen_direct_imports(ordered_changed, read_side, deadline=deadline)
         if not collector.stop():
-            collector.add_symbols(clean_symbols, ordered_changed, direct, find_files)
+            collector.add_symbols(clean_symbols, ordered_changed, direct, find_files, old_files=sorted(old_files))
     return None if not collector.chunks else collector.header + "".join(collector.chunks)
