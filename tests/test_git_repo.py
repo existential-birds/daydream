@@ -152,7 +152,9 @@ def test_feature_history_diff_and_publication_follow_the_same_commit_window(tmp_
     git(path, "checkout", "feat/slash-name")
     assert (repo.merge_base("main"), repo.is_ancestor(common, tip), repo.is_ancestor(tip, common)) == (
         common, True, False)
+    git(path, "config", "diff.mnemonicPrefix", "true")
     direct = repo.diff("main..HEAD", paths=["shared.txt"])
+    assert "diff --git a/shared.txt b/shared.txt" in direct
     assert "-line 15 MAIN" in direct
     assert "+line 15 FEAT" in direct
     full, excluded = repo.branch_diff("main"), repo.branch_diff("main", exclude=["drop.txt"])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, Literal, TypedDict
@@ -159,6 +160,19 @@ class StopRecord(StrictModel):
 
 
 type _Bound = tuple[str | None, float | int | None, float | int | None]
+type ChargeResult = Literal["charged", "protected", "exhausted"]
+
+
+@dataclass
+class _Reserve:
+    """Tree-shared lock and pooled reservation accounting for one ledger node."""
+
+    lock: threading.RLock
+    minimum: int = 0
+    own: int = 0
+    subtree: int = 0
+    released: bool = False
+    held_last_terminal: bool = False
 
 
 class BudgetLedger:
@@ -166,8 +180,9 @@ class BudgetLedger:
 
     A relative ``wall_s`` is anchored once, when ``run_agent`` starts. Refused starts are never charged; a
     retryable provider failure refunds its attempt's charges, never time. A carved child charges its ancestors
-    too and remembers which ledger set its deadline and limit. ``start_floor`` refuses a dispatch whose
-    remaining calls cannot fit minimum work.
+    too and remembers which ledger set its deadline and limit. Pooled siblings share their parent's surplus
+    while protecting ``max(1, minimum - charged)`` starts each until released or transferred. ``start_floor``
+    refuses a dispatch whose remaining calls cannot fit minimum work.
     """
 
     def __init__(self, owner: str, *, deadline: float | None = None, limit: int | None = None,
@@ -179,9 +194,21 @@ class BudgetLedger:
         self.stopped: StopRecord | None = None
         self.deadline_owner: BudgetLedger = self
         self.limit_owner: BudgetLedger = self
+        self.reserve: _Reserve = _Reserve(threading.RLock() if parent is None else parent.reserve.lock)
 
     def __repr__(self) -> str:
         return f"BudgetLedger({self.owner!r}, deadline={self.deadline}, limit={self.limit}, charged={self.charged})"
+
+    @property
+    def pooled(self) -> bool:
+        """Whether this ledger draws from a shared parent pool with protected minimum starts."""
+        return self.reserve.minimum > 0
+
+    @property
+    def has_held_last_terminal(self) -> bool:
+        """Whether this ledger holds a terminal start that consumed its last spendable start."""
+        with self.reserve.lock:
+            return self.reserve.held_last_terminal
 
     def _chain(self) -> Iterator[BudgetLedger]:
         ledger: BudgetLedger | None = self
@@ -189,39 +216,115 @@ class BudgetLedger:
             yield ledger
             ledger = ledger.parent
 
+    def _set_reserved(self, new_reserved: int) -> None:
+        delta = new_reserved - self.reserve.own
+        if not delta:
+            return
+        self.reserve.own = new_reserved
+        for ledger in self._chain():
+            ledger.reserve.subtree += delta
+
+    def _sync_reserved(self) -> None:
+        reserve = self.reserve
+        if reserve.released or reserve.minimum <= 0:
+            return
+        target = max(1, reserve.minimum - self.charged)
+        if (spendable := self._spendable()) is not None:
+            target = min(target, spendable)
+        self._set_reserved(target)
+
+    def _spendable(self, *, refund: int = 0) -> int | None:
+        amount = min(max(0, refund), self.charged)
+        own = self.reserve.own
+        return min(
+            (max(0, ledger.limit - (ledger.charged - amount) - (ledger.reserve.subtree - own))
+             for ledger in self._chain() if ledger.limit is not None),
+            default=None,
+        )
+
+    def _child(self, owner: str, *, limit: int | None, limit_owner: BudgetLedger | None,
+               deadline: float | None = None, start_floor: int | None = None) -> BudgetLedger:
+        own_deadline = deadline is not None and (self.deadline is None or deadline <= self.deadline)
+        child = BudgetLedger(owner, deadline=deadline if own_deadline else self.deadline, limit=limit, parent=self,
+                             start_floor=self.start_floor if start_floor is None else start_floor)
+        child.started = clock.monotonic()
+        child.deadline_owner = child if own_deadline else self.deadline_owner
+        child.limit_owner = child if limit_owner is None else limit_owner
+        return child
+
+    def _apply_charge(self, spendable: int | None, *, terminal: bool) -> None:
+        for ledger in self._chain():
+            ledger.charged += 1
+        self._sync_reserved()
+        self.reserve.held_last_terminal = terminal and spendable == 1
+
     def anchor(self) -> BudgetLedger:
         """Fix a relative wall allowance to an absolute deadline, once."""
-        now = clock.monotonic()
-        self.started = now if self.started is None else self.started
-        if self.wall_s is not None and (self.deadline is None or now + self.wall_s <= self.deadline):
-            self.deadline, self.deadline_owner = now + self.wall_s, self
-        self.wall_s = None
-        return self
+        with self.reserve.lock:
+            now = clock.monotonic()
+            self.started = now if self.started is None else self.started
+            if self.wall_s is not None and (self.deadline is None or now + self.wall_s <= self.deadline):
+                self.deadline, self.deadline_owner = now + self.wall_s, self
+            self.wall_s = None
+            return self
 
     def begin(self) -> BudgetLedger:
         """Start one invocation: a reused ledger forgets the previous attempts and stop."""
-        self.stopped, self.attempts = None, 0
-        return self
+        with self.reserve.lock:
+            self.stopped, self.attempts = None, 0
+            return self
 
     def carve(self, owner: str, *, limit: int | None = None, deadline: float | None = None,
               start_floor: int | None = None) -> BudgetLedger:
         """Allocate a child within this ledger's remaining calls and deadline; a tighter own bound applies."""
-        self.anchor()
-        remaining = self.remaining_tool_calls
-        inherits_limit = remaining is not None and (limit is None or remaining < limit)
-        own_deadline = deadline is not None and (self.deadline is None or deadline <= self.deadline)
-        child = BudgetLedger(owner, deadline=deadline if own_deadline else self.deadline,
-                             limit=remaining if inherits_limit else limit, parent=self,
-                             start_floor=self.start_floor if start_floor is None else start_floor)
-        child.started = clock.monotonic()
-        child.deadline_owner = child if own_deadline else self.deadline_owner
-        child.limit_owner = self.limit_owner if inherits_limit else child
-        return child
+        with self.reserve.lock:
+            self.anchor()
+            remaining = self._spendable()
+            inherits_limit = remaining is not None and (limit is None or remaining < limit)
+            return self._child(
+                owner, limit=remaining if inherits_limit else limit,
+                limit_owner=self.limit_owner if inherits_limit else None,
+                deadline=deadline, start_floor=start_floor,
+            )
+
+    def carve_pool(self, owner: str, count: int, *, minimum: int) -> list[BudgetLedger] | None:
+        """Atomically reserve *minimum* starts for each of *count* pooled siblings, or return None."""
+        if minimum < 1:
+            raise ValueError("pooled minimum must be at least 1")
+        if self.pooled:
+            raise ValueError("cannot carve a nested pool from a pooled sibling")
+        if count <= 0:
+            return []
+        with self.reserve.lock:
+            self.anchor()
+            spendable = self._spendable()
+            if spendable is not None and spendable < count * minimum:
+                return None
+            siblings: list[BudgetLedger] = []
+            for _ in range(count):
+                child = self._child(owner, limit=None, limit_owner=self.limit_owner)
+                child.reserve.minimum = child.reserve.own = child.reserve.subtree = minimum
+                for ledger in self._chain():
+                    ledger.reserve.subtree += minimum
+                siblings.append(child)
+            return siblings
+
+    def cap_remaining(self, max_remaining: int) -> None:
+        """Tighten an unpooled ledger's limit so at most *max_remaining* calls remain."""
+        with self.reserve.lock:
+            capped = self.charged + max(0, max_remaining)
+            if self.limit is None or capped < self.limit:
+                self.limit, self.limit_owner = capped, self
 
     @property
     def remaining_tool_calls(self) -> int | None:
-        return min((max(0, ledger.limit - ledger.charged) for ledger in self._chain() if ledger.limit is not None),
-                   default=None)
+        with self.reserve.lock:
+            return self._spendable()
+
+    def remaining_after_refund(self, refund: int) -> int | None:
+        """Spendable tool calls once *refund* pending charges on this ledger are restored."""
+        with self.reserve.lock:
+            return self._spendable(refund=refund)
 
     def remaining_s(self) -> float | None:
         return None if self.deadline is None else max(0.0, self.deadline - clock.monotonic())
@@ -229,38 +332,97 @@ class BudgetLedger:
     def expired(self) -> bool:
         return self.deadline is not None and clock.monotonic() >= self.deadline
 
-    def charge(self) -> bool:
-        """Charge one tool start, unless the allocation is spent."""
-        if self.remaining_tool_calls == 0:
-            return False
-        for ledger in self._chain():
-            ledger.charged += 1
-        return True
+    def admit_start(self, *, terminal: bool = False, protect_last: bool = False) -> ChargeResult:
+        """Atomically check spendable balance and charge one start, distinguishing protection from exhaustion."""
+        with self.reserve.lock:
+            spendable = self._spendable()
+            if spendable == 0:
+                return "exhausted"
+            if protect_last and spendable == 1 and not terminal:
+                return "protected"
+            self._apply_charge(spendable, terminal=terminal)
+            return "charged"
+
+    def charge(self, *, terminal: bool = False) -> bool:
+        """Charge one tool start, unless the spendable balance is spent."""
+        return self.admit_start(terminal=terminal) == "charged"
 
     def dispatch(self) -> int:
         """Count one dispatched attempt; the returned count is its refund point."""
-        self.attempts += 1
-        return self.charged
+        with self.reserve.lock:
+            self.attempts += 1
+            return self.charged
+
+    def refund_held_terminal(self) -> bool:
+        """Atomically refund a rejected protected last submission once and restore its reservation."""
+        with self.reserve.lock:
+            if not self.reserve.held_last_terminal:
+                return False
+            self.reserve.held_last_terminal = False
+            for ledger in self._chain():
+                ledger.charged -= 1
+            self._sync_reserved()
+            return True
+
+    def clear_held_terminal(self) -> None:
+        """Clear any held-terminal marker once validation completes or fails closed."""
+        with self.reserve.lock:
+            self.reserve.held_last_terminal = False
 
     def refund(self, since: int) -> None:
         """Refund charges made after the ``since`` dispatch snapshot; time is never refunded."""
-        amount = max(0, self.charged - since)
-        for ledger in self._chain():
-            ledger.charged -= amount
+        with self.reserve.lock:
+            amount = max(0, self.charged - since)
+            self.reserve.held_last_terminal = False
+            if amount:
+                for ledger in self._chain():
+                    ledger.charged -= amount
+            self._sync_reserved()
+
+    def release(self) -> None:
+        """Release this ledger's unused pooled protection once."""
+        with self.reserve.lock:
+            if self.reserve.released:
+                return
+            self.reserve.released = True
+            self.reserve.held_last_terminal = False
+            self._set_reserved(0)
+
+    def transfer(self, owner: str) -> BudgetLedger:
+        """Atomically transfer balance, net charges, reservation and deadline to a continuation ledger."""
+        with self.reserve.lock:
+            if self.reserve.released:
+                raise ValueError("cannot transfer a released budget ledger")
+            self.anchor()
+            child = BudgetLedger(owner, deadline=self.deadline, limit=self.limit, parent=self.parent,
+                                 start_floor=self.start_floor)
+            child.started = self.started
+            child.charged = self.charged
+            child.deadline_owner = child if self.deadline_owner is self else self.deadline_owner
+            child.limit_owner = child if self.limit_owner is self else self.limit_owner
+            child.reserve.minimum = self.reserve.minimum
+            child.reserve.own = child.reserve.subtree = self.reserve.own
+            self.reserve.subtree -= self.reserve.own
+            self.reserve.own = 0
+            self.reserve.released = True
+            self.reserve.held_last_terminal = False
+            return child
 
     def _bound(self, code: ReasonCode) -> _Bound:
-        if code is ReasonCode.HOST_WALL_BUDGET_EXHAUSTION and self.deadline is not None:
-            bound = self.deadline_owner
-            now = clock.monotonic()
-            started = now if bound.started is None else bound.started
-            limit = None if bound.deadline is None else round(max(0.0, bound.deadline - started), 3)
-            return bound.owner, limit, round(now - started, 3)
-        capped = [(max(0, ledger.limit - ledger.charged), ledger) for ledger in self._chain()
-                  if ledger.limit is not None]
-        if code is not ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION or not capped:
-            return None, None, None
-        bound = min(capped, key=lambda pair: pair[0])[1].limit_owner
-        return bound.owner, bound.limit, bound.charged
+        with self.reserve.lock:
+            if code is ReasonCode.HOST_WALL_BUDGET_EXHAUSTION and self.deadline is not None:
+                bound = self.deadline_owner
+                now = clock.monotonic()
+                started = now if bound.started is None else bound.started
+                limit = None if bound.deadline is None else round(max(0.0, bound.deadline - started), 3)
+                return bound.owner, limit, round(now - started, 3)
+            own = self.reserve.own
+            capped = [(max(0, ledger.limit - ledger.charged - (ledger.reserve.subtree - own)), ledger)
+                      for ledger in self._chain() if ledger.limit is not None]
+            if code is not ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION or not capped:
+                return None, None, None
+            bound = min(capped, key=lambda pair: pair[0])[1].limit_owner
+            return bound.owner, bound.limit, bound.charged
 
     def stop(self, code: ReasonCode, *, error: BaseException | None = None,
              progress: AttemptLifecycle | None = None) -> StopRecord:

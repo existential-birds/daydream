@@ -86,9 +86,15 @@ def _retry_suffix(call: Call, remaining: int | None) -> str:
     suffix = ""
     if remaining is not None:
         prefix = f"{token} " if (token := host_token(call.request.instructions)) else ""
-        suffix += (f"\n\n{prefix}Retry dispatch-time snapshot (supersedes the earlier invocation allocation): "
-                   f"current invocation allocation: {remaining} tool calls. Failed-attempt calls were refunded, "
-                   "elapsed time was not; future-stage reserves remain excluded.")
+        if call.budget.pooled:
+            suffix += (f"\n\n{prefix}Retry dispatch-time snapshot (supersedes the earlier snapshot): "
+                       f"current spendable balance: {remaining} tool calls (shared pool across sibling assignments). "
+                       "Failed-attempt calls were refunded, elapsed time was not; future-stage reserves and sibling "
+                       "minimums remain excluded.")
+        else:
+            suffix += (f"\n\n{prefix}Retry dispatch-time snapshot (supersedes the earlier invocation allocation): "
+                       f"current invocation allocation: {remaining} tool calls. Failed-attempt calls were refunded, "
+                       "elapsed time was not; future-stage reserves remain excluded.")
     if call.host_tools is not None and call.host_tools.retry_context is not None:
         suffix += call.host_tools.retry_context()
     return suffix
@@ -156,11 +162,10 @@ class AttemptLadder:
         budget, code = self.call.budget, None
         for attempt in range(self.policy.attempts + 1):
             self.output, self.stop, budget.stopped = self._fresh(), None, None
-            remaining = budget.remaining_tool_calls
-            remaining = None if remaining is None else remaining + self.pending_refund
+            remaining = budget.remaining_after_refund(self.pending_refund)
             if (code := self._refusal(remaining)) is not None:
                 break
-            retry, code = await self._run_attempt(attempt, remaining)
+            retry, code = await self._run_attempt(attempt)
             if not retry:
                 break
         if code is not None and self.stop is None:  # a stop before any attempt dispatched
@@ -176,12 +181,12 @@ class AttemptLadder:
             self.call.close_authority()
         return code
 
-    async def _run_attempt(self, attempt: int, remaining: int | None) -> tuple[bool, ReasonCode | None]:
+    async def _run_attempt(self, attempt: int) -> tuple[bool, ReasonCode | None]:
         """One attempt and its recovery: whether to retry, and the stop that ends the ladder."""
         display = AgentDisplay(self.console, self.context.policy, self.call.observation.progress_callback,
                                structured=self.output.structured)
         try:
-            code = await self._attempt(attempt, remaining, display)
+            code = await self._attempt(attempt, display)
         except ToolSupervisorFailure:
             raise
         except Exception as exc:
@@ -211,7 +216,7 @@ class AttemptLadder:
                 raise
             primary.add_note(f"Log text unavailable ({type(exc).__name__[:64]})")
 
-    def _dispatch(self, attempt: int, remaining: int | None) -> AgentRequest | None:
+    def _dispatch(self, attempt: int) -> AgentRequest | None:
         """Check the workspace and deadline, refund retried calls, and renew the request for this attempt."""
         call, budget = self.call, self.call.budget
         if artifact_session_active():
@@ -225,6 +230,7 @@ class AttemptLadder:
         # The retry is a fresh conversation, so it regains the failed attempts' calls.
         budget.refund(budget.charged - self.pending_refund)
         self.pending_refund, self.refund_point = 0, budget.dispatch()
+        remaining = budget.remaining_tool_calls
         self.lifecycle = LifecycleCollector(attempt=attempt + 1, started_at=dispatched)
         prompt, instructions = call.request.prompt, call.request.instructions if call.instructions_served else None
         if call.committed and attempt > 0:
@@ -232,9 +238,9 @@ class AttemptLadder:
         return replace(call.request, prompt=prompt, instructions=instructions, deadline=budget.deadline,
                        tool_call_budget=remaining)
 
-    async def _attempt(self, attempt: int, remaining: int | None, display: AgentDisplay) -> ReasonCode | None:
+    async def _attempt(self, attempt: int, display: AgentDisplay) -> ReasonCode | None:
         call = self.call
-        request = self._dispatch(attempt, remaining)
+        request = self._dispatch(attempt)
         if request is None:
             return _WALL
         events = call.backend.execute(call.cwd, request)

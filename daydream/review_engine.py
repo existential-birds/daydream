@@ -216,6 +216,21 @@ class Review(ReviewTables):
     def pending(self) -> list[Claim]:
         return [claim for claim in self.claims.values() if claim.disposition == "unresolved"]
 
+    def _register_attempt(self, kind: AttemptKind, targets: tuple[str, ...], held: dict[str, int]) -> str:
+        attempt = Attempt(f"attempt:{len(self.attempts) + 1}", kind, targets, held,
+                          repository_rules=self._match_attempt_rules(kind, targets, held))
+        self.attempts[attempt.attempt_id] = attempt
+        self.owners.update(dict.fromkeys([*targets, *(_key(uid, rev) for uid, rev in held.items())],
+                                         attempt.attempt_id))
+        return attempt.attempt_id
+
+    def _valid_items(self, targets: Sequence[str], held: Mapping[str, int], *, owner: str | None) -> bool:
+        return not (
+            any(t not in self.targets or t in self.decisions or self.owners.get(t) != owner for t in targets)
+            or any(self.owners.get(_key(uid, rev)) != owner or self.claims[uid].revision != rev
+                   or self.claims[uid].disposition != "unresolved" for uid, rev in held.items())
+        )
+
     def plan(self, kind: AttemptKind, groups: Iterable[Iterable[str]] = ((),),
              claims: Iterable[Mapping[str, int]] = ()) -> list[str]:
         """New attempts over undecided targets (investigation) or pending revisions (challenge) nobody holds."""
@@ -223,22 +238,19 @@ class Review(ReviewTables):
             raise ValueError("Review is sealed")
         planned: list[tuple[tuple[str, ...], dict[str, int]]] = (
             [((), dict(chunk)) for chunk in claims] if kind == "challenge" else [(tuple(g), {}) for g in groups])
-        for targets, held in planned:
-            if any(t not in self.targets or t in self.decisions or t in self.owners for t in targets) or any(
-                    _key(uid, rev) in self.owners or self.claims[uid].revision != rev
-                    or self.claims[uid].disposition != "unresolved" for uid, rev in held.items()):
-                raise ValueError("attempts take only undecided targets and pending revisions no live work holds")
-        identifiers = []
-        for targets, held in planned:
-            attempt = Attempt(
-                f"attempt:{len(self.attempts) + 1}", kind, targets, held,
-                repository_rules=self._match_attempt_rules(kind, targets, held),
-            )
-            self.attempts[attempt.attempt_id] = attempt
-            self.owners.update(dict.fromkeys([*targets, *(_key(uid, rev) for uid, rev in held.items())],
-                                             attempt.attempt_id))
-            identifiers.append(attempt.attempt_id)
-        return identifiers
+        if any(not self._valid_items(targets, held, owner=None) for targets, held in planned):
+            raise ValueError("attempts take only undecided targets and pending revisions no live work holds")
+        return [self._register_attempt(kind, targets, held) for targets, held in planned]
+
+    def continue_attempt(self, attempt_id: str, targets: Sequence[str] = (),
+                         claims: Mapping[str, int] | None = None) -> str:
+        """Transfer undecided ownership from *attempt_id* to a new continuation before closing the old attempt."""
+        held, items = dict(claims or {}), tuple(targets)
+        if self.sealed or not self._valid_items(items, held, owner=attempt_id):
+            raise ValueError("continuation takes only undecided targets and pending revisions held by the attempt")
+        continuation_id = self._register_attempt(self.attempts[attempt_id].kind, items, held)
+        self.close(attempt_id)
+        return continuation_id
 
     def host_reject_claim(self, uid: str, fast: FastPath) -> None:
         """Opt-in asymmetric System 1 fast rejection of a pending claim: the host never confirms."""

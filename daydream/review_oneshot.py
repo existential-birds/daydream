@@ -239,7 +239,8 @@ def _hard_stop(
 
 
 def _finalize_attempt(
-    review: Review, attempt: Attempt, budget: BudgetLedger, binding: HostToolBinding, stop: StopRecord | None,
+    review: Review, attempt: Attempt, budget: BudgetLedger, binding: HostToolBinding, stop: StopRecord | None, *,
+    keep_ownership: bool = False,
 ) -> OneShotOutcome:
     accepted, native_settled = binding.accepted, binding.native_settled
     hard = _hard_stop(stop, binding.fatal_error, budget)
@@ -259,8 +260,11 @@ def _finalize_attempt(
         review.close(attempt.attempt_id)
         review.finish(attempt.attempt_id, None, settled=True, allocation=budget.limit, route="one_shot")
         return OneShotOutcome(settled=True, escalate=False, reason=None, stop=None)
-    review.close(attempt.attempt_id)
-    review.finish(attempt.attempt_id, None, settled=native_settled, allocation=budget.limit, route="one_shot_escalated")
+    if keep_ownership:
+        binding.close_authority()
+    else:
+        review.close(attempt.attempt_id)
+    review.finish(attempt.attempt_id, None, settled=False, allocation=budget.limit, route="one_shot_escalated")
     return OneShotOutcome(
         settled=False, escalate=True, reason="partial_submission" if accepted else "escalated", stop=None,
         remaining_targets=remaining_targets, remaining_claims=remaining_claims,
@@ -271,6 +275,7 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
     config: OneShotConfig, review: Review, attempt: Attempt, *, instructions: str, prompt: str,
     budget: BudgetLedger, reserves: Mapping[str, float],
     recorded_system_prompt: Callable[[str], str] | None = None, env: Mapping[str, str] | None = None,
+    keep_ownership: bool = False,
 ) -> OneShotOutcome:
     """Execute one planned attempt through the stateless one-shot HTTP backend."""
     from daydream import agent  # noqa: PLC0415 -- keep agent/httpx lazy until one-shot runs
@@ -311,17 +316,29 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
         raise
     except Exception as exc:  # noqa: BLE001 -- preserve fatal host stops or fail open to escalation
         stop = budget.stopped or budget.fail(exc)
-    return _finalize_attempt(review, attempt, budget, binding, stop)
+    return _finalize_attempt(review, attempt, budget, binding, stop, keep_ownership=keep_ownership)
 
 
 def plan_one_shot_fallback(review: Review, attempt: Attempt, outcome: OneShotOutcome) -> str | None:
-    """Plan the inline multi-turn fallback attempt for any undecided work released by *outcome*."""
+    """Transfer or replan any undecided work from *attempt* into an inline multi-turn continuation."""
     if not outcome.escalate:
         return None
     if attempt.kind == "discovery" and outcome.remaining_targets:
-        return review.plan("discovery", [outcome.remaining_targets])[0]
+        held = any(review.owners.get(t) == attempt.attempt_id for t in outcome.remaining_targets)
+        return (
+            review.continue_attempt(attempt.attempt_id, targets=outcome.remaining_targets)
+            if held
+            else review.plan("discovery", [outcome.remaining_targets])[0]
+        )
     if attempt.kind == "challenge" and outcome.remaining_claims:
-        return review.plan("challenge", claims=[outcome.remaining_claims])[0]
+        held = any(
+            review.owners.get(f"{uid}@{rev}") == attempt.attempt_id for uid, rev in outcome.remaining_claims.items()
+        )
+        return (
+            review.continue_attempt(attempt.attempt_id, claims=outcome.remaining_claims)
+            if held
+            else review.plan("challenge", claims=[outcome.remaining_claims])[0]
+        )
     return None
 
 

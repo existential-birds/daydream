@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from typing import TYPE_CHECKING, Unpack
 
 import anyio
@@ -19,31 +19,23 @@ from pydantic import ValidationError
 from daydream import clock, host_tool_state as state
 from daydream.host_tool_state import (
     MAX_REJECTION_BYTES as _MAX_REJECTION_BYTES,
-    BindingOptions,
     HostTool,
     HostToolCallBudgetExceeded,
-    HostToolFailureCode,
     HostToolFatal,
     HostToolRejected,
-    JsonObject,
     NativeCapacityRequirement,
     UnsubmittedTurn,
-    encode_strict,
-    rejection,
 )
 from daydream.review_budget import BudgetLedger
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Set
+    from collections.abc import AsyncIterator, Callable, Iterator, Set
 
-MAX_FRAME_BYTES = 256 * 1024
-MAX_ARGUMENT_BYTES = 128 * 1024
-MAX_RESULT_BYTES = 128 * 1024
-SETUP_TIMEOUT_S = 5.0
-CLEANUP_TIMEOUT_S = 2.0
-NATIVE_SUBMIT = "structured_output"
-# Correctable denials and rejected submissions of the protected start before the binding fails closed.
-PROTECTED_DENIAL_LIMIT = 32
+    from daydream.host_tool_state import BindingOptions, HostToolFailureCode, JsonObject
+
+MAX_FRAME_BYTES, MAX_ARGUMENT_BYTES, MAX_RESULT_BYTES = 256 * 1024, 128 * 1024, 128 * 1024
+SETUP_TIMEOUT_S, CLEANUP_TIMEOUT_S = 5.0, 2.0
+NATIVE_SUBMIT, PROTECTED_DENIAL_LIMIT = "structured_output", 32  # denials before failing closed
 
 __all__ = ["NATIVE_SUBMIT", "_MAX_REJECTION_BYTES", "HostTool", "HostToolBinding", "HostToolCallBudgetExceeded",
            "HostToolEndpoint", "HostToolFatal", "HostToolRejected", "NativeCapacityRequirement", "UnsubmittedTurn"]
@@ -67,24 +59,21 @@ class HostToolBinding:
         self.host_tools = dict(options.get("host_tools") or {})
         if NATIVE_SUBMIT in self.host_tools:
             raise ValueError("the terminal submission tool cannot be a nonterminal host tool")
-        self.calls = self.rejections = self.denied_starts = self.prompt_bytes = 0
+        self.calls = self.rejections = self.denied_starts = self.prompt_bytes = self._submitting = 0
         self.protected_submission = options.get("protected_submission", False)
         self.validate, self.validated = options.get("validate"), False
         self.state: state.BindingState[HostToolFatal] = state.Closed()
-        self.native_settled = self.cleanup_complete = False
+        self.native_settled = self.cleanup_complete = self._session_active = self._cleanup_failed = False
+        self._final_charged = False
         self._accept = accept
-        allowed = options.get("allowed_tools")
-        self.allowed_tools = None if allowed is None else frozenset(allowed)
+        self.allowed_tools = None if (allowed := options.get("allowed_tools")) is None else frozenset(allowed)
         self.schema: JsonObject | None = None  # set only through configure_schema
-        self._session_active = self._cleanup_failed = self._final_charged = False
         self._admitted: set[str] = set()
-        self._pending: dict[str, str] = {}
-        self._host_pending: dict[str, str] = {}
+        self._pending, self._host_pending = dict[str, str](), dict[str, str]()
         self.reserves = dict(options.get("reserves") or {})
         self.native_requirement = options.get("native_requirement")
         self.native_limits: JsonObject | None = None
-        # Domain state a retried attempt's fresh conversation is shown after its dispatch-time first message.
-        self.retry_context: Callable[[], str] | None = None
+        self.retry_context: Callable[[], str] | None = None  # admitted work shown on retry first message
 
     @property
     def deadline(self) -> float:
@@ -116,11 +105,20 @@ class HostToolBinding:
     def fatal_error(self) -> HostToolFatal | None:
         return self.state.error if isinstance(self.state, state.Failed) else None
 
+    @contextmanager
+    def submitting(self) -> Iterator[None]:
+        """Block additional starts while async terminal submission validation is in flight."""
+        self._submitting += 1
+        try:
+            yield
+        finally:
+            self._submitting -= 1
+
     def configure_schema(self, schema: JsonObject) -> None:
         """Bind readiness to the model-facing schema."""
         if self._session_active or self.possibly_accepted:
             raise ValueError("cannot change an active host submission schema")
-        self.schema = json.loads(encode_strict(schema))
+        self.schema = json.loads(state.encode_strict(schema))
 
     def restrict(self, *, allowed_tools: Set[str]) -> None:
         """Narrow the granted tools; a grant is never widened."""
@@ -140,11 +138,15 @@ class HostToolBinding:
         """Recheck authority immediately before the domain installs prepared state."""
         self._check_open(preacceptance=not self.accepted)
 
+    def _clear_pending(self) -> None:
+        self._pending.clear()
+        self._host_pending.clear()
+
     def fail(self, error: HostToolFatal) -> HostToolFatal:
         """Retain the first terminal host condition and synchronously revoke authority."""
         self.state = failed = state.failed(self.state, error)
-        self._pending.clear()
-        self._host_pending.clear()
+        self._clear_pending()
+        self.budget.clear_held_terminal()
         return failed.error
 
     def _fatal(self, message: str, *, code: HostToolFailureCode,
@@ -156,19 +158,28 @@ class HostToolBinding:
     def _exhausted(self, message: str) -> HostToolFatal:
         return self.fail(HostToolCallBudgetExceeded(message, preacceptance=not self.possibly_accepted))
 
+    def _deny_protected(self, message: str) -> HostToolRejected | HostToolFatal:
+        self.denied_starts += 1
+        self.rejections += 1
+        if self.denied_starts <= PROTECTED_DENIAL_LIMIT:
+            return HostToolRejected(message, code="capacity_protected")
+        return self._exhausted(f"More than {PROTECTED_DENIAL_LIMIT} starts were denied after the remaining tool start "
+                               "was reserved for structured_output; no further native calls are authorized")
+
     def _reject(self, rejection: HostToolRejected) -> HostToolRejected | HostToolFatal:
         self.rejections += 1
         if self.possibly_accepted:
             return self.fail(HostToolFatal("Host callback could not confirm a new submission after terminal acceptance",
                                            code="native_correlation", preacceptance=False))
-        if self.budget.remaining_tool_calls != 0:
-            return rejection
-        if self.protected_submission and self._final_charged:
-            # The reserved start was charged for the submission being judged: refund it so the
-            # rejection stays correctable, within the bound on denied starts.
+        if self.protected_submission and self._final_charged and self.budget.has_held_last_terminal:
             self.denied_starts += 1
             if self.denied_starts <= PROTECTED_DENIAL_LIMIT:
-                self.budget.refund(self.budget.charged - 1)
+                self.budget.refund_held_terminal()
+                return rejection
+        else:
+            if self._final_charged:
+                self.budget.clear_held_terminal()
+            if self.budget.remaining_tool_calls != 0:
                 return rejection
         fatal = self._exhausted(f"Tool-call allocation exhausted; no calls remain for correction. "
                                 f"Rejected submission: {rejection}")
@@ -177,7 +188,7 @@ class HostToolBinding:
 
     def _arguments_key(self, arguments: object) -> str:
         try:
-            encoded = encode_strict(arguments, sort_keys=True)
+            encoded = state.encode_strict(arguments, sort_keys=True)
         except ValueError:
             raise self._reject(HostToolRejected("Invalid structured_output arguments; submit a JSON object "
                                                 "with valid UTF-8 text")) from None
@@ -201,24 +212,17 @@ class HostToolBinding:
 
     def _charge(self, name: str, *, terminal: bool) -> None:
         """Charge one start; a protected binding keeps its last start for the sole terminal submission."""
-        remaining = self.budget.remaining_tool_calls
-        if (self.protected_submission and remaining is not None and remaining <= 1 and not self.possibly_accepted
-                and not (name == NATIVE_SUBMIT and terminal)):
-            # Refuse without charging it or closing authority, so the model can still submit.
-            self.denied_starts += 1
-            self.rejections += 1
-            if self.denied_starts > PROTECTED_DENIAL_LIMIT:
-                raise self._exhausted(f"More than {PROTECTED_DENIAL_LIMIT} starts were denied after the remaining "
-                                      "tool start was reserved for structured_output; no further native calls "
-                                      "are authorized")
-            raise HostToolRejected(
+        allow_terminal = name == NATIVE_SUBMIT and terminal
+        outcome = self.budget.admit_start(terminal=allow_terminal,
+                                          protect_last=self.protected_submission and not self.possibly_accepted)
+        if outcome == "protected":
+            raise self._deny_protected(
                 "Tool start denied: the remaining tool start is reserved for structured_output. Submit your final "
-                "batch now with structured_output alone, truthfully marking unfinished targets.",
-                code="capacity_protected")
-        if not self.budget.charge():
+                "batch now with structured_output alone, truthfully marking unfinished targets.")
+        if outcome == "exhausted":
             self.rejections += 1
             raise self._exhausted("Tool-call allocation exhausted; no further native calls are authorized")
-        self._final_charged = name == NATIVE_SUBMIT
+        self._final_charged = allow_terminal
 
     def admit(self, call_id: object, name: object, arguments: object, *, terminal: bool = False,
               malformed: str | None = None) -> None:
@@ -230,6 +234,9 @@ class HostToolBinding:
         call_id, name = self._identity(call_id, name)
         self.calls += 1
         self._admitted.add(call_id)
+        if self._submitting or self._pending or isinstance(self.state, state.Accepting):
+            raise self._deny_protected("Tool start denied: a structured_output submission is already in progress. "
+                                       "Wait for the submission result before making another call.")
         self._charge(name, terminal=terminal)
         if self.allowed_tools is not None and name not in self.allowed_tools:
             raise self._reject(HostToolRejected(
@@ -262,7 +269,7 @@ class HostToolBinding:
             return callback(arguments)
         except (HostToolRejected, ValidationError) as exc:
             self.state = state.refused(self.state)
-            raise self._reject(rejection(name, exc)) from exc
+            raise self._reject(state.rejection(name, exc)) from exc
         except HostToolFatal as exc:
             if exc.preacceptance:
                 self.state = state.refused(self.state)
@@ -279,7 +286,7 @@ class HostToolBinding:
         encoded = None
         if isinstance(value, dict):
             with suppress(ValueError):
-                encoded = encode_strict({**value, **extra})
+                encoded = state.encode_strict({**value, **extra})
         if encoded is None or len(encoded.encode()) > MAX_RESULT_BYTES:
             raise self.fail(HostToolFatal(failure, code="invalid_result", preacceptance=preacceptance))
         result: JsonObject = json.loads(encoded)
@@ -310,19 +317,17 @@ class HostToolBinding:
         admitted = self._bounded(result, {}, failure="Host acceptance returned an invalid canonical result",
                                  preacceptance=False)
         self.state = state.Accepted(admitted, (call_id, key))
+        self.budget.clear_held_terminal()
         self._pending.clear()
         return admitted
 
     def capacity(self) -> JsonObject:
         """Current host ledger, distinct from any dispatch-time snapshot in instructions."""
-        return {
-            "basis": "current host ledger after charging this call; supersedes dispatch-time snapshots",
-            "remaining_tool_calls": self.budget.remaining_tool_calls,
-            "remaining_s": round(max(0.0, self.deadline - clock.monotonic()), 3),
-            "protected": dict(self.reserves),
-            "protected_submission_calls": 1 if self.protected_submission else 0,
-            "denied_starts": self.denied_starts,
-        }
+        return {"basis": "current host ledger after charging this call; supersedes dispatch-time snapshots",
+                "remaining_tool_calls": self.budget.remaining_tool_calls,
+                "remaining_s": round(max(0.0, self.deadline - clock.monotonic()), 3),
+                "protected": dict(self.reserves), "protected_submission_calls": int(self.protected_submission),
+                "denied_starts": self.denied_starts}
 
     def call(self, call_id: object, name: object, arguments: object) -> JsonObject:
         """Serve one charged nonterminal host tool exactly once for its admitted start."""
@@ -357,11 +362,9 @@ class HostToolBinding:
             raise ValueError("host-tool binding cannot start another native attempt")
         if clock.monotonic() >= self.deadline:
             raise self._fatal("Host-tool absolute deadline expired before native setup", code="deadline_expired")
-        self._session_active = True
-        self.cleanup_complete = self.native_settled = False
+        self._session_active, self.cleanup_complete, self.native_settled = True, False, False
         self._admitted.clear()
-        self._pending.clear()
-        self._host_pending.clear()
+        self._clear_pending()
 
     @asynccontextmanager
     async def attempt[E: HostToolEndpoint](self, endpoint: Callable[[HostToolBinding], E]) -> AsyncIterator[E]:
@@ -401,8 +404,8 @@ class HostToolBinding:
 
     def _revoke(self, closed: state.Closed) -> None:
         self.state = state.revoked(self.state, closed)
-        self._pending.clear()
-        self._host_pending.clear()
+        self._clear_pending()
+        self.budget.clear_held_terminal()
 
 
 class HostToolEndpoint:
@@ -443,5 +446,4 @@ class HostToolEndpoint:
         """Revoke this attempt before its transport resources are released."""
         if not self._closing:
             self.binding.close_attempt()
-        self._closing = True
-        self.closed = True
+        self._closing = self.closed = True

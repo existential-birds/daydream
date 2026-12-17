@@ -1,7 +1,7 @@
 """Optional, advisory System 1 work inside one committed review; inert and import-free when disabled.
 
 The host acts on a calibrated fast path only for the opt-in gates (skip a non-behavioral target, reject an
-invalid claim, record a decoupled cross-assignment as a noop). Every other result orders, weights, routes or
+invalid claim, record a decoupled cross-assignment as a noop). Every other result orders, routes or
 annotates System 2 work, which still decides every remaining target and judges every remaining claim.
 System 1 is gated by host-owned environment flags, never by repository policy; its client module loads
 only when a flag enables it.
@@ -49,22 +49,6 @@ def resolve_system1_client(env: Mapping[str, str] | None = None, *, flag: str = 
     if flag != ENABLED_FLAG:
         config = config.model_copy(update={"client": config.client.model_copy(update={"enabled": True})})
     return System1Client(config) if config.client.enabled and config.client.api_key else None
-
-
-def allocate_weighted_calls(total: int, weights: Sequence[float], *, floor: int = 2) -> list[int]:
-    """Split exactly *total* calls by *weights* (largest remainder, *floor* each); degenerate cases split evenly."""
-    count = len(weights)
-    if count <= 1:
-        return [total] * count
-    if total <= floor * count or min(weights) <= 0 or len(set(weights)) == 1:
-        base, extra = divmod(total, count)
-        return [base + (index < extra) for index in range(count)]
-    exact = [(total - floor * count) * (w / sum(weights)) for w in weights]
-    shares = [floor + int(value) for value in exact]
-    order = sorted(range(count), key=lambda idx: (-(exact[idx] - int(exact[idx])), -weights[idx], idx))
-    for idx in order[: total - sum(shares)]:
-        shares[idx] += 1
-    return shares
 
 
 async def triage_skips(inputs: StageInputs, env: Mapping[str, str] | None, run_id: str,
@@ -152,11 +136,6 @@ class System1Hooks:
         if (hints := self.hints) is None:
             return ordered
         return [batch for _, batch in sorted(enumerate(ordered), key=lambda p: hints.group_priority(p[1], p[0]))]
-
-    def allocate(self, total: int, groups: Sequence[Sequence[str]], floor: int) -> list[int] | None:
-        if self.hints is None:
-            return None
-        return allocate_weighted_calls(total, [self.hints.group_weight(g) for g in groups], floor=floor)
 
     async def cross_gate(self, review: Review, batches: Sequence[Sequence[str]], ledger: BudgetLedger,
                          settings: dict[str, JsonValue]) -> bool:

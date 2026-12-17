@@ -10,24 +10,83 @@ from typing import TYPE_CHECKING
 import anyio
 
 from daydream.backends import effective_fanout_concurrency
+from daydream.committed_review_prompts import ReviewGuidance
 from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE
 from daydream.evidence.lifecycle import maybe_fork
 from daydream.evidence.models import DaydreamPhase
 from daydream.review_budget import BudgetLedger
+from daydream.review_oneshot import PreparedAcceleration, ReviewAcceleration
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Mapping
+    from pathlib import Path
 
     from daydream.backends import Backend
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.review_enrichment_models import BuiltChangeSummary
     from daydream.review_enrichments import Enrichments, SummaryTask
-    from daydream.review_result import JsonObject
+    from daydream.review_result import AnalyzedSubject, ImmutableReviewInput, JsonObject
 
 logger = logging.getLogger(__name__)
 MIN_WORK_CALLS = 2
 FINALIZATION_S = 120
 type Reserves = Mapping[str, float]
+
+
+@dataclass(frozen=True)
+class Window:
+    """The review's start, its investigation-and-challenge deadline, its tool calls and its planned batches."""
+
+    started: float
+    deadline: float
+    tool_calls: int
+    batches: list[tuple[str, ...]]
+
+
+@dataclass(frozen=True)
+class ReviewChange:
+    """The captured diff and files, an import graph the caller built, and any commit freezing tracked edits."""
+
+    diff_path: Path
+    files: list[str]
+    import_graph: tuple[Mapping[str, set[str]], bool] | None = None
+    worktree_snapshot: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ReviewPlanAcceleration:
+    """Optional precompiled context, prior decisions, and one-shot fast path."""
+
+    acceleration: ReviewAcceleration = field(default_factory=ReviewAcceleration)
+    prepared: PreparedAcceleration = field(default_factory=PreparedAcceleration)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReviewPlan(_ReviewPlanAcceleration):
+    """What one review covers, with which authority, beyond the profile, workspace and backends."""
+
+    run_id: str
+    subject: AnalyzedSubject
+    change: ReviewChange
+    started: float
+    allowed_tools: frozenset[str] | None = None
+    immutable_input: ImmutableReviewInput | None = None
+    historical_context: Mapping[str, str] | None = None
+    system1_env: Mapping[str, str] | None = None
+    requested: frozenset[str] = frozenset()
+    guidance: ReviewGuidance = field(default_factory=ReviewGuidance)
+
+
+@dataclass(frozen=True)
+class DispatchSpec:
+    """Budget and delivery options for one scheduled attempt and any inline one-shot continuation."""
+
+    parent: BudgetLedger
+    reserves: Reserves
+    allocation: int | None = None
+    budget: BudgetLedger | None = None
+    assignment_id: str | None = None
+    supply: bool = True
 
 
 @dataclass(frozen=True)

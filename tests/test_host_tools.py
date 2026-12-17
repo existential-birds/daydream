@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Annotated, Unpack
 
+import anyio
 import httpx
 import pytest
 from pydantic import Field, JsonValue, ValidationError
@@ -455,6 +458,225 @@ async def _reserved(installed: list[Json], *, protected: bool = True) -> AsyncIt
         yield binding, client
 
 
+def _pooled_binding(ledger: BudgetLedger, *, reject_once: bool = False) -> HostToolBinding:
+    rejected = False
+
+    def accept(value: Json) -> Json:
+        nonlocal rejected
+        if reject_once and not rejected:
+            rejected = True
+            raise HostToolRejected("fix field")
+        return value
+
+    binding = HostToolBinding(budget=ledger, accept=accept, protected_submission=True)
+    binding.configure_schema(_SCHEMA)
+    return binding
+
+
+async def _assert_pooled_surplus_and_protection() -> None:
+    """B=7, N=3: A reads twice, 3rd read denied while B/C queued, rejected last submit refunded, then B/C finish."""
+    parent = BudgetLedger("committed:local", deadline=110.0, limit=7, start_floor=1)
+    assert parent.carve_pool("committed:discovery", 4, minimum=2) is None
+    a_led, b_led, c_led = parent.carve_pool("committed:discovery", 3, minimum=2) or []
+    a_bind, b_bind, c_bind = _pooled_binding(a_led, reject_once=True), _pooled_binding(b_led), _pooled_binding(c_led)
+    async with a_bind.attempt(HostToolEndpoint):
+        assert (a_led.limit, a_led.remaining_tool_calls, b_led.remaining_tool_calls) == (None, 3, 3)
+        a_bind.admit("a-r1", "read", None)
+        assert (a_led.remaining_tool_calls, b_led.remaining_tool_calls, c_led.remaining_tool_calls) == (2, 3, 3)
+        a_bind.admit("a-r2", "read", None)
+        assert (a_led.remaining_tool_calls, b_led.remaining_tool_calls, c_led.remaining_tool_calls) == (1, 2, 2)
+        with pytest.raises(HostToolRejected) as denied:
+            a_bind.admit("a-r3", "read", None)
+        assert (denied.value.code, a_led.charged, a_bind.denied_starts) == ("capacity_protected", 2, 1)
+        a_bind.admit("a-sub1", NATIVE_SUBMIT, _RESULT, terminal=True)
+        assert (a_led.remaining_tool_calls, b_led.remaining_tool_calls, c_led.remaining_tool_calls) == (0, 2, 2)
+        with pytest.raises(HostToolRejected) as blocked:
+            a_bind.admit("a-during", "read", None)
+        assert (blocked.value.code, a_led.charged, a_bind.denied_starts) == ("capacity_protected", 3, 2)
+        with pytest.raises(HostToolRejected, match="fix field"):
+            a_bind.submit("a-sub1", _RESULT)
+        assert (a_led.charged, a_led.remaining_tool_calls, a_bind.denied_starts) == (2, 1, 3)
+        a_bind.admit("a-sub2", NATIVE_SUBMIT, _RESULT, terminal=True)
+        assert a_bind.submit("a-sub2", _RESULT) == _RESULT
+    a_led.release()
+    for name, binding, led in (("b", b_bind, b_led), ("c", c_bind, c_led)):
+        async with binding.attempt(HostToolEndpoint):
+            binding.admit(f"{name}-r1", "read", None)
+            with pytest.raises(HostToolRejected) as sib_denied:
+                binding.admit(f"{name}-r2", "read", None)
+            assert sib_denied.value.code == "capacity_protected"
+            binding.admit(f"{name}-sub", NATIVE_SUBMIT, _RESULT, terminal=True)
+            assert binding.submit(f"{name}-sub", _RESULT) == _RESULT
+        led.release()
+    assert (parent.charged, parent.remaining_tool_calls) == (7, 0)
+
+
+async def _assert_pooled_race(first: str, second: str) -> None:
+    """With B=7, N=3, let A and B each read once then race for the single surplus call in an explicit order."""
+    parent = BudgetLedger("committed:local", deadline=110.0, limit=7, start_floor=1)
+    la, lb, lc = parent.carve_pool("committed:discovery", 3, minimum=2) or []
+    ledgers = {"A": la, "B": lb}
+    bindings = {k: HostToolBinding(budget=v, accept=lambda x: x, protected_submission=True) for k, v in ledgers.items()}
+    for binding in bindings.values():
+        binding.configure_schema(_SCHEMA)
+    both_read, first_done, second_tried = anyio.Event(), anyio.Event(), anyio.Event()
+    reads_done, winners, denied_who = 0, list[str](), list[str]()
+
+    async def racer(who: str) -> None:
+        nonlocal reads_done
+        async with bindings[who].attempt(HostToolEndpoint):
+            bindings[who].admit(f"{who}-r1", "read", None)
+            reads_done += 1
+            if reads_done == 2:
+                both_read.set()
+            await both_read.wait()
+            if who == second:
+                await first_done.wait()
+            try:
+                bindings[who].admit(f"{who}-r2", "read", None)
+                winners.append(who)
+            except HostToolRejected as exc:
+                denied_who.append(f"{who}:{exc.code}")
+            if who == first:
+                first_done.set()
+                await second_tried.wait()
+            else:
+                second_tried.set()
+            bindings[who].admit(f"{who}-sub", NATIVE_SUBMIT, _RESULT, terminal=True)
+            bindings[who].submit(f"{who}-sub", _RESULT)
+        ledgers[who].release()
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(racer, "A")
+        group.start_soon(racer, "B")
+    assert (winners, denied_who, lc.remaining_tool_calls) == ([first], [f"{second}:capacity_protected"], 2)
+    lc.release()
+
+
+async def _assert_pooled_reclaim_and_floor() -> None:
+    """Prove early reclaim, queued cancellation, ordinary invalid charge and B=6 floor."""
+    p1 = BudgetLedger("committed:local", deadline=110.0, limit=7, start_floor=1)
+    a1, b1, c1 = p1.carve_pool("committed:discovery", 3, minimum=2) or []
+    a_bind = _pooled_binding(a1)
+    async with a_bind.attempt(HostToolEndpoint):
+        with pytest.raises(HostToolRejected, match="Submit structured_output alone"):
+            a_bind.admit("a-ord", NATIVE_SUBMIT, _RESULT, terminal=False)
+        assert (a1.charged, a_bind.denied_starts, a1.remaining_tool_calls) == (1, 0, 2)
+        a_bind.admit("a-ok", NATIVE_SUBMIT, _RESULT, terminal=True)
+        a_bind.submit("a-ok", _RESULT)
+    a1.release()
+    assert (b1.remaining_tool_calls, c1.remaining_tool_calls) == (3, 3)
+    c1.release()
+    assert b1.remaining_tool_calls == 5
+    b1.release()
+
+    p_early = BudgetLedger("committed:local", deadline=110.0, limit=7, start_floor=1)
+    ea, eb, ec = p_early.carve_pool("committed:discovery", 3, minimum=2) or []
+    assert ea.charge(terminal=True)
+    ea.clear_held_terminal()
+    ea.release()
+    assert (eb.remaining_tool_calls, ec.remaining_tool_calls) == (4, 4)
+    eb.release()
+    ec.release()
+
+    p_floor = BudgetLedger("committed:local", deadline=110.0, limit=6, start_floor=1)
+    for idx, led in enumerate(p_floor.carve_pool("committed:discovery", 3, minimum=2) or []):
+        bind = _pooled_binding(led)
+        async with bind.attempt(HostToolEndpoint):
+            bind.admit(f"r-{idx}", "read", None)
+            with pytest.raises(HostToolRejected) as exc_info:
+                bind.admit(f"r2-{idx}", "read", None)
+            assert exc_info.value.code == "capacity_protected"
+            bind.admit(f"s-{idx}", NATIVE_SUBMIT, _RESULT, terminal=True)
+            bind.submit(f"s-{idx}", _RESULT)
+        led.release()
+    assert (p_floor.charged, p_floor.remaining_tool_calls) == (6, 0)
+
+
+async def _assert_pooled_exhaustion_and_concurrent_release() -> None:
+    """Zero spendable fails closed as capacity_exhausted; rejected last submit restores reservation after release."""
+    empty = HostToolBinding(budget=BudgetLedger("empty", deadline=110.0, limit=0),
+                            accept=lambda x: x, protected_submission=True)
+    async with empty.attempt(HostToolEndpoint):
+        with pytest.raises(HostToolCallBudgetExceeded) as exhausted:
+            empty.admit("r0", "read", None)
+        assert (exhausted.value.code, empty.authority_open) == ("capacity_exhausted", False)
+
+    p_rel = BudgetLedger("committed:local", deadline=110.0, limit=7, start_floor=1)
+    sa, sb, sc = p_rel.carve_pool("committed:discovery", 3, minimum=2) or []
+    a4 = _pooled_binding(sa, reject_once=True)
+    async with a4.attempt(HostToolEndpoint):
+        a4.admit("r1", "read", None)
+        a4.admit("r2", "read", None)
+        a4.admit("sub", NATIVE_SUBMIT, _RESULT, terminal=True)
+        sb.release()
+        with pytest.raises(HostToolRejected, match="fix field"):
+            a4.submit("sub", _RESULT)
+        # Refund restored A's reservation: total remaining is 5 (7 - 2), so C sees 4 (5 - A's 1).
+        assert (sa.charged, sa.remaining_tool_calls, sc.remaining_tool_calls) == (2, 3, 4)
+        assert sa.refund_held_terminal() is False
+    with pytest.raises(ValueError, match="nested pool"):
+        sa.carve_pool("nested", 2, minimum=2)
+    sa.release()
+    sc.release()
+    with pytest.raises(ValueError, match="released"):
+        sa.transfer("late")
+    with pytest.raises(ValueError, match="at least 1"):
+        p_rel.carve_pool("bad", 2, minimum=0)
+    assert p_rel.carve_pool("empty", 0, minimum=2) == []
+
+
+async def _assert_async_validate_blocks_concurrent_start() -> None:
+    """Async validate window in McpHostEndpoint.admitted() blocks concurrent starts without charging."""
+    loop = asyncio.get_running_loop()
+    val_started, release_val = asyncio.Event(), threading.Event()
+
+    def slow_validate() -> None:
+        loop.call_soon_threadsafe(val_started.set)
+        release_val.wait(timeout=5.0)
+
+    v_led = BudgetLedger("validate-guard", deadline=110.0, limit=4)
+    v_bind = HostToolBinding(budget=v_led, accept=lambda v: v, protected_submission=True, validate=slow_validate)
+    v_bind.configure_schema(_SCHEMA)
+    with anyio.fail_after(5):
+        async with _endpoint(v_bind) as client:
+            assert (await _ready(client))["ready"] is True
+
+            async def submit_later() -> None:
+                assert _accepted(await _submit(client, "sub-v", _RESULT)) == _RESULT
+
+            try:
+                async with anyio.create_task_group() as group:
+                    group.start_soon(submit_later)
+                    await val_started.wait()
+                    blocked = await _post(client, "/admit", {"id": "concurrent-read", "name": "read"})
+                    assert (blocked["outcome"], blocked["code"], v_led.charged) == (
+                        "correctable", "capacity_protected", 0)
+                    release_val.set()
+            finally:
+                release_val.set()
+    assert v_led.charged == 1
+
+    # Past 32 rejected last submissions on a pooled sibling, the 33rd fails closed as capacity_exhausted.
+    p_lim = BudgetLedger("committed:local", deadline=110.0, limit=4, start_floor=1)
+    la, lb = p_lim.carve_pool("committed:discovery", 2, minimum=2) or []
+    always_reject = HostToolBinding(budget=la, accept=lambda _v: (_ for _ in ()).throw(HostToolRejected("bad")),
+                                    protected_submission=True)
+    always_reject.configure_schema(_SCHEMA)
+    async with always_reject.attempt(HostToolEndpoint):
+        always_reject.admit("r1", "read", None)
+        for idx in range(policy.PROTECTED_DENIAL_LIMIT):
+            always_reject.admit(f"sub-{idx}", NATIVE_SUBMIT, _RESULT, terminal=True)
+            with pytest.raises(HostToolRejected, match="bad"):
+                always_reject.submit(f"sub-{idx}", _RESULT)
+        always_reject.admit("sub-final", NATIVE_SUBMIT, _RESULT, terminal=True)
+        with pytest.raises(HostToolCallBudgetExceeded) as over:
+            always_reject.submit("sub-final", _RESULT)
+        assert (over.value.code, la.charged, lb.remaining_tool_calls) == ("capacity_exhausted", 2, 2)
+    la.release()
+    lb.release()
+
+
 async def test_http_parallel_batch_cannot_consume_the_protected_submission_start() -> None:
     """With the last start reserved, batch members are denied without charge and the submission still lands.
 
@@ -487,6 +709,12 @@ async def test_http_parallel_batch_cannot_consume_the_protected_submission_start
         extra = await _post(client, "/admit", {"id": "extra", "name": "read"})
         assert (extra["outcome"], extra["code"], binding.accepted) == ("correctable", "authority_closed", True)
     assert (installed, binding.calls, binding.denied_starts) == ([_RESULT], 100, 4)
+    await _assert_pooled_surplus_and_protection()
+    await _assert_pooled_race("A", "B")
+    await _assert_pooled_race("B", "A")
+    await _assert_pooled_reclaim_and_floor()
+    await _assert_pooled_exhaustion_and_concurrent_release()
+    await _assert_async_validate_blocks_concurrent_start()
 
 
 @pytest.mark.parametrize("stray", ["uncorrelated", "host-call"])

@@ -67,8 +67,11 @@ imports observability; [import-linter](../pyproject.toml) enforces the one-way d
   `llm_call_count: 0`),
   `model` (the native model name; agent steps recorded under a generic backend label —
   `antigravity`, `claude`, `codex`, `osprey`, `pi-native`, `unknown` or empty — take it),
-  `phase_event` (including host planner/scheduler `review_plan`, `work_round`,
-  `work_dispatch` with `queue_wait_ns`, and first-class `compaction` events), `subtrajectory`
+  `phase_event` (including host planner/scheduler `review_plan`, `work_round` with fixed
+  `allocations` on challenge/legacy rounds or `allocations: []`, `shared_calls` and
+  `minimum_per_assignment` on pooled discovery/follow-up rounds, `work_dispatch` with
+  `queue_wait_ns`, `allocation: null` and original `assignment_id` on pooled dispatches
+  including inline continuations, and first-class `compaction` events), `subtrajectory`
   (invocation and fork summaries, including request controls and backend lifecycle),
   `request_context`, `profile`, `snapshot` (a signal flush's in-flight work) and
   `seal`.
@@ -242,9 +245,9 @@ enclosing one; the `deep` flow's review step stays inside that flow's run.
 concurrent attempts use forked sibling trajectories. Challenge work records under the
 `challenge` phase (earlier releases recorded it under `verify`) and all other work under `review`;
 `verify` belongs to the fix flow's verification. Claim UID/revision, verdict
-`attempt_id` and captured source identify challenge evidence. Attempt records carry
-`attempt_id` and `allocation`, the dispatch's tool-call allocation; every attempt, a
-re-planned or retried one included, remains evidence. `settings.native_contexts` holds opaque native
+`attempt_id` and captured source identify challenge evidence. Attempt records carry `attempt_id` and `allocation` (`null` on pooled discovery and follow-up
+dispatches, the dispatch's fixed tool-call allocation on unpooled dispatches and older records);
+every attempt, a re-planned or retried one included, remains evidence. `settings.native_contexts` holds opaque native
 configuration identities and phase associations; actual generation settings remain
 separate trajectory observations. Credentials stay private and refreshable.
 

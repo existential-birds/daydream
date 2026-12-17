@@ -1093,10 +1093,19 @@ def _assert_root_evidence(line: bytes, reviewer: Reviewer, telemetry: RunTelemet
     events = {name: [e["metadata"] for e in root_view["extra"]["phase_events"] if e["event"] == name]
               for name in ("review_plan", "work_round", "work_dispatch")}
     assert [(plan["decomposed"], plan["total_targets"]) for plan in events["review_plan"]] == [(True, 17)]
-    assert {"discovery", "challenge"} <= {round_["kind"] for round_ in events["work_round"]}
+    rounds_by_kind = {round_["kind"]: round_ for round_ in events["work_round"]}
+    assert {"discovery", "challenge"} <= set(rounds_by_kind)
+    disc_round, chal_round = rounds_by_kind["discovery"], rounds_by_kind["challenge"]
+    assert (disc_round["allocations"], disc_round["minimum_per_assignment"], type(disc_round["shared_calls"]),
+            disc_round["shared_calls"] >= 2 * len(disc_round["attempt_ids"]),
+            bool(chal_round["allocations"]), "shared_calls" not in chal_round) == ([], 2, int, True, True, True)
     assert len(events["work_dispatch"]) == len(reviewer.calls) - reviewer.kinds().count("summary")
     assert all(type(d["queue_wait_ns"]) is int and d["queue_wait_ns"] >= 0 and d["trajectory_id"] and d["route"]
                for d in events["work_dispatch"])
+    disc_dispatches = [d for d in events["work_dispatch"] if d["kind"] == "discovery"]
+    other_dispatches = [d for d in events["work_dispatch"] if d["kind"] != "discovery"]
+    assert all(d["allocation"] is None and d["assignment_id"] == d["attempt_id"] for d in disc_dispatches)
+    assert all(type(d["allocation"]) is int and "assignment_id" not in d for d in other_dispatches)
 
 
 TELEMETRY = RunTelemetryIdentity(
@@ -1190,7 +1199,10 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
             "incomplete", ["source_integrity"], {"kind": "unrated", "reason": "incomplete_coverage"},
             {"kind": "unavailable", "reason": "incomplete_review"})
         return
-    assert (value["terminal_result"]["analysis_state"], len(value["findings"])) == ("complete", 2)
+    assert (value["terminal_result"]["analysis_state"], len(value["findings"]),
+            all(a["allocation"] is None for a in value["attempts"] if a["kind"] == "discovery"),
+            all(type(a["allocation"]) is int for a in value["attempts"] if a["kind"] != "discovery")) == (
+        "complete", 2, True, True)
     # Omitting phase overrides preserves single-model thinking="high" across every hosted stage.
     _assert_default_hosted_phases(value, result, operator_policy, reviewer)
     # Hosted reviews have no reviewer-model fallback for confidence or risk; the summary judge runs on Pi.
@@ -1526,6 +1538,155 @@ async def test_committed_review_one_shot_need_more_context_escalates_inline_to_m
     partial_sealed = sealed_of(await run_committed_review(request_for(repo, profile=profile, one_shot=partial_cfg)))
     assert (partial_sealed["terminal_result"]["analysis_state"], cap_hit) == ("complete", True)
     assert partial_sealed["terminal_result"]["targets"]["reviewed"] == 2
+    await _assert_pooled_oneshot_continuation_and_scheduler_bounds(tmp_path, monkeypatch)
+
+
+def _assert_pooled_oneshot_evidence(split: Path, sealed: dict[str, Any], sibling_denied: list[str]) -> None:
+    first_att = next(a for a in sealed["attempts"] if a["attempt_id"] == "attempt:1")
+    assert (len(sealed["findings"]), sibling_denied, first_att["route"], first_att["settled"],
+            first_att["allocation"], all(a["allocation"] is None for a in sealed["attempts"]
+                                         if a["kind"] == "discovery")) == (
+        1, ["capacity_protected"], "one_shot_escalated", False, None, True)
+    phase_events = root_trajectory(split)["extra"]["phase_events"]
+    disc_rounds = [e["metadata"] for e in phase_events
+                   if e["event"] == "work_round" and e["metadata"]["kind"] == "discovery"]
+    assert [(r["allocations"], r["shared_calls"], r["minimum_per_assignment"]) for r in disc_rounds] == [([], 12, 2)]
+    a1_dispatches = [e["metadata"] for e in phase_events
+                     if e["event"] == "work_dispatch" and e["metadata"].get("assignment_id") == "attempt:1"]
+    assert ([(d["route"], d["allocation"]) for d in a1_dispatches], a1_dispatches[0]["attempt_id"],
+            a1_dispatches[1]["attempt_id"] != "attempt:1") == ([("one_shot", None), ("discovery", None)],
+                                                               "attempt:1", True)
+
+
+async def _assert_pooled_oneshot_continuation_and_scheduler_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pooled one-shot partial continuation keeps assignment_id/protection; insufficient capacity falls back/refuses."""
+    from daydream.backends.openai_compat import OneShotConfig  # noqa: PLC0415
+
+    split = tmp_path / "pooled-oneshot"
+    modules = {f"m{i:02d}.py": "VALUE = 1\n" for i in range(17)}
+    seed_feature_branch(split, base=modules, feature=dict.fromkeys(modules, "VALUE = 0\n"))
+    tight = _profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=16)
+    continuation_entered, surplus_drained = anyio.Event(), anyio.Event()
+    sibling_denied: list[str] = []
+
+    def pooled_oneshot_handler(req: httpx.Request) -> httpx.Response:
+        user_msg = json.loads(req.content.decode())["messages"][1]["content"]
+        work = assignment_of(user_msg)
+        if work["kind"] == "discovery" and work["work"]["attempt_id"] == "attempt:1":
+            src_id = next(
+                json.loads(line.split(" ", 1)[1])["target"]["source_options"][0]["source_id"]
+                for line in user_msg.splitlines() if '"target_id":"m00.py"' in line and '"source_options":' in line
+            )
+            return _oneshot_http_response({
+                "targets": [{"target_id": "m00.py", "status": "reviewed", "reason": "",
+                             "evidence_refs": [{"source_id": src_id, "source_range": None, "basis": "supplied_diff"}]}],
+                "claims": [], "need_more_context": None,
+            })
+        return _oneshot_http_response({"targets": [], "claims": [], "need_more_context": {
+            "reason": "delegate to multi-turn", "paths": [], "symbols": []}})
+
+    async def pooled_discovery(binding: HostToolBinding, value: dict[str, Any], _idx: int) -> dict[str, Any]:
+        targets = [t["target_id"] for t in value["targets"]]
+        if "m04.py" in targets:
+            await continuation_entered.wait()
+            for r in range(3):
+                binding.admit(f"sib-r{r}", "read", None)
+            with pytest.raises(HostToolRejected) as exc:
+                binding.admit("sib-denied", "read", None)
+            sibling_denied.append(exc.value.code)
+            surplus_drained.set()
+        else:
+            if "m01.py" in targets:
+                continuation_entered.set()
+            await surplus_drained.wait()
+        return value
+
+    install(monkeypatch, Reviewer(claimed=lambda file: file == "m01.py", hooks={"discovery": pooled_discovery}))
+    cfg = OneShotConfig(endpoint_url="https://api.example.test/v1", model="fast-model", provider="test-provider",
+                        transport=httpx.MockTransport(pooled_oneshot_handler), challenge=False)
+    pooled_res = await run_committed_review(request_for(split, profile=tight, one_shot=cfg))
+    assert pooled_res.complete
+    _assert_pooled_oneshot_evidence(split, sealed_of(pooled_res), sibling_denied)
+    await _assert_insufficient_capacity_and_followup_refusal(split, monkeypatch)
+
+
+async def _assert_pooled_followup_and_queued_cancel(split: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 2-group follow-up runs pooled; cancelling a queued pooled round frees protection with null allocation."""
+    # Budget=24 => scale=2, T'=48, I=24, X=6, local=18: 5 discovery (5 calls) leaves 13 >= 2*2 for 2 pooled follow-ups.
+    fu_ok_profile = _profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=24)
+    incomplete_batches = {"m00.py", "m04.py"}
+
+    def leave_two_incomplete_ok(_b: HostToolBinding, value: dict[str, Any], _idx: int) -> dict[str, Any]:
+        if value["targets"][0]["target_id"] in incomplete_batches and len(value["targets"]) > 1:
+            return {**value, "targets": value["targets"][:1]}
+        return value
+
+    install(monkeypatch, Reviewer(claimed=lambda _: False, hooks={"discovery": leave_two_incomplete_ok}))
+    ok_res = await run_committed_review(request_for(split, profile=fu_ok_profile))
+    assert ok_res.complete
+    ok_events = read_trajectory(
+        split / ".daydream/runs" / sealed_of(ok_res)["run_id"] / RUN_DOCUMENT_NAME)["extra"]["phase_events"]
+    fu_rounds = [e["metadata"] for e in ok_events
+                 if e["event"] == "work_round" and e["metadata"]["kind"] == "follow_up"]
+    assert [(r["allocations"], r["minimum_per_assignment"], r["shared_calls"] >= 4) for r in fu_rounds] == [
+        ([], 2, True)]
+
+    # Queued cancellation under fanout=2 cancels queued pooled siblings with allocation=None and releases reservations.
+    monkeypatch.setenv("DAYDREAM_FANOUT_CONCURRENCY", "2")
+    started_count = 0
+    observed_locals: list[Any] = []
+    running_task: list[asyncio.Task[CommittedReviewResult]] = []
+
+    async def hold_active(binding: HostToolBinding, value: dict[str, Any], _idx: int) -> dict[str, Any]:
+        nonlocal started_count
+        observed_locals.append(binding.budget.parent)
+        started_count += 1
+        if started_count == 2:
+            running_task[0].cancel("cancel pooled queue")
+        await anyio.sleep_forever()
+        return value
+
+    install(monkeypatch, Reviewer(claimed=lambda _: False, hooks={"discovery": hold_active}))
+    running_task.append(asyncio.create_task(run_committed_review(request_for(split, profile=fu_ok_profile))))
+    with pytest.raises(asyncio.CancelledError, match="cancel pooled queue"):
+        await running_task[0]
+    cancelled = json.loads((split / ".daydream/committed-review.json").read_text())
+    disc_attempts = [a for a in cancelled["attempts"] if a["kind"] == "discovery"]
+    assert (len(disc_attempts) >= 2, all(a["allocation"] is None for a in disc_attempts),
+            observed_locals[0].reserve.subtree) == (True, True, 0)
+
+
+async def _assert_insufficient_capacity_and_followup_refusal(split: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Insufficient initial capacity falls back to unsplit; insufficient follow-up refuses the whole round."""
+    tiny = _profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=4)
+    install(monkeypatch, Reviewer(claimed=lambda _: False))
+    unsplit = sealed_of(await run_committed_review(request_for(split, profile=tiny)))
+    assert (unsplit["settings"]["assignment_policy"]["decomposed"], type(unsplit["attempts"][0]["allocation"])) == (
+        False, int)
+
+    followup_profile = _profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=14)
+    incomplete_batches = {"m00.py", "m04.py"}
+
+    def leave_two_incomplete(binding: HostToolBinding, value: dict[str, Any], _idx: int) -> dict[str, Any]:
+        first_target = value["targets"][0]["target_id"]
+        binding.admit(f"rd-{first_target}", "read", None)
+        if first_target in incomplete_batches and len(value["targets"]) > 1:
+            return {**value, "targets": value["targets"][:1]}
+        return value
+
+    def skip_cross(_b: HostToolBinding, value: dict[str, Any], _i: int) -> dict[str, Any]:
+        return {**value, "targets": []}
+
+    fu_reviewer = Reviewer(claimed=lambda f: f == "m00.py",
+                           hooks={"discovery": leave_two_incomplete, "cross_assignment": skip_cross})
+    install(monkeypatch, fu_reviewer)
+    fu_sealed = sealed_of(await run_committed_review(request_for(split, profile=followup_profile)))
+    assert any(s["kind"] == "follow_up" and s["stop"]["code"] == "host_tool_budget_exhaustion"
+               for s in fu_sealed["host_stops"])
+    assert (fu_sealed["terminal_result"]["analysis_state"], len(fu_sealed["findings"])) == ("incomplete", 1)
+    await _assert_pooled_followup_and_queued_cancel(split, monkeypatch)
 
 
 def _seed_spanning_split_repo(repo: Path, *, caller_line: str) -> Path:

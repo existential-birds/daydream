@@ -123,8 +123,8 @@ dispatch is one native conversation:
   [operator instructions](#operator-instructions), optional scope-matched
   [repository rules](#repository-rules), the backend's search guidance (emitted once
   in system instructions, not duplicated in the user prompt), and a last line naming the
-  dispatch's host token. They omit dynamic wall-clock countdowns and per-attempt tool-call
-  allocations (which travel in the user prompt tail, while host tool results report live
+  dispatch's host token. They omit dynamic wall-clock countdowns and dispatch-time tool-call
+  snapshots (which travel in the user prompt tail, while host tool results report live
   remaining capacity) and do not grow with the change (under 10 KiB with the default profile
   and no operator instructions), since Codex and Claude pass them as one command-line
   argument ([Codex](#codex-host-tools)). Parallel sibling `discovery` dispatches share a
@@ -604,10 +604,11 @@ marker). The one-shot request sends one strict `json_schema` completion with zer
 `ONE_SHOT_MAX_RESPONSE_BYTES` (512 KiB) and recording `daydream.run.v6` evidence
 (`RequestEvent`, `UsageEvent`, `ToolStartEvent`/`ToolResultEvent`, `DiagnosticEvent`,
 `TurnEndEvent`, `ResultEvent`). Returning a non-null `need_more_context` object or a
-rejected/oversized/unparsable HTTP response leaves undecided work unaccepted (partial
-submissions retain admitted items and release only undecided targets/claims), records
-`AttemptRecord(route="one_shot_escalated", stop=None)`, and escalates inline to the
-multi-turn backend within the remaining batch allocation without failing completeness; tool-
+rejected/oversized/unparsable HTTP response leaves undecided work unaccepted (partial submissions retain admitted items and release only undecided targets/claims without
+settling the assignment), records
+`AttemptRecord(route="one_shot_escalated", settled=False, stop=None)`, and escalates inline to the
+multi-turn backend after atomically transferring undecided ownership and the ledger's balance,
+net charges, pooled reservation and deadline before releasing the old attempt; tool-
 and wall-budget exhaustion, interruption, captured-source integrity failures, and
 indeterminate post-acceptance host-tool fatals (`preacceptance=False` or unsettled/uncleaned
 accepted work) still fail closed. `settings.one_shot` records sanitized endpoint identity and
@@ -653,7 +654,8 @@ stop.
 The sealed result keeps one `AttemptRecord` per dispatch in execution order: `attempt_id`,
 `kind` (`discovery`, `follow_up`, `cross_assignment` or `challenge`), the `targets` and
 `claims` it held, `accepted`, `settled`, `cleanup_complete`, its `stop` (the
-[stop record](#budget-ledger) or `null`), its tool-call `allocation` and, with System 1 or
+[stop record](#budget-ledger) or `null`), its tool-call `allocation` (`null` on pooled
+discovery and follow-up dispatches, integer on unpooled dispatches and older records) and, with System 1 or
 one-shot routing (`"one_shot"` / `"one_shot_escalated"`), its `route`. Claims carry `attempt_id`/`revised_by` and verdicts `attempt_id`. A
 refused dispatch or a run-wide host failure (`cleanup`, `source_integrity`) is a
 `HostStop` (`kind`, `stop`, `cleanup_complete`). A phase left unfinished names the stops of
@@ -668,8 +670,11 @@ multiplies the first two by the `scale` in `settings.limits`; it appears under "
 work" in the report, and on the `deep` flow in the console outcome line, the report's
 "Review outcome" and the pull request notice.
 
-All work draws on one [budget ledger](#budget-ledger) for the review window; each dispatch
-runs on its own child ledger carved from it, so parallel siblings never share a count.
+All work draws on one [budget ledger](#budget-ledger) for the review window. Parallel
+`discovery` and `follow_up` rounds share the local ledger's remaining calls while reserving
+`MIN_WORK_CALLS = 2` starts per original assignment (including queued work); single
+dispatches, `cross_assignment` and `challenge` (including fast challenge) each run on their
+own fixed child ledger carved from it.
 Its limits come from the review profile's `[pipeline]` keys and the size of the change:
 
 ```text
@@ -687,24 +692,29 @@ tool calls, time and tokens than the keys state. `review_wall_budget_s` grows wi
 only in the default profile; in every other profile it is a fixed ceiling on the whole
 review, so an embedder with a hard outer deadline sets it to that deadline. The 120 s
 (`FINALIZATION_S`) are always reserved: review work stops that long before the window
-closes. When split, each batch's attempt receives an equal share of `I - X` (or a
-risk-weighted share with System 1 hints, below) and runs until 3/8 of the window,
+closes. When split, parallel local `discovery` and `follow_up` rounds draw from the
+shared remaining `I - X` local balance with `MIN_WORK_CALLS = 2` reserved per original
+assignment (`work_round` records `shared_calls`, `minimum_per_assignment` and
+`allocations: []`; pooled `work_dispatch` events and sealed `AttemptRecord`s record
+`allocation: null`, with `assignment_id` carrying the original attempt ID including inline
+one-shot continuations) and run until 3/8 of the window,
 cross-assignment until 1/2 and challenge for the rest; otherwise discovery receives `I`
-and runs until 1/2. Work the deadline cuts short closes with
+and runs until 1/2. A follow-up round whose remaining local calls cannot fit
+`2 * len(groups)` is refused as a whole, preserving incomplete coverage. Work the deadline cuts short closes with
 `host_wall_budget_exhaustion` and keeps what it admitted. Earlier work cannot spend later
 reserves; unspent capacity carries forward. `settings.limits` records `tool_calls`,
 `investigation_s`, `finalization_s`, `scale`, `effective_tool_calls` (`T'`),
 `effective_investigation_s` (`W`) and the protected challenge reserves. For example, 134
 batches under the default profile (120 calls, 2,400 s, wall 4,500 s) in the highest tier
-have scale 34: 4,080 tool calls, 134 local attempts of 11 or 12 calls, 510 for
-cross-assignment, 2,040 for challenge and a 40,380 s window.
+have scale 34: 4,080 tool calls, 134 pooled local attempts sharing 1,530 calls (2 protected
+per assignment), 510 for cross-assignment, 2,040 for challenge and a 40,380 s window.
 
 The `deep` flow applies no output refusal at the window's end: sealing and the fix cycle
 are not bounded by the review window.
 
 System 1 is advisory and off by default ([`review_system1_hooks.py`](../daydream/review_system1_hooks.py)).
 With `DAYDREAM_SYSTEM1_ENABLED` and `OPENROUTER_API_KEY` it orders targets and batches by
-risk, weights split call allocations, adds non-authoritative `work.advisory_hints`, and
+risk, adds non-authoritative `work.advisory_hints`, and
 routes a group to an optional fast tier (`[phases.review_fast]` / `[phases.arbiter_fast]`
 or `DAYDREAM_SYSTEM1_FAST_REVIEW_*` / `DAYDREAM_SYSTEM1_FAST_ARBITER_*`) only when every
 target or claim of the group qualifies; `settings.system1_routing` records each attempt's
@@ -1135,14 +1145,26 @@ and one charged tool-call count. `run_agent` takes it as `budget=` and has no ot
 time, tool-call or turn limit; no backend receives a turn limit. A relative `wall_s` is
 anchored once when `run_agent` starts after admission, so queue time is not charged,
 and is never re-based. A carved child allocation charges and refunds its ancestors
-too. `start_floor` refuses a dispatch whose remaining calls cannot fit its minimum work.
+too. For a pooled round (`carve_pool`), each live sibling with `c` net charges protects
+`max(1, 2 - c)` starts (dropping `1 -> 0` only while a held terminal start consumed the last
+spendable start, in which case the charge itself holds the slot pending validation): its first
+read consumes its own minimum, further reads draw shared surplus in host admission order, and
+its spendable balance equals the parent balance less all other outstanding reservations without
+storing a fixed child cap. Unused protection is released once when the original assignment and
+any inline continuation finish, fail or are cancelled (including queued cancellation); inline
+one-shot continuations transfer ownership, net charges, reservation and deadline atomically
+before releasing the old attempt. Both dispatch snapshots and `capacity()` report the live
+spendable balance at observation time. `start_floor` refuses a dispatch whose remaining calls cannot fit its minimum work.
 Without host tools,
-`run_agent` charges each observed tool start; a `HostToolBinding` charges the same
+`run_agent` charges each observed tool start; a `HostToolBinding` atomically checks and charges the same
 ledger when it admits a native start (Pi's `/admit`, Claude's PreToolUse hook) before
 the start runs, and its deadline reads the ledger.
-Starts refused for the protected submission slot or over the limit are denied, never
-charged, and never shrink later allocations. A final submission rejected on that slot is
-charged and then refunded ([protected submission](#pi-host-tool-lifetime-and-limits)).
+Starts refused for the protected submission slot or while a submission is in flight are denied
+with `capacity_protected`, never charged, and never shrink later reserves; zero spendable
+starts fail closed immediately with `capacity_exhausted`. A final submission rejected on that
+protected last start is charged and then refunded with its reservation atomically restored
+([protected submission](#pi-host-tool-lifetime-and-limits)); ordinary invalid submissions
+stay charged.
 
 Renewal rule: compaction or summarization never renews a budget. When a retryable
 provider failure leads to a retry, the failed attempt's tool calls are refunded when
@@ -1253,15 +1275,17 @@ separate status endpoint. Lost receipts still prohibit replay and retain incompl
 Every real native tool start counts, including failed submissions, with no separate
 eight-call ceiling or hidden nested tool execution.
 
-Committed-review bindings set `protected_submission=True`: the last start belongs to
-`structured_output`. Any other start that would take it, ordinary or host tool and
-including parallel-batch members, is counted in `denied_starts` and refused with
-correctable `capacity_protected` without charging or closing authority. A
-`structured_output` charged on that last start and then rejected, for its schema, size or
-content, keeps the start: the charge is refunded, the rejection stays correctable and it
-counts as one more denied start. Only the rejection of that submission is refunded, and
-once: a submission that matches no admitted call, or a host tool's call, rejected when
-no call is left keeps the fatal outcome. Past 32 denied starts the binding fails closed
+Committed-review bindings set `protected_submission=True`: at one spendable start only a sole
+terminal `structured_output` is accepted. Any other start at one spendable start — or any
+additional start while a terminal submission is in flight — is counted in `denied_starts` and
+refused with correctable `capacity_protected` without charging or closing authority, while zero
+spendable starts fail closed immediately with `capacity_exhausted`. A
+`structured_output` charged on that protected last start and then rejected, for its schema, size or
+content, keeps the start: the charge is refunded and its pooled reservation is atomically
+restored once, the rejection stays correctable and it counts as one more denied start; ordinary
+invalid submissions (charged with more than one spendable start) stay charged. Only the
+rejection of that protected last submission is refunded, and once: a submission that matches no
+admitted call, or a host tool's call, rejected when no call is left keeps the fatal outcome. Past 32 denied starts the binding fails closed
 with `capacity_exhausted`, and the assignment deadline applies throughout; a binding
 without a protected start keeps the fatal outcome for a rejection on its last start.
 `capacity()` reports both counts. Pi and Claude deny prospectively at admission,

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Parallel committed-review `discovery` and `follow_up` rounds now share their local tool-call
+  surplus across siblings while reserving `MIN_WORK_CALLS = 2` starts per assignment (including
+  queued work and inline one-shot continuations) and protecting each final `structured_output`
+  submission, replacing fixed equal and risk-weighted discovery call splits
+  ([#2135](https://github.com/existential-birds/daydream/issues/2135)).
+- Pooled `work_round` events record `shared_calls`, `minimum_per_assignment` and
+  `allocations: []`, while pooled `work_dispatch` events and sealed `AttemptRecord`s record
+  `allocation: null` with the original `assignment_id` preserved across inline continuations.
+- Default discovery instructions now stop on verified evidence completeness rather than
+  directing agents to spend most of their allowance.
+
 ## [0.56.0] - 2026-12-15
 
 ### Changed

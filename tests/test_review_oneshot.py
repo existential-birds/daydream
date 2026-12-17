@@ -34,6 +34,7 @@ from daydream.review_engine import Review
 from daydream.review_oneshot import (
     OneShotOutcome,
     is_one_shot_eligible,
+    plan_one_shot_fallback,
     record_one_shot_settings,
     run_one_shot_attempt,
     validate_one_shot_config,
@@ -472,6 +473,57 @@ async def test_challenge_one_shot_direct_admission_judges_fresh(tmp_path: Path) 
     assert transport.closed is True
 
 
+async def _assert_escalation_fallback(
+    review: Review, cfg: OneShotConfig, attempt_id: str, outcome: OneShotOutcome
+) -> None:
+    attempt = review.attempts[attempt_id]
+    is_challenge = attempt.kind == "challenge"
+    keys = (
+        tuple(f"{uid}@{rev}" for uid, rev in outcome.remaining_claims.items())
+        if is_challenge
+        else outcome.remaining_targets
+    )
+
+    def _plan_same() -> str:
+        if is_challenge:
+            return review.plan("challenge", claims=[outcome.remaining_claims])[0]
+        return review.plan("discovery", [outcome.remaining_targets])[0]
+
+    def _assert_assigned(new_id: str | None, old_id: str) -> str:
+        assert new_id is not None
+        assert new_id != old_id
+        assert review.attempts[new_id].kind == attempt.kind
+        if is_challenge:
+            assert review.attempts[new_id].claims == outcome.remaining_claims
+        else:
+            assert review.attempts[new_id].targets == outcome.remaining_targets
+        assert review.owners == dict.fromkeys(keys, new_id)
+        return new_id
+
+    # Default keep_ownership=False released ownership; fallback replans and fails closed if already held.
+    fallback_id = _assert_assigned(plan_one_shot_fallback(review, attempt, outcome), attempt_id)
+    with pytest.raises(ValueError, match="attempts take only"):
+        plan_one_shot_fallback(review, attempt, outcome)
+    review.close(fallback_id)
+    assert review.owners == {}
+
+    # keep_ownership=True preserves ownership on the original attempt until atomic continue_attempt transfer.
+    held_id = _plan_same()
+    held_out = await run_one_shot_attempt(
+        cfg, review, review.attempts[held_id], instructions="Retry.", prompt="Check.",
+        budget=_budget(), reserves={}, keep_ownership=True,
+    )
+    assert (held_out.settled, held_out.escalate, held_out.stop) == (False, True, None)
+    assert review.owners == dict.fromkeys(keys, held_id)
+    with pytest.raises(ValueError, match="attempts take only"):
+        _plan_same()
+    held_fb = _assert_assigned(plan_one_shot_fallback(review, review.attempts[held_id], held_out), held_id)
+    with pytest.raises(ValueError, match="attempts take only"):
+        plan_one_shot_fallback(review, review.attempts[held_id], held_out)
+    review.close(held_fb)
+    assert review.owners == {}
+
+
 async def test_need_more_context_escalation_is_atomic_for_discovery_and_challenge(tmp_path: Path) -> None:
     review, _ = _make_review(tmp_path)
     (disc_id,) = review.plan("discovery", [("api.py", "caller.py")])
@@ -500,6 +552,7 @@ async def test_need_more_context_escalation_is_atomic_for_discovery_and_challeng
     assert review.owners == {}
     assert isinstance(review.log[-1], AttemptRecord)
     assert (review.log[-1].route, review.log[-1].accepted, review.log[-1].stop) == ("one_shot_escalated", False, None)
+    await _assert_escalation_fallback(review, disc_cfg, disc_id, disc_out)
 
     # Seed one claim, then escalate challenge with verdicts populated alongside need_more_context
     (seed_id,) = review.plan("discovery", [("api.py", "caller.py")])
@@ -512,10 +565,11 @@ async def test_need_more_context_escalation_is_atomic_for_discovery_and_challeng
             })
         )
     )
-    await run_one_shot_attempt(
+    seed_out = await run_one_shot_attempt(
         seed_cfg, review, review.attempts[seed_id],
         instructions="Discover.", prompt="Check.", budget=_budget(), reserves={},
     )
+    assert plan_one_shot_fallback(review, review.attempts[seed_id], seed_out) is None
     claim = next(iter(review.claims.values()))
     (chal_id,) = review.plan("challenge", claims=[{claim.uid: claim.revision}])
     chal_cfg = _config(
@@ -542,8 +596,10 @@ async def test_need_more_context_escalation_is_atomic_for_discovery_and_challeng
     assert chal_out.remaining_claims == {claim.uid: claim.revision}
     assert review.claims[claim.uid].disposition == "unresolved"
     assert review.claims[claim.uid].verdicts == []
+    assert review.owners == {}
     assert isinstance(review.log[-1], AttemptRecord)
     assert (review.log[-1].route, review.log[-1].accepted, review.log[-1].stop) == ("one_shot_escalated", False, None)
+    await _assert_escalation_fallback(review, chal_cfg, chal_id, chal_out)
 
     settings: Settings = {}
     record_one_shot_settings(settings, disc_cfg, disc_out, "discovery")
