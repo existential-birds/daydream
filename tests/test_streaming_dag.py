@@ -17,7 +17,7 @@ from daydream.committed_review import run_committed_review
 from daydream.committed_review_model import HOST_DEDUP_ATTEMPT
 from daydream.host_tools import HostToolBinding, HostToolEndpoint
 from daydream.review_budget import BudgetLedger
-from daydream.review_capacity import MIN_WORK_CALLS, CapacityGate, ScheduleBudgets
+from daydream.review_capacity import MIN_WORK_CALLS, CapacityGate, ScheduleBudgets, follow_up_groups
 from daydream.review_streaming import (
     PumpContext,
     StreamingChallengePump,
@@ -712,6 +712,52 @@ async def test_final_challenge_pass_does_not_rechallenge_already_unresolved_revi
         assert (uid_a, 1) not in dispatched_pairs
         assert len(review.claims[uid_a].verdicts) == 1
         assert (review.claims[uid_b].disposition, review.claims[uid_c].disposition) == ("confirmed", "confirmed")
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()
+
+
+def test_follow_up_groups_ignores_open_attempts_until_closed(tmp_path: Path) -> None:
+    """Open local attempts (with progress or native_capacity) are skipped until ``review.close`` runs."""
+    from daydream.host_tool_state import Failed  # noqa: PLC0415
+    from daydream.host_tools import HostToolFatal  # noqa: PLC0415
+    from tests.test_review_oneshot import _review_from_repo  # noqa: PLC0415
+
+    repo = tmp_path / "open_attempts_repo"
+    seed_feature_branch(
+        repo,
+        base={"m0.py": "def a() -> int:\n    return 0\n", "m1.py": "def b() -> int:\n    return 0\n",
+              "m2.py": "def c() -> int:\n    return 0\n"},
+        feature={"m0.py": "def a() -> int:\n    return 1\n", "m1.py": "def b() -> int:\n    return 2\n",
+                 "m2.py": "def c() -> int:\n    return 3\n"},
+    )
+    review, _ = _review_from_repo(repo, tmp_path / "open_attempts_state")
+    try:
+        t0, t1, t2 = (t.target_id for t in review.inputs.targets)
+        (aid_prog, aid_cap) = review.plan("discovery", [[t0, t1], [t2]])
+        ledger = BudgetLedger(owner="local", limit=20, deadline=clock.monotonic() + 60.0)
+        review.open(aid_prog, budget=ledger, reserves=None, incremental=True)
+        review.open(aid_cap, budget=ledger, reserves=None, incremental=False)
+        review.attempts[aid_prog].progress = 1
+        review.attempts[aid_cap].bound().state = Failed(HostToolFatal("cap", code="native_capacity"))
+
+        followed, unsupplied = set[str](), set[str]()
+        # Neither attempt is closed yet -> no follow-up groups and neither marked followed.
+        assert follow_up_groups(review, System1Hooks(None, {}), followed, unsupplied) == []
+        assert followed == set()
+
+        # Closing aid_prog unlocks only aid_prog's undecided targets; aid_cap stays ignored while still open.
+        review.close(aid_prog)
+        assert aid_prog in review.closed_attempts
+        assert aid_cap not in review.closed_attempts
+        groups_after_prog = follow_up_groups(review, System1Hooks(None, {}), followed, unsupplied)
+        assert groups_after_prog == [([t0, t1], True)]
+        assert followed == {aid_prog}
+
+        # Closing aid_cap unlocks its capacity-stopped unsupplied retry.
+        review.close(aid_cap)
+        assert follow_up_groups(review, System1Hooks(None, {}), followed, unsupplied) == [([t2], False)]
+        assert followed == {aid_prog, aid_cap}
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()

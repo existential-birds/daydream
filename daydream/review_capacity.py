@@ -261,10 +261,11 @@ def follow_up_groups(
     """Collect ``(targets, supply)`` follow-up groups from closed local attempts that progressed or hit capacity."""
     groups: list[tuple[list[str], bool]] = []
     for attempt in list(review.attempts.values()):
-        if attempt.kind not in {"discovery", "follow_up"} or attempt.attempt_id in followed:
+        aid = attempt.attempt_id
+        if aid not in review.closed_attempts or attempt.kind not in {"discovery", "follow_up"} or aid in followed:
             continue
-        followed.add(attempt.attempt_id)
-        groups.extend(_attempt_follow_ups(review, system1, attempt.attempt_id, unsupplied))
+        followed.add(aid)
+        groups.extend(_attempt_follow_ups(review, system1, aid, unsupplied))
     return groups
 
 

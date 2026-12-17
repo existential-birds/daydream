@@ -6,6 +6,7 @@ hard-deny exclusion, whole-line slicing, a bounded wall-clock cap, and strict by
 """
 from __future__ import annotations
 
+import re
 import time
 from typing import TYPE_CHECKING
 
@@ -36,6 +37,46 @@ _MAX_INDEX_BLOB_BYTES = 256 * 1024
 _SYMBOL_WINDOW_RADIUS = 12
 _MAX_FILES_PER_SYMBOL = 2
 FULFILL_WALL_BUDGET_S = 1.5
+_STRIP_LITERALS = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//.*|#.*')
+_IMPORT_LINE = re.compile(
+    r"^\s*(?:"
+    r"import(?:\s|\{|\()|"
+    r"from\s+\S+\s+import\b|"
+    r"(?:pub(?:\([^)]*\))?\s+)?use\s+[\w:.\\{]|"
+    r"using\s+[\w:.]|"
+    r"#\s*include\b|"
+    r"(?:(?:const|let|var)\s+[^=]+=\s*)?require(?:_relative)?\s*[\(\"']"
+    r")"
+)
+
+
+def _delim_delta(line: str) -> int:
+    clean = _STRIP_LITERALS.sub("", line)
+    return (clean.count("(") - clean.count(")")) + (clean.count("{") - clean.count("}"))
+
+
+def _import_span_end(lines: Sequence[str], idx: int) -> int:
+    line = lines[idx]
+    depth = _delim_delta(line)
+    end = idx
+    while end + 1 < len(lines) and (depth > 0 or line.rstrip().endswith("\\")):
+        end += 1
+        line = lines[end]
+        depth += _delim_delta(line)
+    return end if depth <= 0 else idx
+
+
+def _heuristic_import_ranges(lines: Sequence[str]) -> list[tuple[int, int]]:
+    ranges: list[tuple[int, int]] = []
+    idx, total = 0, len(lines)
+    while idx < total:
+        if not _IMPORT_LINE.match(lines[idx]):
+            idx += 1
+            continue
+        end = _import_span_end(lines, idx)
+        ranges.append((idx + 1, end + 1))
+        idx = end + 1
+    return ranges
 
 
 def _matched_symbol_blocks(
@@ -75,7 +116,7 @@ def _symbol_window_block(
 ) -> Block | None:
     raw = "\n".join(lines).encode("utf-8")
     index = index_for_path(path, raw) if len(raw) <= _MAX_INDEX_BLOB_BYTES else None
-    skip = index.import_ranges if index is not None else ()
+    skip = index.import_ranges if index is not None else _heuristic_import_ranges(lines)
     if (hit := word_line(lines, symbol, skip_ranges=skip, allow_skipped=allow_imports)) is None:
         return None
     if any(p == path and s == side and lo <= hit <= hi for p, s, lo, hi in seen):

@@ -119,7 +119,7 @@ class Review(ReviewTables):
                 self.decisions[target.target_id] = System1SkippedDecision(
                     model=fast.model, p_non_behavioral=fast.probability, p_cross_file=fast.secondary,
                     threshold=fast.threshold, evidence_refs=refs)
-        self.claims: dict[str, Claim] = {}
+        self.claims, self.closed_attempts = dict[str, Claim](), set[str]()
         self.attempts, self.log = dict[str, Attempt](), list[AttemptRecord | HostStop]()
         self.owners, self.calibrated = dict[str, str](), dict[tuple[str, int], str]()
         self.cross_noop: JsonObject | None = None
@@ -369,6 +369,7 @@ class Review(ReviewTables):
     def close(self, attempt_id: str) -> None:
         """Close one attempt's authority for good; whatever it left unfinished is released."""
         attempt = self.attempts[attempt_id]
+        self.closed_attempts.add(attempt_id)
         if attempt.binding is not None:
             attempt.binding.close_authority()
         self.owners = {key: owner for key, owner in self.owners.items() if owner != attempt_id}

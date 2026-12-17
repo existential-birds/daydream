@@ -1939,3 +1939,47 @@ def test_rename_old_symbol_same_name_owner_matching_test_method_and_old_imports(
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
+
+
+def test_large_and_unindexed_import_only_files_do_not_crowd_out_real_symbol_windows(tmp_path: Path) -> None:
+    """Files > 256 KiB or with unindexed suffixes still skip import statements on the non-import fallback pass."""
+    padding = "# " + ("p" * 98) + "\n"
+    big_pad = padding * 2800  # > 256 KiB (_MAX_INDEX_BLOB_BYTES)
+    files: dict[str, str] = {
+        "big_imp_a.py": "from defs import RARE_MARKER\n" + big_pad,
+        "big_imp_b.py": "from defs import (\n    RARE_MARKER,\n)\n" + big_pad,
+        "imp_c.rb": 'require "RARE_MARKER"\n',
+        "real_use.py": "VAL = RARE_MARKER + 1\n",
+        "big_both.py": "from defs import OTHER_MARKER\n" + big_pad + "RESULT = OTHER_MARKER * 2\n",
+        "big_only_imp.py": "from defs import ONLY_IMPORTED_BIG\n" + big_pad,
+        "big_unclosed.py": "from defs import (\n" + big_pad + "RESULT = UNCLOSED_MARKER + 1\n",
+    }
+
+    def read_side(side: str, path: str) -> str | None:
+        return files.get(path) if side == "new" else None
+
+    def find_files(needles: Sequence[str]) -> list[str]:
+        needle = needles[0]
+        return [p for p, body in files.items() if needle in body]
+
+    resolved = fulfill_context_need(
+        tmp_path, [], ["RARE_MARKER", "OTHER_MARKER", "ONLY_IMPORTED_BIG", "UNCLOSED_MARKER"],
+        read_side=read_side, find_files=find_files, changed_files=[], token="tok",
+    )
+    assert resolved is not None
+    # Large and unindexed import-only files must NOT consume the 2-file budget ahead of real_use.py.
+    assert "real_use.py" in resolved
+    assert "VAL = RARE_MARKER + 1" in resolved
+    assert "big_imp_a.py" not in resolved
+    assert "big_imp_b.py" not in resolved
+    assert "imp_c.rb" not in resolved
+    # Large file with both import and usage must return the usage window, not line 1.
+    assert "big_both.py" in resolved
+    assert "RESULT = OTHER_MARKER * 2" in resolved
+    assert "from defs import OTHER_MARKER" not in resolved
+    # Large file with ONLY an import still resolves on the allow_imports=True fallback pass.
+    assert "big_only_imp.py" in resolved
+    assert "from defs import ONLY_IMPORTED_BIG" in resolved
+    # Malformed unclosed import does not mask subsequent usage lines.
+    assert "big_unclosed.py" in resolved
+    assert "RESULT = UNCLOSED_MARKER + 1" in resolved
