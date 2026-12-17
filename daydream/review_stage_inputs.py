@@ -201,6 +201,7 @@ class SourceResolver:
         self.subject, self.root, self.options, self.captured = subject, root, options, captured
         self.worktree_snapshot = worktree_snapshot
         self._lines: dict[tuple[str, str], int] = {}
+        self._repo: GitRepo | None = None
 
     def resolve(self, selectors: list[AssignedSelector | SupportingSelector], *, own: frozenset[str] | None = None,
                 require_assigned: bool = True) -> list[SourceRef]:
@@ -281,7 +282,9 @@ class SourceResolver:
             if self.worktree_snapshot is None:
                 raise _UnfrozenWorktree
             revision = self.worktree_snapshot
-        return GitRepo(self.root), revision
+        if self._repo is None:
+            self._repo = GitRepo(self.root)
+        return self._repo, revision
 
     def read_captured(self, side: str, path: str) -> CapturedFile:
         """Read one frozen source blob without live fallback; raises ``_UnfrozenWorktree`` or ``GitError``."""

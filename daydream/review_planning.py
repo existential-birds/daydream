@@ -76,9 +76,9 @@ type Pipeline = Literal["completed", "failed", "cancelled"]
 
 def remove_capture(capture: IsolatedRepo) -> None:
     """Remove a private capture, retaining it when its Git storage was replaced."""
-    storage = capture.root / ".git"
+    capture.close()
     try:
-        if storage.is_symlink() or not storage.is_dir():
+        if (storage := capture.root / ".git").is_symlink() or not storage.is_dir():
             raise OSError("captured source storage was replaced")  # noqa: TRY301 -- handled as an unremovable capture
         shutil.rmtree(capture.root)
     except OSError:

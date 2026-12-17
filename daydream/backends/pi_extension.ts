@@ -253,6 +253,11 @@ export default async function (pi: ExtensionAPI) {
   };
   try { packet = readPacket(); } catch { failed = true; }
   const host = packet.host, schemas: Record<string, any> = packet.schemas ?? {};
+  const parallelTools = new Set<string>(
+    Array.isArray(packet.parallel_tools)
+      ? packet.parallel_tools.filter((v: unknown): v is string => typeof v === "string")
+      : [],
+  );
   const post = async (path: string, value: object) => {
     const response = await fetch(host.url + path, { method: "POST", body: JSON.stringify(value),
       headers: { Authorization: host.authorization, "Content-Type": "application/json" } });
@@ -269,8 +274,11 @@ export default async function (pi: ExtensionAPI) {
       details: { host_tool_status: status.outcome ?? "indeterminate" }, isError: true, terminate: true };
   };
   for (const [name, schema] of Object.entries(schemas)) {
+    const executionMode = name !== "structured_output" && name !== "review_admit" && parallelTools.has(name)
+      ? "parallel"
+      : "sequential";
     pi.registerTool({ name, label: name, description: packet.descriptions[name], parameters: schema,
-      promptSnippet: packet.descriptions[name], executionMode: "sequential",
+      promptSnippet: packet.descriptions[name], executionMode,
       async execute(id, params, _signal, _onUpdate, ctx) {
         if (!host) return { content: [text("Structured result submitted.")], details: params, terminate: true };
         try {

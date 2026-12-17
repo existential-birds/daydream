@@ -840,7 +840,7 @@ async def test_committed_review_system1_standalone_scorers_and_reviewer_fallback
         reviewer = _review_agent(monkeypatch, judges=judges, claims_fn=lambda refs: [
             _claim(refs, "pkg/service.py", 2, "low", "Minor nit"), _claim(refs, "auth/tokens.py", 1, "high", "Bypass")])
         complete, sealed = await _sealed(CommittedReviewRequest(
-            repo, base_sha, spec=RunSpec(models=ModelChoice(backend="pi", model="pi-full")), risk=True))
+            repo, base_sha, spec=RunSpec(models=ModelChoice(backend="pi", model="pi-full")), risk=True, diagram=True))
         assert complete
         return sealed, [kind for kind in reviewer.kinds() if kind in {"confidence", "risk"}]
 

@@ -36,6 +36,7 @@ from daydream.backends.pi import PiBackend, PiError
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy, check_hosted_request
 from daydream.committed_review_prompts import DispatchPromptOptions, build_dispatch_instructions
 from daydream.evidence.models import DaydreamPhase
+from daydream.host_tool_state import PI_VERSION, HostTool
 from daydream.host_tools import HostToolBinding, UnsubmittedTurn
 from daydream.json_utils import canonical_json
 from daydream.prompts.grounding import READ_ONLY_PI_SEARCH_GUIDANCE
@@ -365,6 +366,7 @@ raise SystemExit(7)
 
 def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProcess]:
     """A scripted Pi peer: answers ``--version``, then drives readiness and submission like the extension."""
+    monkeypatch.setenv("PATH", "")
     procs: list[FakeCliProcess] = []
 
     async def converse(env: dict[str, str], proc: FakeCliProcess) -> None:
@@ -563,3 +565,146 @@ async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction() ->
         {"phase": "start", "reason": "threshold"}, {"phase": "end", "tokensBefore": 80000,
                                                    "estimatedTokensAfter": 20000, "reason": "threshold",
                                                    "aborted": False, "willRetry": False}]
+
+
+def _bound_hosted_pi(tmp_path: Path, bindir: Path) -> PiBackend:
+    operator, source = tmp_path / "operator", tmp_path / "source"
+    operator.mkdir(exist_ok=True)
+    source.mkdir(exist_ok=True)
+    (operator / "settings.json").write_text("{}")
+    settings = PiSettings(provider="nous", agent_dir=operator, hosted_read_only=True)
+    execution = replace(BackendExecutionInput.from_environment({"PATH": str(bindir)}, backend="pi"), settings=settings)
+    backend = PiBackend(model="m", execution_input=execution)
+    backend.bind_review_context(source)
+    return backend
+
+
+def _make_fake_bin(bindir: Path, *, pi_target: Path | None = None) -> None:
+    bindir.mkdir()
+    for name in ("node", "pi"):
+        if name == "pi" and pi_target is not None:
+            pi_target.write_text("#!/bin/sh\n")
+            pi_target.chmod(0o700)
+            (bindir / name).symlink_to(pi_target)
+        else:
+            script = bindir / name
+            script.write_text("#!/bin/sh\n")
+            script.chmod(0o700)
+
+
+async def _assert_shim_and_relative_path_cache_behavior(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probed: list[str],
+    pi_replies: list[tuple[int, str] | Exception],
+) -> None:
+    shim_bin, shim = tmp_path / "shim-bin", tmp_path / "volta-shim"
+    shim_bin.mkdir()
+    shim.write_text("#!/bin/sh\n")
+    shim.chmod(0o700)
+    (shim_bin / "node").symlink_to(shim)
+    (shim_bin / "pi").symlink_to(shim)
+    probed.clear()
+    pi_replies[:] = [(0, PI_VERSION)]
+    shim_backend = _bound_hosted_pi(tmp_path, shim_bin)
+    await shim_backend.validate_hosted_policy()
+    await shim_backend.validate_hosted_policy()
+    assert probed == ["node", "pi"]
+    monkeypatch.chdir(shim_bin)
+    probed.clear()
+    pi_replies[:] = [(0, PI_VERSION), (0, PI_VERSION)]
+    rel_backend = _bound_hosted_pi(tmp_path, Path())
+    await rel_backend.validate_hosted_policy()
+    await rel_backend.validate_hosted_policy()
+    assert probed == ["node", "pi", "node", "pi"]
+
+
+async def test_version_probe_cache_keys_on_binary_stat_and_never_caches_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verified binaries cache by (command, resolved stat, PATH); shims, relative PATH and updates stay safe."""
+    monkeypatch.setattr("daydream.backends.pi._VERSION_CACHE", {})
+    bindir, real_pi = tmp_path / "bin", tmp_path / "real-pi"
+    _make_fake_bin(bindir, pi_target=real_pi)
+    probed: list[str] = []
+    pi_replies: list[tuple[int, str] | Exception] = [(0, PI_VERSION), (0, PI_VERSION)]
+
+    async def fake_exec(*argv: str, **_kwargs: object) -> FakeCliProcess:
+        probed.append(argv[0])
+        if argv[0] == "node":
+            return FakeCliProcess(["v24.18.1"])
+        reply = pi_replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        proc = FakeCliProcess([reply[1]])
+        proc.returncode = reply[0]
+        return proc
+
+    monkeypatch.setattr(_SPAWN, fake_exec)
+    backend = _bound_hosted_pi(tmp_path, bindir)
+    await backend.validate_hosted_policy()
+    await backend.validate_hosted_policy()
+    assert probed == ["node", "pi"]
+    stat = real_pi.stat()
+    real_pi.write_text("#!/bin/sh\n# updated binary\n")
+    os.utime(real_pi, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    await backend.validate_hosted_policy()
+    assert probed == ["node", "pi", "pi"]
+    await _assert_shim_and_relative_path_cache_behavior(tmp_path, monkeypatch, probed, pi_replies)
+    probed.clear()
+    with monkeypatch.context() as scoped:
+        scoped.setattr("daydream.backends.pi.PI_VERSION", "9.9.9")
+        with pytest.raises(UnsupportedHostedPolicy, match=rf"reported {PI_VERSION!r}; expected 9\.9\.9"):
+            await backend.validate_hosted_policy()
+    assert probed == []
+    _make_fake_bin(bindir2 := tmp_path / "bin2")
+    probed.clear()
+    pi_replies[:] = [(0, "1.6.0"), (1, PI_VERSION), OSError("missing"), (0, PI_VERSION)]
+    backend2 = _bound_hosted_pi(tmp_path, bindir2)
+    for _ in range(3):
+        with pytest.raises(UnsupportedHostedPolicy):
+            await backend2.validate_hosted_policy()
+    await backend2.validate_hosted_policy()
+    await backend2.validate_hosted_policy()
+    assert probed == ["node", "pi", "pi", "pi", "pi"]
+
+
+async def test_host_tool_packet_marks_only_read_only_tools_parallel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Only non-mutating host tools enter ``parallel_tools``; mutating and terminal tools stay sequential."""
+    monkeypatch.setenv("PATH", "")
+    packets: list[dict[str, Any]] = []
+
+    async def fake_exec(*argv: str, env: dict[str, str], **_kwargs: object) -> FakeCliProcess:
+        if "--version" in argv:
+            return FakeCliProcess([PI_VERSION])
+        packet = json.loads(Path(env["DAYDREAM_PI_PACKET"]).read_text())
+        packets.append(packet)
+        if "host" not in packet:
+            return FakeCliProcess(["{}", *_submission("done"), *_turn(), _row("agent_settled")])
+        proc = FakeCliProcess([], hang=True)
+
+        async def finish() -> None:
+            host = packet["host"]
+            async with httpx.AsyncClient(base_url=host["url"], trust_env=False,
+                                         headers={"Authorization": host["authorization"]}) as client:
+                await client.post("/ready", json={"schemas": packet["schemas"], "native_limits": {}})
+                await client.post("/call", json={"id": "s", "name": "structured_output",
+                                                 "arguments": {"answer": "ok"}, "terminal": True})
+            proc.finish(["{}", _row("daydream_host_tools_ready"), *_turn("toolUse"), _row("agent_settled")])
+
+        asyncio.get_running_loop().create_task(finish())
+        return proc
+
+    monkeypatch.setattr(_SPAWN, fake_exec)
+    tool_schema: dict[str, JsonValue] = {"type": "object", "properties": {}, "additionalProperties": False}
+    read_tool = HostTool(schema=tool_schema, callback=lambda _args: {"ok": True}, mutating=False)
+    write_tool = HostTool(schema=tool_schema, callback=lambda _args: {"ok": True}, mutating=True)
+    for host_tools in ({"review_source": read_tool, "review_admit": write_tool}, {"review_admit": write_tool}):
+        binding = HostToolBinding(deadline=clock.monotonic() + 60, accept=lambda value: value, host_tools=host_tools)
+        request = AgentRequest("Review", HostToolOutput(_SCHEMA, binding), read_only=True, persist_session=False)
+        await collect(PiBackend(model="m").execute(tmp_path, request), [])
+    await collect(PiBackend(model="m").execute(tmp_path, AgentRequest("Answer", JsonOutput(_SCHEMA))), [])
+    assert packets[0]["parallel_tools"] == ["review_source"]
+    assert set(packets[0]["schemas"]) == {"review_source", "review_admit", "structured_output"}
+    assert packets[1]["parallel_tools"] == []
+    assert "parallel_tools" not in packets[2]

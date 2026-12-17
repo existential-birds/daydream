@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import os
+import threading
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
@@ -13,17 +15,19 @@ from pydantic import ValidationError
 
 from daydream import clock, first_message_context, review_engine, review_stage_inputs
 from daydream.backends import Backend, BackendCapabilities
+from daydream.backends.host_endpoint import McpHostEndpoint
 from daydream.committed_review_model import HostNonBehavioralDecision
 from daydream.git.models import TextSource
 from daydream.git.snapshot import capture_source
-from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal, HostToolRejected
+from daydream.host_tools import NATIVE_SUBMIT, HostToolBinding, HostToolEndpoint, HostToolRejected
 from daydream.non_behavioral import detect_non_behavioral_targets, is_ast_equivalent
+from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.repo_config import RepoConfig
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord, reason_for_exception
 from daydream.review_capacity import CapacityGate
 from daydream.review_engine import Review
 from daydream.review_enrichment_models import BuiltChangeSummary, Scorer, SummaryFile
-from daydream.review_enrichments import scored_confidence
+from daydream.review_enrichments import Enrichments, scored_confidence
 from daydream.review_output import (
     build_review_summary,
     findings_line,
@@ -286,8 +290,56 @@ async def test_duplicate_verdicts_name_another_retained_claim_without_cycles(rev
     assert review.findings() == []
 
 
+async def _assert_plain_binding_validation_error_fails_closed() -> None:
+    """McpHostEndpoint._serve() fails closed on off-loop validate() errors without invoking accept()."""
+    boom, accepted = RuntimeError("storage check crashed"), 0
+
+    def fail_validate() -> None:
+        raise boom
+
+    def record_accept(value: dict[str, Any]) -> dict[str, Any]:
+        nonlocal accepted
+        accepted += 1
+        return value
+
+    plain = HostToolBinding(deadline=200.0, accept=record_accept, validate=fail_validate)
+    plain.configure_schema({"type": "object", "properties": {}, "additionalProperties": False})
+    async with plain.attempt(lambda b: McpHostEndpoint(b, native_owner="Pi")) as endpoint:
+        failed, _ = await endpoint.admitted(
+            NATIVE_SUBMIT, lambda: endpoint.call("p1", NATIVE_SUBMIT, {}, terminal=True))
+    assert (failed, accepted, plain.authority_open, plain.validated, plain.validation_error) == (
+        True, 0, False, False, None)
+    assert plain.fatal_error is not None
+    assert (plain.fatal_error.code, plain.fatal_error.__cause__ is boom) == ("callback_failed", True)
+
+
+def _assert_diff_integrity_failure_modes(tmp_path: Path) -> None:
+    """Canonical diff revalidation catches same-size restored-mtime edits, appends, symlinks, and deletion."""
+    fresh = _make_review(tmp_path / "diff_cases")
+    fresh_diff, original_text = fresh.inputs.canonical.path, fresh.inputs.text
+    info = fresh_diff.stat()
+    tampered = original_text.replace("VALUE = 0", "VALUE = 9", 1)
+    assert len(tampered.encode()) == len(original_text.encode())
+    fresh_diff.write_text(tampered)
+    os.utime(fresh_diff, ns=(info.st_atime_ns, info.st_mtime_ns))
+    with pytest.raises(SanctionedInputUnavailable, match="changed after capture"):
+        fresh.inputs.revalidate()
+    fresh_diff.write_text(original_text + "# edited\n")
+    with pytest.raises(SanctionedInputUnavailable, match="changed after capture"):
+        fresh.inputs.revalidate()
+    other = tmp_path / "other.patch"
+    other.write_text(original_text)
+    fresh_diff.unlink()
+    fresh_diff.symlink_to(other)
+    with pytest.raises(SanctionedInputUnavailable, match="must be a regular file"):
+        fresh.inputs.revalidate()
+    fresh_diff.unlink()
+    with pytest.raises(SanctionedInputUnavailable, match="is unavailable"):
+        fresh.inputs.revalidate()
+
+
 async def test_capacity_authority_and_input_integrity_end_admission(
-    review: Review, monkeypatch: pytest.MonkeyPatch,
+    review: Review, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Byte capacities refuse correctably; closed authority and changed captured input end the invocation."""
     monkeypatch.setattr(review_engine, "SUBMISSION_MAX_BYTES", 256)
@@ -299,21 +351,38 @@ async def test_capacity_authority_and_input_integrity_end_admission(
         with pytest.raises(HostToolRejected, match="shared byte capacity"):
             _submit(binding, {"targets": _reviewed("api.py"), "claims": [_claim(review)]})
         monkeypatch.setattr(review_engine, "CLAIMS_MAX_BYTES", 512 * 1024)
-        # The closed attempt released its target to later work.
         attempt_id = "attempt:1"
     assert (review.owners, review.undecided()) == ({}, ["api.py", "caller.py"])
     with pytest.raises(ValueError, match="already opened"):
         review.open(attempt_id, budget=BudgetLedger("test", deadline=200.0), reserves=None, incremental=False)
+    loop_thread, revalidate_threads, real_revalidate = threading.get_ident(), list[int](), StageInputs.revalidate
+
+    def spy_revalidate(self: StageInputs) -> None:
+        revalidate_threads.append(threading.get_ident())
+        real_revalidate(self)
+
+    monkeypatch.setattr(StageInputs, "revalidate", spy_revalidate)
     (follow_up,) = review.plan("follow_up", [["api.py"]])
     binding, _ = review.open(follow_up, budget=BudgetLedger("test", deadline=200.0, limit=10), reserves=None,
                              incremental=False)
-    async with binding.attempt(HostToolEndpoint):
+    async with binding.attempt(lambda b: McpHostEndpoint(b, native_owner="Pi")) as endpoint:
+        failed_lookup, _ = await endpoint.admitted(
+            "review_source", lambda: endpoint.call("c0", "review_source", _query(target_id="api.py"), terminal=False))
+        assert (failed_lookup, revalidate_threads) == (False, [])
         (review.root / "api.py").write_text("VALUE = 2\n")
-        with pytest.raises(HostToolFatal) as fatal:
-            _submit(binding, {"targets": _reviewed("api.py"), "claims": []})
+        failed, blocks = await endpoint.admitted(
+            NATIVE_SUBMIT, lambda: endpoint.call("c1", NATIVE_SUBMIT, {"targets": _reviewed("api.py"), "claims": []},
+                                                 terminal=True))
     review.close(follow_up)
-    assert (fatal.value.code, review.undecided(), binding.authority_open, binding.fatal_error is fatal.value) == (
-        "input_unavailable", ["api.py", "caller.py"], False, True)
+    assert (failed, len(revalidate_threads), revalidate_threads[0] != loop_thread) == (True, 1, True)
+    assert (binding.authority_open, binding.validated, binding.validation_error, review.undecided()) == (
+        False, False, None, ["api.py", "caller.py"])
+    assert binding.fatal_error is not None
+    assert (binding.fatal_error.code, isinstance(binding.fatal_error.__cause__, SanctionedInputUnavailable)) == (
+        "input_unavailable", True)
+    assert "Captured review input is unavailable" in blocks[0]
+    await _assert_plain_binding_validation_error_fails_closed()
+    _assert_diff_integrity_failure_modes(tmp_path)
 
 
 def _lookup(nav: Navigator, **selector: str | None) -> dict[str, Any]:
@@ -422,6 +491,13 @@ async def test_seal_requires_an_accepted_cross_assignment_and_a_valid_projection
         ["evidence_incomplete"], "incomplete", "failed", True)
     assert (sealed.risk.kind, getattr(sealed.risk, "reason", None), getattr(sealed.change_summary, "reason", None)) == (
         "unrated", "not_requested", "not_requested")
+    # phase_stops() must materialize one-shot iterators so all matching stops are retained.
+    disc_stop = _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:discovery")
+    chal_stop = _stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "committed:challenge")
+    review.host_stop("discovery", disc_stop)
+    review.host_stop("cross_assignment", _stop(ReasonCode.EVIDENCE_INCOMPLETE, "committed:cross"))
+    review.host_stop("challenge", chal_stop)
+    assert review.phase_stops(k for k in ("discovery", "challenge")) == [disc_stop, chal_stop]
 
 
 async def test_rendered_report_and_summary_present_every_disposition(review: Review) -> None:
@@ -954,3 +1030,118 @@ async def test_capacity_gate_enforces_aggregate_cap_priority_and_cancellation() 
     assert CapacityGate(1).can_share(cast("Backend", _CapBackend(4))) is False
     await _assert_gate_challenge_overlap()
     await _assert_gate_cancellation()
+
+
+def _tracking_event_cls(expected_waiters: int, all_waiters: threading.Event) -> type[threading.Event]:
+    wait_lock = threading.Lock()
+    waiters = 0
+
+    class _TrackingEvent(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            nonlocal waiters
+            with wait_lock:
+                waiters += 1
+                if waiters == expected_waiters:
+                    all_waiters.set()
+            return super().wait(timeout=timeout)
+
+    return _TrackingEvent
+
+
+def _run_coalesced_wave(
+    review: Review, monkeypatch: pytest.MonkeyPatch, *, fail_message: str | None,
+) -> tuple[int, list[BaseException | None]]:
+    """Run 10 concurrent ``Review.check()`` threads synchronized on the exact same in-flight check."""
+    workers = 10
+    all_waiters = threading.Event()
+    start_barrier = threading.Barrier(workers + 1)
+    outcomes: list[BaseException | None] = [None] * workers
+    revalidate_calls = 0
+    tracking_event = _tracking_event_cls(workers - 1, all_waiters)
+
+    def gated_revalidate(self: StageInputs) -> None:
+        del self
+        nonlocal revalidate_calls
+        revalidate_calls += 1
+        assert all_waiters.wait(timeout=5.0)
+        if fail_message is not None:
+            raise SanctionedInputUnavailable(fail_message)
+
+    def invoke(index: int) -> None:
+        start_barrier.wait(timeout=5.0)
+        try:
+            review.check()
+        except BaseException as exc:  # noqa: BLE001 -- verifying propagated exception identity per thread
+            outcomes[index] = exc
+
+    threads = [threading.Thread(target=invoke, args=(index,)) for index in range(workers)]
+    for thread in threads:
+        thread.start()
+    with monkeypatch.context() as patch:
+        patch.setattr(threading, "Event", tracking_event)
+        patch.setattr(StageInputs, "revalidate", gated_revalidate)
+        start_barrier.wait(timeout=5.0)
+        for thread in threads:
+            thread.join(timeout=5.0)
+            assert not thread.is_alive()
+    return revalidate_calls, outcomes
+
+
+def test_review_check_coalesces_concurrent_flights_and_rechecks_after_tampering(
+    review: Review, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ten concurrent check() calls share one revalidate() flight; post-flight tampering fails closed."""
+    calls, outcomes = _run_coalesced_wave(review, monkeypatch, fail_message=None)
+    assert (calls, outcomes) == (1, [None] * 10)
+
+    fail_calls, fail_outcomes = _run_coalesced_wave(review, monkeypatch, fail_message="tampered diff")
+    assert fail_calls == 1
+    assert all(isinstance(err, SanctionedInputUnavailable) and "tampered diff" in str(err) for err in fail_outcomes)
+    assert len({id(err) for err in fail_outcomes}) == 10
+
+    (review.root / "api.py").write_text("VALUE = 999\n")
+    with pytest.raises(SanctionedInputUnavailable, match="captured source changed"):
+        review.check()
+
+
+async def test_enrichments_resolve_summary_charges_spent_calls_on_discard(review: Review) -> None:
+    """Background summary calls are charged onto the enrichment ledger even when the summary is discarded."""
+    built = BuiltChangeSummary(
+        overview="Updates VALUE in api.py.",
+        key_changes=["Sets VALUE to zero in api.py."],
+        files=[SummaryFile(path="api.py", added_lines=1, removed_lines=1, binary=False, description="Changes VALUE.")],
+        total_files=1,
+        generator=Scorer(id="model", model="m"),
+    )
+    ledger = BudgetLedger("test", deadline=clock.monotonic() + 60.0, limit=5)
+    enrichments = Enrichments(review, {}, {}, ledger, {}, frozenset({"change_summary"}), {}, {})
+
+    async def failed_summary() -> tuple[BuiltChangeSummary | None, int]:
+        return None, 2
+
+    await enrichments.run(summary=failed_summary)
+    assert (review.change_summary, ledger.charged, ledger.remaining_tool_calls) == (None, 2, 3)
+
+    async def over_budget_summary() -> tuple[BuiltChangeSummary | None, int]:
+        return built, 4
+
+    await enrichments.run(summary=over_budget_summary)
+    assert (review.change_summary, ledger.charged, ledger.remaining_tool_calls) == (None, 5, 0)
+
+    expired_ledger = BudgetLedger("test", deadline=clock.monotonic(), limit=5)
+    expired = Enrichments(review, {}, {}, expired_ledger, {}, frozenset({"change_summary"}), {}, {})
+
+    async def late_summary() -> tuple[BuiltChangeSummary | None, int]:
+        return built, 1
+
+    await expired.run(summary=late_summary)
+    assert (review.change_summary, expired_ledger.charged, expired_ledger.remaining_tool_calls) == (None, 1, 4)
+
+    ok_ledger = BudgetLedger("test", deadline=clock.monotonic() + 60.0, limit=5)
+    ok = Enrichments(review, {}, {}, ok_ledger, {}, frozenset({"change_summary"}), {}, {})
+
+    async def ok_summary() -> tuple[BuiltChangeSummary | None, int]:
+        return built, 2
+
+    await ok.run(summary=ok_summary)
+    assert (review.change_summary, ok_ledger.charged, ok_ledger.remaining_tool_calls) == (built, 2, 3)

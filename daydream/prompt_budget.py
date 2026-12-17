@@ -55,7 +55,7 @@ class CapturedInput:
             info = self.path.lstat()
         except OSError:
             return False
-        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) == (
+        return stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) == (
             self.device, self.inode, self.size, self.mtime_ns)
 
     def render(self) -> str:

@@ -7,8 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `CommittedReviewRequest.prepared_source` and `daydream.git.snapshot.validate_prepared_immutable_source`: optional single-pass `IsolatedRepo` handoff for hosted immutable reviews so callers that already unpacked and verified a frozen bundle can reuse it across precompilation, target cache keys, and `run_committed_review` without re-unbundling, while preserving confinement, inert Git environment, identity, and live integrity validation.
+
 ### Changed
 
+- **Committed-review infrastructure fast path:**
+  - Cached per-revision `git ls-tree -r -l` inventories and replaced per-file `git cat-file blob` spawns in `read_blob()` with a thread-safe persistent `git cat-file --batch` worker (`daydream/git/blob_reader.py`) with bounded EOF restart and explicit `IsolatedRepo.close()` teardown.
+  - Replaced the `Review._checking` lock convoy with single-flight coalescing, propagated off-loop `McpHostEndpoint.admitted()` validation failures without synchronous event-loop fallback, and cached verified `.git/index` bytes in `IsolatedRepo.validate()` (with `--no-optional-locks` and upfront stat-cache population) while preserving full SHA-256 canonical `diff.patch` revalidation in `StageInputs.revalidate()`.
+  - Cached verified `node --version` / `pi --version` probes in-process by command, resolved binary identity (`path`, `dev`, `ino`, `mtime_ns`, `size`), and `PATH` in `PiBackend`.
+  - Enabled `executionMode: "parallel"` in `pi_extension.ts` strictly for read-only non-mutating host tools (`review_source`), keeping `review_admit` and `structured_output` strictly `"sequential"`.
+  - Parallelized independent post-confidence enrichments (`risk`, `change_summary`, `diagram`) in `Enrichments.run()` with `anyio.create_task_group()`, `CapacityGate` enforcement, isolated sibling evidence forks for model-backed calls, and preserved failure isolation and budget reserves.
+  - Extended shared per-round host framing tokens to sibling `challenge` rounds and stabilized `captured_root` in the dispatch assignment JSON to a deterministic canonical root (`"/workspace"` for virtualized/one-shot backends and `"."` otherwise) to maximize KV prompt-cache prefix hits.
 - Parallel committed-review `discovery` and `follow_up` rounds now share their local tool-call
   surplus across siblings while reserving `MIN_WORK_CALLS = 2` starts per assignment (including
   queued work and inline one-shot continuations) and protecting each final `structured_output`

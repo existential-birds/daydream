@@ -27,6 +27,8 @@ if TYPE_CHECKING:
     from daydream.review_engine import Review
     from daydream.review_system1_hooks import System1Hooks
 
+VIRTUAL_WORKSPACE_ROOT = "/workspace"
+
 _ASSIGNMENT_PROFILE_KEYS = (
     "profile_name", "profile_digest", "profile_source", "permissions", "limits",
     "navigation", "assignment_policy", "historical_context", "operator_instructions", "repository_rules",
@@ -122,7 +124,7 @@ async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch 
     review: Review, settings: Settings, system1: System1Hooks, attempt: Attempt, token: str,
     diff_by_file: Mapping[str, str], *, supply: bool, incremental: bool, one_shot: bool = False,
     precompiled: VerifiedPrecompiledContext | None = None, operator: OperatorInstructions | None = None,
-    preinlined: Sequence[tuple[JsonObject, str]] | None = None,
+    preinlined: Sequence[tuple[JsonObject, str]] | None = None, captured_root: str = VIRTUAL_WORKSPACE_ROOT,
 ) -> tuple[str, str]:
     """Compose constant standing instructions and the token-framed first user message for one dispatch."""
     kind, supplied = attempt.kind, supply and attempt.kind in {"discovery", "follow_up"}
@@ -133,7 +135,7 @@ async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch 
     claims = [c for c in review.pending() if attempt.claims.get(c.uid) == c.revision]
     assignment: JsonValue = {
         "kind": kind, "run_id": review.run_id, "analyzed_revision": review.subject.model_dump(),
-        "captured_root": str(review.root), "catalog": review.navigator.catalog(), "work": context,
+        "captured_root": captured_root, "catalog": review.navigator.catalog(), "work": context,
         "claims": [c.model_dump(mode="json") for c in claims],
         "profile": _assignment_profile(settings, incremental=incremental)}
     strategy = section(settings, "strategies")["challenge" if kind == "challenge" else "discovery"]

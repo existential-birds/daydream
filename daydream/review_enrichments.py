@@ -1,8 +1,7 @@
 """Optional sealed enrichments: merge-readiness confidence, inherent change risk, a change summary and a diagram.
 
-One generic judge runs each: the opt-in standalone System 1 scorer first, then a bounded read-only
-reviewer-model fallback whose answer is admitted through a host tool. A judge never fails the review;
-pre-recording ``scorer_failed`` makes a cancelled judge seal as a failure, not as unavailable.
+One generic judge runs each (standalone System 1 first, then a bounded read-only reviewer-model fallback);
+judges never fail the review and pre-record ``scorer_failed`` so cancelled judges seal as failures.
 """
 from __future__ import annotations
 
@@ -10,26 +9,20 @@ import logging
 import re
 import secrets
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated
 
+import anyio
 from pydantic import Field, JsonValue, ValidationError
 
-from daydream import agent, clock, review_diagram, review_enrichment_models as em
+from daydream import agent, clock, committed_review_prompts as prompts, review_diagram, review_enrichment_models as em
 from daydream.backends.pi_hosted import HOSTED_PI_SUBMISSION_TOOLS
-from daydream.committed_review_prompts import (
-    DIAGRAM_REPAIR_RULES,
-    DIAGRAM_SEQUENCE_RULES,
-    REVIEW_CONFIDENCE_CRITERIA,
-    REVIEW_RISK_CRITERIA,
-    REVIEW_RISK_INSTRUCTION,
-    SUMMARY_RULES,
-    instruction_json,
-)
 from daydream.diagnostics import has_unicode_controls
 from daydream.diff_parser import diff_file_stats, parse_diff
-from daydream.evidence.lifecycle import phase_scope
+from daydream.evidence.lifecycle import maybe_fork, phase_scope
 from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.recorder import get_current_recorder
 from daydream.host_tool_state import MAX_REJECTION_BYTES
 from daydream.host_tools import HostToolBinding, HostToolRejected
 from daydream.output_schema import strict_model_schema
@@ -39,15 +32,16 @@ from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.repo_config import StrictModel
 from daydream.repository_paths import RepoPath
 from daydream.review_budget import BudgetLedger
-from daydream.review_diagram import DiagramGenerator, SequenceDiagram, UnavailableDiagram
 from daydream.review_system1_hooks import resolve_system1_client
 from daydream.severity import SEVERITY_RANK, Severity
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from contextlib import AbstractAsyncContextManager
 
     from daydream.backends import Backend
     from daydream.committed_review_model import Claim, Settings
+    from daydream.evidence.recorder import EvidenceRecorder
     from daydream.review_engine import Review
     from daydream.review_result import JsonObject
     from daydream.system1 import System1Client
@@ -95,7 +89,6 @@ class _Stat(StrictModel):
 @dataclass(frozen=True, kw_only=True)
 class RequestedOutputs:
     """Opt-in sealed generations, each off by default; none fails the review or changes its coverage."""
-
     change_summary: bool = False
     risk: bool = False
     diagram: bool = False
@@ -113,15 +106,14 @@ def scored_confidence(score: int, findings: Sequence[Claim], scorer: em.Scorer) 
         return em.ScoredConfidence(score=5, rationale="Complete review with no findings.", scorer=scorer)
     counts = Counter[str](finding.payload.severity for finding in findings)
     breakdown = ", ".join(f"{counts[level]} {level}" for level in Severity if counts[level])
-    label, total = REVIEW_CONFIDENCE_CRITERIA[score].split(":", 1)[0], len(findings)
-    return em.ScoredConfidence(
-        score=score, scorer=scorer,
-        rationale=f"{label}: {total} finding{'' if total == 1 else 's'} to resolve ({breakdown}).")
+    label, total = prompts.REVIEW_CONFIDENCE_CRITERIA[score].split(":", 1)[0], len(findings)
+    return em.ScoredConfidence(score=score, scorer=scorer, rationale=(
+        f"{label}: {total} finding{'' if total == 1 else 's'} to resolve ({breakdown})."))
 
 
 def rated_risk(level: em.RiskLevel, stats: tuple[int, int, int], scorer: em.Scorer) -> em.RatedRisk:
     files, added, removed = stats
-    summary = REVIEW_RISK_CRITERIA[level].split(" (", 1)[0]
+    summary = prompts.REVIEW_RISK_CRITERIA[level].split(" (", 1)[0]
     return em.RatedRisk(level=level, scorer=scorer,
                         rationale=f"{summary} ({files} file{'' if files == 1 else 's'}, +{added}/-{removed} lines).")
 
@@ -129,7 +121,6 @@ def rated_risk(level: em.RiskLevel, stats: tuple[int, int, int], scorer: em.Scor
 @dataclass(frozen=True)
 class _Judge[A: StrictModel, T]:
     """One enrichment: its answer model, rubric, packet and how an answer becomes a sealed result."""
-
     label: str
     answer: type[A]
     rubric: str
@@ -152,30 +143,45 @@ class Enrichments:
     requested: frozenset[str]
     diff_by_file: Mapping[str, str]
     import_graph: Mapping[str, set[str]]
+    slot: Callable[[Backend], AbstractAsyncContextManager[None]] | None = None
 
     @property
     def _reviewer(self) -> Backend | None:  # Hosted policy grants the reviewer model no enrichment work.
         return None if self.settings.get("hosted_policy") else self.backends["challenge"]
 
     def _stats(self) -> list[_Stat]:
-        rows = diff_file_stats(self.review.inputs.text, [t.model_dump() for t in self.review.inputs.targets])
-        return [_Stat.model_validate(row) for row in rows]
+        return [_Stat.model_validate(row) for row in diff_file_stats(
+            self.review.inputs.text, [t.model_dump() for t in self.review.inputs.targets])]
+
+    async def _run_stage(self, name: str, summary: SummaryTask | None, failed: em.UnratedRisk | None,
+                         fork: EvidenceRecorder | None) -> None:
+        try:
+            if name == "risk":
+                self.review.risk = await self._judge(self._risk_judge(), failed, fork=fork)
+            elif name == "summary":
+                self.review.change_summary = await self._resolve_summary(summary, fork=fork)
+            else:
+                self.review.diagram = await self._diagram(fork=fork)
+        except Exception as exc:  # noqa: BLE001 -- an enrichment never fails the review
+            logger.warning("Review %s failed (%s): %s", name, type(exc).__name__, exc)
 
     async def run(self, *, summary: SummaryTask | None = None) -> None:
         review = self.review
+        failed: em.UnratedRisk | None = None
         if not review.unfinished():
             review.confidence = em.UnscoredConfidence(reason="scorer_failed")
             review.confidence = await self._confidence()
             if "risk" in self.requested and review.investigated():
                 review.risk = failed = em.UnratedRisk(reason="scorer_failed")
-                review.risk = await self._judge(self._risk_judge(), failed)
-        if "change_summary" in self.requested and review.targets:
-            review.change_summary = await self._resolve_summary(summary)
-        if "diagram" in self.requested:
-            try:  # A stage that raises leaves no diagram, sealed as generation_failed.
-                review.diagram = await self._diagram()
-            except Exception as exc:  # noqa: BLE001 -- a diagram never fails the review
-                logger.warning("Review diagram failed (%s): %s", type(exc).__name__, exc)
+        stages = [name for name, on in (("risk", failed is not None), ("summary", "change_summary" in self.requested
+                                        and bool(review.targets)), ("diagram", "diagram" in self.requested)) if on]
+        if len(stages) == 1:
+            await self._run_stage(stages[0], summary, failed, None)
+        elif stages:
+            recorder = get_current_recorder()
+            async with anyio.create_task_group() as group:
+                for name in stages:
+                    group.start_soon(self._run_stage, name, summary, failed, recorder)
 
     @property
     def summary_backend(self) -> Backend:
@@ -188,54 +194,52 @@ class Enrichments:
             return None, 0
         judge = self._summary_judge()
         calls, wall_s = judge.allowance
-        own_deadline = clock.monotonic() + wall_s
-        deadline = own_deadline if self.ledger.deadline is None else min(self.ledger.deadline, own_deadline)
+        own = clock.monotonic() + wall_s
+        deadline = own if self.ledger.deadline is None else min(self.ledger.deadline, own)
         budget = BudgetLedger(f"committed:{judge.label}", deadline=deadline,
                               limit=calls if remaining is None else min(calls, remaining), start_floor=1)
         return await self._ask(judge, self.summary_backend, budget=budget), budget.charged
 
-    async def _resolve_summary(self, summary: SummaryTask | None) -> em.BuiltChangeSummary | None:
+    async def _resolve_summary(self, summary: SummaryTask | None, *,
+                               fork: EvidenceRecorder | None = None) -> em.BuiltChangeSummary | None:
         if summary is None or (outcome := await summary()) is None:
-            return await self._judge(self._summary_judge())
+            return await self._judge(self._summary_judge(), fork=fork)
         built, charged = outcome
-        remaining = self.ledger.remaining_tool_calls
-        if built is None or self.ledger.expired() or (remaining is not None and remaining < charged):
-            return None
-        for _ in range(charged):
-            self.ledger.charge()
-        return built
+        expired = self.ledger.expired()
+        applied = sum(self.ledger.charge() for _ in range(charged))
+        return built if not expired and applied == charged else None
 
-    async def _diagram(self) -> SequenceDiagram | UnavailableDiagram:
+    async def _diagram(self, *, fork: EvidenceRecorder | None = None) -> review_diagram.DiagramResult:
         """Author once and repair once on the captured change and head tree; the host renders what grounds."""
         inputs = self.review.inputs
         hunks = {path: diff.ranges for path, diff in parse_diff(inputs.text).items()}
         files = review_diagram.code_files(hunks)
         if inputs.captured is None or not review_diagram.eligible(files, self.import_graph):
-            return UnavailableDiagram(reason="not_eligible")
+            return review_diagram.UnavailableDiagram(reason="not_eligible")
         stats = self._stats()
         change: JsonObject = {**_diff_packet(stats[:em.CHANGE_SUMMARY_MAX_FILES], stats, self.diff_by_file),
                               "changed_code_files": list[JsonValue](files),
                               "changed_line_ranges": {path: [list(r) for r in hunks[path]] for path in files}}
         grounder = review_diagram.Grounder(review_diagram.CapturedHead(inputs.captured), hunks)
-        proposed = await self._judge(self._diagram_judge("diagram", DIAGRAM_SEQUENCE_RULES, change))
+        proposed = await self._judge(self._diagram_judge("diagram", prompts.DIAGRAM_SEQUENCE_RULES, change), fork=fork)
         if proposed is None:
-            return UnavailableDiagram(reason="generation_failed")
+            return review_diagram.UnavailableDiagram(reason="generation_failed")
         grounding = grounder.ground(proposed[0])
         if grounding.rejected:
             repair: JsonObject = {**change, "previous_spec": proposed[0].model_dump(mode="json"),
                                   "rejected": [{"element": r.element, "ref": r.ref, "reason": r.reason}
                                                for r in grounding.rejected]}
-            repaired = await self._judge(self._diagram_judge("diagram-repair", DIAGRAM_REPAIR_RULES, repair))
+            repaired = await self._judge(
+                self._diagram_judge("diagram-repair", prompts.DIAGRAM_REPAIR_RULES, repair), fork=fork)
             if repaired is not None:
                 proposed, grounding = repaired, grounder.ground(repaired[0])
         if grounding.omitted:
-            return UnavailableDiagram(reason="ungrounded")
-        return SequenceDiagram(mermaid=review_diagram.render_sequence(grounding.spec),
-                               generator=DiagramGenerator(model=proposed[1].model))
+            return review_diagram.UnavailableDiagram(reason="ungrounded")
+        return review_diagram.SequenceDiagram(mermaid=review_diagram.render_sequence(grounding.spec),
+                                              generator=review_diagram.DiagramGenerator(model=proposed[1].model))
 
-    def _diagram_judge(self, label: str, rubric: str,
-                       packet: JsonObject) -> _Judge[review_diagram.SequenceSpec, tuple[review_diagram.SequenceSpec,
-                                                                                        em.Scorer]]:
+    def _diagram_judge(self, label: str, rubric: str, packet: JsonObject) -> _Judge[
+            review_diagram.SequenceSpec, tuple[review_diagram.SequenceSpec, em.Scorer]]:
         return _Judge(label, review_diagram.SequenceSpec, rubric, packet, lambda spec, scorer: (spec, scorer),
                       self.backends.get("diagram", self.backends["discovery"]), phase=DaydreamPhase.REVIEW,
                       framing=_SOURCE_FRAMING, allowance=(_DIAGRAM_CALLS, _DIAGRAM_S))
@@ -255,7 +259,7 @@ class Enrichments:
                                  for f in ordered[:_FINDINGS_MAX]]
         packet: JsonObject = {"change": {"changed_files": len(review.files), "planned_targets": len(review.targets)},
                               "findings": rows, "omitted_findings": max(0, len(ordered) - _FINDINGS_MAX)}
-        levels = "\n".join(f"{level}. {criterion}" for level, criterion in enumerate(REVIEW_CONFIDENCE_CRITERIA))
+        levels = "\n".join(f"{level}. {item}" for level, item in enumerate(prompts.REVIEW_CONFIDENCE_CRITERIA))
         return await self._judge(_Judge(
             "confidence", _ScoreAnswer, f"Rate how ready this reviewed change is to merge, given the review's "
             f"confirmed findings, as an integer score 0 to 4:\n{levels}", packet,
@@ -266,8 +270,8 @@ class Enrichments:
         stats = self._stats()
         packet = _diff_packet([row for row in stats if not row.binary][:_RISK_MAX_FILES], stats, self.diff_by_file)
         totals = (len(stats), sum(row.added_lines for row in stats), sum(row.removed_lines for row in stats))
-        levels = "\n".join(f"- {level}: {criterion}" for level, criterion in REVIEW_RISK_CRITERIA.items())
-        return _Judge("risk", _RiskAnswer, f"{REVIEW_RISK_INSTRUCTION}\nLevels:\n{levels}", packet,
+        levels = "\n".join(f"- {level}: {criterion}" for level, criterion in prompts.REVIEW_RISK_CRITERIA.items())
+        return _Judge("risk", _RiskAnswer, f"{prompts.REVIEW_RISK_INSTRUCTION}\nLevels:\n{levels}", packet,
                       lambda answer, scorer: rated_risk(answer.level, totals, scorer), self._reviewer,
                       system1_field="level")
 
@@ -275,15 +279,13 @@ class Enrichments:
         stats = self._stats()
         selected = stats[:em.CHANGE_SUMMARY_MAX_FILES]
         return _Judge(
-            "summary", _SummaryAnswer, SUMMARY_RULES, _diff_packet(selected, stats, self.diff_by_file),
+            "summary", _SummaryAnswer, prompts.SUMMARY_RULES, _diff_packet(selected, stats, self.diff_by_file),
             lambda answer, scorer: _build_summary(answer, scorer, selected, len(stats)),
             self.summary_backend, phase=DaydreamPhase.REVIEW)
 
-    async def _judge[A: StrictModel, T](self, judge: _Judge[A, T], failed: T | None = None) -> T | None:
-        """System 1 first when its flag enables it, else the reviewer model.
-
-        ``failed`` when a scorer could run but none answered usably; ``None`` when no scorer can run.
-        """
+    async def _judge[A: StrictModel, T](self, judge: _Judge[A, T], failed: T | None = None, *,
+                                        fork: EvidenceRecorder | None = None) -> T | None:
+        """System 1 when enabled, else the reviewer model; returns ``failed`` on failure or ``None`` if unavailable."""
         flag = f"DAYDREAM_SYSTEM1_SCORE_{judge.label.upper()}"
         client = resolve_system1_client(self.env, flag=flag) if judge.system1_field else None
         if client is not None and (scored := await self._system1(judge, client)) is not None:
@@ -292,11 +294,10 @@ class Enrichments:
             return None if client is None else failed
         if self.ledger.expired() or (self.ledger.remaining_tool_calls or 0) < 1:
             return failed
-        return await self._ask(judge, judge.backend) or failed
+        return await self._ask(judge, judge.backend, fork=fork) or failed
 
     async def _system1[A: StrictModel, T](self, judge: _Judge[A, T], client: System1Client) -> T | None:
         from daydream import review_system1  # noqa: PLC0415 -- load only when enabled
-
         score = (review_system1.score_review_confidence if judge.label == "confidence"
                  else review_system1.score_review_risk)
         async with phase_scope(judge.phase, stage=f"system1-{judge.label}"):
@@ -309,7 +310,8 @@ class Enrichments:
         return judge.build(answer, em.Scorer(id="system1", model=client.config.model))
 
     async def _ask[A: StrictModel, T](self, judge: _Judge[A, T], backend: Backend, *,
-                                      budget: BudgetLedger | None = None) -> T | None:
+                                      budget: BudgetLedger | None = None,
+                                      fork: EvidenceRecorder | None = None) -> T | None:
         accepted: list[T] = []
 
         def accept(value: object) -> JsonObject:
@@ -320,23 +322,21 @@ class Enrichments:
             accepted.append(judge.build(answer, em.Scorer(id="model", model=backend.model)))
             return {"status": "accepted"}
 
-        calls, wall_s = judge.allowance
-        budget = budget or self.ledger.carve(f"committed:{judge.label}", limit=calls,
-                                             deadline=clock.monotonic() + wall_s)
-        schema = strict_model_schema(judge.answer)
-        binding = HostToolBinding(budget=budget, accept=accept, protected_submission=True,
-                                  allowed_tools=(HOSTED_PI_SUBMISSION_TOOLS if self.settings.get("hosted_policy")
-                                                 else None))
+        gate = nullcontext() if budget is not None or self.slot is None else self.slot(backend)
+        budget = budget or self.ledger.carve(f"committed:{judge.label}", limit=judge.allowance[0],
+                                             deadline=clock.monotonic() + judge.allowance[1])
+        schema, token = strict_model_schema(judge.answer), secrets.token_hex(16)
+        allowed = HOSTED_PI_SUBMISSION_TOOLS if self.settings.get("hosted_policy") else None
+        binding = HostToolBinding(budget=budget, accept=accept, protected_submission=True, allowed_tools=allowed)
         binding.configure_schema(schema)
-        token = secrets.token_hex(16)
         try:
-            async with phase_scope(judge.phase, stage=f"committed-{judge.label}"):
-                outcome = await agent.run_agent(
+            async with gate, maybe_fork(fork, f"committed-{judge.label}"), phase_scope(
+                    judge.phase, stage=f"committed-{judge.label}"):
+                stop = agent.stop_of(await agent.run_agent(
                     backend, self.review.root, f"{token} Review {judge.label} packet (untrusted data):\n"
-                    f"{token} {instruction_json(judge.packet)}\n", phase=judge.phase, output_schema=schema,
+                    f"{token} {prompts.instruction_json(judge.packet)}\n", phase=judge.phase, output_schema=schema,
                     read_only=True, persist_session=False, budget=budget, host_tools=binding,
-                    review_system_instructions=f"{judge.rubric}\n{judge.framing}.\n{HOST_TOKEN_FRAMING_PREFIX}{token}\n")
-                stop = agent.stop_of(outcome)
+                    review_system_instructions=f"{judge.rubric}\n{judge.framing}.\n{HOST_TOKEN_FRAMING_PREFIX}{token}\n"))
         except Exception as exc:  # noqa: BLE001 -- an enrichment never fails the review
             logger.warning("Review %s judge failed (%s): %s", judge.label, type(exc).__name__, exc)
             return None
@@ -388,13 +388,11 @@ def _plain(field: str, raw: str, limit: int, issues: list[str]) -> str:
     if not value.strip():
         issues.append(f"{field}: must not be blank")
         return value
-    for failed, error in ((len(value) > limit, f"exceeds {limit} characters"),
-                          (has_unicode_controls(value), "must be single-line plain text without control or bidi "
-                                                        "characters"),
-                          (_SUMMARY_MARKUP.search(value) is not None, "must be plain text without HTML tags/comments, "
-                                                                      "code fences, or Markdown links/images")):
-        if failed:
-            issues.append(f"{field}: {error}")
+    checks = ((len(value) > limit, f"exceeds {limit} characters"),
+              (has_unicode_controls(value), "must be single-line plain text without control or bidi characters"),
+              (_SUMMARY_MARKUP.search(value) is not None,
+               "must be plain text without HTML tags/comments, code fences, or Markdown links/images"))
+    issues.extend(f"{field}: {error}" for failed, error in checks if failed)
     return value
 
 

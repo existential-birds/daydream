@@ -52,6 +52,7 @@ from daydream.git.repo import GitRepo, decode_diff
 from daydream.git.snapshot import inert_env
 from daydream.host_tools import HostToolBinding, HostToolRejected
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
+from daydream.review_dispatch_prompt import VIRTUAL_WORKSPACE_ROOT
 from daydream.review_output import render_committed_review
 from daydream.review_precompiled import PRECOMPILED_CONTEXT_LABEL, PrecompiledContextBlock
 from daydream.review_prior import PriorReviewDecisions, PriorTargetDecision, compute_target_cache_keys
@@ -273,6 +274,7 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     _assert_guidance_withheld(reviewer, value, repo)
     discovery = next(call for call in reviewer.calls if call["kind"] == "discovery")
     assert "\u2028" not in discovery["prompt"]  # line separators reach the model only JSON-escaped
+    _assert_canonical_captured_root(reviewer.calls, discovery["cwd"])
     # The challenge sees only the claim it judges, in its own dispatch, with the whole protected reserve.
     challenge = next(call for call in reviewer.calls if call["kind"] == "challenge")
     assert (challenge["budget"].limit, [c["uid"] for c in challenge["work"]["claims"]],
@@ -546,22 +548,55 @@ async def test_requested_diagram_grounds_one_repair_and_seals_host_rendered_merm
 async def test_a_failed_diagram_never_changes_the_review(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
 ) -> None:
-    """A diagram call that fails, or Mermaid over the bound, seals generation_failed beside an intact review."""
+    """A diagram call that fails concurrently with risk seals generation_failed beside an intact review."""
+    monkeypatch.delenv("DAYDREAM_FANOUT_CONCURRENCY", raising=False)
     repo = tmp_path / "layered"
     seed_feature_branch(repo, base=dict.fromkeys(LAYERED, "# placeholder\n"), feature=LAYERED)
+    risk_entered, diagram_entered = anyio.Event(), anyio.Event()
 
-    def unanswered(*_: object) -> NoReturn:
-        raise RuntimeError("model stream ended")
+    async def concurrent_risk(_b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
+        risk_entered.set()
+        with anyio.fail_after(5.0):
+            await diagram_entered.wait()
+        return val
+
+    async def concurrent_diagram(_b: HostToolBinding, _val: dict[str, Any], _: int) -> dict[str, Any]:
+        diagram_entered.set()
+        with anyio.fail_after(5.0):
+            await risk_entered.wait()
+        if failure == "unanswered":
+            raise RuntimeError("model stream ended")
+        return GROUNDED
 
     reviewer = Reviewer(claimed=lambda file: file == "store/db.py",
-                        hooks={"diagram": unanswered if failure == "unanswered" else lambda *_: GROUNDED})
+                        hooks={"risk": concurrent_risk, "diagram": concurrent_diagram})
     install(monkeypatch, reviewer)
     monkeypatch.setattr(review_diagram, "DIAGRAM_MERMAID_MAX_CHARS", 10)
-    result = await run_committed_review(request_for(repo, diagram=True))
+    result = await run_committed_review(request_for(repo, risk=True, diagram=True))
     value = sealed_of(result)
-    assert (result.complete, reviewer.kinds(), len(value["findings"]), value["diagram"]) == (
-        True, ["discovery", "challenge", "confidence", "diagram"], 1,
+    kinds = reviewer.kinds()
+    assert (result.complete, kinds[:3], set(kinds[3:]), len(value["findings"]),
+            value["risk"]["kind"], value["diagram"]) == (
+        True, ["discovery", "challenge", "confidence"], {"risk", "diagram"}, 1, "rated",
         {"kind": "unavailable", "reason": "generation_failed"})
+    if failure == "unanswered":
+        # DAYDREAM_FANOUT_CONCURRENCY=1 serializes concurrent post-confidence enrichments through CapacityGate.
+        monkeypatch.setenv("DAYDREAM_FANOUT_CONCURRENCY", "1")
+        active = peak = 0
+
+        async def gated(_b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await anyio.lowlevel.checkpoint()
+            active -= 1
+            return val
+
+        serial_reviewer = Reviewer(claimed=lambda file: file == "store/db.py",
+                                   hooks={"risk": gated, "diagram": gated})
+        install(monkeypatch, serial_reviewer)
+        serial_res = await run_committed_review(request_for(repo, risk=True, diagram=True))
+        assert (serial_res.complete, peak) == (True, 1)
 
 
 async def test_requests_without_review_authority_are_refused_before_source_preparation(
@@ -641,6 +676,7 @@ async def test_committed_review_completes_through_native_codex_host_tools(
                 prompt.count(SUPPLIED)) == (1, False, 1, 0, False, False,
                                             2 * (assignment_of(prompt)["kind"] == "discovery"))
         assert system.rstrip("\n").splitlines()[-1].startswith("This dispatch's host token: ")
+        assert assignment_of(prompt)["captured_root"] == "."
         framing_token = prompt.split(" ", 1)[0]
         assert f"\n{framing_token} Reviewer dispatch-time snapshot:" in prompt
     value = sealed_of(result)
@@ -1102,10 +1138,10 @@ def _assert_root_evidence(line: bytes, reviewer: Reviewer, telemetry: RunTelemet
     assert len(events["work_dispatch"]) == len(reviewer.calls) - reviewer.kinds().count("summary")
     assert all(type(d["queue_wait_ns"]) is int and d["queue_wait_ns"] >= 0 and d["trajectory_id"] and d["route"]
                for d in events["work_dispatch"])
-    disc_dispatches = [d for d in events["work_dispatch"] if d["kind"] == "discovery"]
-    other_dispatches = [d for d in events["work_dispatch"] if d["kind"] != "discovery"]
-    assert all(d["allocation"] is None and d["assignment_id"] == d["attempt_id"] for d in disc_dispatches)
-    assert all(type(d["allocation"]) is int and "assignment_id" not in d for d in other_dispatches)
+    pooled = [d for d in events["work_dispatch"] if d["kind"] in {"discovery", "follow_up"}]
+    fixed = [d for d in events["work_dispatch"] if d["kind"] not in {"discovery", "follow_up"}]
+    assert all(d["allocation"] is None and d["assignment_id"] == d["attempt_id"] for d in pooled)
+    assert all(type(d["allocation"]) is int and "assignment_id" not in d for d in fixed)
 
 
 TELEMETRY = RunTelemetryIdentity(
@@ -1126,19 +1162,91 @@ def _materialized_bundle(tmp_path: Path) -> tuple[ImmutableReviewInput, Path, Pa
     return identity, bundle, source
 
 
-def _assert_decomposed_prompt_hygiene(reviewer: Reviewer) -> None:
-    """Sibling discoveries share system instructions, omit host telemetry from profile, and rotate across phases."""
-    discoveries = [call for call in reviewer.calls if call["kind"] == "discovery"]
-    assert len(discoveries) >= 2
-    assert len({call["review_system_instructions"] for call in discoveries}) == 1
-    assert discoveries[0]["review_system_instructions"].rstrip("\n").splitlines()[-1].startswith(
+def _assert_shared_round(calls: list[dict[str, Any]]) -> str:
+    """Assert sibling calls in one round share identical system instructions and one framing token."""
+    assert len(calls) >= 2
+    assert len({call["review_system_instructions"] for call in calls}) == 1
+    assert calls[0]["review_system_instructions"].rstrip("\n").splitlines()[-1].startswith(
         "This dispatch's host token: ")
+    tokens = {cast("str", call["prompt"]).split(" ", 1)[0] for call in calls}
+    assert len(tokens) == 1
+    return next(iter(tokens))
+
+
+def _assert_canonical_captured_root(calls: list[dict[str, Any]], host_root: Path) -> None:
+    """Every Pi review dispatch advertises /workspace and keeps the ephemeral host root out of prompts."""
+    host_str = str(host_root)
+    review_calls = [call for call in calls if call["work"] is not None]
+    assert review_calls
+    for call in review_calls:
+        assert call["work"]["captured_root"] == VIRTUAL_WORKSPACE_ROOT
+        assert host_str not in call["prompt"]
+        assert host_str not in call["review_system_instructions"]
+
+
+def _defer_two_discovery_targets(_binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
+    """Leave one non-claimed target undecided in two discovery batches so a parallel follow-up round runs."""
+    return {**value, "targets": [t for t in value["targets"] if t["target_id"] not in {"m07.py", "m11.py"}]}
+
+
+def _revise_first_challenge_round(
+    reviewer: Reviewer,
+) -> Callable[[HostToolBinding, dict[str, Any], int], dict[str, Any]]:
+    """Revise each revision-1 claim once so a second parallel challenge round runs on revision 2."""
+    def hook(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
+        call = next(c for c in reversed(reviewer.calls) if c["binding"] is binding)
+        revised = [
+            {
+                "uid": claim["uid"], "revision": claim["revision"], "title": claim["title"],
+                "payload": {
+                    **claim["payload"], "grounds": "Tightened grounds requiring a second challenge round.",
+                    "evidence_refs": [{k: ref[k] for k in ("source_id", "basis", "source_range")}
+                                      for ref in claim["payload"]["evidence_refs"]],
+                },
+            }
+            for claim in call["work"]["claims"] if claim["revision"] == 1
+        ]
+        return {**value, "claims": revised} if revised else value
+
+    return hook
+
+
+def _bundle_reviewer(mode: str, source: Path, running: list[asyncio.Future[object]]) -> Reviewer:
+    def change_source(_binding: HostToolBinding) -> None:
+        (source / "m00.py").write_bytes(b"VALUE = 2\n")
+
+    reviewer = Reviewer(claimed=lambda file: file in {"m00.py", "m16.py"},
+                        hooks={"challenge": _interrupting(running)} if mode == "interrupted" else {},
+                        after={"cross_assignment": change_source} if mode == "caller-change" else {})
+    if mode == "complete":
+        reviewer.hooks.update({"discovery": _defer_two_discovery_targets,
+                               "challenge": _revise_first_challenge_round(reviewer)})
+    return reviewer
+
+
+def _assert_decomposed_prompt_hygiene(reviewer: Reviewer, source: Path, *, complete: bool) -> None:
+    """Sibling discovery/challenge rounds share system instructions; follow-ups, cross and new rounds rotate."""
+    _assert_canonical_captured_root(reviewer.calls, source)
+    discoveries = [call for call in reviewer.calls if call["kind"] == "discovery"]
+    discovery_token = _assert_shared_round(discoveries)
     profile = discoveries[0]["work"]["profile"]
     assert {"strategies", "native_contexts", "hosted_policy"}.isdisjoint(profile)
     assert {"navigation", "limits", "assignment_policy", "historical_context", "operator_instructions"} <= set(profile)
-    discovery_token = discoveries[0]["prompt"].split(" ", 1)[0]
-    assert all(call["prompt"].split(" ", 1)[0] != discovery_token for call in reviewer.calls
-               if call["kind"] in {"cross_assignment", "challenge"})
+    (cross,) = [call for call in reviewer.calls if call["kind"] == "cross_assignment"]
+    cross_token = cross["prompt"].split(" ", 1)[0]
+    assert cross_token != discovery_token
+    if not complete:
+        return
+    follow_ups = [call for call in reviewer.calls if call["kind"] == "follow_up"]
+    follow_up_tokens = [call["prompt"].split(" ", 1)[0] for call in follow_ups]
+    assert (len(follow_ups) >= 2, len(set(follow_up_tokens))) == (True, len(follow_ups))
+    challenges = [call for call in reviewer.calls if call["kind"] == "challenge"]
+    round_1 = [call for call in challenges if {c["revision"] for c in call["work"]["claims"]} == {1}]
+    round_2 = [call for call in challenges if {c["revision"] for c in call["work"]["claims"]} == {2}]
+    assert len(round_1) + len(round_2) == len(challenges)
+    round_1_token, round_2_token = _assert_shared_round(round_1), _assert_shared_round(round_2)
+    all_tokens = [discovery_token, cross_token, round_1_token, round_2_token, *follow_up_tokens]
+    assert len(set(all_tokens)) == len(all_tokens)
 
 
 def _assert_default_hosted_phases(value: dict[str, Any], result: CommittedReviewResult,
@@ -1159,13 +1267,7 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     parent = source.parent
     before = _tree_state(parent)
     interrupted, running = mode == "interrupted", list[asyncio.Future[object]]()
-
-    def change_source(_binding: HostToolBinding) -> None:
-        (source / "m00.py").write_bytes(b"VALUE = 2\n")
-
-    reviewer = Reviewer(claimed=lambda file: file in {"m00.py", "m16.py"},
-                        hooks={"challenge": _interrupting(running)} if interrupted else {},
-                        after={"cross_assignment": change_source} if mode == "caller-change" else {})
+    reviewer = _bundle_reviewer(mode, source, running)
     install(monkeypatch, reviewer)
     monkeypatch.setattr(PiBackend, "validate_hosted_policy", _readiness)
     operator_policy = replace(operator_policy, telemetry=TELEMETRY)
@@ -1189,7 +1291,7 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     value = sealed_of(result)
     assert ({Path(call["cwd"]) for call in reviewer.calls}, list(operator_policy.private_base.rglob("*.py")),
             value["settings"]["assignment_policy"]["decomposed"]) == ({source}, [], True)
-    _assert_decomposed_prompt_hygiene(reviewer)
+    _assert_decomposed_prompt_hygiene(reviewer, source, complete=mode == "complete")
     assert all(call["binding"].allowed_tools == (HOSTED_PI_SUBMISSION_TOOLS if call["work"] is None
                                                  else HOSTED_PI_SINGLE_BATCH_TOOLS) for call in reviewer.calls)
     assert not any(b"HOSTED-SENTINEL" in path.read_bytes() for path in output.rglob("*") if path.is_file())
@@ -1200,8 +1302,9 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
             {"kind": "unavailable", "reason": "incomplete_review"})
         return
     assert (value["terminal_result"]["analysis_state"], len(value["findings"]),
-            all(a["allocation"] is None for a in value["attempts"] if a["kind"] == "discovery"),
-            all(type(a["allocation"]) is int for a in value["attempts"] if a["kind"] != "discovery")) == (
+            all(a["allocation"] is None for a in value["attempts"] if a["kind"] in {"discovery", "follow_up"}),
+            all(type(a["allocation"]) is int for a in value["attempts"]
+                if a["kind"] not in {"discovery", "follow_up"})) == (
         "complete", 2, True, True)
     # Omitting phase overrides preserves single-model thinking="high" across every hosted stage.
     _assert_default_hosted_phases(value, result, operator_policy, reviewer)
@@ -1217,6 +1320,39 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     assert not commit_run(tmp_path / "store", output / "run-record.jsonl").committed
     # Teardown removes only the private Git storage.
     assert list((operator_policy.private_base / "immutable-inputs").iterdir()) == []
+
+
+async def test_prepared_source_reuses_caller_isolated_repo_without_rebundling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy,
+) -> None:
+    """Passing a validated prepared_source skips re-unbundling while preserving caller-owned teardown."""
+    from daydream.git import snapshot  # noqa: PLC0415
+
+    identity, bundle, source = _materialized_bundle(tmp_path)
+    storage_dir = operator_policy.private_base / "immutable-inputs" / "caller-owned"
+    reviewer = Reviewer(claimed=lambda file: file == "m00.py")
+    install(monkeypatch, reviewer)
+    monkeypatch.setattr(PiBackend, "validate_hosted_policy", _readiness)
+    with snapshot.prepare_immutable_source(
+        source, identity, storage_dir, bundle=bundle, environment=operator_policy.environment,
+    ) as prepared:
+        requested_base, is_local = identity.to_dict()["materialization"]["requested_base_sha"], True
+        positional = CommittedReviewRequest(source, requested_base, RunSpec(), None, None, None, is_local, "focus")
+        assert (positional.local, positional.operator_instructions, positional.prepared_source) == (True, "focus", None)
+        with pytest.raises(ValueError, match="prepared_source requires a versioned immutable input"):
+            await run_committed_review(CommittedReviewRequest(source, requested_base, prepared_source=prepared))
+        with pytest.raises(ValueError, match="pass either immutable_bundle or prepared_source, not both"):
+            await run_committed_review(CommittedReviewRequest(
+                source, requested_base, hosted_policy=operator_policy, immutable_input=identity,
+                immutable_bundle=bundle, prepared_source=prepared))
+        monkeypatch.setattr(snapshot, "prepare_immutable_source",
+                            lambda *_a, **_k: pytest.fail("unexpected second bundle unpack"))
+        request = CommittedReviewRequest(
+            source, requested_base, hosted_policy=operator_policy,
+            immutable_input=identity, prepared_source=prepared)
+        result = await run_committed_review(request)
+        assert (result.complete, storage_dir.is_dir(), len(sealed_of(result)["findings"])) == (True, True, 1)
+    assert not storage_dir.exists()
 
 
 def _write_models_json(agent_dir: Path, payload: object) -> None:

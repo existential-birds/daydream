@@ -98,19 +98,24 @@ class McpHostEndpoint(HostToolEndpoint):
     async def admitted[T](self, name: object, callback: Callable[[], T]) -> T:
         """Serve one call synchronously on the loop, after the binding's slow check for a mutating one.
 
-        The check runs on a worker thread, so the loop serves other requests meanwhile. A failed
-        check is left to the callback, which repeats and reports it.
+        The check runs on a worker thread, so the loop serves other requests meanwhile. Any failure
+        is captured on ``binding.validation_error`` and failed closed by ``_serve`` before any callback runs.
         """
         tool = self.binding.host_tools.get(name) if isinstance(name, str) else None
         is_submit = name == NATIVE_SUBMIT
-        if self.binding.validate is not None and (is_submit or (tool is not None and tool.mutating)):
-            with self.binding.submitting() if is_submit else nullcontext(), suppress(Exception):
-                await asyncio.to_thread(self.binding.validate)
-                self.binding.validated = True
+        if (validate := self.binding.validate) is not None and (is_submit or (tool is not None and tool.mutating)):
+            with self.binding.submitting() if is_submit else nullcontext():
+                try:
+                    await asyncio.to_thread(validate)
+                except Exception as exc:  # noqa: BLE001 -- consumed synchronously by the callback on the loop
+                    self.binding.validation_error = exc
+                else:
+                    self.binding.validated = True
         try:
             return callback()
         finally:
             self.binding.validated = False
+            self.binding.validation_error = None
 
     def description(self, name: str) -> str:
         """Model-facing summary of one served tool; the instructions carry its contract."""
@@ -254,6 +259,15 @@ class McpHostEndpoint(HostToolEndpoint):
         except (HostToolRejected, HostToolFatal) as exc:
             return True, [str(exc)]
 
+    def _check_validation_error(self) -> None:
+        if (err := self.binding.validation_error) is None:
+            return
+        if isinstance(err, HostToolFatal):
+            raise self.binding.fail(err) from err.__cause__
+        raise self.binding.fail(HostToolFatal(
+            "Host validation failed unexpectedly", code="callback_failed",
+            preacceptance=not self.binding.possibly_accepted)) from err
+
     def _serve(self, call_id: object, name: object, arguments: object, *, terminal: bool) -> JsonObject:
         binding = self.binding
         if not self.current():
@@ -265,6 +279,7 @@ class McpHostEndpoint(HostToolEndpoint):
         unknown = None if name in self.schemas() else (
             f"Unknown host tool {name!r}; call one of these by its exact name: {', '.join(self.schemas())}")
         binding.admit(call_id, name, arguments, terminal=terminal, malformed=unknown)
+        self._check_validation_error()
         if name != NATIVE_SUBMIT:
             return binding.call(call_id, name, arguments)
         result = dict(binding.submit(call_id, arguments))
