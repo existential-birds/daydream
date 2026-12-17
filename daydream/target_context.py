@@ -150,17 +150,15 @@ def _deletion_new_defs(
     definitions: Sequence[Definition], anchors: Sequence[int], old_names: Collection[str],
     existing: Sequence[Definition],
 ) -> list[Definition]:
-    if not definitions or not anchors:
-        return []
-    seen = {(d.line, d.end_line) for d in existing}
+    skip = {(d.line, d.end_line) for d in definitions
+            if d.name not in old_names and any(d.line <= e.line and e.end_line <= d.end_line for e in existing)}
+    skip.update((d.line, d.end_line) for d in existing)
     innermost: dict[Span, Definition] = {}
     for anchor in anchors:
         enclosing = [d for d in definitions if d.line <= anchor and (
             anchor + 1 <= d.end_line or (anchor <= d.end_line and d.name in old_names))]
-        if enclosing:
-            best = min(enclosing, key=lambda d: d.end_line - d.line)
-            if (best.line, best.end_line) not in seen:
-                innermost[(best.line, best.end_line)] = best
+        if enclosing and ((best := min(enclosing, key=lambda d: d.end_line - d.line)).line, best.end_line) not in skip:
+            innermost[(best.line, best.end_line)] = best
     return list(innermost.values())
 
 
@@ -195,7 +193,7 @@ def _import_blocks(ranges: list[Span], lines: list[str]) -> list[Span]:
 def _budget_prefix(blocks: Iterable[Block], max_bytes: int) -> list[Block]:
     kept: list[Block] = []
     for meta, body in blocks:
-        max_bytes -= len(body.encode())
+        max_bytes -= len(instruction_json(meta).encode()) + len(body.encode())
         if max_bytes < 0:
             break
         kept.append((meta, body))
@@ -214,13 +212,15 @@ def _fitted_def_blocks(  # noqa: PLR0913 -- shared head/base fitted definition b
     target_id: str, path: str, lines: list[str], defs: Sequence[Definition], max_bytes: int, *,
     context: str = "enclosing_definition", side: Side = "new", skip_bodies: Collection[str] = (),
 ) -> list[Block]:
-    return [
-        ({"target_id": target_id, "context": context, "path": path, "side": side,
-          "source_range": {"start": d.line, "end": fitted[0]}}, fitted[1])
-        for d in defs
-        if (fitted := fit_whole_lines(lines, d.line, d.end_line, max_bytes)) is not None
-        and fitted[1] not in skip_bodies
-    ]
+    out: list[Block] = []
+    for d in defs:
+        meta: JsonObject = {"target_id": target_id, "context": context, "path": path, "side": side,
+                            "source_range": {"start": d.line, "end": d.end_line}}
+        body_cap = max_bytes - len(instruction_json(meta).encode())
+        if (body_cap > 0 and (fitted := fit_whole_lines(lines, d.line, d.end_line, body_cap)) is not None
+                and fitted[1] not in skip_bodies):
+            out.append(({**meta, "source_range": {"start": d.line, "end": fitted[0]}}, fitted[1]))
+    return out
 
 
 def _old_side_context(  # noqa: PLR0913 -- gathers old-side definitions, containers, and imports in one pass

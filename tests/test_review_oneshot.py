@@ -1587,3 +1587,96 @@ def test_direct_caller_skips_import_scales_beyond_four_targets_and_dedups_normal
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
+
+
+def test_metadata_budget_mixed_hunk_new_def_and_changed_constant_fallback(tmp_path: Path) -> None:
+    from daydream.committed_review_prompts import instruction_json  # noqa: PLC0415
+    from daydream.context_fulfillment import fulfill_context_need  # noqa: PLC0415
+    from daydream.target_context import SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES  # noqa: PLC0415
+
+    # 1. Mixed hunk: deletion inside alpha() + addition in neighboring beta() yields new-side def for BOTH alpha and
+    #    beta, while replacing a method header inside Box does not falsely pull in the whole class Box definition.
+    base: dict[str, str | bytes] = {
+        "pkg/mixed.py": (
+            "def alpha() -> int:\n"
+            '    """old docstring"""\n'
+            "    return 1\n"
+            "\n"
+            "def beta() -> int:\n"
+            "    return 2\n"
+            "\n"
+            "class Box:\n"
+            "    def keep(self) -> int:\n"
+            "        return 1\n"
+            "\n"
+            "    def edit(self) -> int:\n"
+            "        return 2\n"
+        ),
+        "pkg/const_mod.py": (
+            "from pkg.ref_a import use_a\nfrom pkg.ref_b import use_b\n\n"
+            "CHANGED_LIMIT = 42\n\n"
+            "def run() -> int:\n    return use_a() + use_b()\n"
+        ),
+        "pkg/ref_a.py": "from pkg.const_mod import CHANGED_LIMIT\ndef use_a() -> int:\n    return CHANGED_LIMIT\n",
+        "pkg/ref_b.py": "from pkg.const_mod import CHANGED_LIMIT\ndef use_b() -> int:\n    return CHANGED_LIMIT + 1\n",
+    }
+    feature: dict[str, str | bytes] = {
+        **base,
+        "pkg/mixed.py": (
+            "def alpha() -> int:\n"
+            "    return 1\n"
+            "\n"
+            "def beta() -> int:\n"
+            "    extra = 3\n"
+            "    return 2 + extra\n"
+            "\n"
+            "class Box:\n"
+            "    def keep(self) -> int:\n"
+            "        return 1\n"
+            "\n"
+            "    def edit(self, scale: int = 1) -> int:\n"
+            "        return 2 * scale\n"
+        ),
+        "pkg/const_mod.py": base["pkg/const_mod.py"] + "# touched\n",  # type: ignore[operator]
+    }
+    seed_feature_branch(tmp_path / "r5_ctx", base=base, feature=feature)
+    review, _ = _review_from_repo(tmp_path / "r5_ctx", tmp_path / "r5_ctx_state")
+    try:
+        mixed_blocks = supplied_target_context(
+            review.root, [(review.targets["pkg/mixed.py"], review.inputs.diffs["pkg/mixed.py"])], ("pkg/mixed.py",),
+            read_side=review.source_text,
+        )
+        new_defs = [b for m, b in mixed_blocks if m["context"] == "enclosing_definition"]
+        old_defs = [b for m, b in mixed_blocks if m["context"] == "old_definition"]
+        assert any("def alpha(" in b for b in new_defs)
+        assert any("def beta(" in b for b in new_defs)
+        assert any("def alpha(" in b for b in old_defs)
+        assert not any(b.startswith("class Box:") for b in new_defs)
+
+        # 2. Metadata + body bytes strictly obey both per-target cap and 32 KiB message cap.
+        big_targets = [
+            (review.targets["pkg/mixed.py"].model_copy(update={"target_id": f"pkg/mixed.py#slot_{i}"}),
+             review.inputs.diffs["pkg/mixed.py"])
+            for i in range(40)
+        ]
+        capped = supplied_target_context(review.root, big_targets, ("pkg/mixed.py",), read_side=review.source_text)
+        per_target = SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES // len(big_targets)
+        by_tid: dict[str, int] = {}
+        for meta, body in capped:
+            tid = str(meta["target_id"])
+            by_tid[tid] = by_tid.get(tid, 0) + len(instruction_json(meta).encode()) + len(body.encode())
+        assert sum(by_tid.values()) <= SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES
+        assert all(used <= per_target for used in by_tid.values())
+
+        # 3. Fallback windows never let 2 direct-import files starve a changed-file module constant.
+        fulfilled = fulfill_context_need(
+            review.root, (), ("CHANGED_LIMIT",),
+            read_side=review.source_text,
+            find_files=lambda _w: ["pkg/const_mod.py", "pkg/ref_a.py", "pkg/ref_b.py"],
+            changed_files=("pkg/const_mod.py",), token="tok",
+        )
+        assert fulfilled is not None
+        assert "CHANGED_LIMIT = 42" in fulfilled
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()

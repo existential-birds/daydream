@@ -23,10 +23,17 @@ from daydream.review_diagram import (
     Grounder,
     module_of,
 )
-from daydream.tree_sitter_index import LANGUAGE_BY_SUFFIX, Definition, direct_import_paths_for_source
+from daydream.tree_sitter_index import (
+    LANGUAGE_BY_SUFFIX,
+    Definition,
+    direct_import_paths_for_source,
+    index_for_path,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+
+    from tree_sitter import Node
 
     from daydream.review_result import JsonObject
 
@@ -37,6 +44,12 @@ _MAX_RETURNS_PER_FILE = 8
 _MAX_BRANCHES_PER_FILE = 8
 _LINE_PREVIEW_CHARS = 120
 _CALL_EXPR = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+_CALL_IDENT_TYPES = frozenset({"identifier", "property_identifier", "field_identifier"})
+_CALL_NODE_TYPES = frozenset({"call", "call_expression", "new_expression"})
+_MEMBER_NODE_TYPES = frozenset({
+    "attribute", "member_expression", "selector_expression", "field_expression", "scoped_identifier",
+})
+_NON_CODE_MARKERS = ("comment", "string", "literal")
 
 DIAGRAM_SKELETON_RULES = (
     f"{DIAGRAM_SEQUENCE_RULES}\n"
@@ -124,16 +137,33 @@ def _call_record(
             "enclosing": None if enc is None else enc.name, "changed": in_hunk, "text": preview}
 
 
-def _line_calls(ctx: _ScanCtx, line_no: int, text: str, enc: Definition | None) -> list[JsonObject]:
+def _is_ast_call(root: Node | None, line_no: int, text: str, start: int, end: int) -> bool:
+    if root is None:
+        return False
+    col0 = len(text[:start].encode("utf-8"))
+    col1 = col0 + len(text[start:end].encode("utf-8"))
+    node = root.descendant_for_point_range((line_no - 1, col0), (line_no - 1, col1))
+    if node is None or node.type not in _CALL_IDENT_TYPES or (parent := node.parent) is None:
+        return False
+    callee = parent if parent.type in _MEMBER_NODE_TYPES else node
+    call = parent.parent if callee is parent else parent
+    return call is not None and call.type in _CALL_NODE_TYPES and (
+        call.child_by_field_name("function") == callee or call.child_by_field_name("constructor") == callee
+    )
+
+
+def _line_calls(
+    ctx: _ScanCtx, root: Node | None, line_no: int, text: str, enc: Definition | None,
+) -> list[JsonObject]:
     found: list[JsonObject] = []
     seen_syms: set[str] = set()
     preview = text.strip()[:_LINE_PREVIEW_CHARS]
     for match in _CALL_EXPR.finditer(text):
-        sym = match.group(1)
-        if sym in seen_syms or (enc is not None and line_no == enc.line and sym == enc.name):
+        sym, start = match.group(1), match.start(1)
+        if (sym in seen_syms or (enc is not None and line_no == enc.line and sym == enc.name)
+                or not _is_ast_call(root, line_no, text, start, match.end(1))):
             continue
         seen_syms.add(sym)
-        start = match.start(1)
         qualified = start > 0 and text[start - 1] == "."
         local_only = not qualified or text[:start].rstrip().endswith(("self.", "this."))
         if (record := _call_record(ctx, line_no, sym, enc, preview, local_only=local_only)) is not None:
@@ -143,12 +173,12 @@ def _line_calls(ctx: _ScanCtx, line_no: int, text: str, enc: Definition | None) 
 
 def _scan_calls(
     path: str, lines: Sequence[str], defs: Sequence[Definition],
-    ranges: Sequence[tuple[int, int]], symbol_files: Mapping[str, set[str]],
+    ranges: Sequence[tuple[int, int]], symbol_files: Mapping[str, set[str]], root: Node | None,
 ) -> list[JsonObject]:
     ctx = _ScanCtx(path, {d.name for d in defs}, ranges, symbol_files)
     calls: list[JsonObject] = []
     for line_no, text in enumerate(lines, start=1):
-        calls.extend(_line_calls(ctx, line_no, text, _enclosing(defs, line_no)))
+        calls.extend(_line_calls(ctx, root, line_no, text, _enclosing(defs, line_no)))
     calls.sort(key=lambda c: (path in (c["targets"] if isinstance(c["targets"], list) else []),
                               not bool(c["changed"]), int(str(c["line"]))))
     kept = calls[:_MAX_CALLS_PER_FILE]
@@ -156,12 +186,22 @@ def _scan_calls(
     return kept
 
 
+def _is_code_line_start(root: Node | None, line_no: int, text: str) -> bool:
+    if root is None or not (stripped := text.lstrip()):
+        return False
+    col = len(text[:len(text) - len(stripped)].encode("utf-8"))
+    node = root.descendant_for_point_range((line_no - 1, col), (line_no - 1, col + 1))
+    return node is not None and not any(marker in node.type for marker in _NON_CODE_MARKERS)
+
+
 def _scan_returns_and_branches(
-    lines: Sequence[str], defs: Sequence[Definition], ranges: Sequence[tuple[int, int]],
+    lines: Sequence[str], defs: Sequence[Definition], ranges: Sequence[tuple[int, int]], root: Node | None,
 ) -> tuple[list[JsonObject], list[JsonObject]]:
     returns: list[JsonObject] = []
     branches: list[JsonObject] = []
     for line_no, text in enumerate(lines, start=1):
+        if not _is_code_line_start(root, line_no, text):
+            continue
         enc = _enclosing(defs, line_no)
         in_hunk = _in_hunks(ranges, line_no)
         if enc is not None and RETURN_LINE_RE.match(text):
@@ -186,9 +226,12 @@ def _file_entry(
     hunks: Mapping[str, list[tuple[int, int]]], symbol_files: Mapping[str, set[str]],
 ) -> JsonObject:
     lines = grounder.lines(path) or []
+    data = grounder.reader.read(path)
+    index = None if data is None else index_for_path(path, data)
+    root = None if index is None else index.tree.root_node
     ranges = hunks.get(path, [])
-    calls = _scan_calls(path, lines, defs, ranges, symbol_files)
-    returns, branches = _scan_returns_and_branches(lines, defs, ranges)
+    calls = _scan_calls(path, lines, defs, ranges, symbol_files, root)
+    returns, branches = _scan_returns_and_branches(lines, defs, ranges, root)
     def_rows: list[JsonValue] = [
         {"name": d.name, "line": d.line, "end_line": d.end_line,
          "changed": _overlaps_hunks(ranges, d.line, d.end_line)}

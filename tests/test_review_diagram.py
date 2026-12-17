@@ -357,3 +357,38 @@ def test_coordinate_skeleton_strips_text_before_structural_trims_that_break_suff
             items = entry.get(key)
             assert isinstance(items, list)
             assert all(isinstance(item, dict) and "text" not in item for item in items)
+
+
+def test_coordinate_skeleton_ignores_comment_and_string_calls_returns_and_branches() -> None:
+    files = {
+        "api/handler.py": (
+            "from svc.worker import execute_job\n\n"
+            "def handle_request(payload: str) -> str:\n"
+            '    """Example:\n'
+            "    if fake:\n"
+            "        return execute_job(payload)\n"
+            '    """\n'
+            "    # execute_job(payload) in comment\n"
+            '    note = "execute_job(payload)"; real = execute_job(payload)\n'
+            "    return real\n"
+        ),
+        "svc/worker.py": (
+            "def execute_job(item: str) -> str:\n"
+            '    return f"ok:{item}"\n'
+        ),
+    }
+
+    class _CommentTree:
+        def read(self, path: str) -> bytes | None:
+            return files[path].encode() if path in files else None
+
+    grounder = Grounder(_CommentTree(), {"api/handler.py": [(3, 10)]})
+    skeleton = review_diagram_skeleton.extract_coordinate_skeleton(
+        grounder, ["api/handler.py"], {"api/handler.py": {"svc/worker.py"}}, {"api/handler.py": [(3, 10)]},
+    )
+    assert skeleton is not None
+    by_path = {entry["path"]: entry for entry in cast("list[dict[str, Any]]", skeleton["files"])}
+    handler = by_path["api/handler.py"]
+    assert [c["line"] for c in handler["calls"]] == [9]
+    assert [r["line"] for r in handler["returns"]] == [10]
+    assert handler["branches"] == []

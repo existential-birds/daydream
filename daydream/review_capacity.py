@@ -18,7 +18,7 @@ from daydream.review_budget import BudgetLedger
 from daydream.review_oneshot import PreparedAcceleration, ReviewAcceleration
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from daydream.backends import Backend
@@ -145,6 +145,19 @@ def remaining_calls(ledger: BudgetLedger) -> int:
     calls = ledger.remaining_tool_calls
     assert calls is not None
     return calls
+
+
+def uncommitted_calls(parent: BudgetLedger, active: Iterable[BudgetLedger]) -> int:
+    """Remaining calls on *parent* minus unspent own limits on *active* ledgers, following transfers."""
+    with parent.reserve.lock:
+        committed = 0
+        for budget in active:
+            cur = budget
+            while cur.transferred_to is not None:
+                cur = cur.transferred_to
+            if not cur.reserve.released:
+                committed += max(0, (cur.limit or 0) - cur.charged)
+        return max(0, remaining_calls(parent) - committed)
 
 
 def round_seconds(value: float | None) -> float | None:

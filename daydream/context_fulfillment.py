@@ -71,8 +71,15 @@ def _resolve_requested_path(
 
 def _symbol_window_block(
     path: str, side: Side, lines: list[str], symbol: str, seen: Collection[tuple[str, Side, int, int]],
+    *, allow_imports: bool = True,
 ) -> Block | None:
-    if (hit := word_line(lines, symbol)) is None:
+    raw = "\n".join(lines).encode("utf-8")
+    index = index_for_path(path, raw) if len(raw) <= _MAX_INDEX_BLOB_BYTES else None
+    skip = index.import_ranges if index is not None else ()
+    hit = word_line(lines, symbol, skip_ranges=skip)
+    if hit is None and allow_imports:
+        hit = word_line(lines, symbol)
+    if hit is None:
         return None
     if any(p == path and s == side and lo <= hit <= hi for p, s, lo, hi in seen):
         return None
@@ -183,26 +190,39 @@ class _FulfillCollector:
                 hits += int(self._add_all(matched))
         return hits
 
-    def _scan_windows(self, symbol: str, paths: Sequence[str], hits: int, *, limit: int) -> int:
+    def _scan_windows(
+        self, symbol: str, paths: Sequence[str], hits: int, *, limit: int, picked: set[str],
+        allow_imports: bool = True,
+    ) -> int:
         for raw_path in dict.fromkeys(paths):
             if hits >= limit or self.stop():
                 break
-            if (loaded := self.load(raw_path)) is None:
+            if (loaded := self.load(raw_path)) is None or loaded[0] in picked:
                 continue
-            block = _symbol_window_block(loaded[0], loaded[1], loaded[2], symbol, self.seen)
-            if block is not None:
-                hits += int(self.add(block))
+            block = _symbol_window_block(
+                loaded[0], loaded[1], loaded[2], symbol, self.seen, allow_imports=allow_imports)
+            if block is not None and self.add(block):
+                picked.add(loaded[0])
+                hits += 1
         return hits
+
+    def _scan_bucket_one(self, symbol: str, paths: Sequence[str], hits: int, picked: set[str]) -> int:
+        after = self._scan_windows(symbol, paths, hits, limit=hits + 1, picked=picked, allow_imports=False)
+        return after if after > hits else self._scan_windows(symbol, paths, hits, limit=hits + 1, picked=picked)
 
     def _fallback_windows(
         self, symbol: str, changed: Sequence[str], direct_only: Sequence[str], found: Sequence[str],
         prioritized_set: set[str],
     ) -> None:
         unseen_found = [p for p in dict.fromkeys(found) if p not in prioritized_set]
-        direct_cap = _MAX_FILES_PER_SYMBOL - 1 if unseen_found else _MAX_FILES_PER_SYMBOL
-        hits = self._scan_windows(symbol, direct_only, 0, limit=direct_cap)
-        hits = self._scan_windows(symbol, unseen_found, hits, limit=_MAX_FILES_PER_SYMBOL)
-        self._scan_windows(symbol, changed, hits, limit=_MAX_FILES_PER_SYMBOL)
+        buckets = (changed, direct_only, unseen_found)
+        picked, hits = set[str](), 0
+        for bucket in buckets:
+            hits = self._scan_bucket_one(symbol, bucket, hits, picked)
+        for bucket in buckets:
+            if hits >= _MAX_FILES_PER_SYMBOL or self.stop():
+                break
+            hits = self._scan_windows(symbol, bucket, hits, limit=_MAX_FILES_PER_SYMBOL, picked=picked)
 
     def add_symbols(
         self, symbols: Sequence[str], changed: Sequence[str], direct: Sequence[str], find_files: FileSearcher,

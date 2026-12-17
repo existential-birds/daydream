@@ -279,8 +279,7 @@ class StreamingChallengePump:
         }
 
     def _uncommitted_calls(self) -> int:
-        committed = sum(max(0, (b.limit or 0) - b.charged) for b in self._active)
-        return max(0, cap.remaining_calls(self._ctx.budget) - committed)
+        return cap.uncommitted_calls(self._ctx.budget, self._active)
 
     def _budget_open(self) -> bool:
         return not self.unsupported and not self._ctx.budget.expired() and self._uncommitted_calls() >= 1

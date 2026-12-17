@@ -556,3 +556,27 @@ async def test_overlapping_cross_unsupported_policy_cancels_local_discovery(tmp_
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
+
+
+def test_uncommitted_calls_tracks_transferred_continuation_without_double_counting() -> None:
+    from daydream.review_budget import BudgetLedger  # noqa: PLC0415
+    from daydream.review_capacity import uncommitted_calls  # noqa: PLC0415
+
+    parent = BudgetLedger("committed:challenge", limit=20)
+    worker = parent.carve("committed:challenge", limit=6)
+    active = {worker}
+    assert uncommitted_calls(parent, active) == 14
+    assert worker.charge() is True
+    assert uncommitted_calls(parent, active) == 14
+
+    # Transfer worker budget to inline multi-turn continuation (one-shot escalation) and charge continuation.
+    cont = worker.transfer("committed:challenge")
+    assert uncommitted_calls(parent, active) == 14
+    assert cont.charge() is True
+    assert cont.charge() is True
+    # Parent has 17 remaining, continuation has 3 unspent -> still 14 uncommitted (zero double-counting).
+    assert uncommitted_calls(parent, active) == 14
+    cont.cap_remaining(1)
+    assert uncommitted_calls(parent, active) == 16
+    cont.release()
+    assert uncommitted_calls(parent, active) == 17

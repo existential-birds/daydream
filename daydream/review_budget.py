@@ -194,6 +194,7 @@ class BudgetLedger:
         self.stopped: StopRecord | None = None
         self.deadline_owner: BudgetLedger = self
         self.limit_owner: BudgetLedger = self
+        self.transferred_to: BudgetLedger | None = None
         self.reserve: _Reserve = _Reserve(threading.RLock() if parent is None else parent.reserve.lock)
 
     def __repr__(self) -> str:
@@ -406,6 +407,7 @@ class BudgetLedger:
             self.reserve.own = 0
             self.reserve.released = True
             self.reserve.held_last_terminal = False
+            self.transferred_to = child
             return child
 
     def _bound(self, code: ReasonCode) -> _Bound:

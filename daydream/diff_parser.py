@@ -198,24 +198,32 @@ def select_cited_hunks(file_diff: str, cited_ranges: Sequence[tuple[Literal["old
 
 
 def _hunk_tail(
-    deleted: list[int], added: list[tuple[int, int]], new_start: int, new_count: int,
+    deleted: list[int], added: list[tuple[int, int]], anchors: list[int], new_start: int, new_count: int,
 ) -> tuple[list[int], list[tuple[int, int]], list[int]]:
     if not added and new_count > 0:
         added.append((new_start, new_start + new_count - 1))
-    return deleted, added, ([new_start] if new_count == 0 and new_start > 0 else [])
+    if new_count == 0 and new_start > 0:
+        anchors.append(new_start)
+    return deleted, added, anchors
+
+
+def _record_anchor(anchors: list[int], new_ln: int, new_count: int) -> None:
+    if new_count > 0 and new_ln > 1 and (not anchors or anchors[-1] != new_ln - 1):
+        anchors.append(new_ln - 1)
 
 
 def _scan_hunk(
     lines: Sequence[str], start: int, header: tuple[int, int, int, int],
 ) -> tuple[list[int], list[tuple[int, int]], list[int]]:
     old_ln, old_rem, new_ln, new_rem = header
-    deleted, added = list[int](), list[tuple[int, int]]()
+    deleted, added, anchors = list[int](), list[tuple[int, int]](), list[int]()
     for line in lines[start:]:
         if old_rem + new_rem <= 0 or line.startswith("@@ "):
             break
         prefix = line[:1]
         if prefix == "-" and old_rem > 0:
             deleted.append(old_ln)
+            _record_anchor(anchors, new_ln, header[3])
             old_ln, old_rem = old_ln + 1, old_rem - 1
         elif prefix == "+" and new_rem > 0:
             added.append((new_ln, new_ln))
@@ -224,11 +232,11 @@ def _scan_hunk(
             step_old, step_new = int(old_rem > 0), int(new_rem > 0)
             old_ln, old_rem = old_ln + step_old, old_rem - step_old
             new_ln, new_rem = new_ln + step_new, new_rem - step_new
-    return _hunk_tail(deleted, added, header[2], header[3])
+    return _hunk_tail(deleted, added, anchors, header[2], header[3])
 
 
 def diff_hunk_lines(diff: str) -> tuple[list[int], list[tuple[int, int]], list[int]]:
-    """Return ``(deleted_old_lines, new_spans, zero_new_delete_anchors)`` across every hunk in *diff*."""
+    """Return ``(deleted_old_lines, new_spans, delete_anchors)`` across every hunk in *diff*."""
     lines, deleted, spans, anchors = diff.split("\n"), list[int](), list[tuple[int, int]](), list[int]()
     for idx, line in enumerate(lines):
         if (m := HUNK_HEADER.match(line)) is not None:
