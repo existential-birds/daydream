@@ -23,7 +23,7 @@ from daydream.repository_paths import (
     valid_repository_file_path,
 )
 from daydream.review_precompiled import file_lines
-from daydream.tree_sitter_index import LANGUAGE_BY_SUFFIX, Definition, index_for_path
+from daydream.tree_sitter_index import LANGUAGE_BY_SUFFIX, Definition, first_call_line, index_for_path
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Sequence
@@ -303,9 +303,9 @@ def _caller_for_file(
     if text is None or not (lines := file_lines(text)):
         return None
     index = index_for_path(norm, text.encode("utf-8"))
-    hit = word_line(lines, sym, skip_ranges=index.import_ranges if index else (), allow_skipped=False)
-    sliced = None if hit is None else _slice_around_line(
-        index.definitions if index else (), lines, hit, _CALLER_BLOCK_MAX_BYTES)
+    hit = None if index is None else first_call_line(index.tree.root_node, lines, sym)
+    sliced = None if hit is None or index is None else _slice_around_line(
+        index.definitions, lines, hit, _CALLER_BLOCK_MAX_BYTES)
     return None if sliced is None else (
         {"target_id": target_id, "context": "direct_caller", "path": norm, "side": "new",
          "source_range": {"start": sliced[0], "end": sliced[1]}}, sliced[2])
@@ -322,7 +322,7 @@ def _caller_candidates(
         except (GitError, OSError):
             continue
         for norm in dict.fromkeys(safe_frozen_path(repo, rel) for rel in matches):
-            if norm and norm != path and not is_test_path(norm):
+            if norm and norm != path and Path(norm).suffix in LANGUAGE_BY_SUFFIX and not is_test_path(norm):
                 yield norm, sym
 
 

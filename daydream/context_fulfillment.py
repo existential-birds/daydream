@@ -114,7 +114,8 @@ class _FulfillCollector:
             f"{prefix}Requested frozen repository context (untrusted repository bytes; submit verified results now, "
             "or return need_more_context if essential context is still missing):"
         )
-        self._cache: dict[str, tuple[Side, list[str]] | None] = {}
+        self._cache: dict[tuple[str, Side], list[str] | None] = {}
+        self._requested_paths: list[str] = []
         self.seen: set[tuple[str, Side, int, int]] = set()
         self._resolved_symbols: dict[str, set[str]] = {}
         self.chunks: list[str] = []
@@ -127,17 +128,20 @@ class _FulfillCollector:
     def stop(self) -> bool:
         return self.exhausted or self.expired()
 
-    def load(self, raw_path: str) -> tuple[str, Side, list[str]] | None:
+    def load_side(self, raw_path: str, side: Side) -> tuple[str, Side, list[str]] | None:
         if self.expired() or (norm := safe_frozen_path(self._repo, raw_path)) is None:
             return None
-        if norm not in self._cache:
-            side: Side = "new"
-            text = self._read_side("new", norm)
-            if text is None and not self.expired():
-                side, text = "old", self._read_side("old", norm)
-            self._cache[norm] = None if text is None or self.expired() else (side, file_lines(text))
-        entry = self._cache[norm]
-        return (norm, entry[0], entry[1]) if entry is not None and entry[1] else None
+        key = (norm, side)
+        if key not in self._cache:
+            text = self._read_side(side, norm)
+            self._cache[key] = None if text is None or self.expired() else file_lines(text)
+        lines = self._cache[key]
+        return (norm, side, lines) if lines else None
+
+    def load(self, raw_path: str, *, side: Side | None = None) -> tuple[str, Side, list[str]] | None:
+        if side is not None:
+            return self.load_side(raw_path, side)
+        return self.load_side(raw_path, "new") or self.load_side(raw_path, "old")
 
     def add(self, block: Block) -> bool:
         meta, body = block
@@ -174,27 +178,30 @@ class _FulfillCollector:
             if (loaded := self.load(raw_path)) is None or loaded[0] in seen_paths:
                 continue
             seen_paths.add(loaded[0])
+            self._requested_paths.append(loaded[0])
             self._add_all(_resolve_requested_path(loaded[0], loaded[1], loaded[2], symbol_set, self.seen))
 
-    def _scan_definitions(self, symbol: str, paths: Sequence[str], tried: set[str], hits: int) -> int:
+    def _scan_definitions(
+        self, symbol: str, paths: Sequence[str], tried: set[str], hits: int, *, side: Side | None = None,
+    ) -> int:
         for raw_path in paths:
             if hits >= _MAX_FILES_PER_SYMBOL or self.stop():
                 break
-            if (loaded := self.load(raw_path)) is None or loaded[0] in tried:
+            if (loaded := self.load(raw_path, side=side)) is None or loaded[0] in tried:
                 continue
             tried.add(loaded[0])
             if matched := _matched_symbol_blocks(loaded[0], loaded[1], loaded[2], (symbol,), self.seen):
                 hits += int(self._add_all(matched))
         return hits
 
-    def _scan_windows(
+    def _scan_windows(  # noqa: PLR0913 -- bounded single-pass window scanner with side selection
         self, symbol: str, paths: Sequence[str], hits: int, *, limit: int, picked: set[str],
-        allow_imports: bool = True,
+        allow_imports: bool = True, side: Side | None = None,
     ) -> int:
         for raw_path in dict.fromkeys(paths):
             if hits >= limit or self.stop():
                 break
-            if (loaded := self.load(raw_path)) is None or loaded[0] in picked:
+            if (loaded := self.load(raw_path, side=side)) is None or loaded[0] in picked:
                 continue
             block = _symbol_window_block(
                 loaded[0], loaded[1], loaded[2], symbol, self.seen, allow_imports=allow_imports)
@@ -204,18 +211,21 @@ class _FulfillCollector:
         return hits
 
     def _fill_fallback_pass(
-        self, symbol: str, buckets: Sequence[Sequence[str]], picked: set[str], *, allow_imports: bool,
+        self, symbol: str, buckets: Sequence[Sequence[str]], picked: set[str], *,
+        allow_imports: bool, side: Side | None = None,
     ) -> int:
         hits = 0
         for bucket in buckets:
             if hits >= _MAX_FILES_PER_SYMBOL or self.stop():
                 return hits
-            hits = self._scan_windows(symbol, bucket, hits, limit=hits + 1, picked=picked, allow_imports=allow_imports)
+            hits = self._scan_windows(
+                symbol, bucket, hits, limit=hits + 1, picked=picked, allow_imports=allow_imports, side=side)
         for bucket in buckets:
             if hits >= _MAX_FILES_PER_SYMBOL or self.stop():
                 return hits
             hits = self._scan_windows(
-                symbol, bucket, hits, limit=_MAX_FILES_PER_SYMBOL, picked=picked, allow_imports=allow_imports)
+                symbol, bucket, hits, limit=_MAX_FILES_PER_SYMBOL, picked=picked, allow_imports=allow_imports,
+                side=side)
         return hits
 
     def _fallback_windows(
@@ -225,27 +235,40 @@ class _FulfillCollector:
         unseen_found = [p for p in dict.fromkeys(found) if p not in prioritized_set]
         buckets = (changed, unseen_found, direct_only)
         picked: set[str] = set()
-        if self._fill_fallback_pass(symbol, buckets, picked, allow_imports=False) == 0 and not self.stop():
-            self._fill_fallback_pass(symbol, buckets, picked, allow_imports=True)
+        hits = self._fill_fallback_pass(symbol, buckets, picked, allow_imports=False)
+        if hits == 0 and not self.stop():
+            hits = self._fill_fallback_pass(symbol, buckets, picked, allow_imports=True)
+        if hits == 0 and not self.stop():
+            old_paths = list(dict.fromkeys([*changed, *self._requested_paths]))
+            if self._fill_fallback_pass(symbol, (old_paths,), set(), allow_imports=False, side="old") == 0:
+                self._fill_fallback_pass(symbol, (old_paths,), set(), allow_imports=True, side="old")
+
+    def _add_one_symbol(
+        self, symbol: str, changed: Sequence[str], direct_only: Sequence[str], *,
+        old_paths: Sequence[str], find_files: FileSearcher,
+    ) -> None:
+        prioritized = [*changed, *direct_only]
+        resolved = self._resolved_symbols.get(symbol, set())
+        tried, hits = set(resolved), len(resolved)
+        hits = self._scan_definitions(symbol, prioritized, tried, hits)
+        found = _safe_find(find_files, symbol) if hits < _MAX_FILES_PER_SYMBOL and not self.stop() else []
+        if found:
+            hits = self._scan_definitions(symbol, found, tried, hits)
+        if hits == 0 and not self.stop():
+            hits = self._scan_definitions(symbol, old_paths, set(), hits, side="old")
+        if hits == 0 and not self.stop():
+            self._fallback_windows(symbol, changed, direct_only, found, set(prioritized))
 
     def add_symbols(
         self, symbols: Sequence[str], changed: Sequence[str], direct: Sequence[str], find_files: FileSearcher,
     ) -> None:
         changed_set = set(changed)
         direct_only = [p for p in dict.fromkeys(direct) if p not in changed_set]
-        prioritized = [*changed, *direct_only]
-        prioritized_set = set(prioritized)
+        old_paths = list(dict.fromkeys([*changed, *self._requested_paths]))
         for symbol in symbols:
             if self.stop():
                 return
-            resolved = self._resolved_symbols.get(symbol, set())
-            tried, hits = set(resolved), len(resolved)
-            hits = self._scan_definitions(symbol, prioritized, tried, hits)
-            found = _safe_find(find_files, symbol) if hits < _MAX_FILES_PER_SYMBOL and not self.stop() else []
-            if found:
-                hits = self._scan_definitions(symbol, found, tried, hits)
-            if hits == 0 and not self.stop():
-                self._fallback_windows(symbol, changed, direct_only, found, prioritized_set)
+            self._add_one_symbol(symbol, changed, direct_only, old_paths=old_paths, find_files=find_files)
 
 
 def _frozen_direct_imports(changed_files: Sequence[str], read_side: SideReader, *, deadline: float) -> list[str]:

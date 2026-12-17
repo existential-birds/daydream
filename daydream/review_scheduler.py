@@ -233,17 +233,16 @@ class Schedule:
         if review.pending():
             await self.system1.challenge_triage(review, self.diff_by_file, ledger, self.settings)
         while (pending := {(claim.uid, claim.revision) for claim in review.pending()}) and not self._spent():
-            fresh = not pending <= seen
-            progressed = any(review.attempts[self._resolved(a)].progress for a in prev)
-            if not (fresh or progressed or (not retried and any(
-                    review.stopped(self._resolved(a)) is not None for a in prev))):
+            unseen = pending - seen
+            prog, retry = cap.retryable_claims(review, prev, self._resolved, allow_stop_retry=not retried)
+            if not (eligible := unseen | prog | retry):
                 break
             groups = streaming.chunk_challenge_claims(
-                review, self.batches, self.system1, has_fast="challenge_fast" in self.backends)
+                review, self.batches, self.system1, has_fast="challenge_fast" in self.backends, allowed_pairs=eligible)
             groups = groups[:cap.remaining_calls(ledger)]
             if not groups:
                 break
-            retried = not fresh and not progressed
+            retried = not unseen and not prog
             seen |= {pair for group in groups for pair in group.items()}
             prev = review.plan("challenge", claims=groups)
             await self._round(prev, recorder, ledger, {"finalization_s": FINALIZATION_S})

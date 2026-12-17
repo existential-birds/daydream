@@ -223,17 +223,18 @@ class Enrichments:
     async def _propose_diagram(
         self, change: JsonObject, *, has_skeleton: bool, fork: EvidenceRecorder | None,
     ) -> tuple[review_diagram.SequenceSpec, em.Scorer] | None:
-        if not has_skeleton:
-            return await self._judge(self._diagram_judge("diagram", prompts.DIAGRAM_SEQUENCE_RULES, change), fork=fork)
-        if self.one_shot_backend is not None and "diagram" not in self.backends and self._has_budget():
+        if has_skeleton and self.one_shot_backend is not None and "diagram" not in self.backends and self._has_budget():
             fast_judge = self._diagram_judge(
                 "diagram-oneshot", review_diagram_skeleton.DIAGRAM_SKELETON_RULES, change, one_shot=True)
             if (fast := await self._ask(fast_judge, self.one_shot_backend, fork=fork)) is not None:
                 return fast
-            return await self._judge(
-                self._diagram_judge("diagram", prompts.DIAGRAM_SEQUENCE_RULES, change, one_shot=False), fork=fork)
-        judge = self._diagram_judge("diagram", review_diagram_skeleton.DIAGRAM_SKELETON_RULES, change, one_shot=True)
-        return await self._judge(judge, fork=fork)
+        rules = (
+            f"{prompts.DIAGRAM_SEQUENCE_RULES}\n"
+            "When coordinate_skeleton is present, its coordinates are host-verified: emit the complete SequenceSpec "
+            "directly when sufficient, or inspect captured source if additional coordinates are needed."
+            if has_skeleton else prompts.DIAGRAM_SEQUENCE_RULES
+        )
+        return await self._judge(self._diagram_judge("diagram", rules, change, one_shot=False), fork=fork)
 
     def _diagram_judge(
         self, label: str, rubric: str, packet: JsonObject, *, one_shot: bool = False,

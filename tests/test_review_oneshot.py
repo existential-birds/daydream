@@ -1785,3 +1785,56 @@ def test_caller_dedup_retries_second_symbol_and_fallback_respects_file_cap(tmp_p
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
+
+
+def test_old_side_removed_symbols_and_ast_verified_direct_callers(tmp_path: Path) -> None:
+    from daydream.context_fulfillment import fulfill_context_need  # noqa: PLC0415
+
+    # 1. Modified file removes legacy_helper() and OLD_FLAG on new side -> fulfillment resolves both from side="old".
+    # 2. Non-code README, comment-only file, and same-named def must NOT be emitted as direct_caller.
+    base: dict[str, str | bytes] = {
+        "pkg/mod.py": (
+            "OLD_FLAG = 99\n\n"
+            "def legacy_helper(v: int) -> int:\n    return v * OLD_FLAG\n\n"
+            "def active_op(v: int) -> int:\n    return v\n"
+        ),
+        "README.md": "See active_op(1) in documentation.\n",
+        "pkg/comment_only.py": "# active_op(1)\nNOTE = 'active_op(2)'\n",
+        "pkg/shadow_def.py": "def active_op(v: int) -> int:\n    return v\n",
+        "pkg/real_call.py": "from pkg.mod import active_op\n\ndef entry(v: int) -> int:\n    return active_op(v)\n",
+    }
+    feature: dict[str, str | bytes] = {
+        **base,
+        "pkg/mod.py": "def active_op(v: int) -> int:\n    return v + 1\n",
+    }
+    seed_feature_branch(tmp_path / "r8_old_and_caller", base=base, feature=feature)
+    review, _ = _review_from_repo(tmp_path / "r8_old_and_caller", tmp_path / "r8_old_and_caller_state")
+    try:
+        old_fn = fulfill_context_need(
+            review.root, (), ("legacy_helper",),
+            read_side=review.source_text, find_files=lambda _w: [],
+            changed_files=("pkg/mod.py",), token="tok",
+        )
+        assert old_fn is not None
+        assert '"side":"old"' in old_fn
+        assert "def legacy_helper" in old_fn
+
+        old_const = fulfill_context_need(
+            review.root, (), ("OLD_FLAG",),
+            read_side=review.source_text, find_files=lambda _w: [],
+            changed_files=("pkg/mod.py",), token="tok",
+        )
+        assert old_const is not None
+        assert '"side":"old"' in old_const
+        assert "OLD_FLAG = 99" in old_const
+
+        blocks = supplied_target_context(
+            review.root, [(review.targets["pkg/mod.py"], review.inputs.diffs["pkg/mod.py"])], ("pkg/mod.py",),
+            read_side=review.source_text,
+            find_files=lambda _w: ["README.md", "pkg/comment_only.py", "pkg/shadow_def.py", "pkg/real_call.py"],
+        )
+        caller_paths = [str(m["path"]) for m, _ in blocks if m["context"] == "direct_caller"]
+        assert caller_paths == ["pkg/real_call.py"]
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()

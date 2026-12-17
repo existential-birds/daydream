@@ -444,3 +444,51 @@ def test_coordinate_skeleton_keeps_module_level_and_changed_calls_and_discovers_
     assert 25 in calls_by_line
     assert calls_by_line[25]["enclosing"] is None
     assert calls_by_line[25]["targets"] == ["api/handler.py"]
+
+
+async def test_coordinate_skeleton_excludes_hard_denied_and_non_http_diagram_keeps_multiturn_allowance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    files = {
+        "api/handler.py": (
+            "from svc.worker import execute_job\nfrom auth.tokens import sign_token\n\n"
+            "def handle_request(payload: str) -> str:\n"
+            "    return execute_job(sign_token(payload))\n"
+        ),
+        "svc/worker.py": "def execute_job(item: str) -> str:\n    return item\n",
+        "auth/tokens.py": "def sign_token(val: str) -> str:\n    return val\n",
+        "secrets/caller.py": (
+            "from api.handler import handle_request\n\n"
+            "def boot() -> str:\n    return handle_request('x')\n"
+        ),
+    }
+    read_paths: list[str] = []
+
+    class _RecordingTree:
+        def read(self, path: str) -> bytes | None:
+            read_paths.append(path)
+            return files[path].encode() if path in files else None
+
+    hunks = {"api/handler.py": [(4, 5)], "svc/worker.py": [(1, 2)]}
+    graph = {"api/handler.py": {"svc/worker.py", "auth/tokens.py"}}
+    skeleton = review_diagram_skeleton.extract_coordinate_skeleton(
+        Grounder(_RecordingTree(), hunks), ["api/handler.py", "svc/worker.py"], graph, hunks,
+        find_files=lambda _w: ["secrets/caller.py"],
+    )
+    assert skeleton is not None
+    paths = {entry["path"] for entry in cast("list[dict[str, Any]]", skeleton["files"])}
+    assert paths == {"api/handler.py", "svc/worker.py"}
+    assert "auth/tokens.py" not in read_paths
+    assert "secrets/caller.py" not in read_paths
+
+    # Without one_shot_backend, a skeleton-backed diagram keeps the full 24-call multi-turn allowance.
+    repo = tmp_path / "non_http_diagram"
+    seed_feature_branch(repo, base=dict.fromkeys(LAYERED, "# placeholder\n"), feature=LAYERED)
+    reviewer = Reviewer(hooks={"diagram": lambda *_: GROUNDED})
+    install(monkeypatch, reviewer)
+    value = sealed_of(await run_committed_review(request_for(repo, diagram=True)))
+    assert value["diagram"]["kind"] == "sequence"
+    diag_calls = [call for call in reviewer.calls if call["kind"] == "diagram"]
+    assert len(diag_calls) == 1
+    assert diag_calls[0]["budget"].limit == 24
+    assert "coordinate_skeleton" in diag_calls[0]["prompt"]

@@ -6,7 +6,6 @@ generation can complete in one structured turn without multi-turn source explora
 """
 from __future__ import annotations
 
-import re
 import time
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -16,7 +15,7 @@ from pydantic import JsonValue
 
 from daydream.committed_review_prompts import DIAGRAM_SEQUENCE_RULES, instruction_json
 from daydream.git.models import GitError
-from daydream.repository_paths import is_test_path
+from daydream.repository_paths import is_test_path, path_is_hard_denied
 from daydream.review_diagram import (
     BRANCH_LINE_RE,
     MIN_MESSAGES,
@@ -26,10 +25,13 @@ from daydream.review_diagram import (
     module_of,
 )
 from daydream.tree_sitter_index import (
+    CALL_EXPR,
     LANGUAGE_BY_SUFFIX,
     Definition,
     direct_import_paths_for_source,
+    first_call_line,
     index_for_path,
+    is_ast_call,
 )
 
 if TYPE_CHECKING:
@@ -50,12 +52,6 @@ _LINE_PREVIEW_CHARS = 120
 _TRIVIAL_CALLER_NAMES = frozenset({
     "__init__", "__str__", "__repr__", "get", "set", "run", "add", "pop",
     "new", "init", "main", "open", "read", "write", "close", "call", "next", "send",
-})
-_CALL_EXPR = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
-_CALL_IDENT_TYPES = frozenset({"identifier", "property_identifier", "field_identifier"})
-_CALL_NODE_TYPES = frozenset({"call", "call_expression", "new_expression"})
-_MEMBER_NODE_TYPES = frozenset({
-    "attribute", "member_expression", "selector_expression", "field_expression", "scoped_identifier",
 })
 _NON_CODE_MARKERS = ("comment", "string", "literal")
 
@@ -99,14 +95,7 @@ def _has_ast_call(path: str, grounder: Grounder, sym: str) -> bool:
     data, lines = grounder.reader.read(path), grounder.lines(path)
     if data is None or lines is None or (index := index_for_path(path, data)) is None:
         return False
-    root = index.tree.root_node
-    for line_no, text in enumerate(lines, start=1):
-        if sym in text and any(
-            m.group(1) == sym and _is_ast_call(root, line_no, text, m.start(1), m.end(1))
-            for m in _CALL_EXPR.finditer(text)
-        ):
-            return True
-    return False
+    return first_call_line(index.tree.root_node, lines, sym) is not None
 
 
 def _safe_find_callers(
@@ -119,8 +108,8 @@ def _safe_find_callers(
 
 
 def _is_unchanged_caller(candidate: str, changed_set: set[str], grounder: Grounder, sym: str) -> bool:
-    if (candidate in changed_set or PurePosixPath(candidate).suffix not in LANGUAGE_BY_SUFFIX
-            or is_test_path(candidate)):
+    if (candidate in changed_set or path_is_hard_denied(candidate)
+            or PurePosixPath(candidate).suffix not in LANGUAGE_BY_SUFFIX or is_test_path(candidate)):
         return False
     data = grounder.reader.read(candidate)
     if data is None:
@@ -161,6 +150,8 @@ def _raw_candidates(
         if dsts & changed_set:
             yield src
     for path in files:
+        if path_is_hard_denied(path):
+            continue
         data = grounder.reader.read(path)
         if data is not None and (imports := direct_import_paths_for_source(path, data)):
             yield from imports
@@ -174,7 +165,7 @@ def _neighbor_candidates(
     selected: list[str] = []
     seen: set[str] = set()
     for path in _raw_candidates(grounder, files, graph, hunks, find_files):
-        if (path in seen or PurePosixPath(path).suffix not in LANGUAGE_BY_SUFFIX
+        if (path in seen or path_is_hard_denied(path) or PurePosixPath(path).suffix not in LANGUAGE_BY_SUFFIX
                 or is_test_path(path) or grounder.lines(path) is None):
             continue
         seen.add(path)
@@ -215,31 +206,16 @@ def _call_record(
             "enclosing": None if enc is None else enc.name, "changed": in_hunk, "text": preview}
 
 
-def _is_ast_call(root: Node | None, line_no: int, text: str, start: int, end: int) -> bool:
-    if root is None:
-        return False
-    col0 = len(text[:start].encode("utf-8"))
-    col1 = col0 + len(text[start:end].encode("utf-8"))
-    node = root.descendant_for_point_range((line_no - 1, col0), (line_no - 1, col1))
-    if node is None or node.type not in _CALL_IDENT_TYPES or (parent := node.parent) is None:
-        return False
-    callee = parent if parent.type in _MEMBER_NODE_TYPES else node
-    call = parent.parent if callee is parent else parent
-    return call is not None and call.type in _CALL_NODE_TYPES and (
-        call.child_by_field_name("function") == callee or call.child_by_field_name("constructor") == callee
-    )
-
-
 def _line_calls(
     ctx: _ScanCtx, root: Node | None, line_no: int, text: str, enc: Definition | None,
 ) -> list[JsonObject]:
     found: list[JsonObject] = []
     seen_syms: set[str] = set()
     preview = text.strip()[:_LINE_PREVIEW_CHARS]
-    for match in _CALL_EXPR.finditer(text):
+    for match in CALL_EXPR.finditer(text):
         sym, start = match.group(1), match.start(1)
         if (sym in seen_syms or (enc is not None and line_no == enc.line and sym == enc.name)
-                or not _is_ast_call(root, line_no, text, start, match.end(1))):
+                or not is_ast_call(root, line_no, text, start, match.end(1))):
             continue
         seen_syms.add(sym)
         qualified = start > 0 and text[start - 1] == "."
