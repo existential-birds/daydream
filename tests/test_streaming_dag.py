@@ -305,14 +305,16 @@ async def test_confirmed_set_dedup_handles_cross_attempt_text_non_overlap_and_sy
     high = next(c for c in claims if c["payload"]["severity"] == "high")
     med = next(c for c in claims if c["payload"]["severity"] == "medium")
     far_low = next(c for c in claims if c["payload"]["line"] == 23)
+    distinct_low = next(c for c in claims if c["title"] == "Zero distinct wording")
     # Cross-attempt proof: high and med confirmed in two distinct challenge attempts before host:dedup ran.
     assert high["verdicts"][0]["attempt_id"] != med["verdicts"][0]["attempt_id"]
     assert high["disposition"] == "confirmed"
     assert med["disposition"] == "duplicate"
     assert med["verdicts"][-1]["attempt_id"] == HOST_DEDUP_ATTEMPT
     assert med["verdicts"][-1]["duplicate_of"] == high["uid"]
-    # Non-overlapping distant line with identical wording is preserved (never falsely suppressed).
+    # Non-overlapping distant line with identical wording and distinct-wording same-line claim both survive.
     assert far_low["disposition"] == "confirmed"
+    assert distinct_low["disposition"] == "confirmed"
 
 
 _DISTINCT_FIVE_CLAIMS = (

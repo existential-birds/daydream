@@ -392,3 +392,55 @@ def test_coordinate_skeleton_ignores_comment_and_string_calls_returns_and_branch
     assert [c["line"] for c in handler["calls"]] == [9]
     assert [r["line"] for r in handler["returns"]] == [10]
     assert handler["branches"] == []
+
+
+def test_coordinate_skeleton_keeps_module_level_and_changed_calls_and_discovers_unchanged_callers() -> None:
+    many_cross = "\n".join(f"    execute_job('u{i}')" for i in range(15))
+    files = {
+        "api/handler.py": (
+            "from svc.worker import execute_job\n\n"
+            "def local_helper(v: str) -> str:\n"
+            "    return v\n\n"
+            "def handle_request(payload: str) -> str:\n"
+            f"{many_cross}\n"
+            "    return local_helper(payload)\n\n"
+            'if __name__ == "__main__":\n'
+            '    handle_request("cli")\n'
+        ),
+        "svc/worker.py": "def execute_job(item: str) -> str:\n    return item\n",
+        "cli/entry.py": (
+            "from api.handler import handle_request\n\n"
+            "def run_cli() -> str:\n"
+            '    return handle_request("boot")\n'
+        ),
+        "cli/__init__.py": "from api.handler import handle_request\n",
+        "other/shadow.py": (
+            "def handle_request() -> str:\n    return ''\n"
+            "def go() -> str:\n    return handle_request()\n"
+        ),
+    }
+
+    class _CallerTree:
+        def read(self, path: str) -> bytes | None:
+            return files[path].encode() if path in files else None
+
+    # Changed lines are the local_helper call (line 22) and module-level handle_request call (line 25).
+    hunks = {"api/handler.py": [(22, 25)], "svc/worker.py": [(1, 2)]}
+    graph = {"api/handler.py": {"svc/worker.py"}}
+    skeleton = review_diagram_skeleton.extract_coordinate_skeleton(
+        Grounder(_CallerTree(), hunks), ["api/handler.py", "svc/worker.py"], graph, hunks,
+        find_files=lambda _w: ["cli/entry.py", "cli/__init__.py", "other/shadow.py"],
+    )
+    assert skeleton is not None
+    by_path = {entry["path"]: entry for entry in cast("list[dict[str, Any]]", skeleton["files"])}
+    # Unchanged real caller cli/entry.py is discovered; import-only barrel & unrelated shadow file are excluded.
+    assert "cli/entry.py" in by_path
+    assert "cli/__init__.py" not in by_path
+    assert "other/shadow.py" not in by_path
+    # Both the changed local call and the module-level in-hunk call survive the 12-call cap despite 15 unchanged calls.
+    calls_by_line = {c["line"]: c for c in by_path["api/handler.py"]["calls"]}
+    assert 22 in calls_by_line
+    assert calls_by_line[22]["targets"] == ["api/handler.py"]
+    assert 25 in calls_by_line
+    assert calls_by_line[25]["enclosing"] is None
+    assert calls_by_line[25]["targets"] == ["api/handler.py"]

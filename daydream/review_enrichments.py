@@ -8,9 +8,11 @@ from __future__ import annotations
 import logging
 import re
 import secrets
+import time
 from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
 import anyio
@@ -193,8 +195,12 @@ class Enrichments:
                               "changed_code_files": list[JsonValue](files),
                               "changed_line_ranges": {path: [list(r) for r in hunks[path]] for path in files}}
         grounder = review_diagram.Grounder(review_diagram.CapturedHead(inputs.captured), hunks)
-        skeleton = await anyio.to_thread.run_sync(
-            review_diagram_skeleton.extract_coordinate_skeleton, grounder, files, self.import_graph, hunks)
+        caller_deadline = time.monotonic() + review_diagram_skeleton.SKELETON_CALLER_WALL_BUDGET_S
+        skeleton = await anyio.to_thread.run_sync(partial(
+            review_diagram_skeleton.extract_coordinate_skeleton, grounder, files, self.import_graph, hunks,
+            find_files=lambda words: self.review.files_with_all(
+                "new", words, timeout=max(0.0, caller_deadline - time.monotonic())),
+        ))
         if skeleton is not None:
             change["coordinate_skeleton"] = skeleton
         proposed = await self._propose_diagram(change, has_skeleton=skeleton is not None, fork=fork)

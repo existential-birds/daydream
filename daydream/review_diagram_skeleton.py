@@ -7,6 +7,7 @@ generation can complete in one structured turn without multi-turn source explora
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING
 from pydantic import JsonValue
 
 from daydream.committed_review_prompts import DIAGRAM_SEQUENCE_RULES, instruction_json
+from daydream.git.models import GitError
 from daydream.repository_paths import is_test_path
 from daydream.review_diagram import (
     BRANCH_LINE_RE,
@@ -38,11 +40,17 @@ if TYPE_CHECKING:
     from daydream.review_result import JsonObject
 
 DIAGRAM_SKELETON_MAX_BYTES = 16 * 1024
+SKELETON_CALLER_WALL_BUDGET_S = 1.0
 _MAX_SKELETON_FILES = 10
 _MAX_CALLS_PER_FILE = 12
 _MAX_RETURNS_PER_FILE = 8
 _MAX_BRANCHES_PER_FILE = 8
+_MAX_CALLER_SYMBOLS = 6
 _LINE_PREVIEW_CHARS = 120
+_TRIVIAL_CALLER_NAMES = frozenset({
+    "__init__", "__str__", "__repr__", "get", "set", "run", "add", "pop",
+    "new", "init", "main", "open", "read", "write", "close", "call", "next", "send",
+})
 _CALL_EXPR = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 _CALL_IDENT_TYPES = frozenset({"identifier", "property_identifier", "field_identifier"})
 _CALL_NODE_TYPES = frozenset({"call", "call_expression", "new_expression"})
@@ -74,8 +82,76 @@ def _enclosing(defs: Sequence[Definition], line_no: int) -> Definition | None:
     return min(around, key=lambda d: d.end_line - d.line) if around else None
 
 
+def _changed_symbols(
+    grounder: Grounder, files: Sequence[str], hunks: Mapping[str, list[tuple[int, int]]],
+) -> list[str]:
+    changed_defs, other_defs = list[str](), list[str]()
+    for path in files:
+        ranges = hunks.get(path, [])
+        for d in grounder.definitions(path) or ():
+            if len(d.name) < 3 or d.name in _TRIVIAL_CALLER_NAMES:
+                continue
+            (changed_defs if _overlaps_hunks(ranges, d.line, d.end_line) else other_defs).append(d.name)
+    return list(dict.fromkeys([*changed_defs, *other_defs]))[:_MAX_CALLER_SYMBOLS]
+
+
+def _has_ast_call(path: str, grounder: Grounder, sym: str) -> bool:
+    data, lines = grounder.reader.read(path), grounder.lines(path)
+    if data is None or lines is None or (index := index_for_path(path, data)) is None:
+        return False
+    root = index.tree.root_node
+    for line_no, text in enumerate(lines, start=1):
+        if sym in text and any(
+            m.group(1) == sym and _is_ast_call(root, line_no, text, m.start(1), m.end(1))
+            for m in _CALL_EXPR.finditer(text)
+        ):
+            return True
+    return False
+
+
+def _safe_find_callers(
+    find_files: Callable[[Sequence[str]], Sequence[str]], sym: str,
+) -> list[str]:
+    try:
+        return sorted(find_files([sym]))
+    except (GitError, OSError):
+        return []
+
+
+def _is_unchanged_caller(candidate: str, changed_set: set[str], grounder: Grounder, sym: str) -> bool:
+    if (candidate in changed_set or PurePosixPath(candidate).suffix not in LANGUAGE_BY_SUFFIX
+            or is_test_path(candidate)):
+        return False
+    data = grounder.reader.read(candidate)
+    if data is None:
+        return False
+    imports = direct_import_paths_for_source(candidate, data) or ()
+    defines_local = any(d.name == sym for d in grounder.definitions(candidate) or ())
+    if defines_local and not changed_set.intersection(imports):
+        return False
+    return _has_ast_call(candidate, grounder, sym)
+
+
+def _unchanged_callers(
+    grounder: Grounder, files: Sequence[str], hunks: Mapping[str, list[tuple[int, int]]],
+    find_files: Callable[[Sequence[str]], Sequence[str]] | None,
+) -> Iterator[str]:
+    if find_files is None:
+        return
+    changed_set, deadline = set(files), time.monotonic() + SKELETON_CALLER_WALL_BUDGET_S
+    for sym in _changed_symbols(grounder, files, hunks):
+        if time.monotonic() > deadline:
+            return
+        for candidate in _safe_find_callers(find_files, sym):
+            if time.monotonic() > deadline:
+                return
+            if _is_unchanged_caller(candidate, changed_set, grounder, sym):
+                yield candidate
+
+
 def _raw_candidates(
     grounder: Grounder, files: Sequence[str], graph: Mapping[str, set[str]],
+    hunks: Mapping[str, list[tuple[int, int]]], find_files: Callable[[Sequence[str]], Sequence[str]] | None,
 ) -> Iterator[str]:
     changed_set = set(files)
     yield from files
@@ -88,14 +164,16 @@ def _raw_candidates(
         data = grounder.reader.read(path)
         if data is not None and (imports := direct_import_paths_for_source(path, data)):
             yield from imports
+    yield from _unchanged_callers(grounder, files, hunks, find_files)
 
 
 def _neighbor_candidates(
     grounder: Grounder, files: Sequence[str], graph: Mapping[str, set[str]],
+    hunks: Mapping[str, list[tuple[int, int]]], find_files: Callable[[Sequence[str]], Sequence[str]] | None,
 ) -> list[str]:
     selected: list[str] = []
     seen: set[str] = set()
-    for path in _raw_candidates(grounder, files, graph):
+    for path in _raw_candidates(grounder, files, graph, hunks, find_files):
         if (path in seen or PurePosixPath(path).suffix not in LANGUAGE_BY_SUFFIX
                 or is_test_path(path) or grounder.lines(path) is None):
             continue
@@ -118,7 +196,7 @@ def _call_targets(
     ctx: _ScanCtx, sym: str, enc: Definition | None, *, in_hunk: bool, local_only: bool,
 ) -> list[str]:
     enc_changed = enc is not None and _overlaps_hunks(ctx.ranges, enc.line, enc.end_line)
-    is_local = sym in ctx.local_defs and enc is not None and (in_hunk or enc_changed)
+    is_local = sym in ctx.local_defs and (in_hunk or enc_changed)
     if local_only and sym in ctx.local_defs:
         return [ctx.path] if is_local else []
     if external := sorted(ctx.symbol_files.get(sym, set()) - {ctx.path}):
@@ -179,8 +257,9 @@ def _scan_calls(
     calls: list[JsonObject] = []
     for line_no, text in enumerate(lines, start=1):
         calls.extend(_line_calls(ctx, root, line_no, text, _enclosing(defs, line_no)))
-    calls.sort(key=lambda c: (path in (c["targets"] if isinstance(c["targets"], list) else []),
-                              not bool(c["changed"]), int(str(c["line"]))))
+    calls.sort(key=lambda c: (not bool(c["changed"]),
+                              path in (c["targets"] if isinstance(c["targets"], list) else []),
+                              int(str(c["line"]))))
     kept = calls[:_MAX_CALLS_PER_FILE]
     kept.sort(key=lambda c: int(str(c["line"])))
     return kept
@@ -309,10 +388,11 @@ def _is_sufficient(entries: Sequence[JsonObject]) -> bool:
 
 def extract_coordinate_skeleton(
     grounder: Grounder, files: Sequence[str], graph: Mapping[str, set[str]],
-    hunks: Mapping[str, list[tuple[int, int]]],
+    hunks: Mapping[str, list[tuple[int, int]]], *,
+    find_files: Callable[[Sequence[str]], Sequence[str]] | None = None,
 ) -> JsonObject | None:
     """Extract a bounded, verified coordinate skeleton, or ``None`` if multi-turn exploration is needed."""
-    selected = _neighbor_candidates(grounder, files, graph)
+    selected = _neighbor_candidates(grounder, files, graph, hunks, find_files)
     if len(selected) < MIN_PARTICIPANTS:
         return None
     defs_by_file: dict[str, list[Definition]] = {}

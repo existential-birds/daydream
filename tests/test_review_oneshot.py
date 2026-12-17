@@ -1680,3 +1680,56 @@ def test_metadata_budget_mixed_hunk_new_def_and_changed_constant_fallback(tmp_pa
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
+
+
+def test_import_only_files_excluded_from_direct_callers_and_fallback_bucket_first_pass(tmp_path: Path) -> None:
+    from daydream.context_fulfillment import fulfill_context_need  # noqa: PLC0415
+
+    # Two import-only re-export files must NOT fill _CALLER_MAX_BLOCKS=2 and crowd out real_caller.py,
+    # and an import-only first file in a fallback bucket must NOT block scanning the real defining file.
+    core_base = (
+        "from pkg.re_a import BUCKET_TOKEN\nfrom pkg.re_b import real_use\n\n"
+        "def compute_fee(v: int) -> int:\n    return v\n"
+    )
+    base: dict[str, str | bytes] = {
+        "pkg/core.py": core_base,
+        "pkg/re_a.py": "from pkg.defs import BUCKET_TOKEN\nfrom pkg.core import compute_fee\n",
+        "pkg/re_b.py": (
+            "from pkg.core import compute_fee\nfrom pkg.defs import BUCKET_TOKEN\n\n"
+            "def real_use(x: int) -> int:\n    return BUCKET_TOKEN + x\n"
+        ),
+        "pkg/defs.py": "BUCKET_TOKEN = 777\n",
+        "pkg/real_caller.py": (
+            "from pkg.core import compute_fee\n\n"
+            "def checkout(v: int) -> int:\n    return compute_fee(v)\n"
+        ),
+    }
+    feature: dict[str, str | bytes] = {
+        **base,
+        "pkg/core.py": core_base.replace("return v", "return v + 1"),
+    }
+    seed_feature_branch(tmp_path / "r6_imports", base=base, feature=feature)
+    review, _ = _review_from_repo(tmp_path / "r6_imports", tmp_path / "r6_imports_state")
+    try:
+        blocks = supplied_target_context(
+            review.root, [(review.targets["pkg/core.py"], review.inputs.diffs["pkg/core.py"])], ("pkg/core.py",),
+            read_side=review.source_text,
+            find_files=lambda _w: ["pkg/re_a.py", "pkg/re_b.py", "pkg/real_caller.py"],
+        )
+        caller_paths = [str(m["path"]) for m, _ in blocks if m["context"] == "direct_caller"]
+        assert caller_paths == ["pkg/real_caller.py"]
+
+        # Bucket direct_only = [pkg/re_a.py (import-only), pkg/re_b.py (uses BUCKET_TOKEN)];
+        # allow_imports=False skips pkg/re_a.py so pkg/re_b.py wins the direct_only bucket slot.
+        fulfilled = fulfill_context_need(
+            review.root, (), ("BUCKET_TOKEN",),
+            read_side=review.source_text,
+            find_files=lambda _w: ["pkg/re_a.py", "pkg/re_b.py"],
+            changed_files=("pkg/core.py",), token="tok",
+        )
+        assert fulfilled is not None
+        assert "def real_use" in fulfilled
+        assert "pkg/re_a.py" not in fulfilled
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()

@@ -107,7 +107,8 @@ def fit_whole_lines(lines: list[str], start: int, end: int, max_bytes: int) -> t
     return fitted, "\n".join(lines[lo - 1:fitted])
 
 
-def word_line(lines: list[str], symbol: str, *, skip_ranges: Sequence[Span] = ()) -> int | None:
+def word_line(lines: list[str], symbol: str, *,
+              skip_ranges: Sequence[Span] = (), allow_skipped: bool = True) -> int | None:
     """Return the first 1-based line containing *symbol* as a whole word (preferring lines outside *skip_ranges*)."""
     pattern = re.compile(rf"(?<!\w){re.escape(symbol)}(?!\w)")
     fallback: int | None = None
@@ -116,7 +117,7 @@ def word_line(lines: list[str], symbol: str, *, skip_ranges: Sequence[Span] = ()
             if not any(lo <= idx <= hi for lo, hi in skip_ranges):
                 return idx
             fallback = idx if fallback is None else fallback
-    return fallback
+    return fallback if allow_skipped else None
 
 
 def safe_frozen_path(repo: Path, raw_path: str) -> str | None:
@@ -302,13 +303,12 @@ def _caller_for_file(
     if text is None or not (lines := file_lines(text)):
         return None
     index = index_for_path(norm, text.encode("utf-8"))
-    hit = word_line(lines, sym, skip_ranges=index.import_ranges if index else ())
+    hit = word_line(lines, sym, skip_ranges=index.import_ranges if index else (), allow_skipped=False)
     sliced = None if hit is None else _slice_around_line(
         index.definitions if index else (), lines, hit, _CALLER_BLOCK_MAX_BYTES)
-    if sliced is None:
-        return None
-    return ({"target_id": target_id, "context": "direct_caller", "path": norm, "side": "new",
-             "source_range": {"start": sliced[0], "end": sliced[1]}}, sliced[2])
+    return None if sliced is None else (
+        {"target_id": target_id, "context": "direct_caller", "path": norm, "side": "new",
+         "source_range": {"start": sliced[0], "end": sliced[1]}}, sliced[2])
 
 
 def _caller_candidates(

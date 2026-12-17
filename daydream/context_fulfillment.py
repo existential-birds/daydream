@@ -76,10 +76,7 @@ def _symbol_window_block(
     raw = "\n".join(lines).encode("utf-8")
     index = index_for_path(path, raw) if len(raw) <= _MAX_INDEX_BLOB_BYTES else None
     skip = index.import_ranges if index is not None else ()
-    hit = word_line(lines, symbol, skip_ranges=skip)
-    if hit is None and allow_imports:
-        hit = word_line(lines, symbol)
-    if hit is None:
+    if (hit := word_line(lines, symbol, skip_ranges=skip, allow_skipped=allow_imports)) is None:
         return None
     if any(p == path and s == side and lo <= hit <= hi for p, s, lo, hi in seen):
         return None
