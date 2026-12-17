@@ -320,13 +320,25 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
 
 
 def plan_one_shot_fallback(review: Review, attempt: Attempt, outcome: OneShotOutcome) -> str | None:
-    """Transfer any undecided work from *attempt* into an inline multi-turn continuation."""
+    """Transfer or replan any undecided work from *attempt* into an inline multi-turn continuation."""
     if not outcome.escalate:
         return None
     if attempt.kind == "discovery" and outcome.remaining_targets:
-        return review.continue_attempt(attempt.attempt_id, targets=outcome.remaining_targets)
+        held = any(review.owners.get(t) == attempt.attempt_id for t in outcome.remaining_targets)
+        return (
+            review.continue_attempt(attempt.attempt_id, targets=outcome.remaining_targets)
+            if held
+            else review.plan("discovery", [outcome.remaining_targets])[0]
+        )
     if attempt.kind == "challenge" and outcome.remaining_claims:
-        return review.continue_attempt(attempt.attempt_id, claims=outcome.remaining_claims)
+        held = any(
+            review.owners.get(f"{uid}@{rev}") == attempt.attempt_id for uid, rev in outcome.remaining_claims.items()
+        )
+        return (
+            review.continue_attempt(attempt.attempt_id, claims=outcome.remaining_claims)
+            if held
+            else review.plan("challenge", claims=[outcome.remaining_claims])[0]
+        )
     return None
 
 
