@@ -325,8 +325,8 @@ class GitRepo:
 
     def diff(self, *revs: str, paths: Sequence[str] = (".",), args: Sequence[str] = (), strict: bool = False) -> str:
         """Decoded unified diff for revisions (or the worktree) restricted to pathspecs."""
-        proc = self.run("diff", "--no-ext-diff", "--no-textconv", "--no-color", *args, *revs, "--", *paths,
-                        retries=2, check=f"git diff {' '.join(revs)} failed")
+        proc = self.run("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
+                        *args, *revs, "--", *paths, retries=2, check=f"git diff {' '.join(revs)} failed")
         return decode_diff(proc.stdout, strict=strict)
 
     def branch_diff(self, base: str, head: str = "HEAD", *, exclude: Sequence[str] = ()) -> str:
