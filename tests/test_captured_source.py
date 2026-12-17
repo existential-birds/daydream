@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -38,8 +39,6 @@ from daydream.review_result import ImmutableReviewInput
 from tests.harness.git_helpers import commit, git, init_repo, write_and_stage
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from daydream.git.snapshot import IsolatedRepo
 
 
@@ -524,6 +523,90 @@ def test_blob_reader_caches_trees_reuses_and_recovers_batch_worker(
     captured.close()
 
 
+def _forged_baseline(prepared: IsolatedRepo) -> IsolatedRepo:
+    """Recompute ``_metadata`` and ``_index_cache`` from the current (possibly tampered) storage on disk."""
+    assert prepared.git.env is not None
+    storage = Path(prepared.git.env["GIT_DIR"])
+    head_files = tuple((storage / name).read_bytes() for name in ("HEAD", "config", "info/exclude"))
+    flags = prepared.git.run("ls-files", "-t", "-v", "--stage", "-z", check="index failed").stdout
+    return replace(prepared, _metadata=(*head_files, flags), _index_cache=[(storage / "index").read_bytes()])
+
+
+def _assert_prepared_relative_path_rejections(
+    prepared: IsolatedRepo, repo: Path, identity: ImmutableReviewInput,
+    private_base: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Relative env or repo paths must be rejected before resolution, even if they resolve inside private_base."""
+    base_env = dict(prepared.git.env or {})
+    storage_dir = Path(base_env["GIT_DIR"])
+    with monkeypatch.context() as scoped:
+        scoped.chdir(private_base)
+        rel_git_dir = os.path.relpath(storage_dir, private_base)
+        rel_root = Path(os.path.relpath(prepared.root, private_base))
+        assert not Path(rel_git_dir).is_absolute()
+        assert Path(rel_git_dir).resolve(strict=True) == storage_dir.resolve(strict=True)
+        for candidate in (
+            replace(prepared, git=GitRepo(prepared.root, {**base_env, "GIT_DIR": rel_git_dir})),
+            replace(prepared, git=GitRepo(prepared.root, {**base_env, "GIT_WORK_TREE": str(rel_root)})),
+            replace(prepared, git=GitRepo(prepared.root, {**base_env, "HOME": "."})),
+            replace(prepared, git=GitRepo(prepared.root, {**base_env, "XDG_CONFIG_HOME": ".inert-config"})),
+            replace(prepared, root=rel_root),
+            replace(prepared, git=GitRepo(rel_root, base_env)),
+        ):
+            with pytest.raises(GitError, match="must be absolute"):
+                validate_prepared_immutable_source(candidate, repo, identity, private_base=private_base)
+
+
+def _assert_prepared_forged_baseline_rejections(
+    prepared: IsolatedRepo, repo: Path, base: str, identity: ImmutableReviewInput, private_base: Path,
+) -> None:
+    """Forged _metadata/_index_cache cannot hide skip-worktree, assume-unchanged, config, HEAD, or exclude tampering."""
+    assert prepared.git.env is not None
+    storage = Path(prepared.git.env["GIT_DIR"])
+    with pytest.raises(GitError, match="metadata baseline mismatch"):
+        validate_prepared_immutable_source(replace(prepared, _metadata=()), repo, identity, private_base=private_base)
+
+    # 1. Forged _metadata with injected .git/config key (hooksPath), include.path, or core.bare = true.
+    orig_config = (storage / "config").read_bytes()
+    for injected in (b"[core]\n\thooksPath = /tmp/evil\n", b"[include]\n\tpath = /tmp/evil\n"):
+        (storage / "config").write_bytes(orig_config + injected)
+        with pytest.raises(GitError, match="disallowed key"):
+            validate_prepared_immutable_source(_forged_baseline(prepared), repo, identity, private_base=private_base)
+    (storage / "config").write_bytes(orig_config.replace(b"bare = false", b"bare = true"))
+    with pytest.raises(GitError, match="safety checks"):
+        validate_prepared_immutable_source(_forged_baseline(prepared), repo, identity, private_base=private_base)
+    (storage / "config").write_bytes(orig_config)
+
+    # 2. Forged _metadata with altered info/exclude, HEAD, or symlinked HEAD.
+    orig_exclude, orig_head = (storage / "info/exclude").read_bytes(), (storage / "HEAD").read_bytes()
+    (storage / "info/exclude").write_bytes(orig_exclude + b"injected.py\n")
+    with pytest.raises(GitError, match="storage metadata is invalid"):
+        validate_prepared_immutable_source(_forged_baseline(prepared), repo, identity, private_base=private_base)
+    (storage / "info/exclude").write_bytes(orig_exclude)
+    (storage / "HEAD").write_text(base + "\n")
+    with pytest.raises(GitError, match="storage metadata is invalid"):
+        validate_prepared_immutable_source(_forged_baseline(prepared), repo, identity, private_base=private_base)
+    head_target = storage / "HEAD.target"
+    head_target.write_bytes(orig_head)
+    (storage / "HEAD").unlink()
+    (storage / "HEAD").symlink_to(head_target)
+    with pytest.raises(GitError, match="cannot be symlinks"):
+        validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
+    (storage / "HEAD").unlink()
+    head_target.unlink()
+    (storage / "HEAD").write_bytes(orig_head)
+
+    # 3. Edited tracked file hidden via --skip-worktree or --assume-unchanged with forged _metadata/_index_cache.
+    orig_subject = (prepared.root / "subject.py").read_bytes()
+    (prepared.root / "subject.py").write_text("value = 999\n")
+    for flag, undo in (("--skip-worktree", "--no-skip-worktree"), ("--assume-unchanged", "--no-assume-unchanged")):
+        prepared.git.run("update-index", flag, "subject.py", check="update-index failed")
+        with pytest.raises(GitError, match="index does not match head tree"):
+            validate_prepared_immutable_source(_forged_baseline(prepared), repo, identity, private_base=private_base)
+        prepared.git.run("update-index", undo, "subject.py", check="update-index restore failed")
+    (prepared.root / "subject.py").write_bytes(orig_subject)
+
+
 def _assert_prepared_rejections(
     prepared: IsolatedRepo, source: tuple[Path, str, str], identity: ImmutableReviewInput,
     private_base: Path, tmp_path: Path,
@@ -568,7 +651,21 @@ def test_validate_prepared_immutable_source(
     with prepare_immutable_source(repo, identity, private_base / "immutable-inputs" / "non-bundle") as prepared:
         validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
         _assert_prepared_worker_isolation(prepared, monkeypatch)
+        _assert_prepared_relative_path_rejections(prepared, repo, identity, private_base, monkeypatch)
+        _assert_prepared_forged_baseline_rejections(prepared, repo, base, identity, private_base)
         _assert_prepared_rejections(prepared, source, identity, private_base, tmp_path)
+
+    # A failing close() during teardown never masks the active exception or leaves destination behind.
+    failing_dest = private_base / "immutable-inputs" / "failing-close"
+
+    def fail_inside_prepared() -> None:
+        with monkeypatch.context() as scoped, prepare_immutable_source(repo, identity, failing_dest):
+            scoped.setattr("daydream.git.snapshot.close_reader", lambda _git: (_ for _ in ()).throw(OSError("close")))
+            raise RuntimeError("caller failure")
+
+    with pytest.raises(RuntimeError, match="caller failure"):
+        fail_inside_prepared()
+    assert not failing_dest.exists()
 
     # Bundle mode: in-place materialized tree with empty .git passes, non-empty .git fails closed.
     bundle_path = tmp_path / "input.bundle"

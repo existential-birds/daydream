@@ -233,11 +233,9 @@ class Review(ReviewTables):
         return attempt.attempt_id
 
     def _valid_items(self, targets: Sequence[str], held: Mapping[str, int], *, owner: str | None) -> bool:
-        return not (
-            any(t not in self.targets or t in self.decisions or self.owners.get(t) != owner for t in targets)
-            or any(self.owners.get(_key(uid, rev)) != owner or self.claims[uid].revision != rev
-                   or self.claims[uid].disposition != "unresolved" for uid, rev in held.items())
-        )
+        return not (any(t not in self.targets or t in self.decisions or self.owners.get(t) != owner for t in targets)
+                    or any(self.owners.get(_key(uid, rev)) != owner or self.claims[uid].revision != rev
+                           or self.claims[uid].disposition != "unresolved" for uid, rev in held.items()))
 
     def plan(self, kind: AttemptKind, groups: Iterable[Iterable[str]] = ((),),
              claims: Iterable[Mapping[str, int]] = ()) -> list[str]:
@@ -447,4 +445,5 @@ class Review(ReviewTables):
         return bool(self.executed() & INVESTIGATION_KINDS)
 
     def phase_stops(self, kinds: Iterable[str]) -> list[StopRecord]:
-        return [entry.stop for entry in self.log if entry.stop is not None and entry.kind in set(kinds)]
+        wanted = set(kinds)
+        return [entry.stop for entry in self.log if entry.stop is not None and entry.kind in wanted]

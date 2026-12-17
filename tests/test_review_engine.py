@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import os
 import threading
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, NoReturn, cast
@@ -289,10 +290,17 @@ async def test_duplicate_verdicts_name_another_retained_claim_without_cycles(rev
     assert review.findings() == []
 
 
-def _assert_diff_stat_failure_modes(tmp_path: Path) -> None:
-    """Direct stat failure modes on diff.patch: modification, symlink replacement, and deletion."""
-    fresh = _make_review(tmp_path / "stat_cases")
+def _assert_diff_integrity_failure_modes(tmp_path: Path) -> None:
+    """Canonical diff revalidation catches same-size restored-mtime edits, appends, symlinks, and deletion."""
+    fresh = _make_review(tmp_path / "diff_cases")
     fresh_diff, original_text = fresh.inputs.canonical.path, fresh.inputs.text
+    info = fresh_diff.stat()
+    tampered = original_text.replace("VALUE = 0", "VALUE = 9", 1)
+    assert len(tampered.encode()) == len(original_text.encode())
+    fresh_diff.write_text(tampered)
+    os.utime(fresh_diff, ns=(info.st_atime_ns, info.st_mtime_ns))
+    with pytest.raises(SanctionedInputUnavailable, match="changed after capture"):
+        fresh.inputs.revalidate()
     fresh_diff.write_text(original_text + "# edited\n")
     with pytest.raises(SanctionedInputUnavailable, match="changed after capture"):
         fresh.inputs.revalidate()
@@ -300,10 +308,10 @@ def _assert_diff_stat_failure_modes(tmp_path: Path) -> None:
     other.write_text(original_text)
     fresh_diff.unlink()
     fresh_diff.symlink_to(other)
-    with pytest.raises(SanctionedInputUnavailable, match="changed after capture"):
+    with pytest.raises(SanctionedInputUnavailable, match="must be a regular file"):
         fresh.inputs.revalidate()
     fresh_diff.unlink()
-    with pytest.raises(SanctionedInputUnavailable, match="changed after capture"):
+    with pytest.raises(SanctionedInputUnavailable, match="is unavailable"):
         fresh.inputs.revalidate()
 
 
@@ -324,12 +332,6 @@ async def test_capacity_authority_and_input_integrity_end_admission(
     assert (review.owners, review.undecided()) == ({}, ["api.py", "caller.py"])
     with pytest.raises(ValueError, match="already opened"):
         review.open(attempt_id, budget=BudgetLedger("test", deadline=200.0), reserves=None, incremental=False)
-    diff_path = review.inputs.canonical.path
-    diff_path.chmod(0)
-    try:
-        review.inputs.revalidate()
-    finally:
-        diff_path.chmod(0o600)
     loop_thread, revalidate_threads, real_revalidate = threading.get_ident(), list[int](), StageInputs.revalidate
 
     def spy_revalidate(self: StageInputs) -> None:
@@ -356,7 +358,7 @@ async def test_capacity_authority_and_input_integrity_end_admission(
     assert (binding.fatal_error.code, isinstance(binding.fatal_error.__cause__, SanctionedInputUnavailable)) == (
         "input_unavailable", True)
     assert "Captured review input is unavailable" in blocks[0]
-    _assert_diff_stat_failure_modes(tmp_path)
+    _assert_diff_integrity_failure_modes(tmp_path)
 
 
 def _lookup(nav: Navigator, **selector: str | None) -> dict[str, Any]:
@@ -465,6 +467,13 @@ async def test_seal_requires_an_accepted_cross_assignment_and_a_valid_projection
         ["evidence_incomplete"], "incomplete", "failed", True)
     assert (sealed.risk.kind, getattr(sealed.risk, "reason", None), getattr(sealed.change_summary, "reason", None)) == (
         "unrated", "not_requested", "not_requested")
+    # phase_stops() must materialize one-shot iterators so all matching stops are retained.
+    disc_stop = _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:discovery")
+    chal_stop = _stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "committed:challenge")
+    review.host_stop("discovery", disc_stop)
+    review.host_stop("cross_assignment", _stop(ReasonCode.EVIDENCE_INCOMPLETE, "committed:cross"))
+    review.host_stop("challenge", chal_stop)
+    assert review.phase_stops(k for k in ("discovery", "challenge")) == [disc_stop, chal_stop]
 
 
 async def test_rendered_report_and_summary_present_every_disposition(review: Review) -> None:

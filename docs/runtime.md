@@ -810,9 +810,10 @@ captured failure without re-running the check on the loop, and the admission fai
 `input_unavailable` with nothing installed. A change during that one callback's own resolution
 is therefore caught at sealing, not at that admission. Concurrent worker-thread checks, and
 the ones dispatches start with, coalesce in single-flight so callers within the same epoch
-share one in-flight validation while subsequent calls still run a fresh check; unchanged
-canonical `diff.patch` stat identity (`dev`, `ino`, `size`, `mtime_ns`) avoids re-hashing the
-patch on every check. A lookup is not checked. A final submission rejected on its reserved start has still
+share one in-flight validation while subsequent calls still run a fresh check; each check
+reuses cached verified `.git/index` bytes (with upfront stat-cache population and
+`--no-optional-locks`) when the index file is unchanged, and still re-hashes canonical
+`diff.patch` with SHA-256. A lookup is not checked. A final submission rejected on its reserved start has still
 paid for one check, so an assignment can pay for up to 32 of them beyond its charged
 starts. Direct binding callers run the check inside the callback, on the loop.
 
@@ -1064,8 +1065,9 @@ process and without leaving Git storage behind. The review restores the bundle i
 `source` holds exactly that tree, all before resolving a backend; embedders that already
 unpacked and verified the bundle into an `IsolatedRepo` under `private_base` may pass it as
 `prepared_source` (mutually exclusive with `immutable_bundle`) so `run_committed_review`
-revalidates confinement, inert environment, commit/tree identities, `review_diff_key`, and
-live tree integrity once without re-unbundling, leaving storage teardown to the caller. It then reviews
+revalidates confinement, absolute inert environment paths, local Git config/`HEAD`/`info/exclude`/index
+baseline, commit/tree identities, `review_diff_key`, and live tree integrity once without
+re-unbundling, leaving storage teardown to the caller. It then reviews
 `source` itself, never writing, renaming or removing anything in it or in its parent,
 and verifies it again before sealing; a change is recorded as an unfinished
 `source_integrity` stop, as for a [captured source](#captured-local-source). The

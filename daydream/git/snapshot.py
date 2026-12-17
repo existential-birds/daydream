@@ -14,6 +14,13 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel
 
+from daydream.git._prepared_validation import (
+    INERT_REQUIRED,
+    empty_git_marker,
+    validate_prepared_paths,
+    verify_prepared_index,
+    verify_prepared_storage,
+)
 from daydream.git.blob_reader import MAX_BLOB_BYTES, close_reader, reader_for
 from daydream.git.models import (
     FULL_SHA_RE,
@@ -37,9 +44,6 @@ _MAX_SOURCE_BYTES = 256 * 1024 * 1024
 _MAX_OBJECT_BYTES = 2 * 1024 * 1024 * 1024
 _MAX_FILES = 100_000
 _REGULAR = frozenset({"100644", "100755"})
-_INERT_REQUIRED = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_NO_REPLACE_OBJECTS": "1",
-                   "GIT_TERMINAL_PROMPT": "0", "GIT_ATTR_NOSYSTEM": "1", "LC_ALL": "C"}
-_PREPARED_ENV_KEYS = frozenset({"PATH", "HOME", "XDG_CONFIG_HOME", "GIT_DIR", "GIT_WORK_TREE", *_INERT_REQUIRED})
 _DIFF = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/")
 _EXCLUDES = ("--", ".", ":(exclude).daydream", ":(exclude).review-output.md")
 _EMPTY_TREE = {40: "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
@@ -52,7 +56,7 @@ def inert_env(home: Path, *, base: Mapping[str, str] | None = None, git_dir: Pat
               work_tree: Path | None = None) -> dict[str, str]:
     """A clean Git environment: only ``PATH`` survives from ``base``; storage may be named explicitly."""
     env = {"PATH": (os.environ if base is None else base).get("PATH", os.defpath), "HOME": str(home),
-           "XDG_CONFIG_HOME": str(home / ".inert-config"), **_INERT_REQUIRED}
+           "XDG_CONFIG_HOME": str(home / ".inert-config"), **INERT_REQUIRED}
     if git_dir is not None:
         env |= {"GIT_DIR": str(git_dir), "GIT_WORK_TREE": str(work_tree or git_dir.parent)}
     return env
@@ -109,6 +113,12 @@ class IsolatedRepo:
 
     def close(self) -> None:
         close_reader(self.git)
+
+    def verify_baseline(self, expected: tuple[bytes, ...]) -> None:
+        """Require the stored metadata baseline to match *expected* and drop any caller-supplied index cache."""
+        if self._metadata != expected:
+            raise GitError("prepared immutable source metadata baseline mismatch")
+        self._index_cache.clear()
 
     def _verify_metadata(self) -> None:
         try:
@@ -354,6 +364,15 @@ def _restore_identity(git: GitRepo, local: _Materialization, bundle: bytes | Non
         raise GitError("immutable synthetic bundle contains extra commit history")
 
 
+def _cleanup_immutable(isolated: IsolatedRepo | None, destination: Path) -> None:
+    try:
+        if isolated is not None:
+            with suppress(Exception):
+                isolated.close()
+    finally:
+        shutil.rmtree(destination, ignore_errors=True)
+
+
 @contextmanager
 def prepare_immutable_source(source: Path, identity: ImmutableReviewInput, destination: Path, *,
                              bundle: Path | None = None,
@@ -381,46 +400,14 @@ def prepare_immutable_source(source: Path, identity: ImmutableReviewInput, desti
             checkout.run(attrs, "update-index", "-q", "--refresh", "--ignore-submodules")
             if checkout.run(attrs, "diff-files", "--quiet", "--ignore-submodules=all").returncode != 0:
                 raise GitError("immutable source checkout differs from captured raw bytes or modes")
-        elif not _empty_git_marker(source):
+        elif not empty_git_marker(source):
             raise GitError("an in-place source must be the materialized head tree with an empty .git")
         isolated = _accept(git, local.comparison_base_sha, head, head, exclude=None, write=bundle is None)
         if hashlib.sha256(isolated.diff.encode()).hexdigest() != local.review_diff_key:
             raise GitError("immutable review diff identity mismatch")
         yield isolated
     finally:
-        if isolated is not None:
-            isolated.close()
-        shutil.rmtree(destination, ignore_errors=True)
-
-
-def _empty_git_marker(source: Path) -> bool:
-    marker = source / ".git"
-    with suppress(OSError):
-        return not marker.is_symlink() and marker.is_dir() and not any(marker.iterdir())
-    return False
-
-
-def _check_prepared_env(git: GitRepo, storage_dir: Path, resolved_root: Path) -> None:
-    env = git.env
-    if (env is None or set(env) != _PREPARED_ENV_KEYS
-            or any(env.get(key) != expected for key, expected in _INERT_REQUIRED.items())):
-        raise GitError("prepared immutable source environment is not inert")
-    try:
-        paths = tuple(Path(p).resolve(strict=True) for p in (env["GIT_DIR"], env["GIT_WORK_TREE"], git.root))
-    except OSError as exc:
-        raise GitError("prepared immutable source environment paths are invalid") from exc
-    if paths != (storage_dir, resolved_root, resolved_root):
-        raise GitError("prepared immutable source environment paths do not match storage")
-
-
-def _check_prepared_root(local: _Materialization, storage_dir: Path, root: Path, source: Path, private: Path) -> None:
-    if not storage_dir.is_relative_to(private) or storage_dir == private:
-        raise GitError("prepared immutable source storage is not confined to private_base")
-    if local.bundle_sha256 is None:
-        if not root.is_relative_to(private) or root == private:
-            raise GitError("prepared immutable source root is not confined to private_base")
-    elif root != source or not _empty_git_marker(source):
-        raise GitError("an in-place source must be the materialized head tree with an empty .git")
+        _cleanup_immutable(isolated, destination)
 
 
 def validate_prepared_immutable_source(prepared: IsolatedRepo, source: Path, identity: ImmutableReviewInput, *,
@@ -429,17 +416,13 @@ def validate_prepared_immutable_source(prepared: IsolatedRepo, source: Path, ide
     if not isinstance(prepared, IsolatedRepo):
         raise GitError("prepared immutable source must be an IsolatedRepo")
     local = _Materialization.model_validate(identity.to_dict()["materialization"])
-    try:
-        resolved_source, resolved_private = source.resolve(strict=True), private_base.resolve(strict=True)
-        storage_dir, resolved_root = _storage(prepared.git).resolve(strict=True), prepared.root.resolve(strict=True)
-    except OSError as exc:
-        raise GitError("prepared immutable source paths are unavailable") from exc
-    _check_prepared_root(local, storage_dir, resolved_root, resolved_source, resolved_private)
-    _check_prepared_env(prepared.git, storage_dir, resolved_root)
+    bundled = local.bundle_sha256 is not None
+    storage_dir = validate_prepared_paths(prepared.git, prepared.root, source, private_base, bundled=bundled)
     if ((prepared.base_sha, prepared.head_sha, prepared.revision, prepared.source_id)
             != (local.comparison_base_sha, local.head_sha, local.head_sha, None)
             or hashlib.sha256(prepared.diff.encode()).hexdigest() != local.review_diff_key):
         raise GitError("prepared immutable source identity mismatch")
+    head_bytes, config_bytes, exclude_bytes = verify_prepared_storage(prepared.git, storage_dir, local.head_sha)
     oids = prepared.git.read(
         "rev-parse", "HEAD", f"{local.head_sha}^{{tree}}", f"{local.comparison_base_sha}^{{tree}}",
         f"{local.requested_base_sha}^{{commit}}", check="prepared immutable commits unavailable").splitlines()
@@ -447,4 +430,6 @@ def validate_prepared_immutable_source(prepared: IsolatedRepo, source: Path, ide
             or tuple(prepared.git.paths("diff", "--name-only", local.comparison_base_sha, local.head_sha, "--"))
             != prepared.files):
         raise GitError("prepared immutable source tree, commit, or file identity mismatch")
+    flags = verify_prepared_index(prepared.git, local.head_sha, bundled=bundled)
+    prepared.verify_baseline((head_bytes, config_bytes, exclude_bytes, flags))
     prepared.validate()

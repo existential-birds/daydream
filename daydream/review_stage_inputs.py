@@ -84,7 +84,7 @@ class StageInputs:
                 self.captured.validate()
             except (GitError, OSError) as exc:
                 raise inputs.SanctionedInputUnavailable(f"captured source changed or is unavailable: {exc}") from exc
-        if not self.canonical.unchanged():
+        if inputs.capture_diff_reference(self.canonical.label, self.canonical.path) != self.canonical:
             raise inputs.SanctionedInputUnavailable("sanctioned canonical diff changed after capture")
 
     def options(self) -> dict[str, AssignedRef]:
