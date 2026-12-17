@@ -314,7 +314,6 @@ def _caller_for_file(
 def _caller_candidates(
     repo: Path, path: str, symbols: Sequence[str], find_files: FileSearcher, deadline: float,
 ) -> Iterable[tuple[str, str]]:
-    seen_files: set[str] = {path}
     for sym in symbols:
         if time.monotonic() > deadline:
             return
@@ -322,9 +321,8 @@ def _caller_candidates(
             matches = find_files([sym])
         except (GitError, OSError):
             continue
-        for rel in matches:
-            if (norm := safe_frozen_path(repo, rel)) is not None and norm not in seen_files and not is_test_path(norm):
-                seen_files.add(norm)
+        for norm in dict.fromkeys(safe_frozen_path(repo, rel) for rel in matches):
+            if norm and norm != path and not is_test_path(norm):
                 yield norm, sym
 
 
@@ -334,13 +332,13 @@ def _caller_blocks(  # noqa: PLR0913 -- bounded batch caller scan
 ) -> list[Block]:
     if find_files is None or is_test_path(path) or time.monotonic() > deadline:
         return []
-    symbols, blocks = _non_trivial_symbols(modified_names, limit=4), list[Block]()
+    symbols, blocks = _non_trivial_symbols(modified_names, limit=4), dict[str, Block]()
     for norm, sym in _caller_candidates(repo, path, symbols, find_files, deadline):
         if len(blocks) >= _CALLER_MAX_BLOCKS or time.monotonic() > deadline:
             break
-        if (block := _caller_for_file(repo, target_id, norm, sym, read_side)) is not None:
-            blocks.append(block)
-    return blocks
+        if norm not in blocks and (block := _caller_for_file(repo, target_id, norm, sym, read_side)) is not None:
+            blocks[norm] = block
+    return list(blocks.values())
 
 
 def _probe_test_candidate(

@@ -512,7 +512,7 @@ async def test_single_target_native_capacity_stop_in_decomposed_review_retries_u
             raise binding.fail(HostToolFatal("still too large", code="native_capacity", preacceptance=True))
         return work
 
-    loop_reviewer = Reviewer(hooks={"discovery": always_cap, "follow_up": always_cap})
+    loop_reviewer = Reviewer(hooks={"discovery": always_cap, "follow_up": always_cap, "cross_assignment": always_cap})
     install(monkeypatch, loop_reviewer)
     sealed_stop = sealed_of(await run_committed_review(request_for(repo, profile=profile)))
     assert sealed_stop["terminal_result"]["analysis_state"] == "incomplete"
@@ -582,3 +582,37 @@ def test_uncommitted_calls_tracks_transferred_continuation_without_double_counti
     assert uncommitted_calls(parent, active) == 16
     cont.release()
     assert uncommitted_calls(parent, active) == 17
+
+
+async def test_overlapping_cross_runs_investigation_followup_after_local_followup_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 5 files -> 2 batches (4 + 1) in a decomposed review with cross_calls=2, local=8 (tool_calls=20 -> inv=10).
+    # Batch 0 burns calls and leaves one target undecided; _local refuses follow_up on local tool-budget exhaustion
+    # (recording a follow_up host stop), while b.investigation still has spendable calls -> fallback follow_up finishes.
+    repo = tmp_path / "overlap_followup"
+    base = {f"m{i}.py": f"def f{i}(x: int) -> int:\n    return x\n" for i in range(5)}
+    feature = {f"m{i}.py": f"def f{i}(x: int) -> int:\n    return x + 1\n" for i in range(5)}
+    seed_feature_branch(repo, base=base, feature=feature)
+    dropped_once = False
+
+    def drop_one_and_burn(binding: HostToolBinding, work: dict[str, Any], _idx: int) -> dict[str, Any]:
+        nonlocal dropped_once
+        tids = [t["target_id"] for t in work["targets"]]
+        if not dropped_once and len(tids) > 1:
+            dropped_once = True
+            # Burn local calls so remaining local calls < MIN_WORK_CALLS after both batches submit.
+            for idx in range(5):
+                binding.admit(f"rd-{idx}", "read", None)
+            return {**work, "targets": work["targets"][:-1]}
+        return work
+
+    reviewer = Reviewer(hooks={"discovery": drop_one_and_burn})
+    install(monkeypatch, reviewer)
+    profile = _profile_with_pipeline(reviewer_investigation_budget_s=120, reviewer_tool_call_budget=20)
+    sealed = sealed_of(await run_committed_review(request_for(repo, profile=profile)))
+    assert sealed["terminal_result"]["analysis_state"] == "complete"
+    assert sealed["terminal_result"]["targets"]["reviewed"] == 5
+    assert any(hs["kind"] == "follow_up" for hs in sealed["host_stops"])
+    assert any(a["kind"] == "cross_assignment" and a["targets"] == [] for a in sealed["attempts"])
+    assert any(a["kind"] == "cross_assignment" and len(a["targets"]) == 1 for a in sealed["attempts"])

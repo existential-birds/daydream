@@ -1733,3 +1733,55 @@ def test_import_only_files_excluded_from_direct_callers_and_fallback_bucket_firs
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
+
+
+def test_caller_dedup_retries_second_symbol_and_fallback_respects_file_cap(tmp_path: Path) -> None:
+    from daydream import context_fulfillment  # noqa: PLC0415
+
+    # 1. File importing first modified symbol without calling it must still be checked for the second symbol.
+    mod_base = (
+        "from pkg.helper import TRI_CONST\n\n"
+        "def first_op(x: int) -> int:\n    return x\n\n"
+        "def second_op(x: int) -> int:\n    return x + TRI_CONST\n"
+    )
+    base: dict[str, str | bytes] = {
+        "pkg/mod.py": mod_base,
+        "pkg/helper.py": "TRI_CONST = 11\n",
+        "pkg/extra.py": "VAL = TRI_CONST + 1\n",
+        "pkg/mixed_caller.py": (
+            "from pkg.mod import first_op, second_op\n\n"
+            "def invoke(v: int) -> int:\n    return second_op(v)\n"
+        ),
+    }
+    feature: dict[str, str | bytes] = {
+        **base,
+        "pkg/mod.py": (
+            mod_base.replace("return x\n", "return x + 1\n").replace("x + TRI_CONST\n", "x + TRI_CONST + 1\n")
+        ),
+    }
+    seed_feature_branch(tmp_path / "r7_cap", base=base, feature=feature)
+    review, _ = _review_from_repo(tmp_path / "r7_cap", tmp_path / "r7_cap_state")
+    try:
+        blocks = supplied_target_context(
+            review.root, [(review.targets["pkg/mod.py"], review.inputs.diffs["pkg/mod.py"])], ("pkg/mod.py",),
+            read_side=review.source_text,
+            find_files=lambda _w: ["pkg/mixed_caller.py"],
+        )
+        callers = [(str(m["path"]), b) for m, b in blocks if m["context"] == "direct_caller"]
+        assert len(callers) == 1
+        assert callers[0][0] == "pkg/mixed_caller.py"
+        assert "def invoke" in callers[0][1]
+
+        # 2. Fallback window pass strictly honors _MAX_FILES_PER_SYMBOL=2 even when all 3 buckets match.
+        capped = context_fulfillment.fulfill_context_need(
+            review.root, (), ("TRI_CONST",),
+            read_side=review.source_text,
+            find_files=lambda _w: ["pkg/mod.py", "pkg/helper.py", "pkg/extra.py"],
+            changed_files=("pkg/mod.py",), token="tok",
+        )
+        assert capped is not None
+        assert capped.count("Fulfilled context block:") == 2
+        assert "pkg/extra.py" in capped
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()

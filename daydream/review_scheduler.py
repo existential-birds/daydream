@@ -142,7 +142,7 @@ class Schedule:
     async def _investigate_decomposed(
         self, ordered_batches: list[list[str]], recorder: EvidenceRecorder | None, decision_signal: streaming.Signal,
     ) -> None:
-        b = self._budgets
+        b, inv = self._budgets, self._budgets.investigation
         boundary = streaming.analyze_cross_boundaries(ordered_batches, self.review, self.system1.import_graph)
         self._cross_pairs = boundary.pairs
         cross_backend = self.backends.get("cross_assignment", self.backends["discovery"])
@@ -158,10 +158,10 @@ class Schedule:
             await self._local(self.review.plan("discovery", ordered_batches), recorder)
         if not cross_started:
             await self._dispatch_cross(ordered_batches, recorder, overlap=False)
-        elif (left := self.review.undecided()) and not self.review.phase_stops(("follow_up",)) and (
-                not b.investigation.expired() and cap.remaining_calls(b.investigation) >= MIN_WORK_CALLS):
-            await self._round(self.review.plan("follow_up", [self.system1.order(left, self.review)]),
-                              recorder, b.investigation, b.cross_reserves,
+        elif (left := self.review.undecided()) and not inv.expired() and cap.remaining_calls(inv) >= MIN_WORK_CALLS:
+            ids = self.review.plan("cross_assignment" if self.review.phase_stops(("follow_up",)) else "follow_up",
+                                   [self.system1.order(left, self.review)])
+            await self._round(ids, recorder, inv, b.cross_reserves,
                               supplies=[not any(t in self._unsupplied for t in left)])
 
     async def _investigate_single(self) -> None:

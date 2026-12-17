@@ -203,23 +203,30 @@ class _FulfillCollector:
                 hits += 1
         return hits
 
-    def _scan_bucket_one(self, symbol: str, paths: Sequence[str], hits: int, picked: set[str]) -> int:
-        after = self._scan_windows(symbol, paths, hits, limit=hits + 1, picked=picked, allow_imports=False)
-        return after if after > hits else self._scan_windows(symbol, paths, hits, limit=hits + 1, picked=picked)
+    def _fill_fallback_pass(
+        self, symbol: str, buckets: Sequence[Sequence[str]], picked: set[str], *, allow_imports: bool,
+    ) -> int:
+        hits = 0
+        for bucket in buckets:
+            if hits >= _MAX_FILES_PER_SYMBOL or self.stop():
+                return hits
+            hits = self._scan_windows(symbol, bucket, hits, limit=hits + 1, picked=picked, allow_imports=allow_imports)
+        for bucket in buckets:
+            if hits >= _MAX_FILES_PER_SYMBOL or self.stop():
+                return hits
+            hits = self._scan_windows(
+                symbol, bucket, hits, limit=_MAX_FILES_PER_SYMBOL, picked=picked, allow_imports=allow_imports)
+        return hits
 
     def _fallback_windows(
         self, symbol: str, changed: Sequence[str], direct_only: Sequence[str], found: Sequence[str],
         prioritized_set: set[str],
     ) -> None:
         unseen_found = [p for p in dict.fromkeys(found) if p not in prioritized_set]
-        buckets = (changed, direct_only, unseen_found)
-        picked, hits = set[str](), 0
-        for bucket in buckets:
-            hits = self._scan_bucket_one(symbol, bucket, hits, picked)
-        for bucket in buckets:
-            if hits >= _MAX_FILES_PER_SYMBOL or self.stop():
-                break
-            hits = self._scan_windows(symbol, bucket, hits, limit=_MAX_FILES_PER_SYMBOL, picked=picked)
+        buckets = (changed, unseen_found, direct_only)
+        picked: set[str] = set()
+        if self._fill_fallback_pass(symbol, buckets, picked, allow_imports=False) == 0 and not self.stop():
+            self._fill_fallback_pass(symbol, buckets, picked, allow_imports=True)
 
     def add_symbols(
         self, symbols: Sequence[str], changed: Sequence[str], direct: Sequence[str], find_files: FileSearcher,
