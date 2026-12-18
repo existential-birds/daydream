@@ -562,7 +562,7 @@ import block, bounded AST-verified direct callers (within a 1.5s wall budget), a
 path plus matched test snippet of the first conventionally named test file that exists
 and is not a changed file. Each block names `target_id`, `context` and, for source lines,
 the `path`, `side` (`"new"` or `"old"`) and `source_range` it holds, so a model cites it
-with an ordinary supporting selector. Context already given for the same target is not
+with an ordinary supporting selector. Context already given for the same file is not
 repeated; per-target budgets scale across the batch up to 24 KiB (within 32 KiB per
 message, [`target_context.py`](../daydream/target_context.py)), dropping context,
 never target bytes.

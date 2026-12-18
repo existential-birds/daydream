@@ -347,3 +347,46 @@ def test_call_sites_and_first_call_line_across_languages() -> None:
     ]
 
     assert diff_hunk_lines("@@ -2,1 +1,0 @@\n-old\n") == ([(2, 1)], [])
+
+
+def test_truncated_large_def_windows_around_hunk_and_dedups_across_hunk_parts(tmp_path: Path) -> None:
+    from daydream.committed_review_model import HunkTarget  # noqa: PLC0415
+
+    # 1. Deep edit in a large function windows around the changed line on both new and old sides.
+    pad = "\n".join(f"    line_{i} = '{'z' * 80}'" for i in range(1, 220))
+    old_big = f"import os\n\ndef massive() -> int:\n{pad}\n    return 1\n"
+    new_big = f"import os\n\ndef massive() -> int:\n{pad}\n    return 2\n"
+    (tmp_path / "big.py").write_text(new_big, encoding="utf-8")
+    test_big = "def test_massive() -> None:\n    assert True\n"
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_big.py").write_text(test_big, encoding="utf-8")
+    deep_line = 223
+    deep_diff = f"--- a/big.py\n+++ b/big.py\n@@ -{deep_line},1 +{deep_line},1 @@\n-    return 1\n+    return 2\n"
+    blobs = {("old", "big.py"): old_big, ("new", "big.py"): new_big, ("new", "tests/test_big.py"): test_big}
+    blocks = target_context.supplied_target_context(
+        tmp_path, [(_target("big.py"), deep_diff)], {"big.py"},
+        read_side=lambda side, path: blobs.get((side, path)),
+    )
+    new_def = _by_ctx(blocks, "enclosing_definition")[0]
+    old_def = _by_ctx(blocks, "old_definition")[0]
+    assert "return 2" in new_def[1]
+    assert "return 1" in old_def[1]
+    new_sr = new_def[0]["source_range"]
+    old_sr = old_def[0]["source_range"]
+    assert isinstance(new_sr, dict)
+    assert isinstance(old_sr, dict)
+    assert int(str(new_sr["start"])) <= deep_line <= int(str(new_sr["end"]))
+    assert int(str(old_sr["start"])) <= deep_line <= int(str(old_sr["end"]))
+
+    # 2. Split HunkTargets for the same file deduplicate repeated file-level imports and test path blocks.
+    p1 = HunkTarget(target_id="part:000001", file="big.py", kind="hunk", hunk_index=0,
+                    old_start=4, old_count=1, new_start=4, new_count=1, source_options=[])
+    p2 = HunkTarget(target_id="part:000002", file="big.py", kind="hunk", hunk_index=1,
+                    old_start=deep_line, old_count=1, new_start=deep_line, new_count=1, source_options=[])
+    d1 = "--- a/big.py\n+++ b/big.py\n@@ -4,1 +4,1 @@\n-    line_1 = 'old'\n+    line_1 = 'new'\n"
+    part_blocks = target_context.supplied_target_context(
+        tmp_path, [(p1, d1), (p2, deep_diff)], {"big.py"},
+        read_side=lambda side, path: blobs.get((side, path)),
+    )
+    assert len(_by_ctx(part_blocks, "imports")) == 1
+    assert len(_by_ctx(part_blocks, "matching_test_path")) == 1
