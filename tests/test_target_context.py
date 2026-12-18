@@ -484,3 +484,47 @@ def test_multi_hunk_large_def_emits_windows_for_all_hunks_and_special_char_calle
     assert len(callers) == 1
     assert callers[0][0]["path"] == caller_rel
     assert "computeTotal(42)" in callers[0][1]
+
+
+def test_receiver_owner_disambiguation_old_budget_sharing_and_last_line_deletion(tmp_path: Path) -> None:
+    # 1. Go methods with identical names on distinct receivers never pair across receivers.
+    old_go = "package p\n\nfunc (a *Alpha) Run() int {\n\treturn 1\n}\n\nfunc (b *Beta) Run() int {\n\treturn 99\n}\n"
+    new_go = "package p\n\nfunc (a *Alpha) Run() int {\n\treturn 2\n}\n\nfunc (b *Beta) Run() int {\n\treturn 99\n}\n"
+    (tmp_path / "svc.go").write_text(new_go, encoding="utf-8")
+    go_diff = "--- a/svc.go\n+++ b/svc.go\n@@ -4,1 +4,1 @@\n-\treturn 1\n+\treturn 2\n"
+    go_blocks = target_context.supplied_target_context(
+        tmp_path, [(_target("svc.go"), go_diff)], {"svc.go"},
+        read_side=lambda side, path: (old_go if side == "old" else new_go) if path == "svc.go" else None,
+    )
+    assert all("Beta" not in body for _, body in go_blocks)
+    assert any("Alpha" in body and "return 1" in body for _, body in _by_ctx(go_blocks, "old_definition"))
+
+    # 2. Deleting the final line of a large function still windows new enclosing_definition around the end.
+    pad = "\n".join(f"    step_{i} = '{'y' * 80}'" for i in range(1, 220))
+    old_tail = f"def huge_tail() -> int:\n{pad}\n    keep_end = 1\n    drop_final = 2\n"
+    new_tail = f"def huge_tail() -> int:\n{pad}\n    keep_end = 1\n"
+    (tmp_path / "tail.py").write_text(new_tail, encoding="utf-8")
+    tail_diff = "--- a/tail.py\n+++ b/tail.py\n@@ -222,1 +221,0 @@\n-    drop_final = 2\n"
+    tail_blocks = target_context.supplied_target_context(
+        tmp_path, [(_target("tail.py"), tail_diff)], {"tail.py"},
+        read_side=lambda side, path: (old_tail if side == "old" else new_tail) if path == "tail.py" else None,
+    )
+    assert any("keep_end = 1" in body for _, body in _by_ctx(tail_blocks, "enclosing_definition"))
+
+    # 3. Old-side del_defs and named_defs share one old_cap so imports are not starved in multi-target batches.
+    big_a = "\n".join(f"    a_{i} = '{'a' * 70}'" for i in range(1, 45))
+    big_b = "\n".join(f"    b_{i} = '{'b' * 70}'" for i in range(1, 45))
+    old_shared = f"import json\n\ndef fn_a() -> None:\n{big_a}\n    old_line = 1\n\ndef fn_b() -> None:\n{big_b}\n"
+    new_shared = f"import json\n\ndef fn_a() -> None:\n{big_a}\n\ndef fn_b() -> None:\n{big_b}\n    added = 2\n"
+    (tmp_path / "shared.py").write_text(new_shared, encoding="utf-8")
+    shared_diff = (
+        "--- a/shared.py\n+++ b/shared.py\n"
+        "@@ -48,1 +47,0 @@\n-    old_line = 1\n"
+        "@@ -93,0 +93,1 @@\n+    added = 2\n"
+    )
+    extra = [(_target(f"noop{i}.py"), "") for i in range(5)]
+    sh_blocks = target_context.supplied_target_context(
+        tmp_path, [(_target("shared.py"), shared_diff), *extra], {"shared.py"},
+        read_side=lambda side, path: (old_shared if side == "old" else new_shared) if path == "shared.py" else None,
+    )
+    assert _by_ctx(sh_blocks, "imports")

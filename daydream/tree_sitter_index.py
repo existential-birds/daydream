@@ -172,6 +172,32 @@ def enclosing_container(definitions: Sequence[Definition], inner: Definition) ->
     return min(outers, key=lambda d: d.end_line - d.line) if outers else None
 
 
+def _go_receiver_owner(node: Node) -> str:
+    recv = node.child_by_field_name("receiver")
+    if node.type != "method_declaration" or recv is None:
+        return ""
+    for child in recv.children:
+        if child.type == "parameter_declaration" and (typ := child.child_by_field_name("type")) is not None:
+            return _text(typ).strip().lstrip("*")
+    return ""
+
+
+def _rust_impl_owner(node: Node) -> str:
+    cur = node.parent
+    while cur is not None and cur.type != "impl_item":
+        cur = cur.parent
+    if cur is None:
+        return ""
+    tp = _text(t).strip() if (t := cur.child_by_field_name("type")) is not None else ""
+    tr = _text(x).strip() if (x := cur.child_by_field_name("trait")) is not None else ""
+    return f"{tr} for {tp}" if tr else tp
+
+
+def _node_owner(node: Node) -> str:
+    """Normalized receiver/impl owner for Go methods and Rust impl items, else empty string."""
+    return _go_receiver_owner(node) or _rust_impl_owner(node)
+
+
 def _owner_chain(definitions: Sequence[Definition], inner: Definition) -> tuple[str, ...]:
     outers = sorted(
         (d for d in definitions if d.line < inner.line and d.end_line >= inner.end_line),
@@ -182,21 +208,25 @@ def _owner_chain(definitions: Sequence[Definition], inner: Definition) -> tuple[
 
 def match_counterpart_definitions(
     candidates: Sequence[Definition], source_all: Sequence[Definition], source_targets: Sequence[Definition],
-    seen_keys: set[tuple[str, int, int]],
+    seen_keys: set[tuple[str, int, int]], *,
+    candidate_owners: Mapping[tuple[str, int, int], str] = {},
+    source_owners: Mapping[tuple[str, int, int], str] = {},
 ) -> list[tuple[Definition, Definition]]:
-    """Match each target in *source_targets* to its closest unseen same-owner counterpart in *candidates*."""
+    """Match each target in *source_targets* to its closest same-owner counterpart in *candidates* if unseen."""
     matched: list[tuple[Definition, Definition]] = []
     for target in source_targets:
-        owner = _owner_chain(source_all, target)
+        owner = (_owner_chain(source_all, target), source_owners.get((target.name, target.line, target.end_line), ""))
         cands = [
-            cand for cand in candidates
-            if (cand.name, cand.line, cand.end_line) not in seen_keys and cand.name == target.name
-            and _owner_chain(candidates, cand) == owner
+            cand for cand in candidates if cand.name == target.name
+            and (_owner_chain(candidates, cand), candidate_owners.get((cand.name, cand.line, cand.end_line), ""))
+            == owner
         ]
         if cands:
             best = min(cands, key=lambda cand: abs(cand.line - target.line))
-            seen_keys.add((best.name, best.line, best.end_line))
-            matched.append((best, target))
+            key = (best.name, best.line, best.end_line)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                matched.append((best, target))
     return matched
 
 
@@ -267,6 +297,15 @@ class FileAstIndex:
         return [Definition(_text(name), _decorated_start_line(node), node.end_point[0] + 1)
                 for node in self._captures(self.spec.definition_query, "def")
                 if (name := node.child_by_field_name("name")) is not None]
+
+    @cached_property
+    def definition_owners(self) -> dict[tuple[str, int, int], str]:
+        """Receiver or impl owner keyed by ``(name, decorated_line, end_line)`` for methods."""
+        owners: dict[tuple[str, int, int], str] = {}
+        for node in self._captures(self.spec.definition_query, "def"):
+            if (name := node.child_by_field_name("name")) is not None and (owner := _node_owner(node)):
+                owners[(_text(name), _decorated_start_line(node), node.end_point[0] + 1)] = owner
+        return owners
 
 
 def _text(node: Node) -> str:

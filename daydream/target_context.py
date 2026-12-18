@@ -19,7 +19,7 @@ from daydream.git.models import GitError
 from daydream.review_precompiled import confined_file, file_lines, fit_whole_lines, read_confined_utf8
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
     from daydream.committed_review_model import ReviewTarget
     from daydream.review_result import JsonObject
@@ -61,8 +61,7 @@ def _bounded_text(
     repo: Path, side: Side, path: str, read_side: SideReader | None, *, max_bytes: int = _MAX_INDEX_BLOB_BYTES,
 ) -> tuple[str, bytes] | None:
     text = _read_text(repo, side, path, read_side, max_bytes=max_bytes, reject_oversize=True)
-    return None if (text is None or len(text) > max_bytes or len(raw := text.encode("utf-8")) > max_bytes) else (
-        text, raw)
+    return None if text is None or len(text) > max_bytes or len(raw := text.encode()) > max_bytes else (text, raw)
 
 
 def _non_trivial_symbols(names: Sequence[str], *, limit: int | None = None) -> list[str]:
@@ -71,10 +70,12 @@ def _non_trivial_symbols(names: Sequence[str], *, limit: int | None = None) -> l
 
 def _deletion_new_defs(
     definitions: Sequence[Definition], deleted: Sequence[Span], old_all: Sequence[Definition],
-    del_defs: Sequence[Definition], existing: Sequence[Definition],
+    del_defs: Sequence[Definition], existing: Sequence[Definition], *,
+    owners: tuple[Mapping[tuple[str, int, int], str], Mapping[tuple[str, int, int], str]] = ({}, {}),
 ) -> list[Definition]:
     matched = ([m for m, _ in tsi.match_counterpart_definitions(
-        definitions, old_all, del_defs, {(d.name, d.line, d.end_line) for d in existing})] if old_all else [])
+        definitions, old_all, del_defs, {(d.name, d.line, d.end_line) for d in existing},
+        candidate_owners=owners[0], source_owners=owners[1])] if old_all else [])
     old_names, covered = {d.name for d in del_defs}, [*existing, *matched]
     skip = {(d.line, d.end_line) for d in definitions
             if d.name not in old_names and any(d.line <= e.line and e.end_line <= d.end_line for e in covered)}
@@ -176,18 +177,20 @@ def _fitted_def_blocks(  # noqa: PLR0913 -- shared head/base fitted definition b
     context: str = "enclosing_definition", side: Side = "new", focus_lines: Sequence[int] = (),
     skip_full: Collection[str] = (), skip_fitted: Collection[str] = (), covered: list[Span] | None = None,
 ) -> list[Block]:
-    out, spans = list[Block](), list[Span]() if covered is None else covered
+    out, spans, rem = list[Block](), list[Span]() if covered is None else covered, max_bytes
     for d in sorted(defs, key=lambda item: (item.line, -item.end_line)):
-        if _covered_by(spans, d.line, d.end_line) or "\n".join(lines[d.line - 1:d.end_line]) in skip_full:
+        if rem <= 0 or _covered_by(spans, d.line, d.end_line) or "\n".join(lines[d.line - 1:d.end_line]) in skip_full:
             continue
         meta: JsonObject = {"target_id": target_id, "context": context, "path": path, "side": side,
                             "source_range": {"start": d.end_line, "end": d.end_line}}
-        for start, end, body in _fit_def_spans(lines, d, max_bytes, len(instruction_json(meta).encode()), focus_lines):
+        for start, end, body in _fit_def_spans(lines, d, rem, len(instruction_json(meta).encode()), focus_lines):
             if _covered_by(spans, start, end) or (
                     (start > d.line or end < d.end_line) and _matches_fitted_prefix(body, skip_fitted)):
                 continue
-            out.append(({**meta, "source_range": {"start": start, "end": end}}, body))
+            b_meta: JsonObject = {**meta, "source_range": {"start": start, "end": end}}
+            out.append((b_meta, body))
             spans.append((start, end))
+            rem -= len(instruction_json(b_meta).encode()) + len(body.encode())
     return out
 
 
@@ -208,32 +211,28 @@ def _old_side_blocks(  # noqa: PLR0913 -- gathers old-side definitions, containe
     target_id: str, old_loaded: tuple[str, tsi.FileAstIndex, list[str]] | None,
     del_defs: Sequence[Definition], new_defs: Sequence[Definition],
     new_bodies: tuple[Collection[str], Collection[str]], *,
-    new_all: Sequence[Definition], focus: tuple[Sequence[int], Sequence[int]], max_bytes: int,
+    new_all: Sequence[Definition], new_owners: Mapping[tuple[str, int, int], str] = {},
+    focus: tuple[Sequence[int], Sequence[int]], max_bytes: int,
 ) -> tuple[list[Definition], list[Block], list[Block], list[Block]]:
     if old_loaded is None:
         return [], [], [], []
     old_path, old_index, old_lines = old_loaded
     old_all, old_covered = old_index.decorated_definitions, list[Span]()
     named_pairs = tsi.match_counterpart_definitions(
-        old_all, new_all, new_defs, {(d.name, d.line, d.end_line) for d in del_defs})
-    named_defs = [od for od, _ in named_pairs]
-    skip_full, skip_fitted = new_bodies
-    old_del_focus, new_focus = focus
-    named_focus = [
-        *old_del_focus,
-        *(min(od.end_line, od.line + max(0, ln - nd.line))
-          for od, nd in named_pairs for ln in new_focus if nd.line <= ln <= nd.end_line),
-    ]
-    old_blocks = [
-        *_fitted_def_blocks(target_id, old_path, old_lines, del_defs, max_bytes, context="old_definition",
-                            side="old", focus_lines=old_del_focus, covered=old_covered),
-        *_fitted_def_blocks(target_id, old_path, old_lines, named_defs, max_bytes, context="old_definition",
-                            side="old", focus_lines=named_focus, skip_full=skip_full, skip_fitted=skip_fitted,
-                            covered=old_covered),
-    ]
+        old_all, new_all, new_defs, {(d.name, d.line, d.end_line) for d in del_defs},
+        candidate_owners=old_index.definition_owners, source_owners=new_owners)
+    named_defs, (skip_full, skip_fitted), (old_del_focus, new_focus) = [od for od, _ in named_pairs], new_bodies, focus
+    named_focus = [*old_del_focus, *(min(od.end_line, od.line + max(0, ln - nd.line))
+                                     for od, nd in named_pairs for ln in new_focus if nd.line <= ln <= nd.end_line)]
+    del_blocks = _fitted_def_blocks(target_id, old_path, old_lines, del_defs, max_bytes, context="old_definition",
+                                    side="old", focus_lines=old_del_focus, covered=old_covered)
+    used_old = sum(len(instruction_json(m).encode()) + len(b.encode()) for m, b in del_blocks)
+    named_blocks = _fitted_def_blocks(
+        target_id, old_path, old_lines, named_defs, max(0, max_bytes - used_old), context="old_definition",
+        side="old", focus_lines=named_focus, skip_full=skip_full, skip_fitted=skip_fitted, covered=old_covered)
     old_defs = [*del_defs, *named_defs]
     old_containers = _container_signature_blocks(target_id, old_path, old_all, old_defs, old_lines, side="old")
-    return old_defs, old_blocks, old_containers, _make_import_blocks(
+    return old_defs, [*del_blocks, *named_blocks], old_containers, _make_import_blocks(
         target_id, old_path, old_index.import_ranges, old_lines, side="old")
 
 
@@ -396,18 +395,20 @@ def _target_blocks(  # noqa: PLR0913 -- orchestrates head/base/caller/test block
     bounded = _bounded_text(repo, "new", path, read_side) if Path(path).suffix in tsi.LANGUAGE_BY_SUFFIX else None
     index = None if bounded is None else tsi.index_for_path(path, bounded[1])
     lines = [] if bounded is None else file_lines(bounded[0])
-    new_defs = index.decorated_definitions if index is not None else []
+    new_defs, new_owners = (index.decorated_definitions, index.definition_owners) if index is not None else ([], {})
     inner_defs = _innermost_defs(new_defs, new_spans)
     old_loaded = _load_old_index(repo, target, diff, read_side) if (deleted or inner_defs) else None
-    old_all = () if old_loaded is None else old_loaded[1].decorated_definitions
+    old_all, old_owners = ((old_loaded[1].decorated_definitions, old_loaded[1].definition_owners)
+                           if old_loaded else ((), {}))
     del_defs = _innermost_defs(list(old_all), [(ln, ln) for ln, _ in deleted]) if old_all else []
-    inner_defs.extend(_deletion_new_defs(new_defs, deleted, old_all, del_defs, inner_defs))
-    new_focus = [*(lo for lo, _ in new_spans), *(after + 1 for _, after in deleted)]
+    inner_defs.extend(_deletion_new_defs(new_defs, deleted, old_all, del_defs, inner_defs,
+                                         owners=(new_owners, old_owners)))
+    new_focus = [*(lo for lo, _ in new_spans), *(after + 1 for _, after in deleted), *(a for _, a in deleted if a > 0)]
     new_blocks = _fitted_def_blocks(target.target_id, path, lines, inner_defs, def_cap, focus_lines=new_focus)
     new_full = {"\n".join(lines[d.line - 1:d.end_line]) for d in inner_defs}
     old_defs, old_blocks, old_containers, old_imports = _old_side_blocks(
         target.target_id, old_loaded, del_defs, inner_defs, (new_full, {body for _, body in new_blocks}),
-        new_all=new_defs, focus=([old_ln for old_ln, _ in deleted], new_focus),
+        new_all=new_defs, new_owners=new_owners, focus=([old_ln for old_ln, _ in deleted], new_focus),
         max_bytes=min(def_cap, _OLD_DEF_MAX_BYTES))
     if index is None and not (old_blocks or old_containers or old_imports):
         return []
@@ -436,13 +437,12 @@ def supplied_target_context(
     for idx, (target, diff) in enumerate(targets):
         if remaining <= 0:
             break
-        now = time.monotonic()
+        now, cap = time.monotonic(), min(per_target, remaining)
         share_s = max(0.0, batch_deadline - now) / (len(targets) - idx)
-        raw = _target_blocks(repo, target, diff, changed_files, per_target=min(per_target, remaining),
+        raw = _target_blocks(repo, target, diff, changed_files, per_target=cap,
                              caller_deadline=min(batch_deadline, now + share_s),
                              read_side=read_side, find_files=find_files)
-        kept = _fit_blocks([(m, b) for m, b in raw if _block_key(target.file, m, b) not in held],
-                           min(per_target, remaining))
+        kept = _fit_blocks([(m, b) for m, b in raw if _block_key(target.file, m, b) not in held], cap)
         held.update(_block_key(target.file, m, b) for m, b in kept)
         remaining -= sum(len(instruction_json(m).encode()) + len(b.encode()) for m, b in kept)
         kept_all.extend(kept)
