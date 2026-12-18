@@ -89,9 +89,12 @@ async def triage_skips(inputs: StageInputs, env: Mapping[str, str] | None, run_i
     return hooks
 
 
+def _norm_text(claim: Claim) -> str:
+    return " ".join(f"{claim.payload.claim} {claim.payload.trigger} {claim.payload.consequence}".lower().split())
+
+
 def _norm_tokens(claim: Claim) -> set[str]:
-    text = f"{claim.payload.claim} {claim.payload.trigger} {claim.payload.consequence}".lower()
-    return set(_TOKEN_RE.findall(text))
+    return set(_TOKEN_RE.findall(_norm_text(claim)))
 
 
 def _target_paths(review: Review) -> dict[str, frozenset[str]]:
@@ -128,7 +131,7 @@ def _is_text_duplicate(keeper: Claim, candidate: Claim, paths: Collection[str]) 
     if (keeper.payload.file != candidate.payload.file or keeper.payload.rule_id != candidate.payload.rule_id
             or not _ranges_overlap(keeper, candidate, paths)):
         return False
-    if " ".join(keeper.payload.claim.lower().split()) == " ".join(candidate.payload.claim.lower().split()):
+    if _norm_text(keeper) == _norm_text(candidate):
         return True
     a, b = _norm_tokens(keeper), _norm_tokens(candidate)
     return bool(a and b) and len(a & b) / len(a | b) >= _DEDUP_JACCARD_MIN

@@ -399,12 +399,13 @@ async def test_bridge_guards_and_prior_round_robin_in_triage_and_dedup(tmp_path:
         assert sorted(c.title for c in review.findings()) == ["Bug 1", "Bug 2"]
 
         # 1b. Reverse order: higher-ranked C (att:2) ahead of A & B (att:1) absorbs at most one in both text & S1.
-        for use_s1, claims in ((False, ("Same defect.", "Same defect.", "Same defect.")),
-                               (True, ("Alpha1.", "Beta2.", "Gamma3."))):
+        for use_s1, items in (
+            (False, (("Same defect.", "Shared trigger.", "Shared crash."),) * 3),
+            (True, (("Alpha1.", "T1.", "C1."), ("Beta2.", "T2.", "C2."), ("Gamma3.", "T3.", "C3."))),
+        ):
             review.claims.clear()
-            _add_confirmed(review, 1, attempt_id="att:2", claim=claims[0], trigger="T1.", consequence="C1.")
-            _add_confirmed(review, 2, attempt_id="att:1", claim=claims[1], trigger="T2.", consequence="C2.")
-            _add_confirmed(review, 3, attempt_id="att:1", claim=claims[2], trigger="T3.", consequence="C3.")
+            for idx, (att, (cl, tr, co)) in enumerate(zip(("att:2", "att:1", "att:1"), items, strict=True), start=1):
+                _add_confirmed(review, idx, attempt_id=att, claim=cl, trigger=tr, consequence=co)
             await hooks.System1Hooks(client=client if use_s1 else None).dedup_confirmed_claims(
                 review, BudgetLedger("root", limit=10))
             assert sorted(c.title for c in review.findings()) == ["Bug 1", "Bug 3"]
@@ -428,6 +429,22 @@ async def test_bridge_guards_and_prior_round_robin_in_triage_and_dedup(tmp_path:
         await tri.prepare_challenge_triage(client=client, repo=repo, pending_claims=cur,
                                            diff_by_file=review.inputs.diffs, prior_claims=prior)
         assert {a for a, _ in seen if a.startswith("P")} == {"P0", "P1", "P2"}
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()
+
+
+async def test_text_dedup_does_not_collapse_distinct_trigger_and_consequence(tmp_path: Path) -> None:
+    """Identical normalized claim text with distinct trigger/consequence is preserved."""
+    seed_feature_branch(repo := tmp_path / "txt_guard", base={"a.py": "x = 1\n"}, feature={"a.py": "x = 2\n"})
+    review, _ = _review_from_repo(repo, tmp_path / "txt_guard_state")
+    try:
+        _add_confirmed(review, 1, attempt_id="att:1", claim="Incorrect validation.",
+                       trigger="Empty username passed.", consequence="Bypasses login check.")
+        _add_confirmed(review, 2, attempt_id="att:2", claim="Incorrect validation.",
+                       trigger="Negative amount passed.", consequence="Credits balance infinitely.")
+        await hooks.System1Hooks(client=None).dedup_confirmed_claims(review, BudgetLedger("root", limit=10))
+        assert sorted(c.title for c in review.findings()) == ["Bug 1", "Bug 2"]
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
