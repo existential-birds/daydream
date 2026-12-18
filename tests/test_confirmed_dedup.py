@@ -368,3 +368,55 @@ async def test_confirmed_dedup_matches_pre_rename_old_side_evidence(tmp_path: Pa
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
+
+
+async def test_bridge_guards_and_prior_round_robin_in_triage_and_dedup(tmp_path: Path) -> None:
+    """Same-attempt bridge cannot merge same-attempt claims, revised bridge drops stale cluster, priors round-robin."""
+    seed_feature_branch(repo := tmp_path / "bridges", base={"a.py": "x = 1\n"}, feature={"a.py": "x = 2\n"})
+    review, _ = _review_from_repo(repo, tmp_path / "bridge_state")
+    try:
+        # 1. A (att:1) and B (att:1) both match bridge C (att:2): C merges into A, B remains confirmed.
+        _add_confirmed(review, 1, attempt_id="att:1", claim="Alpha1.", trigger="T1.", consequence="C1.")
+        _add_confirmed(review, 2, attempt_id="att:1", claim="Beta2.", trigger="T2.", consequence="C2.")
+        _add_confirmed(review, 3, attempt_id="att:2", claim="Gamma3.", trigger="T3.", consequence="C3.")
+        seen: list[tuple[str, str]] = []
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content)
+            if "is_duplicate" in body.get("questions", {}):
+                seen.append((body["state"]["claim_a"]["title"], body["state"]["claim_b"]["title"]))
+                ans: dict[str, Any] = {"is_duplicate": {"type": "noul", "noul": 0.99}, **_GUARD_OK}
+            else:
+                ans = {"obviously_invalid": {"type": "noul", "noul": 0.05},
+                       "needs_repo_search": {"type": "noul", "noul": 0.5},
+                       "severity": {"type": "choice", "choice": "medium"}, **_GUARD_OK}
+            return httpx.Response(200, json={"model": "s1-test", "answers": ans,
+                                             "usage": {"input_tokens": 5, "output_tokens": 2}})
+
+        client = _s1_client(_handler)
+        h = hooks.System1Hooks(client=client)
+        await h.dedup_confirmed_claims(review, BudgetLedger("root", limit=10))
+        assert sorted(c.title for c in review.findings()) == ["Bug 1", "Bug 2"]
+
+        # 2. Revised bridge B drops edges (A, B) and (B, C) so A and C are not falsely kept clustered.
+        settings: dict[str, Any] = {}
+        t1 = tri.ClaimTriage(1, 0.05, 0.5, "medium")
+        h.challenge = tri.ChallengeTriagePlan(
+            {"A": t1, "B": t1, "C": t1}, (("A", "B", "C"),), 0.15, (("A", "B"), ("B", "C")),
+        )
+        fresh = tri.ChallengeTriagePlan({"B": tri.ClaimTriage(2, 0.05, 0.5, "medium")}, (), 0.15, ())
+        h._apply_challenge_triage(review, [], fresh, "s1", s1.GateThresholds(), settings)  # noqa: SLF001
+        assert h.challenge.duplicate_clusters == ()
+
+        # 3. Cross-wave pairing round-robins across all prior claims (P0, P1, P2) with 8 new claims.
+        seen.clear()
+        cur = [{"uid": f"n{i}", "revision": 1, "title": f"N{i}",
+                "payload": {"file": "a.py", "line": i, "claim": f"c{i}", "trigger": "t"}} for i in range(8)]
+        prior = [{"uid": f"p{i}", "revision": 1, "title": f"P{i}",
+                  "payload": {"file": "a.py", "line": 10 + i, "claim": f"p{i}", "trigger": "t"}} for i in range(3)]
+        await tri.prepare_challenge_triage(client=client, repo=repo, pending_claims=cur,
+                                           diff_by_file=review.inputs.diffs, prior_claims=prior)
+        assert {a for a, _ in seen if a.startswith("P")} == {"P0", "P1", "P2"}
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()

@@ -194,6 +194,7 @@ class ChallengeTriagePlan:
     triages: Mapping[str, ClaimTriage] = field(default_factory=dict)
     duplicate_clusters: tuple[tuple[str, ...], ...] = ()
     search_max: float = 0.15
+    duplicate_pairs: tuple[tuple[str, str], ...] = ()
 
     def matching(self, uid: str, revision: int) -> ClaimTriage | None:
         """The triage of *uid* when it scored exactly this claim revision."""
@@ -262,7 +263,7 @@ def _claim_triage(revision: int, outcome: DecisionOutcome) -> ClaimTriage:
                        None if severity is None else _SEVERITIES[severity.choice], model=decided.response.model)
 
 
-def _connected_clusters(pairs: Sequence[tuple[str, str]]) -> tuple[tuple[str, ...], ...]:
+def connected_clusters(pairs: Sequence[tuple[str, str]]) -> tuple[tuple[str, ...], ...]:
     parent: dict[str, str] = {}
 
     def root(node: str) -> str:
@@ -300,11 +301,11 @@ def _duplicate_pairs(claims: Sequence[ClaimView], prior: Sequence[ClaimView]) ->
     by_file: dict[str, list[ClaimView]] = {}
     for claim in claims:
         by_file.setdefault(claim.payload.file, []).append(claim)
-    intra = (pair for group in by_file.values() for pair in combinations(group, 2))
-    cross = ((left, right) for left in prior for right in claims
-             if left.uid != right.uid and left.payload.file == right.payload.file)
-    interleaved = (pair for slot in zip_longest(intra, cross) for pair in slot if pair is not None)
-    return list(islice(interleaved, MAX_DUPLICATE_PAIRS))
+    intra_s = [combinations(g, 2) for g in by_file.values() if len(g) >= 2]
+    intra = (p for slot in zip_longest(*intra_s) for p in slot if p is not None)
+    cross_s = [[(left, r) for r in by_file.get(left.payload.file, ()) if left.uid != r.uid] for left in prior]
+    cross = (p for slot in zip_longest(*cross_s) for p in slot if p is not None)
+    return list(islice((p for slot in zip_longest(intra, cross) for p in slot if p is not None), MAX_DUPLICATE_PAIRS))
 
 
 async def prepare_challenge_triage(  # noqa: PLR0913 -- explicit keyword-only challenge triage inputs
@@ -330,7 +331,9 @@ async def prepare_challenge_triage(  # noqa: PLR0913 -- explicit keyword-only ch
     matched = [(left.uid, right.uid) for (left, right), outcome in zip(pairs, outcomes, strict=True)
                if (decided := usable(outcome)) is not None
                and (decided.noul("is_duplicate") or 0.0) >= CLAIM_DUPLICATE_THRESHOLD]
-    return ChallengeTriagePlan(triages, _connected_clusters(matched), client.config.gates.local_challenge_search_max)
+    edges = tuple(dict.fromkeys((min(a, b), max(a, b)) for a, b in matched))
+    return ChallengeTriagePlan(triages, connected_clusters(edges),
+                               client.config.gates.local_challenge_search_max, edges)
 
 
 # --- Cross-assignment gating (#1973): the host noop fails closed on any doubt ---

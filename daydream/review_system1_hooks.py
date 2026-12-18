@@ -89,29 +89,6 @@ async def triage_skips(inputs: StageInputs, env: Mapping[str, str] | None, run_i
     return hooks
 
 
-def _merge_clusters(
-    prev: Sequence[tuple[str, ...]], fresh: Sequence[tuple[str, ...]],
-) -> tuple[tuple[str, ...], ...]:
-    """Merge overlapping duplicate clusters into pairwise-disjoint connected components."""
-    parent: dict[str, str] = {}
-
-    def root(uid: str) -> str:
-        while parent.setdefault(uid, uid) != uid:
-            parent[uid] = parent[parent[uid]]
-            uid = parent[uid]
-        return uid
-
-    for cluster in (*prev, *fresh):
-        if cluster:
-            head = root(cluster[0])
-            for uid in cluster[1:]:
-                parent[root(uid)] = head
-    grouped: dict[str, list[str]] = {}
-    for uid in parent:
-        grouped.setdefault(root(uid), []).append(uid)
-    return tuple(tuple(members) for members in grouped.values() if len(members) >= 2)
-
-
 def _norm_tokens(claim: Claim) -> set[str]:
     text = f"{claim.payload.claim} {claim.payload.trigger} {claim.payload.consequence}".lower()
     return set(_TOKEN_RE.findall(text))
@@ -186,23 +163,44 @@ def _uf_root(parent: dict[str, str], uid: str) -> str:
     return uid
 
 
-def _apply_semantic_dedup(
-    review: Review, keepers: Sequence[Claim], pairs: Sequence[tuple[Claim, Claim]],
-    outcomes: Sequence[DecisionOutcome],
-) -> None:
+def _pair_compatible(left: Claim, right: Claim, file_paths: Mapping[str, frozenset[str]]) -> bool:
+    paths = file_paths.get(left.payload.file, frozenset({left.payload.file}))
+    return _confirmed_attempt(left) != _confirmed_attempt(right) and _ranges_overlap(left, right, paths)
+
+
+def _dup_prob(outcome: DecisionOutcome) -> float | None:
     from daydream.system1 import usable  # noqa: PLC0415
 
+    decided = usable(outcome)
+    prob = None if decided is None else decided.noul("is_duplicate")
+    return prob if prob is not None and prob >= _DEDUP_S1_THRESHOLD else None
+
+
+def _retained_duplicate_edges(prev: ChallengeTriagePlan | None, retriaged: set[str]) -> list[tuple[str, str]]:
+    if prev is None:
+        return []
+    edges = prev.duplicate_pairs or tuple(
+        (c[0], u) for c in prev.duplicate_clusters if not (retriaged & set(c)) for u in c[1:]
+    )
+    return [pair for pair in edges if pair[0] not in retriaged and pair[1] not in retriaged]
+
+
+def _apply_semantic_dedup(
+    review: Review, keepers: Sequence[Claim], pairs: Sequence[tuple[Claim, Claim]],
+    outcomes: Sequence[DecisionOutcome], file_paths: Mapping[str, frozenset[str]],
+) -> None:
+    by_uid = {c.uid: c for c in keepers}
     rank, parent, probs = {c.uid: idx for idx, c in enumerate(keepers)}, dict[str, str](), dict[str, float]()
     for (keeper, candidate), outcome in zip(pairs, outcomes, strict=True):
-        decided = usable(outcome)
-        if decided is None or (prob := decided.noul("is_duplicate")) is None or prob < _DEDUP_S1_THRESHOLD:
+        if (prob := _dup_prob(outcome)) is None:
             continue
         rk, rc = _uf_root(parent, keeper.uid), _uf_root(parent, candidate.uid)
-        if rk != rc:
-            winner, loser = (rk, rc) if rank[rk] < rank[rc] else (rc, rk)
+        winner, loser = (rk, rc) if rank[rk] < rank[rc] else (rc, rk)
+        if rk != rc and _pair_compatible(by_uid[winner], by_uid[loser], file_paths):
             parent[loser], probs[loser] = winner, max(probs.get(loser, 0.0), prob)
     for claim in keepers:
-        if (canonical := _uf_root(parent, claim.uid)) != claim.uid:
+        if ((canonical := _uf_root(parent, claim.uid)) != claim.uid
+                and _pair_compatible(by_uid[canonical], claim, file_paths)):
             review.mark_confirmed_duplicate(
                 claim.uid, duplicate_of=canonical,
                 grounds=f"confirmed_set_dedup: semantic duplicate of {canonical} (p={probs[claim.uid]:.3f})")
@@ -304,18 +302,14 @@ class System1Hooks:
         self, review: Review, pending: Sequence[Claim], fresh: ChallengeTriagePlan,
         model: str, gates: GateThresholds, settings: dict[str, JsonValue],
     ) -> None:
-        from daydream.system1_triage import ChallengeTriagePlan, FastPath  # noqa: PLC0415
+        from daydream.system1_triage import ChallengeTriagePlan, FastPath, connected_clusters  # noqa: PLC0415
 
         prev = self.challenge
         retriaged = set(fresh.triages)
-        retained = tuple(
-            kept for cluster in (prev.duplicate_clusters if prev is not None else ())
-            if len(kept := tuple(uid for uid in cluster if uid not in retriaged)) >= 2
-        )
+        merged_edges = tuple(dict.fromkeys((*_retained_duplicate_edges(prev, retriaged), *fresh.duplicate_pairs)))
         plan = self.challenge = ChallengeTriagePlan(
             {**(prev.triages if prev is not None else {}), **fresh.triages},
-            _merge_clusters(retained, fresh.duplicate_clusters),
-            fresh.search_max)
+            connected_clusters(merged_edges), fresh.search_max, merged_edges)
         review.calibrated.update({(uid, t.revision): t.calibrated_severity for uid, t in fresh.triages.items()
                                   if t.calibrated_severity})
         prior_raw = settings.get("system1_challenge_triage")
@@ -394,7 +388,7 @@ class System1Hooks:
                  for left, right in capped]
         async with phase_scope(DaydreamPhase.CHALLENGE, stage="system1-confirmed-dedup"):
             outcomes = await ready.evaluate_many(items, phase=DaydreamPhase.CHALLENGE, session_id=review.run_id)
-        _apply_semantic_dedup(review, keepers, capped, outcomes)
+        _apply_semantic_dedup(review, keepers, capped, outcomes, file_paths)
 
     def challenge_groups(self, allowances: Mapping[str, int], sizes: Mapping[str, int], *, has_fast: bool,
                          available: Mapping[str, int], max_bytes: int) -> list[dict[str, int]] | None:
