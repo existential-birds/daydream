@@ -47,6 +47,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Default discovery instructions now stop on verified evidence completeness rather than
   directing agents to spend most of their allowance.
 
+### Removed
+
+- Unused `psutil` runtime dependency and `types-psutil` development dependency
+  ([#2183](https://github.com/existential-birds/daydream/issues/2183)).
+
 ## [0.56.0] - 2026-12-15
 
 ### Changed

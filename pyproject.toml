@@ -50,7 +50,6 @@ dependencies = [
     "opentelemetry-sdk>=1.42,<2",
     "opentelemetry-exporter-otlp-proto-common>=1.46.1,<2",
     "opentelemetry-proto>=1.42,<2",
-    "psutil>=7,<8",
 ]
 
 [dependency-groups]
@@ -67,7 +66,6 @@ dev = [
     "vulture>=2.13",
     "complexipy>=9.0.0",
     "import-linter>=2.0",
-    "types-psutil>=7.2.2.20261206,<8",
     "actionlint-py==1.7.12.25",
     "twine==7.0.0",
     # Exact pin: the ATIF export contract test validates against this Harbor release's own validator and usage reader.
