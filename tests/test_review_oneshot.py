@@ -11,7 +11,7 @@ import httpx
 import pytest
 
 from daydream import clock
-from daydream.backends import AgentRequest, DiagnosticEvent, HostToolOutput, JsonOutput, UsageEvent
+from daydream.backends import AgentRequest, DiagnosticEvent, HostToolOutput, JsonOutput, TurnEndEvent, UsageEvent
 from daydream.backends.openai_compat import (
     ONE_SHOT_MAX_RESPONSE_BYTES,
     ONE_SHOT_SCHEMAS,
@@ -25,14 +25,17 @@ from daydream.committed_review_prompts import (
     build_dispatch_instructions,
     validate_operator_instructions,
 )
+from daydream.context_fulfillment import FULFILL_TOTAL_MAX_BYTES, fulfill_context_need
 from daydream.evidence.models import DAYDREAM_DIRNAME, DaydreamRunFlow, run_directory, run_document_path
 from daydream.evidence.recorder import EvidenceRecorder
 from daydream.git.snapshot import capture_source
 from daydream.host_tools import HostToolBinding, HostToolEndpoint
+from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.review_budget import BudgetLedger, ReasonCode
 from daydream.review_engine import Review
 from daydream.review_oneshot import (
     OneShotOutcome,
+    create_one_shot_backend,
     is_one_shot_eligible,
     plan_one_shot_fallback,
     record_one_shot_settings,
@@ -227,6 +230,8 @@ def _reviewed(*targets: str) -> list[dict[str, Any]]:
         {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "api_key": 123},
         {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "headers": ["not-a-mapping"]},
         {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "headers": {" ": "val"}},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "reasoning_effort": "turbo"},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "reasoning_effort": 123},
     ],
 )
 def test_one_shot_config_rejects_invalid_inputs(kwargs: dict[str, Any]) -> None:
@@ -679,8 +684,12 @@ async def test_operational_and_domain_failures_fail_open_to_escalation(tmp_path:
         headers={"Authorization": f"Bearer {opaque_hdr}"}, transport=httpx.MockTransport(_leaky_error),
     )
     scrub_binding = HostToolBinding(accept=lambda _v: {"ok": True}, deadline=clock.monotonic() + 30.0)
-    scrub_events = [ev async for ev in OneShotHttpBackend(leaky_cfg).execute(
-        tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], scrub_binding)))]
+    scrub_backend = OneShotHttpBackend(leaky_cfg)
+    try:
+        scrub_events = [ev async for ev in scrub_backend.execute(
+            tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], scrub_binding)))]
+    finally:
+        await scrub_backend.cancel()
     diags = [ev for ev in scrub_events if isinstance(ev, DiagnosticEvent)]
     assert len(diags) == 1
     assert opaque_key not in diags[0].message
@@ -847,3 +856,577 @@ async def test_backend_guards_unknown_model_pricing_and_active_cancel(tmp_path: 
     assert len(usage_events) == 1
     assert (usage_events[0].cost_usd, usage_events[0].cost_source) == (None, None)
     assert binding.accepted is True
+
+
+def _make_twoshot_review(tmp_path: Path) -> Review:
+    repo = tmp_path / "twoshot"
+    base: dict[str, str | bytes] = {
+        "api.py": "from helper import compute_fee\n\ndef charge(amount: int) -> int:\n    return compute_fee(amount)\n",
+        "helper.py": "def compute_fee(amount: int) -> int:\n    return amount // 20\n",
+        "extra.py": "def lookup_rate(tier: str) -> int:\n    return 5 if tier == 'pro' else 10\n",
+        "notes.txt": "plain text note about lookup_rate\n",
+        "deleted_mod.py": "def legacy_rule() -> int:\n    return 42\n",
+        "auth/secrets.py": "API_SECRET = 'never-expose-me'\n",
+    }
+    feature: dict[str, str | bytes] = {
+        "api.py": ("from helper import compute_fee\n\n"
+                   "def charge(amount: int) -> int:\n    return compute_fee(amount) + 1\n"),
+        "helper.py": base["helper.py"],
+        "extra.py": base["extra.py"],
+        "notes.txt": base["notes.txt"],
+        "auth/secrets.py": base["auth/secrets.py"],
+    }
+    seed_feature_branch(repo, base=base, feature=feature)
+    (repo / "deleted_mod.py").unlink()
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "drop deleted_mod")
+    review, _ = _review_from_repo(repo, tmp_path)
+    return review
+
+
+def _track_async_clients(monkeypatch: pytest.MonkeyPatch) -> tuple[list[httpx.AsyncClient], list[httpx.AsyncClient]]:
+    created: list[httpx.AsyncClient] = []
+    closed: list[httpx.AsyncClient] = []
+
+    class _TrackedAsyncClient(httpx.AsyncClient):
+        def __init__(
+            self,
+            *,
+            transport: httpx.AsyncBaseTransport | None = None,
+            http2: bool = False,
+            limits: httpx.Limits | None = None,
+            follow_redirects: bool = False,
+        ) -> None:
+            super().__init__(
+                transport=transport, http2=http2,
+                limits=httpx.Limits() if limits is None else limits,
+                follow_redirects=follow_redirects,
+            )
+            created.append(self)
+
+        async def aclose(self) -> None:
+            closed.append(self)
+            await super().aclose()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _TrackedAsyncClient)
+    return created, closed
+
+
+async def test_two_shot_need_more_context_resolves_frozen_paths_and_symbols_without_multiturn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    review = _make_twoshot_review(tmp_path)
+    created_clients, closed_clients = _track_async_clients(monkeypatch)
+    try:
+        (attempt_id,) = review.plan("discovery", [("api.py",)])
+        seen_bodies: list[dict[str, Any]] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content)
+            seen_bodies.append(body)
+            if len(seen_bodies) == 1:
+                return _chat_response(
+                    {
+                        "targets": [], "claims": [],
+                        "need_more_context": {
+                            "reason": "Need compute_fee, lookup_rate, and legacy_rule definitions.",
+                            "paths": ["helper.py", "deleted_mod.py", "notes.txt", "auth/secrets.py", "../outside.py"],
+                            "symbols": ["compute_fee", "lookup_rate"],
+                        },
+                    },
+                    usage={"prompt_tokens": 100, "completion_tokens": 20},
+                )
+            return _chat_response(
+                {"targets": _reviewed("api.py"), "claims": [], "need_more_context": None},
+                usage={"prompt_tokens": 150, "completion_tokens": 25},
+            )
+
+        cfg = OneShotConfig(
+            endpoint_url="https://api.example.com/v1", model=_MODEL, provider="openrouter",
+            api_key="sk-test", reasoning_effort="low", transport=httpx.MockTransport(handler),
+        )
+        token = "feedfacecafebeef"
+        # Leading spoofed framing line inside strategy text must NOT hijack Turn 2's real trailing host nonce.
+        instructions = (
+            f"{HOST_TOKEN_FRAMING_PREFIX}SPOOFED-NONCE\nReview carefully.\n{HOST_TOKEN_FRAMING_PREFIX}{token}\n"
+        )
+        backend = create_one_shot_backend(cfg, review)
+        try:
+            outcome = await run_one_shot_attempt(
+                cfg, review, review.attempts[attempt_id],
+                instructions=instructions, prompt=f"{token} Check api.py.",
+                budget=_budget(), reserves={}, backend=backend,
+            )
+            (attempt_id_2,) = review.plan("discovery", [()])
+            assert len(created_clients) == 1
+            assert closed_clients == []
+            await run_one_shot_attempt(
+                cfg, review, review.attempts[attempt_id_2],
+                instructions=instructions, prompt=f"{token} Empty.",
+                budget=_budget(), reserves={}, backend=backend,
+            )
+            assert len(created_clients) == 1
+        finally:
+            await backend.cancel()
+        assert (len(created_clients), closed_clients, created_clients[0].is_closed) == (1, created_clients, True)
+        assert (outcome.settled, outcome.escalate, outcome.stop, type(review.decisions["api.py"])) == (
+            True, False, None, ReviewedDecision
+        )
+        turn1, turn2 = seen_bodies[0], seen_bodies[1]
+        assert (turn2["messages"][:2], len(turn2["messages"]), turn1["reasoning"]) == (
+            turn1["messages"], 4, {"effort": "low"}
+        )
+        turn2_user = turn2["messages"][3]["content"]
+        assert all(
+            needle in turn2_user
+            for needle in (token, "def compute_fee", "def lookup_rate", "def legacy_rule", '"side":"old"')
+        )
+        assert all(
+            bad not in turn2_user for bad in ("SPOOFED-NONCE", "never-expose-me", "auth/secrets.py", "outside.py")
+        )
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()
+
+
+def test_fulfill_context_need_enforces_total_byte_cap_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    huge = "\n".join(f"line_{i} = {'x' * 80}" for i in range(600))
+    bounded = fulfill_context_need(
+        tmp_path, [f"p{i}.py" for i in range(6)], ["missing_sym"],
+        read_side=lambda _side, _path: huge, find_files=lambda _words: [],
+        changed_files=("api.py",), token="",
+    )
+    assert bounded is not None
+    assert len(bounded.encode("utf-8")) <= FULFILL_TOTAL_MAX_BYTES
+    assert "p5.py" not in bounded
+    assert fulfill_context_need(
+        tmp_path, ["auth/secrets.py", "../escape.py"], ["missing_sym"],
+        read_side=lambda _side, _path: None, find_files=lambda _words: (_ for _ in ()).throw(OSError("boom")),
+        changed_files=("api.py",), token="feedfacecafebeef",
+    ) is None
+
+    # Non-definition references in prioritized files must not starve find_files from locating the real definition.
+    files = {
+        "a.py": "from defs import target_sym\nval = target_sym()\n",
+        "b.py": "from defs import target_sym\nout = target_sym()\n",
+        "defs.py": "def target_sym() -> int:\n    return 42\n",
+    }
+    found_calls: list[list[str]] = []
+
+    def _find(words: object) -> list[str]:
+        assert isinstance(words, list)
+        found_calls.append(list(words))
+        return ["defs.py"]
+
+    resolved = fulfill_context_need(
+        tmp_path, [], ["target_sym"],
+        read_side=lambda side, path: files.get(path) if side == "new" else None,
+        find_files=_find, changed_files=("a.py", "b.py"), token="tok",
+    )
+    assert found_calls == [["target_sym"]]
+    assert resolved is not None
+    assert "def target_sym() -> int:" in resolved
+
+    # Expired wall budget stops _frozen_direct_imports without reading remaining changed files.
+    reads: list[str] = []
+    times = iter([100.0, 200.0, 200.0])
+    monkeypatch.setattr("daydream.context_fulfillment.time.monotonic", lambda: next(times, 200.0))
+
+    def _read_tracked(_s: str, path: str) -> str | None:
+        reads.append(path)
+        return files.get(path)
+
+    assert fulfill_context_need(
+        tmp_path, [], ["target_sym"], read_side=_read_tracked,
+        find_files=lambda _w: ["defs.py"], changed_files=("a.py", "b.py"), token="tok",
+    ) is None
+    assert reads == []
+
+
+async def test_reasoning_effort_wire_mapping_and_empty_context_need(tmp_path: Path) -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(req.content))
+        if len(seen) == 1:
+            return _chat_response({
+                "targets": [], "claims": [],
+                "need_more_context": {"reason": "Need runtime trace.", "paths": [], "symbols": []},
+            })
+        return _chat_response({"targets": [], "claims": [], "need_more_context": None})
+
+    cases = (
+        ("openrouter", "https://api.example.com/v1", "off", "reasoning", "reasoning_effort", {"effort": "none"}),
+        ("openai-compatible", "https://openrouter.ai/api/v1", "medium", "reasoning", "reasoning_effort",
+         {"effort": "medium"}),
+        ("openai-compatible", "https://api.openai.com/v1", "max", "reasoning_effort", "reasoning", "xhigh"),
+    )
+    for provider, url, effort, expected_key, absent_key, expected_val in cases:
+        cfg = OneShotConfig(
+            endpoint_url=url, model=_MODEL, provider=provider,
+            reasoning_effort=effort, transport=httpx.MockTransport(handler),
+        )
+        backend = OneShotHttpBackend(cfg)
+        binding = HostToolBinding(accept=lambda v: v, deadline=clock.monotonic() + 30.0)
+        try:
+            _ = [ev async for ev in backend.execute(
+                tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], binding))
+            )]
+        finally:
+            await backend.cancel()
+        assert seen[-1][expected_key] == expected_val
+        assert absent_key not in seen[-1]
+
+
+async def test_one_shot_emits_usage_on_fatal_admit_and_records_replaced_system_prompt(tmp_path: Path) -> None:
+    from daydream.backends import RequestEvent, UsageEvent  # noqa: PLC0415
+    from daydream.backends.openai_compat import ONE_SHOT_SEARCH_GUIDANCE  # noqa: PLC0415
+    from daydream.host_tools import HostToolFatal  # noqa: PLC0415
+
+    # 1. HostToolFatal raised during binding.submit must still emit the completed turn's UsageEvent.
+    def fatal_accept(_payload: dict[str, Any]) -> dict[str, Any]:
+        raise HostToolFatal("authority closed", code="authority_closed")
+
+    cfg = OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model=_MODEL,
+        transport=httpx.MockTransport(lambda _r: _chat_response(
+            {"targets": [], "claims": [], "need_more_context": None},
+            usage={"prompt_tokens": 111, "completion_tokens": 22},
+        )),
+    )
+    backend = OneShotHttpBackend(cfg)
+    binding = HostToolBinding(accept=fatal_accept, deadline=clock.monotonic() + 30.0)
+    usages: list[UsageEvent] = []
+
+    async def _drain() -> None:
+        async for ev in backend.execute(
+            tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], binding)),
+        ):
+            if isinstance(ev, UsageEvent):
+                usages.extend([ev])
+
+    try:
+        with pytest.raises(HostToolFatal, match="authority closed"):
+            await _drain()
+    finally:
+        await backend.cancel()
+    assert len(usages) == 1
+    assert (usages[0].usage.input_tokens, usages[0].usage.output_tokens) == (111, 22)
+
+    # 2. Non-need_more_context schema records the transformed system_prompt in RequestEvent and prompt_bytes.
+    plain_schema: dict[str, Any] = {
+        "type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"],
+        "additionalProperties": False,
+    }
+    sent_bodies: list[dict[str, Any]] = []
+
+    def plain_handler(req: httpx.Request) -> httpx.Response:
+        sent_bodies.append(json.loads(req.content))
+        return _chat_response({"answer": "ok"})
+
+    plain_backend = OneShotHttpBackend(OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model=_MODEL, transport=httpx.MockTransport(plain_handler),
+    ))
+    plain_binding = HostToolBinding(accept=lambda v: v, deadline=clock.monotonic() + 30.0)
+    raw_instructions = f"Review packet.\n{ONE_SHOT_SEARCH_GUIDANCE}"
+    try:
+        events = [ev async for ev in plain_backend.execute(
+            tmp_path, AgentRequest(
+                "go", instructions=raw_instructions, output=HostToolOutput(plain_schema, plain_binding),
+            ),
+        )]
+    finally:
+        await plain_backend.cancel()
+    req_ev = next(ev for ev in events if isinstance(ev, RequestEvent))
+    sent_sys = sent_bodies[0]["messages"][0]["content"]
+    assert req_ev.system_prompt == sent_sys
+    assert "need_more_context" not in (req_ev.system_prompt or "")
+    assert plain_binding.prompt_bytes == len(f"{sent_sys}go".encode())
+
+
+async def test_cancel_during_context_resolution_skips_turn2(tmp_path: Path) -> None:
+    import threading  # noqa: PLC0415
+
+    import anyio  # noqa: PLC0415
+
+    # cancel() racing turn-1 context_resolver must NOT proceed to turn 2 or reopen an HTTP client.
+    resolver_entered = threading.Event()
+    resolver_release = threading.Event()
+    http_calls = 0
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal http_calls
+        http_calls += 1
+        return _chat_response({
+            "targets": [], "claims": [],
+            "need_more_context": {"reason": "need helper", "paths": ["pkg/h.py"], "symbols": []},
+        })
+
+    def slow_resolver(_need: object, _tok: str, _budget_s: float | None = None) -> str:
+        resolver_entered.set()
+        resolver_release.wait(timeout=5.0)
+        return "fulfilled context"
+
+    cfg = OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model=_MODEL, transport=httpx.MockTransport(handler),
+    )
+    backend = OneShotHttpBackend(cfg, context_resolver=slow_resolver)
+    binding = HostToolBinding(accept=lambda v: v, deadline=clock.monotonic() + 30.0)
+
+    async def _run() -> list[Any]:
+        return [ev async for ev in backend.execute(
+            tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], binding)),
+        )]
+
+    task = asyncio.create_task(_run())
+    try:
+        assert await anyio.to_thread.run_sync(resolver_entered.wait, 5.0)
+    finally:
+        await backend.cancel()
+        resolver_release.set()
+        events = await task
+    assert http_calls == 1
+    assert [ev.code for ev in events if isinstance(ev, DiagnosticEvent)] == ["one_shot_escalated"]
+    assert len([ev for ev in events if isinstance(ev, TurnEndEvent)]) == 1
+
+
+def test_source_resolver_files_with_all_returns_empty_on_git_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``SourceResolver.files_with_all`` returns ``[]`` on timeout and ``Review.files_with_all`` does not cache it."""
+    from daydream.git.models import GitTimeoutError  # noqa: PLC0415
+    from daydream.review_stage_inputs import SourceResolver  # noqa: PLC0415
+
+    repo = tmp_path / "timeout_repo"
+    seed_feature_branch(repo, base={"a.py": "alpha = 1\n"}, feature={"a.py": "alpha = 2\n"})
+    review, _ = _review_from_repo(repo, tmp_path / "timeout_state")
+    try:
+        assert review.inputs.captured is not None
+        git_cls = type(review.inputs.captured.git)
+        real_run = git_cls.run
+        resolver = SourceResolver(review.subject, repo, {}, captured=review.inputs.captured)
+        calls = 0
+
+        def _timeout_once(self: object, *args: object, **kwargs: object) -> object:
+            nonlocal calls
+            calls += 1
+            if calls in {1, 2}:
+                raise GitTimeoutError("grep timed out")
+            return real_run(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(git_cls, "run", _timeout_once)
+        assert resolver.files_with_all("new", ["alpha"], timeout=0.05) == []
+        # Timed-out Review.files_with_all returns [] without caching so the next call retries and succeeds.
+        assert review.files_with_all("new", ["alpha"], timeout=0.05) == []
+        assert review.files_with_all("new", ["alpha"], timeout=5.0) == ["a.py"]
+        assert calls == 3
+        # Subsequent lookup hits the cached completed result without invoking git grep again.
+        assert review.files_with_all("new", ["alpha"], timeout=5.0) == ["a.py"]
+        assert calls == 3
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()
+
+
+async def test_reasoning_effort_identity_and_resolver_deadline_cap(tmp_path: Path) -> None:
+    """reasoning_effort flows into identity/settings, and context resolution respects binding.deadline."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from daydream.backends.openai_compat import ContextNeed  # noqa: PLC0415
+    from daydream.review_oneshot import OneShotOutcome, record_one_shot_settings  # noqa: PLC0415
+
+    cfg = OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model=_MODEL, reasoning_effort="high",
+        transport=httpx.MockTransport(lambda _r: _chat_response({
+            "targets": [], "claims": [],
+            "need_more_context": {"reason": "need", "paths": ["pkg/h.py"], "symbols": []},
+        })),
+    )
+    assert cfg.bind_identity()["reasoning_effort"] == "high"
+    settings: dict[str, Any] = {}
+    record_one_shot_settings(
+        settings, cfg, OneShotOutcome(settled=True, escalate=False, reason=None, stop=None), "discovery")
+    assert settings["one_shot"]["reasoning_effort"] == "high"
+
+    seen_budgets: list[float | None] = []
+
+    def _cap_resolver(_need: ContextNeed, _tok: str, budget_s: float | None = None) -> str | None:
+        seen_budgets.append(budget_s)
+        return None
+
+    backend = OneShotHttpBackend(cfg, context_resolver=_cap_resolver)
+    binding = HostToolBinding(accept=lambda v: v, deadline=clock.monotonic() + 0.5)
+    try:
+        _ = [ev async for ev in backend.execute(
+            tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], binding)),
+        )]
+        assert len(seen_budgets) == 1
+        assert seen_budgets[0] is not None
+        assert 0.0 < seen_budgets[0] <= 0.5
+
+        expired = HostToolBinding(accept=lambda v: v, deadline=clock.monotonic() - 1.0)
+        assert await backend._resolve_followup(  # noqa: SLF001
+            1, ContextNeed(reason="x", paths=["a.py"]), "{}",
+            SimpleNamespace(binding=expired, request=AgentRequest("go")),  # type: ignore[arg-type]
+        ) is None
+        assert len(seen_budgets) == 1
+    finally:
+        await backend.cancel()
+
+
+async def test_plain_schema_without_instructions_rewrites_prompt_guidance(tmp_path: Path) -> None:
+    """When instructions=None and schema omits need_more_context, user-prompt search guidance is rewritten."""
+    from daydream.agent import run_agent  # noqa: PLC0415
+    from daydream.backends import RequestEvent  # noqa: PLC0415
+    from daydream.evidence.models import DaydreamPhase  # noqa: PLC0415
+
+    seen_bodies: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_bodies.append(json.loads(req.content))
+        return _chat_response({"answer": "ok"})
+
+    cfg = OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model=_MODEL, transport=httpx.MockTransport(handler),
+    )
+    backend = OneShotHttpBackend(cfg)
+    plain_schema: dict[str, Any] = {
+        "type": "object", "properties": {"answer": {"type": "string"}},
+        "required": ["answer"], "additionalProperties": False,
+    }
+    binding = HostToolBinding(accept=lambda v: v, deadline=clock.monotonic() + 30.0)
+    try:
+        await run_agent(
+            backend, tmp_path, "Summarize packet.", phase=DaydreamPhase.REVIEW,
+            output_schema=plain_schema, read_only=True, persist_session=False, host_tools=binding,
+        )
+        assert binding.accepted_result == {"answer": "ok"}
+        user_msg = seen_bodies[0]["messages"][1]["content"]
+        assert "need_more_context" not in user_msg
+        assert "Answer directly from the supplied packet." in user_msg
+        binding2 = HostToolBinding(accept=lambda v: v, deadline=clock.monotonic() + 30.0)
+        req2 = AgentRequest(f"Summarize.\n\n{ONE_SHOT_SEARCH_GUIDANCE}", output=HostToolOutput(plain_schema, binding2))
+        events = [ev async for ev in backend.execute(tmp_path, req2)]
+        req_events = [ev for ev in events if isinstance(ev, RequestEvent)]
+        assert len(req_events) == 1
+        assert "need_more_context" not in req_events[0].prompt
+        assert req_events[0].system_prompt is None
+    finally:
+        await backend.cancel()
+
+async def test_slow_stream_hits_total_wall_deadline(tmp_path: Path) -> None:
+    """Slow-streaming HTTP body exceeding binding.deadline aborts at total wall deadline with deadline_expired."""
+    from daydream.host_tools import HostToolFatal  # noqa: PLC0415
+
+    class _SlowStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for _ in range(20):
+                yield b" "
+                await asyncio.sleep(0.05)
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=_SlowStream(), headers={"content-type": "application/json"})
+
+    cfg = OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model=_MODEL, timeout_s=5.0,
+        transport=httpx.MockTransport(handler),
+    )
+    backend = OneShotHttpBackend(cfg)
+    binding = HostToolBinding(accept=lambda v: v, deadline=clock.monotonic() + 0.12)
+    try:
+        with pytest.raises(HostToolFatal) as exc_info:
+            _ = [ev async for ev in backend.execute(
+                tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], binding)),
+            )]
+    finally:
+        await backend.cancel()
+    assert exc_info.value.code == "deadline_expired"
+
+
+
+async def test_custom_schema_with_need_more_context_returns_raw_dict(tmp_path: Path) -> None:
+    """Non-review one-shot schema declaring need_more_context bypasses committed-review Pydantic coercion."""
+    seen_bodies: list[dict[str, Any]] = []
+    custom_payload: dict[str, object] = {
+        "diagram": "sequenceDiagram\n  A->>B: hi", "need_more_context": {"note": "optional"},
+    }
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_bodies.append(json.loads(req.content))
+        return _chat_response(custom_payload)
+
+    custom_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "diagram": {"type": "string"},
+            "need_more_context": {"type": ["object", "null"], "properties": {"note": {"type": "string"}}},
+        },
+        "required": ["diagram", "need_more_context"],
+        "additionalProperties": False,
+    }
+    cfg = OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model=_MODEL, transport=httpx.MockTransport(handler),
+    )
+    backend = OneShotHttpBackend(cfg)
+    binding = HostToolBinding(accept=lambda v: v, deadline=clock.monotonic() + 30.0)
+    try:
+        _ = [ev async for ev in backend.execute(
+            tmp_path,
+            AgentRequest(
+                "go", instructions=f"Build diagram.\n{ONE_SHOT_SEARCH_GUIDANCE}",
+                output=HostToolOutput(custom_schema, binding),
+            ),
+        )]
+    finally:
+        await backend.cancel()
+    assert binding.accepted_result == custom_payload
+    assert "need_more_context" not in seen_bodies[0]["messages"][0]["content"]
+
+
+def test_fulfill_old_side_word_window_and_frozen_source_cache(tmp_path: Path) -> None:
+    """Fulfillment resolves removed old-side AST defs, word-window constants, and FrozenSourceCache bounds."""
+    from daydream.review_stage_inputs import FrozenSourceCache  # noqa: PLC0415
+
+    # 1. Removed symbol resolves from side="old" AST; module constant skips import_ranges via word window.
+    old_blobs = {"gone.py": "def retired_rule(v: int) -> int:\n    return v * 2\n"}
+    new_blobs = {
+        "api.py": "from cfg import MAX_RETRIES\n",
+        "cfg.py": "MAX_RETRIES = 5\n",
+        "huge.py": ("# " + ("x" * 98) + "\n") * 2800 + "def giant() -> int:\n    return 1\n",
+    }
+    resolved = fulfill_context_need(
+        tmp_path, [], ["retired_rule", "MAX_RETRIES", "giant"],
+        read_side=lambda side, p: (old_blobs if side == "old" else new_blobs).get(p),
+        find_files=lambda words: [p for p, body in new_blobs.items() if words[0] in body],
+        changed_files=("api.py",), old_files=("gone.py",), token="tok",
+    )
+    assert resolved is not None
+    assert "def retired_rule" in resolved
+    assert '"side":"old"' in resolved
+    assert "MAX_RETRIES = 5" in resolved
+    assert "from cfg import MAX_RETRIES" not in resolved
+    assert "huge.py" not in resolved
+
+    # 2. FrozenSourceCache handles max_entries=0, eviction, ASCII-only keys, and invalid grep words safely.
+    repo = tmp_path / "cache_repo"
+    seed_feature_branch(
+        repo,
+        base={"a.py": "ss = 1\n", "b.py": "bb = 1\n"},
+        feature={"a.py": "ss = 2\n", "b.py": "bb = 2\n"},
+    )
+    review, _ = _review_from_repo(repo, tmp_path / "cache_state")
+    try:
+        assert review.files_with_all("new", ["ss"]) == ["a.py"]
+        assert review.files_with_all("new", ["SS"]) == ["a.py"]
+        assert review.files_with_all("new", ["ß"]) == []
+        assert review.files_with_all("new", ["bad\x00word"]) == []
+        zero = FrozenSourceCache(review.subject, repo, captured=None, max_entries=0)
+        assert zero.source_text("new", "a.py", None) == "ss = 2\n"
+        tiny = FrozenSourceCache(review.subject, repo, captured=None, max_entries=1)
+        assert tiny.source_text("new", "a.py", None) == "ss = 2\n"
+        assert tiny.source_text("new", "b.py", None) == "bb = 2\n"
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()

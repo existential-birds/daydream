@@ -592,23 +592,30 @@ migration paths, string literals in code included, that reaches two of the trans
 strongly locked tables in the reverse order is cited as `context` blocks holding its exact
 lines. `settings.migration_lock_diagnostics` counts the diagnostics.
 
-An embedder may also opt into a stateless single-turn fast path via
+An embedder may also opt into a stateless 1–2 turn fast path via
 `CommittedReviewRequest.one_shot` ([`OneShotConfig`](../daydream/backends/openai_compat.py);
 default `None`, leaving the multi-turn loop unchanged). `daydream/backends/openai_compat.py`
 is strictly lazy (`daydream/backends/__init__.py` never imports it and `httpx` loads only on
-execute) and requires an `https` or loopback `http` endpoint with no embedded credentials,
-query, or fragment. A dispatch uses `OneShotHttpBackend` only when it is a non-incremental
-single-batch `discovery` (`config.discovery=True`, `supply=True`, at most `<= 16` and
-`max_discovery_targets` targets, diff bytes within `max_discovery_bytes`, and no current or
-pre-rename (`diff_old_paths`) `path_is_hard_denied` file) or a non-incremental `challenge`
-(`config.challenge=True`, `1..16` assigned claims, all pre-inlined with no `omitted_claims`
-marker). The one-shot request sends one strict `json_schema` completion with zero tools and
-`ONE_SHOT_SEARCH_GUIDANCE`, streaming the HTTP response body up to
-`ONE_SHOT_MAX_RESPONSE_BYTES` (512 KiB) and recording `daydream.run.v6` evidence
-(`RequestEvent`, `UsageEvent`, `ToolStartEvent`/`ToolResultEvent`, `DiagnosticEvent`,
-`TurnEndEvent`, `ResultEvent`). Returning a non-null `need_more_context` object or a
-rejected/oversized/unparsable HTTP response leaves undecided work unaccepted (partial submissions retain admitted items and release only undecided targets/claims without
-settling the assignment), records
+execute), maintains one shared HTTP/2 connection-pooled `httpx.AsyncClient` per review (closed
+cleanly on review end), forwards optional `reasoning_effort` (`reasoning` for OpenRouter,
+`reasoning_effort` for OpenAI-compatible endpoints), and requires an `https` or loopback `http`
+endpoint with no embedded credentials, query, or fragment. A dispatch uses `OneShotHttpBackend`
+only when it is a non-incremental single-batch `discovery` (`config.discovery=True`, `supply=True`,
+at most `<= 16` and `max_discovery_targets` targets, diff bytes within `max_discovery_bytes`
+[default 32 KiB], and no current or pre-rename (`diff_old_paths`) `path_is_hard_denied` file) or a
+non-incremental `challenge` (`config.challenge=True`, `1..16` assigned claims, all pre-inlined with
+no `omitted_claims` marker). Turn 1 sends a strict `json_schema` completion with zero tools and
+`ONE_SHOT_SEARCH_GUIDANCE`, streaming up to `ONE_SHOT_MAX_RESPONSE_BYTES` (512 KiB) and recording
+`daydream.run.v6` evidence (`RequestEvent`, per-turn `UsageEvent`, `ToolStartEvent`/`ToolResultEvent`,
+`DiagnosticEvent`, `TurnEndEvent`, `ResultEvent`). When Turn 1 returns `need_more_context` with
+bounded `paths` or `symbols`, [`context_fulfillment.py`](../daydream/context_fulfillment.py)
+resolves those exact frozen blobs and tree-sitter definitions locally (enforcing path confinement,
+hard-deny exclusion, whole-line slicing, 6 KiB/block, and 24 KiB total) and sends a single stateless
+Turn 2 completion on the identical `[system, user]` message prefix (preserving KV prefix cache)
+with a host-token-framed follow-up message before escalating. Returning a non-null `need_more_context`
+on Turn 2 (or unresolvable requests) or a rejected/oversized/unparsable HTTP response leaves undecided
+work unaccepted (partial submissions retain admitted items and release only undecided targets/claims
+without settling the assignment), records
 `AttemptRecord(route="one_shot_escalated", settled=False, stop=None)`, and escalates inline to the
 multi-turn backend after atomically transferring undecided ownership and the ledger's balance,
 net charges, pooled reservation and deadline before releasing the old attempt; tool-

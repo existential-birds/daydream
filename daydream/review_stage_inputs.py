@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 from dataclasses import dataclass
 from itertools import count
 from typing import TYPE_CHECKING, Literal
@@ -36,7 +37,7 @@ from daydream.repository_paths import git_observed_path_is_confined
 from daydream.review_result import LocalSubject, WorktreeSubject, source_revision
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from daydream.committed_review_model import Side
@@ -259,12 +260,21 @@ class SourceResolver:
             self._lines[key] = contents.count(b"\n") + int(bool(contents) and not contents.endswith(b"\n"))
         return self._lines[key]
 
-    def read_utf8(self, side: Side, path: str) -> str | None:
-        """Frozen UTF-8 regular blob text at the side's pinned revision, or ``None`` if unavailable or binary."""
+    def require_utf8(self, side: Side, path: str) -> str | None:
+        """Frozen UTF-8 blob text (``None`` if absent/binary); raises ``GitError``/``OSError`` on storage failure."""
         try:
             raw = self._contents(side, path)
             return None if b"\x00" in raw else raw.decode("utf-8")
-        except (_UnfrozenWorktree, FrozenSourceRejected, PathAbsentError, UnicodeDecodeError, GitError, OSError):
+        except (FrozenSourceRejected, PathAbsentError, UnicodeDecodeError):
+            return None
+        except _UnfrozenWorktree as exc:
+            raise GitError("unfrozen worktree") from exc
+
+    def read_utf8(self, side: Side, path: str) -> str | None:
+        """Frozen UTF-8 regular blob text at the side's pinned revision, or ``None`` if unavailable or binary."""
+        try:
+            return self.require_utf8(side, path)
+        except (GitError, OSError):
             return None
 
     def pinned(self, side: str) -> tuple[GitRepo, str]:
@@ -290,17 +300,100 @@ class SourceResolver:
         """Read one frozen source blob without live fallback; raises ``_UnfrozenWorktree`` or ``GitError``."""
         return read_blob(*self.pinned(side), path)
 
-    def files_with_all(self, side: str, words: Sequence[str]) -> list[str]:
-        """Text blobs at the side's pinned revision holding every word (case-insensitive); [] when unavailable."""
-        try:
-            git, revision = self.pinned(side)
-        except (_UnfrozenWorktree, GitError):
+    def require_files_with_all(self, side: str, words: Sequence[str], *, timeout: float = 60.0) -> list[str]:
+        """Text blobs at the side's pinned revision holding every word; raises ``GitError`` if unavailable/timed out."""
+        if not words or timeout <= 0:
+            raise GitError("frozen grep unavailable")
+        if not all(_valid_grep_word(word) for word in words):
             return []
         patterns = [arg for word in words for arg in ("-e", word)]
+        try:
+            git, revision = self.pinned(side)
+        except _UnfrozenWorktree as exc:
+            raise GitError("unfrozen worktree") from exc
         found = git.run("grep", "-l", "-z", "-I", "-i", "-w", "-F", "--all-match", *patterns, revision, "--",
-                        timeout=60)
+                        timeout=timeout)
+        if found.returncode not in {0, 1}:
+            raise GitError(f"git grep failed with exit code {found.returncode}")
         return [os.fsdecode(item).removeprefix(f"{revision}:") for item in found.stdout.split(b"\0")
                 if item and found.returncode == 0]
 
+    def files_with_all(self, side: str, words: Sequence[str], *, timeout: float = 60.0) -> list[str]:
+        """Text blobs at the side's pinned revision holding every word (case-insensitive); [] when unavailable."""
+        if not words or timeout <= 0:
+            return []
+        try:
+            return self.require_files_with_all(side, words, timeout=timeout)
+        except GitError:
+            return []
+
     def _contents(self, side: str, path: str) -> bytes:
         return blob_bytes(self.read_captured(side, path))[1]
+
+
+def _valid_grep_word(word: str) -> bool:
+    if not word or "\x00" in word or "\n" in word or "\r" in word:
+        return False
+    try:
+        word.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+class FrozenSourceCache:
+    """Thread-safe bounded cache of frozen UTF-8 blobs and word-search results, keyed by snapshot."""
+
+    def __init__(self, subject: AnalyzedSubject, root: Path, captured: IsolatedRepo | None,
+                 *, max_entries: int = 256) -> None:
+        self._subject, self._root, self._captured, self._max = subject, root, captured, max_entries
+        self._lock = threading.Lock()
+        self._resolver_cache: tuple[str | None, SourceResolver] | None = None
+        self._text: dict[tuple[str, str, str | None], str | None] = {}
+        self._files: dict[tuple[str, tuple[str, ...], str | None], list[str]] = {}
+
+    def _resolver(self, snapshot: str | None) -> SourceResolver:
+        with self._lock:
+            if self._resolver_cache is None or self._resolver_cache[0] != snapshot:
+                self._resolver_cache = (snapshot, SourceResolver(
+                    self._subject, self._root, {}, captured=self._captured, worktree_snapshot=snapshot))
+            return self._resolver_cache[1]
+
+    def _cached[K, V](self, cache: dict[K, V], key: K, compute: Callable[[], V]) -> V:
+        if self._max <= 0:
+            return compute()
+        with self._lock:
+            if key in cache:
+                return cache[key]
+        value = compute()
+        with self._lock:
+            if key not in cache:
+                if len(cache) >= self._max:
+                    cache.pop(next(iter(cache)))
+                cache[key] = value
+        return value
+
+    def source_text(self, side: Side, path: str, snapshot: str | None) -> str | None:
+        """Frozen UTF-8 regular blob text for *path* on *side* (cached per snapshot), or ``None`` if unavailable."""
+        try:
+            return self._cached(self._text, (side, path, snapshot),
+                                lambda: self._resolver(snapshot).require_utf8(side, path))
+        except (GitError, OSError):
+            return None
+
+    def files_with_all(
+        self, side: Side, words: Sequence[str], snapshot: str | None, *, timeout: float = 60.0,
+    ) -> list[str]:
+        """Frozen text blobs on *side* holding every word (cached per snapshot); [] if frozen search fails."""
+        norm = tuple(sorted({word.translate(_ASCII_LOWER) for word in words}))
+        if not norm or timeout <= 0:
+            return []
+        try:
+            return [*self._cached(
+                self._files, (side, norm, snapshot),
+                lambda: self._resolver(snapshot).require_files_with_all(side, words, timeout=timeout))]
+        except (GitError, OSError):
+            return []
