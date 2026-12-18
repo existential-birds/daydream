@@ -398,6 +398,17 @@ async def test_bridge_guards_and_prior_round_robin_in_triage_and_dedup(tmp_path:
         await h.dedup_confirmed_claims(review, BudgetLedger("root", limit=10))
         assert sorted(c.title for c in review.findings()) == ["Bug 1", "Bug 2"]
 
+        # 1b. Reverse order: higher-ranked C (att:2) ahead of A & B (att:1) absorbs at most one in both text & S1.
+        for use_s1, claims in ((False, ("Same defect.", "Same defect.", "Same defect.")),
+                               (True, ("Alpha1.", "Beta2.", "Gamma3."))):
+            review.claims.clear()
+            _add_confirmed(review, 1, attempt_id="att:2", claim=claims[0], trigger="T1.", consequence="C1.")
+            _add_confirmed(review, 2, attempt_id="att:1", claim=claims[1], trigger="T2.", consequence="C2.")
+            _add_confirmed(review, 3, attempt_id="att:1", claim=claims[2], trigger="T3.", consequence="C3.")
+            await hooks.System1Hooks(client=client if use_s1 else None).dedup_confirmed_claims(
+                review, BudgetLedger("root", limit=10))
+            assert sorted(c.title for c in review.findings()) == ["Bug 1", "Bug 3"]
+
         # 2. Revised bridge B drops edges (A, B) and (B, C) so A and C are not falsely kept clustered.
         settings: dict[str, Any] = {}
         t1 = tri.ClaimTriage(1, 0.05, 0.5, "medium")

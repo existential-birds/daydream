@@ -139,19 +139,26 @@ def _confirmed_attempt(claim: Claim) -> str | None:
                  if v.revision == claim.revision and v.verdict == "confirmed"), None)
 
 
-def _same_group_pairs(group: Sequence[Claim], paths: Collection[str]) -> Iterator[tuple[Claim, Claim]]:
+def _attempt_tag(claim: Claim) -> str:
+    return _confirmed_attempt(claim) or ""
+
+
+def _same_group_pairs(
+    group: Sequence[Claim], paths: Collection[str], attempts: Mapping[str, set[str]],
+) -> Iterator[tuple[Claim, Claim]]:
     return ((group[i], group[i + gap]) for gap in range(1, len(group)) for i in range(len(group) - gap)
             if (_ranges_overlap(group[i], group[i + gap], paths)
-                and _confirmed_attempt(group[i]) != _confirmed_attempt(group[i + gap])))
+                and not (attempts[group[i].uid] & attempts[group[i + gap].uid])))
 
 
 def _cross_attempt_same_file_pairs(
     keepers: Sequence[Claim], limit: int, file_paths: Mapping[str, frozenset[str]],
+    attempts: Mapping[str, set[str]],
 ) -> list[tuple[Claim, Claim]]:
     groups: dict[tuple[str, str | None], list[Claim]] = {}
     for claim in keepers:
         groups.setdefault((claim.payload.file, claim.payload.rule_id), []).append(claim)
-    streams = [_same_group_pairs(g, file_paths.get(file, frozenset({file})))
+    streams = [_same_group_pairs(g, file_paths.get(file, frozenset({file})), attempts)
                for (file, _), g in groups.items() if len(g) >= 2]
     return list(islice((p for slot in zip_longest(*streams) for p in slot if p is not None), limit))
 
@@ -163,9 +170,8 @@ def _uf_root(parent: dict[str, str], uid: str) -> str:
     return uid
 
 
-def _pair_compatible(left: Claim, right: Claim, file_paths: Mapping[str, frozenset[str]]) -> bool:
-    paths = file_paths.get(left.payload.file, frozenset({left.payload.file}))
-    return _confirmed_attempt(left) != _confirmed_attempt(right) and _ranges_overlap(left, right, paths)
+def _pair_overlaps(left: Claim, right: Claim, file_paths: Mapping[str, frozenset[str]]) -> bool:
+    return _ranges_overlap(left, right, file_paths.get(left.payload.file, frozenset({left.payload.file})))
 
 
 def _dup_prob(outcome: DecisionOutcome) -> float | None:
@@ -188,19 +194,23 @@ def _retained_duplicate_edges(prev: ChallengeTriagePlan | None, retriaged: set[s
 def _apply_semantic_dedup(
     review: Review, keepers: Sequence[Claim], pairs: Sequence[tuple[Claim, Claim]],
     outcomes: Sequence[DecisionOutcome], file_paths: Mapping[str, frozenset[str]],
+    attempts: Mapping[str, set[str]],
 ) -> None:
-    by_uid = {c.uid: c for c in keepers}
-    rank, parent, probs = {c.uid: idx for idx, c in enumerate(keepers)}, dict[str, str](), dict[str, float]()
+    by_uid, rank = {c.uid: c for c in keepers}, {c.uid: idx for idx, c in enumerate(keepers)}
+    parent, probs = dict[str, str](), dict[str, float]()
+    comp_attempts = {c.uid: set(attempts[c.uid]) for c in keepers}
     for (keeper, candidate), outcome in zip(pairs, outcomes, strict=True):
         if (prob := _dup_prob(outcome)) is None:
             continue
         rk, rc = _uf_root(parent, keeper.uid), _uf_root(parent, candidate.uid)
         winner, loser = (rk, rc) if rank[rk] < rank[rc] else (rc, rk)
-        if rk != rc and _pair_compatible(by_uid[winner], by_uid[loser], file_paths):
+        if (rk != rc and not (comp_attempts[winner] & comp_attempts[loser])
+                and _pair_overlaps(by_uid[winner], by_uid[loser], file_paths)):
             parent[loser], probs[loser] = winner, max(probs.get(loser, 0.0), prob)
+            comp_attempts[winner] |= comp_attempts[loser]
     for claim in keepers:
         if ((canonical := _uf_root(parent, claim.uid)) != claim.uid
-                and _pair_compatible(by_uid[canonical], claim, file_paths)):
+                and _pair_overlaps(by_uid[canonical], claim, file_paths)):
             review.mark_confirmed_duplicate(
                 claim.uid, duplicate_of=canonical,
                 grounds=f"confirmed_set_dedup: semantic duplicate of {canonical} (p={probs[claim.uid]:.3f})")
@@ -354,31 +364,33 @@ class System1Hooks:
         confirmed = sorted(review.findings(), key=lambda c: (SEVERITY_RANK[c.payload.severity], c.id))
         if len(confirmed) < 2:
             return
-        file_paths = _target_paths(review)
+        file_paths, attempts = _target_paths(review), dict[str, set[str]]()
         keepers: list[Claim] = []
         for candidate in confirmed:
-            cand_attempt = _confirmed_attempt(candidate)
+            cand_tag = _attempt_tag(candidate)
             paths = file_paths.get(candidate.payload.file, frozenset({candidate.payload.file}))
-            dup_of = next((k for k in keepers if _confirmed_attempt(k) != cand_attempt
+            dup_of = next((k for k in keepers if cand_tag not in attempts[k.uid]
                            and _is_text_duplicate(k, candidate, paths)), None)
             if dup_of is not None:
+                attempts[dup_of.uid].add(cand_tag)
                 review.mark_confirmed_duplicate(
                     candidate.uid, duplicate_of=dup_of.uid,
                     grounds=f"confirmed_set_dedup: restates confirmed finding {dup_of.uid}")
             else:
                 keepers.append(candidate)
-        await self._dedup_confirmed_system1(review, ledger, keepers, file_paths)
+                attempts[candidate.uid] = {cand_tag}
+        await self._dedup_confirmed_system1(review, ledger, keepers, file_paths, attempts)
 
     async def _dedup_confirmed_system1(
         self, review: Review, ledger: BudgetLedger, keepers: Sequence[Claim],
-        file_paths: Mapping[str, frozenset[str]],
+        file_paths: Mapping[str, frozenset[str]], attempts: Mapping[str, set[str]],
     ) -> None:
         """Optional sub-second System 1 semantic dedup for same-file pairs from distinct challenge attempts."""
         if self.client is None:
             return
         from daydream.system1_triage import MAX_DUPLICATE_PAIRS, duplicate_pair_item  # noqa: PLC0415
 
-        if not (capped := _cross_attempt_same_file_pairs(keepers, MAX_DUPLICATE_PAIRS, file_paths)):
+        if not (capped := _cross_attempt_same_file_pairs(keepers, MAX_DUPLICATE_PAIRS, file_paths, attempts)):
             return
         remaining_s = ledger.remaining_s()
         budget_s = _DEDUP_S1_BUDGET_S if remaining_s is None else min(_DEDUP_S1_BUDGET_S, remaining_s)
@@ -388,7 +400,7 @@ class System1Hooks:
                  for left, right in capped]
         async with phase_scope(DaydreamPhase.CHALLENGE, stage="system1-confirmed-dedup"):
             outcomes = await ready.evaluate_many(items, phase=DaydreamPhase.CHALLENGE, session_id=review.run_id)
-        _apply_semantic_dedup(review, keepers, capped, outcomes, file_paths)
+        _apply_semantic_dedup(review, keepers, capped, outcomes, file_paths, attempts)
 
     def challenge_groups(self, allowances: Mapping[str, int], sizes: Mapping[str, int], *, has_fast: bool,
                          available: Mapping[str, int], max_bytes: int) -> list[dict[str, int]] | None:
