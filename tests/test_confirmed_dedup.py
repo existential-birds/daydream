@@ -320,6 +320,17 @@ async def test_semantic_dedup_range_guard_and_interleaved_cross_wave_pairs(tmp_p
         assert len(seen_pairs) == 16
         assert sum(1 for a, _ in seen_pairs if a.startswith("P")) == 8
         assert sum(1 for a, _ in seen_pairs if a.startswith("N")) == 8
+
+        # Semantic confirmed dedup round-robins keepers so keepers[0] cannot starve later duplicate pairs.
+        review.claims.clear()
+        seen_pairs.clear()
+        for i in range(1, 19):
+            _add_confirmed(review, i, line=2, start=1, end=3, attempt_id=f"challenge:{i}",
+                           claim=f"Alpha{i} mismatch.", trigger=f"Trig{i}.", consequence=f"Cons{i}.")
+        await hooks.System1Hooks(client=client).dedup_confirmed_claims(review, BudgetLedger("root", limit=10))
+        assert len(seen_pairs) == 16
+        assert any(a != "Bug 1" for a, _ in seen_pairs)
+        assert ("Bug 2", "Bug 3") in seen_pairs
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()

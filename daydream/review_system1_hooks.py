@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import asdict, dataclass, field
-from itertools import islice
+from itertools import islice, zip_longest
 from typing import TYPE_CHECKING
 
 from daydream.config import system1_flag_enabled
@@ -22,7 +22,7 @@ from daydream.repository_paths import path_is_hard_denied
 from daydream.severity import SEVERITY_RANK
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Collection, Iterator, Mapping, Sequence
 
     from pydantic import JsonValue
 
@@ -155,13 +155,18 @@ def _confirmed_attempt(claim: Claim) -> str | None:
                  if v.revision == claim.revision and v.verdict == "confirmed"), None)
 
 
+def _same_group_pairs(group: Sequence[Claim]) -> Iterator[tuple[Claim, Claim]]:
+    return ((group[i], group[i + gap]) for gap in range(1, len(group)) for i in range(len(group) - gap)
+            if (_ranges_overlap(group[i], group[i + gap])
+                and _confirmed_attempt(group[i]) != _confirmed_attempt(group[i + gap])))
+
+
 def _cross_attempt_same_file_pairs(keepers: Sequence[Claim], limit: int) -> list[tuple[Claim, Claim]]:
-    return list(islice(
-        ((left, right) for idx, left in enumerate(keepers) for right in keepers[idx + 1:]
-         if (left.payload.file == right.payload.file and left.payload.rule_id == right.payload.rule_id
-             and _ranges_overlap(left, right) and _confirmed_attempt(left) != _confirmed_attempt(right))),
-        limit,
-    ))
+    groups: dict[tuple[str, str | None], list[Claim]] = {}
+    for claim in keepers:
+        groups.setdefault((claim.payload.file, claim.payload.rule_id), []).append(claim)
+    streams = [_same_group_pairs(g) for g in groups.values() if len(g) >= 2]
+    return list(islice((p for slot in zip_longest(*streams) for p in slot if p is not None), limit))
 
 
 @dataclass
