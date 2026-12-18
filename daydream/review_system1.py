@@ -122,6 +122,9 @@ type RiskTier = Literal["mechanical", "low", "medium", "high_critical"]
 _RISK_TIERS: Mapping[str, RiskTier] = {
     "mechanical": "mechanical", "low": "low", "medium": "medium", "high_critical": "high_critical",
 }
+_RISK_TIER_RANK: Mapping[RiskTier, int] = {
+    "high_critical": 0, "medium": 1, "low": 2, "mechanical": 3,
+}
 
 
 @dataclass(frozen=True)
@@ -225,14 +228,28 @@ class ReviewPrefetchHints:
         triage = self.target_triages.get(target)
         return UNSCORED_NEUTRAL_RISK if triage is None else triage.risk_score
 
+    def _tier_rank(self, target: str) -> int:
+        triage = self.target_triages.get(target)
+        if triage is None:
+            return _RISK_TIER_RANK["medium"]
+        if triage.hard_denied or triage.injection_flagged:
+            return 0
+        return _RISK_TIER_RANK[triage.risk_tier]
+
     def order_targets(self, targets: Sequence[str], inventory_index: Mapping[str, int]) -> tuple[str, ...]:
         """Highest risk first; inventory order on ties or when unscored."""
         if not self.target_triages:
             return tuple(targets)
         return tuple(sorted(targets, key=lambda target: (-self._risk(target), inventory_index.get(target, 0))))
 
-    def group_priority(self, targets: Sequence[str], fallback_index: int) -> tuple[float, int]:
-        return (-max(map(self._risk, targets), default=0.0) if self.target_triages else 0.0, fallback_index)
+    def group_priority(
+        self, targets: Sequence[str], fallback_index: int, *, diff_bytes: int = 0,
+    ) -> tuple[int, int, float, int]:
+        """Hybrid ``(risk_tier_rank, -diff_bytes, -max_risk, fallback_index)`` (LPT within priority band)."""
+        if not self.target_triages:
+            return (0, -diff_bytes, 0.0, fallback_index)
+        tier = min((self._tier_rank(target) for target in targets), default=_RISK_TIER_RANK["medium"])
+        return (tier, -diff_bytes, -max(map(self._risk, targets), default=0.0), fallback_index)
 
     def is_fast_tier_group(self, targets: Sequence[str]) -> bool:
         return bool(targets) and all((t := self.target_triages.get(target)) is not None and t.qualifies_for_fast_tier()

@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Concurrent multi-batch discovery (`B >= 2`) and risk/LPT batch ordering:**
+  - Lowered the decomposition threshold in `ScheduleBudgets.carve()` from `B > 4` to `B >= 2` whenever `I - X >= MIN_WORK_CALLS * B` (preserving the single-batch fast path for `B == 1`), so 2–4 batch PRs immediately fan out concurrently across the shared `CapacityGate`.
+  - Ordered decomposed discovery batches by hybrid `(risk_tier, -diff_bytes)` (Longest-Processing-Time-first within each risk tier, prioritizing hard-denied paths first when System 1 is off) and extracted lazy `OneShotPool` management into `daydream/review_oneshot.py`.
 - **1–2 turn one-shot collapse:**
   - Pooled one shared HTTP/2 `httpx.AsyncClient` per review in `OneShotHttpBackend` (closed cleanly on review end), added automatic Turn-2 frozen context fulfillment for `need_more_context(paths, symbols)` on the identical `[system, user]` KV prefix before escalating to multi-turn, and raised default `OneShotConfig.max_discovery_bytes` to 32 KiB.
 - **Committed-review infrastructure fast path:**

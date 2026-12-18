@@ -16,6 +16,7 @@ from daydream.config import system1_flag_enabled
 from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase
 from daydream.redaction import redact_value
+from daydream.repository_paths import path_is_hard_denied
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -132,10 +133,16 @@ class System1Hooks:
         return list(self.hints.order_targets(targets, {t: i for i, t in enumerate(review.targets)}))
 
     def order_batches(self, batches: Sequence[Sequence[str]], review: Review) -> list[list[str]]:
+        """Order batches by hybrid ``(risk_tier, -diff_bytes)`` so largest/riskiest batches launch at t=0."""
         ordered = [self.order(batch, review) for batch in batches]
-        if (hints := self.hints) is None:
-            return ordered
-        return [batch for _, batch in sorted(enumerate(ordered), key=lambda p: hints.group_priority(p[1], p[0]))]
+        sizes = [sum(len(review.inputs.diffs[t].encode()) for t in batch) for batch in ordered]
+        if (hints := self.hints) is not None:
+            return [batch for _, batch in sorted(
+                enumerate(ordered), key=lambda p: hints.group_priority(p[1], p[0], diff_bytes=sizes[p[0]]))]
+        return [batch for _, batch in sorted(
+            enumerate(ordered),
+            key=lambda p: (0 if any(path_is_hard_denied(review.targets[t].file) for t in p[1]) else 1,
+                           -sizes[p[0]], p[0]))]
 
     async def cross_gate(self, review: Review, batches: Sequence[Sequence[str]], ledger: BudgetLedger,
                          settings: dict[str, JsonValue]) -> bool:
