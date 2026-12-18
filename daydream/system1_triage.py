@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from itertools import chain, combinations, islice
+from itertools import combinations, islice, zip_longest
 from typing import TYPE_CHECKING, Annotated, Literal
 
 import anyio
@@ -300,7 +300,8 @@ def _duplicate_pairs(claims: Sequence[ClaimView], prior: Sequence[ClaimView]) ->
     intra = (pair for group in by_file.values() for pair in combinations(group, 2))
     cross = ((left, right) for left in prior for right in claims
              if left.uid != right.uid and left.payload.file == right.payload.file)
-    return list(islice(chain(intra, cross), MAX_DUPLICATE_PAIRS))
+    interleaved = (pair for slot in zip_longest(intra, cross) for pair in slot if pair is not None)
+    return list(islice(interleaved, MAX_DUPLICATE_PAIRS))
 
 
 async def prepare_challenge_triage(  # noqa: PLR0913 -- explicit keyword-only challenge triage inputs

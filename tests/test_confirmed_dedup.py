@@ -280,3 +280,46 @@ async def test_scheduler_runs_confirmed_dedup_after_challenge(
     by_title = {c["title"]: c for c in sealed["claims"]}
     assert (by_title["Fast bug"]["disposition"], by_title["Full bug"]["disposition"]) == ("confirmed", "duplicate")
     assert by_title["Full bug"]["verdicts"][-1]["attempt_id"] == HOST_DEDUP_ATTEMPT
+
+
+async def test_semantic_dedup_range_guard_and_interleaved_cross_wave_pairs(tmp_path: Path) -> None:
+    """Semantic confirmed dedup enforces range overlap, and cross-wave pairs never starve behind intra-wave pairs."""
+    seed_feature_branch(repo := tmp_path / "guards",
+                        base={"a.py": "\n".join(f"x_{i} = {i}" for i in range(1, 60)) + "\n"},
+                        feature={"a.py": "x_1 = 99\n" + "\n".join(f"x_{i} = {i}" for i in range(2, 60)) + "\n"})
+    review, _ = _review_from_repo(repo, tmp_path / "guard_state")
+    try:
+        _add_confirmed(review, 1, line=2, start=1, end=3, attempt_id="challenge:1", claim="Bug at top.")
+        _add_confirmed(review, 2, line=50, start=49, end=51, attempt_id="challenge:2", claim="Bug at bottom.")
+        seen_pairs: list[tuple[str, str]] = []
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content)
+            if "is_duplicate" in body.get("questions", {}):
+                seen_pairs.append((body["state"]["claim_a"]["title"], body["state"]["claim_b"]["title"]))
+                ans: dict[str, Any] = {"is_duplicate": {"type": "noul", "noul": 0.99}, **_GUARD_OK}
+            else:
+                ans = {"obviously_invalid": {"type": "noul", "noul": 0.05},
+                       "needs_repo_search": {"type": "noul", "noul": 0.5},
+                       "severity": {"type": "choice", "choice": "medium"}, **_GUARD_OK}
+            return httpx.Response(200, json={"model": "s1-test", "answers": ans,
+                                             "usage": {"input_tokens": 5, "output_tokens": 2}})
+
+        client = _s1_client(_handler)
+        await hooks.System1Hooks(client=client).dedup_confirmed_claims(review, BudgetLedger("root", limit=10))
+        assert seen_pairs == []
+        assert [c.disposition for c in review.claims.values()] == ["confirmed", "confirmed"]
+
+        # 7 current-wave claims (21 intra combos) + 2 prior claims: cross-wave pairs are interleaved within cap 16.
+        cur = [{"uid": f"n{i}", "revision": 1, "title": f"N{i}",
+                "payload": {"file": "a.py", "line": i, "claim": f"c{i}", "trigger": "t"}} for i in range(7)]
+        prior = [{"uid": f"p{i}", "revision": 1, "title": f"P{i}",
+                  "payload": {"file": "a.py", "line": 100 + i, "claim": f"p{i}", "trigger": "t"}} for i in range(2)]
+        await tri.prepare_challenge_triage(client=client, repo=repo, pending_claims=cur,
+                                           diff_by_file=review.inputs.diffs, prior_claims=prior)
+        assert len(seen_pairs) == 16
+        assert sum(1 for a, _ in seen_pairs if a.startswith("P")) == 8
+        assert sum(1 for a, _ in seen_pairs if a.startswith("N")) == 8
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()

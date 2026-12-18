@@ -159,7 +159,7 @@ def _cross_attempt_same_file_pairs(keepers: Sequence[Claim], limit: int) -> list
     return list(islice(
         ((left, right) for idx, left in enumerate(keepers) for right in keepers[idx + 1:]
          if (left.payload.file == right.payload.file and left.payload.rule_id == right.payload.rule_id
-             and _sides_compatible(left, right) and _confirmed_attempt(left) != _confirmed_attempt(right))),
+             and _ranges_overlap(left, right) and _confirmed_attempt(left) != _confirmed_attempt(right))),
         limit,
     ))
 
