@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, model_validator
@@ -86,3 +87,44 @@ class UnavailableChangeSummary(StrictModel):
 type ConfidenceResult = Annotated[ScoredConfidence | UnscoredConfidence, Field(discriminator="kind")]
 type RiskResult = Annotated[RatedRisk | UnratedRisk, Field(discriminator="kind")]
 type ChangeSummaryResult = Annotated[BuiltChangeSummary | UnavailableChangeSummary, Field(discriminator="kind")]
+
+
+class ConfidenceScoreAnswer(StrictModel):
+    score: Annotated[int, Field(ge=0, le=4)]
+
+
+class RiskAnswer(StrictModel):
+    level: RiskLevel
+
+
+class FileAnswer(StrictModel):
+    path: RepoPath
+    description: Description
+
+
+class SummaryAnswer(StrictModel):
+    overview: Overview
+    key_changes: Annotated[list[Bullet], Field(min_length=1, max_length=CHANGE_SUMMARY_MAX_BULLETS)]
+    files: Annotated[list[FileAnswer], Field(min_length=1, max_length=CHANGE_SUMMARY_MAX_FILES)]
+
+
+class FileStat(StrictModel):
+    path: str
+    added_lines: int
+    removed_lines: int
+    binary: bool
+
+
+@dataclass(frozen=True, kw_only=True)
+class RequestedOutputs:
+    """Opt-in sealed generations, each off by default; none fails the review or changes its coverage."""
+    change_summary: bool = False
+    risk: bool = False
+    diagram: bool = False
+
+    def requested(self) -> frozenset[str]:
+        """The requested names, refusing a non-boolean switch."""
+        switches = {"change_summary": self.change_summary, "risk": self.risk, "diagram": self.diagram}
+        if any(type(flag) is not bool for flag in switches.values()):
+            raise ValueError("committed review change_summary, risk and diagram must be booleans")
+        return frozenset(name for name, on in switches.items() if on)

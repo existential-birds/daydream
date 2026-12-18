@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `OneShotConfig.reasoning_effort` (forwarding provider-appropriate `reasoning` / `reasoning_effort` wire fields on one-shot completions) and 2-shot frozen-blob `need_more_context(paths, symbols)` fulfillment (`daydream/context_fulfillment.py`).
+- `OneShotConfig.reasoning_effort` (forwarding provider-appropriate `reasoning` / `reasoning_effort` wire fields on one-shot completions), 2-shot frozen-blob `need_more_context(paths, symbols)` fulfillment (`daydream/context_fulfillment.py`), and deterministic tree-sitter coordinate-skeleton extraction for 1-shot grounded sequence diagrams (`daydream/review_diagram_skeleton.py`).
 - `CommittedReviewRequest.prepared_source` and `daydream.git.snapshot.validate_prepared_immutable_source`: optional single-pass `IsolatedRepo` handoff for hosted immutable reviews so callers that already unpacked and verified a frozen bundle can reuse it across precompilation, target cache keys, and `run_committed_review` without re-unbundling, while preserving confinement, inert Git environment, identity, and live integrity validation.
 
 ### Changed
@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Ordered decomposed discovery batches by hybrid `(risk_tier, -diff_bytes)` (Longest-Processing-Time-first within each risk tier, prioritizing hard-denied paths first when System 1 is off) and extracted lazy `OneShotPool` management into `daydream/review_oneshot.py`.
 - **1–2 turn one-shot collapse:**
   - Pooled one shared HTTP/2 `httpx.AsyncClient` per review in `OneShotHttpBackend` (closed cleanly on review end), added automatic Turn-2 frozen context fulfillment for `need_more_context(paths, symbols)` on the identical `[system, user]` KV prefix before escalating to multi-turn, and raised default `OneShotConfig.max_discovery_bytes` to 32 KiB.
+  - Switched eligible sequence diagrams to a 1-shot coordinate-skeleton completion (routing through the pooled `OneShotHttpBackend` when configured and not phase-overridden, falling back cleanly to the model backend and multi-turn exploration when skeleton extraction is insufficient) while preserving all grounding, single-repair, floor, and rendering invariants.
 - **Committed-review infrastructure fast path:**
   - Cached per-revision `git ls-tree -r -l` inventories and replaced per-file `git cat-file blob` spawns in `read_blob()` with a thread-safe persistent `git cat-file --batch` worker (`daydream/git/blob_reader.py`) with bounded EOF restart and explicit `IsolatedRepo.close()` teardown.
   - Replaced the `Review._checking` lock convoy with single-flight coalescing, propagated off-loop `McpHostEndpoint.admitted()` validation failures without synchronous event-loop fallback, and cached verified `.git/index` bytes in `IsolatedRepo.validate()` (with `--no-optional-locks` and upfront stat-cache population) while preserving full SHA-256 canonical `diff.patch` revalidation in `StageInputs.revalidate()`.

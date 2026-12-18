@@ -3,16 +3,29 @@
 from __future__ import annotations
 
 import copy
+import json
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
+import httpx
 import pytest
 
-from daydream import review_diagram
+from daydream import agent as real_agent, clock, review_diagram, review_diagram_skeleton, review_enrichments
+from daydream.backends.openai_compat import OneShotConfig, OneShotHttpBackend
+from daydream.committed_review import run_committed_review
 from daydream.git.models import GitError
-from daydream.review_diagram import CapturedHead, Grounder, SequenceSpec, eligible, render_sequence
-from tests.test_committed_review import GROUNDED, LAYERED, _message
+from daydream.review_budget import BudgetLedger
+from daydream.review_diagram import CapturedHead, Grounder, SequenceSpec, UnavailableDiagram, eligible, render_sequence
+from daydream.review_diagram_skeleton import extract_coordinate_skeleton, is_local_only_call
+from daydream.review_enrichments import Enrichments
+from daydream.tree_sitter_index import call_sites, index_for_path as real_index_for_path
+from tests.harness.git_helpers import seed_feature_branch
+from tests.harness.review_agent import Reviewer, install
+from tests.test_committed_review import GROUNDED, LAYERED, _message, request_for, sealed_of
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from daydream.git.snapshot import IsolatedRepo
 
 TREE = {**LAYERED, "vendor/client.lua": "local function fetch(items)\n  return http.get(items)\nend\n",
@@ -159,3 +172,305 @@ def test_eligibility_needs_code_files_across_modules_joined_by_an_import(
 def test_code_files_exclude_tests_unindexable_and_unchanged_paths() -> None:
     hunks = {"api/a.py": [(1, 2)], "tests/test_a.py": [(1, 1)], "README.md": [(1, 1)], "api/renamed.py": []}
     assert review_diagram.code_files(hunks) == ["api/a.py"]
+
+
+class _MapTree:
+    def __init__(self, files: dict[str, str], reads: list[str] | None = None) -> None:
+        self._files, self._reads = files, reads
+
+    def read(self, path: str) -> bytes | None:
+        if self._reads is not None:
+            self._reads.append(path)
+        return self._files[path].encode() if path in self._files else None
+
+
+def _by_path(skeleton: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    assert skeleton is not None
+    return {entry["path"]: entry for entry in cast("list[dict[str, Any]]", skeleton["files"])}
+
+
+def test_coordinate_skeleton_extracts_trims_budget_and_handles_local_vs_qualified_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    files = ["api/handlers.py", "service/orders.py", "store/db.py"]
+    graph = {"api/handlers.py": {"service/orders.py"}, "service/orders.py": {"store/db.py"}}
+    hunks = {"api/handlers.py": [(4, 7)], "service/orders.py": [(4, 7)], "store/db.py": [(1, 2)]}
+    by_path = _by_path(extract_coordinate_skeleton(Grounder(_Tree(), hunks), files, graph, hunks))
+    assert set(by_path) == set(files)
+    assert any((c["symbol"], c["line"]) == ("place_order", 6) for c in by_path["api/handlers.py"]["calls"])
+    assert any(b["line"] == 5 for b in by_path["api/handlers.py"]["branches"])
+    assert any((c["symbol"], c["line"]) == ("save", 6) for c in by_path["service/orders.py"]["calls"])
+    assert any((r["line"], r["symbol"]) == (2, "save") for r in by_path["store/db.py"]["returns"])
+
+    # Tight budget strips branches/text; ultra-tight returns None; text stripping rescues tight budgets.
+    monkeypatch.setattr(review_diagram_skeleton, "DIAGRAM_SKELETON_MAX_BYTES", 900)
+    trimmed = extract_coordinate_skeleton(Grounder(_Tree(), hunks), files, graph, hunks)
+    assert trimmed is not None
+    assert len(json.dumps(trimmed, separators=(",", ":")).encode("utf-8")) <= 900
+    monkeypatch.setattr(review_diagram_skeleton, "DIAGRAM_SKELETON_MAX_BYTES", 80)
+    assert extract_coordinate_skeleton(Grounder(_Tree(), hunks), files, graph, hunks) is None
+    monkeypatch.setattr(review_diagram_skeleton, "DIAGRAM_SKELETON_MAX_BYTES", 16 * 1024)
+
+    long_files = {"api/h.py": f"from svc.w import work\ndef go(p):\n    return work(p + '{'x' * 90}')\n",
+                  "svc/w.py": f"def work(v):\n    return v + '{'y' * 90}'\n"}
+    lg = Grounder(_MapTree(long_files), {"api/h.py": [(2, 3)]})
+    full = extract_coordinate_skeleton(lg, ["api/h.py"], {"api/h.py": {"svc/w.py"}}, {"api/h.py": [(2, 3)]})
+    assert full is not None
+    monkeypatch.setattr(review_diagram_skeleton, "DIAGRAM_SKELETON_MAX_BYTES",
+                        len(json.dumps(full, separators=(",", ":")).encode("utf-8")) - 40)
+    fitted = _by_path(extract_coordinate_skeleton(lg, ["api/h.py"], {"api/h.py": {"svc/w.py"}}, {"api/h.py": [(2, 3)]}))
+    assert all("text" not in item for entry in fitted.values() for k in ("calls", "returns") for item in entry[k])
+    monkeypatch.setattr(review_diagram_skeleton, "DIAGRAM_SKELETON_MAX_BYTES", 16 * 1024)
+
+    # Bare/self calls to locally defined symbols stay local; qualified calls cross files; same-line both survive.
+    shared = {"a/m.py": "def run():\n    helper()\n    return 1\ndef helper():\n    return 2\n",
+              "b/m.py": "def run():\n    return 3\ndef helper():\n    return 4\n"}
+    sh_hunks = {"a/m.py": [(1, 5)], "b/m.py": [(1, 5)]}
+    assert extract_coordinate_skeleton(Grounder(_MapTree(shared), sh_hunks), list(shared), {}, sh_hunks) is None
+    mixed_src = {
+        "a/m.py": (
+            "def entry(self, n):\n    return self.calc(n)\n"
+            "def calc(self, n):\n    if n > 0:\n        return self . calc(svc . calc(n - 1))\n    return n\n"
+        ),
+        "b/s.py": "def calc(n):\n    return n + 1\n",
+    }
+    mixed = _by_path(extract_coordinate_skeleton(
+        Grounder(_MapTree(mixed_src), {"a/m.py": [(3, 6)]}), ["a/m.py"], {"a/m.py": {"b/s.py"}}, {"a/m.py": [(3, 6)]}))
+    # Unchanged local caller (line 2) targeting changed local def `calc` survives; same-line local+qualified both stay.
+    line2 = [c["targets"] for c in mixed["a/m.py"]["calls"] if c["line"] == 2]
+    line5 = [c["targets"] for c in mixed["a/m.py"]["calls"] if c["line"] == 5]
+    assert line2 == [["a/m.py"]]
+    assert ["a/m.py"] in line5
+    assert ["a/m.py", "b/s.py"] in line5
+    assert extract_coordinate_skeleton(Grounder(_Tree(), {}), ["store/db.py"], {}, {}) is None
+    assert extract_coordinate_skeleton(Grounder(_Tree(), {}), files, graph, {}) is None
+
+    # Return count is capped by cross_calls + entrypoints (1 call + 0 entrypoints + 3 returns -> 2 < MIN_MESSAGES).
+    ret_heavy = {
+        "a/caller.py": "from b.svc import work\ndef entry():\n    return work()\n",
+        "b/svc.py": "def work():\n    if flag:\n        return 1\n    return 2\n",
+    }
+    ret_hunks = {"b/svc.py": [(1, 4)]}
+    assert extract_coordinate_skeleton(
+        Grounder(_MapTree(ret_heavy), ret_hunks), ["b/svc.py"], {"a/caller.py": {"b/svc.py"}}, ret_hunks,
+    ) is None
+
+
+def test_coordinate_skeleton_filters_non_code_hard_denied_and_oversize_blobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    huge = "def huge_fn():\n    return 1\n" + ("# " + "x" * 100 + "\n") * 2600
+    assert len(huge.encode()) > 256 * 1024
+    files = {
+        "api/handler.py": (
+            "from svc.worker import execute_job\n\n"
+            "def handle_request(payload: str) -> str:\n"
+            '    """Docstring:\n    if fake:\n        return execute_job(payload)\n    """\n'
+            "    # execute_job(payload)\n"
+            '    note = "— execute_job(payload)"; real = execute_job(payload)\n'
+            "    return real\n"
+        ),
+        "svc/worker.py": "def execute_job(item: str) -> str:\n    return item\n",
+        "auth/secret.py": "def sign_token(val: str) -> str:\n    return val\n",
+        "auth/tokens.py": "def verify_token(val: str) -> str:\n    return val\n",
+        "secrets/caller.py": "from api.handler import handle_request\ndef boot():\n    return handle_request('x')\n",
+        "big/generated.py": huge,
+        "big/caller.py": f"from api.handler import handle_request\ndef go():\n    return handle_request('b')\n{huge}",
+    }
+    reads, indexed = list[str](), list[str]()
+
+    def _spy_index(path: str, source: bytes) -> object:
+        indexed.append(path)
+        return real_index_for_path(path, source)
+
+    monkeypatch.setattr(review_diagram_skeleton, "index_for_path", _spy_index)
+    monkeypatch.setattr(review_diagram, "index_for_path", _spy_index)
+    hunks = {"api/handler.py": [(3, 10)], "svc/worker.py": [(1, 2)], "auth/secret.py": [(1, 2)],
+             "big/generated.py": [(1, 2)]}
+    by_path = _by_path(extract_coordinate_skeleton(
+        Grounder(_MapTree(files, reads), hunks),
+        ["api/handler.py", "svc/worker.py", "auth/secret.py", "big/generated.py"],
+        {"api/handler.py": {"svc/worker.py", "auth/tokens.py", "big/generated.py"}},
+        hunks, find_files=lambda _w: ["secrets/caller.py", "big/caller.py"],
+    ))
+    assert set(by_path) == {"api/handler.py", "svc/worker.py"}
+    assert not ({"auth/secret.py", "auth/tokens.py", "secrets/caller.py"} & set(reads))
+    assert not ({"big/generated.py", "big/caller.py"} & set(indexed))
+    handler = by_path["api/handler.py"]
+    assert ([c["line"] for c in handler["calls"]], [r["line"] for r in handler["returns"]], handler["branches"]) == (
+        [9], [10], [])
+
+
+def test_coordinate_skeleton_unchanged_callers_caps_and_external_calls_ground() -> None:
+    many = "\n".join(f"    execute_job('u{i}')" for i in range(15))
+    files = {
+        "api/handler.py": (
+            "from svc.worker import execute_job\n\n"
+            "def local_helper(v: str) -> str:\n    return v\n\n"
+            f"def handle_request(payload: str) -> str:\n{many}\n    return local_helper(payload)\n\n"
+            'if __name__ == "__main__":\n    handle_request("cli")\n'
+        ),
+        "svc/worker.py": (
+            "def execute_job(item: str) -> str:\n    n = len(item)\n"
+            "    row = db_client.execute('INSERT', n)\n    return str(row)\n"
+        ),
+        "cli/entry.py": "from api.handler import handle_request\ndef run_cli():\n    return handle_request('boot')\n",
+        "cli/__init__.py": "from api.handler import handle_request\n",
+        "other/shadow.py": "def handle_request():\n    return ''\ndef go():\n    return handle_request()\n",
+        "other/unrelated.py": "from third.mod import handle_request\ndef run(obj):\n    return obj.handle_request()\n",
+    }
+    hunks = {"api/handler.py": [(22, 25)], "svc/worker.py": [(1, 4)]}
+    grounder = Grounder(_MapTree(files), hunks)
+    by_path = _by_path(extract_coordinate_skeleton(
+        grounder, ["api/handler.py", "svc/worker.py"], {"api/handler.py": {"svc/worker.py"}}, hunks,
+        find_files=lambda _w: ["cli/entry.py", "cli/__init__.py", "other/shadow.py", "other/unrelated.py"],
+    ))
+    assert "cli/entry.py" in by_path
+    assert not ({"cli/__init__.py", "other/shadow.py", "other/unrelated.py"} & set(by_path))
+    calls = {c["line"]: c for c in by_path["api/handler.py"]["calls"]}
+    assert (calls[22]["targets"], calls[25]["enclosing"], calls[25]["targets"]) == (
+        ["api/handler.py"], None, ["api/handler.py"])
+    svc_calls = {c["symbol"]: c for c in by_path["svc/worker.py"]["calls"]}
+    assert (svc_calls["execute"]["line"], svc_calls["execute"]["external"], svc_calls["execute"]["targets"]) == (
+        3, True, [])
+    assert not ({"len", "str"} & set(svc_calls))
+
+    spec = SequenceSpec.model_validate({
+        "participants": [
+            {"name": "Client", "kind": "external", "files": []},
+            {"name": "API", "kind": "internal", "files": ["api/handler.py"]},
+            {"name": "Worker", "kind": "internal", "files": ["svc/worker.py"]},
+            {"name": "DB", "kind": "external", "files": []},
+        ],
+        "messages": [
+            _message("Client>API", "handle_request", "api/handler.py:6", "handle_request"),
+            _message("API>Worker", "execute_job", "api/handler.py:7", "execute_job"),
+            _message("Worker>DB", "execute", "svc/worker.py:3", "execute"),
+        ],
+        "blocks": [],
+    })
+    grounding = grounder.ground(spec)
+    assert (grounding.rejected, grounding.omitted, len(grounding.spec.messages)) == ([], [], 3)
+
+    def _boom(_words: object) -> NoReturn:
+        raise GitError("grep failed")
+
+    assert extract_coordinate_skeleton(
+        grounder, ["api/handler.py", "svc/worker.py"], {"api/handler.py": {"svc/worker.py"}}, hunks, find_files=_boom,
+    ) is not None
+
+    # Tight caller_deadline stops unchanged-caller search before invoking find_files.
+    grep_calls: list[object] = []
+
+    def _record_grep(words: object) -> list[str]:
+        grep_calls.append(words)
+        return ["cli/entry.py"]
+
+    assert extract_coordinate_skeleton(
+        grounder, ["api/handler.py", "svc/worker.py"], {"api/handler.py": {"svc/worker.py"}}, hunks,
+        find_files=_record_grep, caller_deadline=clock.monotonic() - 1.0,
+    ) is not None
+    assert grep_calls == []
+
+
+def test_is_local_only_call_classifies_self_super_and_collaborator_receivers() -> None:
+    def _classify(path: str, src: bytes) -> list[tuple[str, bool]]:
+        idx = real_index_for_path(path, src)
+        assert idx is not None
+        root = idx.tree.root_node
+        return [(c.symbol, is_local_only_call(root, c)) for c in call_sites(root)]
+
+    py = (b"foo(1)\nself.local(2)\ncls.make(3)\nobj.remote(4)\n"
+          b"super().base(5)\nsuper(C, self).base2(6)\nself.client.collab(7)\n")
+    assert _classify("a.py", py) == [
+        ("foo", True), ("local", True), ("make", True), ("remote", False),
+        ("super", True), ("base", True), ("super", True), ("base2", True), ("collab", False),
+    ]
+    ts = (b"class B { f() { foo<number>(1); this.local(2); obj?.bar?.<string>(3); "
+          b"new Widget<number>(4); super.base(5); this.client.fetch(6); } }\n")
+    assert _classify("a.ts", ts) == [
+        ("foo", True), ("local", True), ("bar", False), ("Widget", True), ("base", True), ("fetch", False),
+    ]
+    assert _classify("a.rs", b"fn f() { foo::<u32>(1); Self::bar(2); self.own(3); Mod::baz::<T>(4); }\n") == [
+        ("foo", True), ("bar", True), ("own", True), ("baz", False),
+    ]
+    assert _classify("a.go", b"package p\nfunc f() { foo(1); pkg.Bar(2) }\n") == [("foo", True), ("Bar", False)]
+
+
+def _install_diagram_routing(monkeypatch: pytest.MonkeyPatch, rev: Reviewer) -> None:
+    install(monkeypatch, rev)
+    fake_enrichment_agent: Any = cast("Any", review_enrichments).agent
+
+    async def _route(backend: object, *args: object, **kwargs: object) -> object:
+        if isinstance(backend, OneShotHttpBackend):
+            return await real_agent.run_agent(backend, *args, **kwargs)  # type: ignore[arg-type]
+        return await fake_enrichment_agent.run_agent(backend, *args, **kwargs)
+
+    monkeypatch.setattr(review_enrichments, "agent", SimpleNamespace(run_agent=_route, stop_of=real_agent.stop_of))
+
+
+async def test_diagram_uses_one_shot_http_with_coordinate_skeleton_and_falls_back_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "oneshot_diagram"
+    seed_feature_branch(repo, base=dict.fromkeys(LAYERED, "# placeholder\n"), feature=LAYERED)
+    http_calls: list[dict[str, Any]] = []
+    fail_http = False
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        http_calls.append(json.loads(req.content))
+        if fail_http:
+            return httpx.Response(500, text="upstream error")
+        return httpx.Response(200, json={
+            "id": f"diag-{len(http_calls)}",
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(GROUNDED)}}],
+            "usage": {"prompt_tokens": 80, "completion_tokens": 40},
+        })
+
+    cfg = OneShotConfig(endpoint_url="https://api.example.com/v1", model="deepseek/deepseek-v4.1-flash-1214",
+                        discovery=False, challenge=False, transport=httpx.MockTransport(handler))
+    reviewer = Reviewer()
+    _install_diagram_routing(monkeypatch, reviewer)
+    value = sealed_of(await run_committed_review(request_for(repo, diagram=True, one_shot=cfg)))
+    assert (value["diagram"]["kind"], "P1->>P2: POST /orders" in value["diagram"]["mermaid"], len(http_calls)) == (
+        "sequence", True, 1)
+    assert "coordinate_skeleton" in http_calls[0]["messages"][1]["content"]
+    assert "need_more_context" not in http_calls[0]["messages"][0]["content"]
+    assert set(http_calls[0]["response_format"]["json_schema"]["schema"]["properties"]) == {
+        "participants", "messages", "blocks"}
+    assert not any(call["kind"] == "diagram" for call in reviewer.calls)
+
+    async def _run_fallback(*, expect_skeleton: bool, risk: bool = False,
+                            one_shot: OneShotConfig | None = None) -> None:
+        rev = Reviewer(hooks={"diagram": lambda *_: GROUNDED})
+        _install_diagram_routing(monkeypatch, rev)
+        res = sealed_of(await run_committed_review(request_for(repo, diagram=True, risk=risk, one_shot=one_shot)))
+        diag = [c for c in rev.calls if c["kind"] == "diagram"]
+        assert (res["diagram"]["kind"], len(diag), diag[0]["budget"].limit,
+                "coordinate_skeleton" in diag[0]["prompt"]) == ("sequence", 1, 24, expect_skeleton)
+
+    # HTTP failure (with concurrent risk fork), plain non-HTTP review, and insufficient skeleton all fall back cleanly.
+    fail_http = True
+    await _run_fallback(expect_skeleton=True, risk=True, one_shot=cfg)
+    await _run_fallback(expect_skeleton=True)
+    fail_http = False
+    monkeypatch.setattr(review_diagram_skeleton, "extract_coordinate_skeleton", lambda *_a, **_kw: None)
+    await _run_fallback(expect_skeleton=False, one_shot=cfg)
+
+    # Exhausted budget exits before running tree-sitter coordinate-skeleton extraction.
+    skeleton_called = False
+
+    def _fail_extract(*_a: object, **_kw: object) -> None:
+        nonlocal skeleton_called
+        skeleton_called = True
+
+    monkeypatch.setattr(review_diagram_skeleton, "extract_coordinate_skeleton", _fail_extract)
+    diff = "\n".join(f"--- a/{p}\n+++ b/{p}\n@@ -1,1 +1,1 @@\n+x = 1" for p in LAYERED)
+    fake_review: Any = SimpleNamespace(
+        inputs=SimpleNamespace(text=diff, captured=object()), unfinished=lambda: True, diagram=None)
+    exhausted = Enrichments(
+        fake_review, {}, {}, BudgetLedger("test", deadline=clock.monotonic(), limit=0),
+        {}, frozenset({"diagram"}), {}, {"api/handlers.py": {"service/orders.py"}},
+    )
+    await exhausted.run()
+    assert (fake_review.diagram, skeleton_called) == (UnavailableDiagram(reason="generation_failed"), False)

@@ -137,7 +137,7 @@ class Schedule:
             await self.system1.prefetch(self.review, self.batches, decompose=b.decompose, ledger=b.local)
             enrichments = Enrichments(self.review, self.backends, self.settings, b.ledger, self.plan.system1_env,
                                       self.plan.requested, self.diff_by_file, self.system1.import_graph,
-                                      slot=self._gate.priority_slot)
+                                      slot=self._gate.priority_slot, one_shot_backend=self._one_shot.get())
             concurrent = ("change_summary" in self.plan.requested and bool(self.batches)
                           and self._gate.can_share(discovery, enrichments.summary_backend))
             async with cap.concurrent_summary(self._gate, enrichments.summary_backend, self._discovery_entered,
