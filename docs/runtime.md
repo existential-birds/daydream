@@ -533,7 +533,7 @@ allowances defined below. Split batches are ordered by hybrid `(risk_tier, -diff
 System 1 is off) so the largest/riskiest batch starts at `t=0`. Otherwise one discovery attempt holds every target. A change of
 only host-decided targets plans no attempt. No setting selects another rule; a profile
 that still sets `[pipeline] assignment_policy` is refused before any review work. Split
-attempts and optional background enrichments share one review-wide `CapacityGate` bounded by
+attempts, streaming micro-challenges, and optional background enrichments share one review-wide `CapacityGate` bounded by
 `effective_fanout_concurrency(10, backend)` across active backends so priority work always
 precedes background work and aggregate concurrency stays within the active fan-out envelope
 (by default ten at a time on Pi, eight on Claude and Codex and two on Antigravity;
@@ -641,30 +641,34 @@ supplied `decided` state can be stale on a retry.
 After split local work, a closed attempt that admitted progress but left targets undecided
 gets a follow-up attempt over exactly those targets, on the local allowance; one that
 failed native-capacity preflight without progress is split in two instead. When the local
-allowance is spent, the remaining follow-ups are refused with a host stop. Then one
-`cross_assignment` attempt runs over the original captured source and full catalog, even
-when local work found nothing (unless the opt-in System 1 gate below records it as a host
-no-op), searching for defects that span assignments and deciding any target still
-undecided. Its `work.retained_conclusions` is one 16 KiB page of claim summaries (uid,
-revision, title, file, line, disposition, without their text) with `claims_omitted`
-counting the rest; no tool returns more. With one broad assignment the `cross_assignment`
-phase is a recorded host no-op.
+allowance is spent, the remaining follow-ups are refused with a host stop. On split reviews,
+[`review_streaming.py`](../daydream/review_streaming.py) pre-inlines deterministic cross-batch
+boundary excerpts (`coupled_batch_pairs`) and overlaps the `cross_assignment` attempt (carved to
+its protected `X` calls) with trailing decoupled local batches as soon as every target whose file
+participates in a directed cross-batch import edge has been decided (and any System 1 focused batch
+pairs are likewise decided; or after one batch settles when no cross-batch edges exist, unless the
+opt-in System 1 cross-gate requires all local work first); otherwise
+`cross_assignment` runs sequentially after local discovery. `cross_assignment` runs over the
+original captured source and full catalog, searching for defects that span assignments (any target
+left undecided after overlapping `cross_assignment` gets a bounded follow-up pass). Its
+`work.retained_conclusions` is one 16 KiB page of claim summaries (uid, revision, title, file,
+line, disposition, without their text) with `claims_omitted` counting the rest; no tool returns
+more. With one broad assignment the `cross_assignment` phase is a recorded host no-op.
 
-Challenge then takes every pending revision no live attempt holds, in fresh contexts: one
-per four planned batches of the claims' files (a file belongs to its first batch), split
-again where one would hold over 64 KiB of claims, the preflight's largest-tool-result
-bound. Each challenge's `work.other_pending` summarizes, in one page, the pending claims
-other challenges judge, so a restatement split across challenges can be marked `duplicate`.
-Several challenges run like split discovery, concurrently on equal shares of the calls
-left. System 1 pre-challenge triage runs incrementally on newly arrived or revised unowned pending
-claims (pairing against prior pending claims with `evidence_sides` and evicting stale clusters
-or `fast_rejected` entries on revision). A round is re-dispatched for new revisions, after any
-challenge made progress, or once after a failure; a claim whose challenge failed stays unresolved
-and unfinished, never a finding. A round refused because the review's calls or time are spent is
-a host stop. After challenge rounds finish, a fast confirmed-set deduplication pass (`host:dedup`)
-collapses duplicate confirmed findings produced by separate challenge attempts (guarded by file,
-`rule_id`, line/range overlap, and evidence `side`, with an optional sub-second System 1 semantic
-pass).
+Streaming micro-challenges ([`review_streaming.py`](../daydream/review_streaming.py)) run
+concurrently with investigation on the shared `CapacityGate` and the isolated challenge reserve
+(`T' - I`): as soon as discovery admits unresolved revision-1 claims, the host dispatches
+fresh-context micro-challenges of 1–3 claims (bucketed by batch, keeping System 1 duplicate
+clusters together and sharing one round-1 framing token) while enforcing strict `uid@rev`
+ownership locking via `Review.owners` so no `(uid, rev)` is ever double-challenged. After
+discovery and `cross_assignment` settle, a final challenge pass handles any remaining, newly
+admitted, or revised claims on the full remaining review ledger (System 1 pre-challenge triage runs
+incrementally per round on newly arrived or revised unowned pending claims; re-dispatching only for
+new revisions, progress, or once after a failure; a claim whose challenge failed stays unresolved
+and unfinished, never a finding), followed by the fast confirmed-set deduplication pass
+(`host:dedup`). Each challenge's `work.other_pending` summarizes, in one page, the pending claims
+other challenges judge, so a restatement split across challenges can be marked `duplicate`. A round
+refused because the review's calls or time are spent is a host stop.
 
 The sealed result keeps one `AttemptRecord` per dispatch in execution order: `attempt_id`,
 `kind` (`discovery`, `follow_up`, `cross_assignment` or `challenge`), the `targets` and

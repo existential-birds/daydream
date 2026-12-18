@@ -123,7 +123,7 @@ def test_follow_up_groups_retries_solo_capacity_stopped_target_unsupplied_once()
         binding=SimpleNamespace(fatal_error=SimpleNamespace(code="native_capacity")),
     )
     fake_review = SimpleNamespace(
-        attempts={"a1": attempt}, decisions={}, owners={}, targets={"t1": object()},
+        attempts={"a1": attempt}, closed_attempts={"a1", "a2"}, decisions={}, owners={}, targets={"t1": object()},
     )
     followed, unsupplied = set[str](), set[str]()
     first = follow_up_groups(fake_review, System1Hooks(None, {}), followed, unsupplied)  # type: ignore[arg-type]
