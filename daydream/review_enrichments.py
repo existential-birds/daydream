@@ -11,12 +11,20 @@ import secrets
 from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated
+from functools import partial
+from typing import TYPE_CHECKING
 
 import anyio
-from pydantic import Field, JsonValue, ValidationError
+from pydantic import JsonValue, ValidationError
 
-from daydream import agent, clock, committed_review_prompts as prompts, review_diagram, review_enrichment_models as em
+from daydream import (
+    agent,
+    clock,
+    committed_review_prompts as prompts,
+    review_diagram,
+    review_diagram_skeleton,
+    review_enrichment_models as em,
+)
 from daydream.backends.pi_hosted import HOSTED_PI_SUBMISSION_TOOLS
 from daydream.diagnostics import has_unicode_controls
 from daydream.diff_parser import diff_file_stats, parse_diff
@@ -30,8 +38,8 @@ from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.redaction import redact_structured_text
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.repo_config import StrictModel
-from daydream.repository_paths import RepoPath
 from daydream.review_budget import BudgetLedger
+from daydream.review_enrichment_models import RequestedOutputs
 from daydream.review_system1_hooks import resolve_system1_client
 from daydream.severity import SEVERITY_RANK, Severity
 
@@ -58,47 +66,7 @@ _FRAMING = f"{_TRUST}. Answer directly from the packet by calling structured_out
 _SOURCE_FRAMING = (f"{_TRUST}, as in every repository file. Read the captured head tree in the working directory "
                    "with read-only tools, then submit by calling structured_output")
 _SUMMARY_MARKUP = re.compile(r"--!?>|```|~~~|!\[|\][(:]|<[A-Za-z/!?]")
-
-
-class _ScoreAnswer(StrictModel):
-    score: Annotated[int, Field(ge=0, le=4)]
-
-
-class _RiskAnswer(StrictModel):
-    level: em.RiskLevel
-
-
-class _FileAnswer(StrictModel):
-    path: RepoPath
-    description: em.Description
-
-
-class _SummaryAnswer(StrictModel):
-    overview: em.Overview
-    key_changes: Annotated[list[em.Bullet], Field(min_length=1, max_length=em.CHANGE_SUMMARY_MAX_BULLETS)]
-    files: Annotated[list[_FileAnswer], Field(min_length=1, max_length=em.CHANGE_SUMMARY_MAX_FILES)]
-
-
-class _Stat(StrictModel):
-    path: str
-    added_lines: int
-    removed_lines: int
-    binary: bool
-
-
-@dataclass(frozen=True, kw_only=True)
-class RequestedOutputs:
-    """Opt-in sealed generations, each off by default; none fails the review or changes its coverage."""
-    change_summary: bool = False
-    risk: bool = False
-    diagram: bool = False
-
-    def requested(self) -> frozenset[str]:
-        """The requested names, refusing a non-boolean switch."""
-        switches = {"change_summary": self.change_summary, "risk": self.risk, "diagram": self.diagram}
-        if any(type(flag) is not bool for flag in switches.values()):
-            raise ValueError("committed review change_summary, risk and diagram must be booleans")
-        return frozenset(name for name, on in switches.items() if on)
+__all__ = ["Enrichments", "RequestedOutputs", "SummaryTask", "rated_risk", "scored_confidence"]
 
 
 def scored_confidence(score: int, findings: Sequence[Claim], scorer: em.Scorer) -> em.ScoredConfidence:
@@ -144,13 +112,14 @@ class Enrichments:
     diff_by_file: Mapping[str, str]
     import_graph: Mapping[str, set[str]]
     slot: Callable[[Backend], AbstractAsyncContextManager[None]] | None = None
+    one_shot_backend: Backend | None = None
 
     @property
     def _reviewer(self) -> Backend | None:  # Hosted policy grants the reviewer model no enrichment work.
         return None if self.settings.get("hosted_policy") else self.backends["challenge"]
 
-    def _stats(self) -> list[_Stat]:
-        return [_Stat.model_validate(row) for row in diff_file_stats(
+    def _stats(self) -> list[em.FileStat]:
+        return [em.FileStat.model_validate(row) for row in diff_file_stats(
             self.review.inputs.text, [t.model_dump() for t in self.review.inputs.targets])]
 
     async def _run_stage(self, name: str, summary: SummaryTask | None, failed: em.UnratedRisk | None,
@@ -187,11 +156,15 @@ class Enrichments:
     def summary_backend(self) -> Backend:
         return self.backends.get("change_summary", self.backends["discovery"])
 
+    def _has_budget(self) -> bool:
+        rem = self.ledger.remaining_tool_calls
+        return not self.ledger.expired() and (rem is None or rem >= 1)
+
     async def run_summary_isolated(self) -> tuple[em.BuiltChangeSummary | None, int]:
         """Run change summary on a standalone bounded ledger so concurrent work cannot steal review calls."""
-        remaining = self.ledger.remaining_tool_calls
-        if self.ledger.expired() or (remaining is not None and remaining < 1):
+        if not self._has_budget():
             return None, 0
+        remaining = self.ledger.remaining_tool_calls
         judge = self._summary_judge()
         calls, wall_s = judge.allowance
         own = clock.monotonic() + wall_s
@@ -210,18 +183,29 @@ class Enrichments:
         return built if not expired and applied == charged else None
 
     async def _diagram(self, *, fork: EvidenceRecorder | None = None) -> review_diagram.DiagramResult:
-        """Author once and repair once on the captured change and head tree; the host renders what grounds."""
+        """Extract a coordinate skeleton, propose (one-shot HTTP with multi-turn fallback), repair once, and render."""
         inputs = self.review.inputs
         hunks = {path: diff.ranges for path, diff in parse_diff(inputs.text).items()}
         files = review_diagram.code_files(hunks)
         if inputs.captured is None or not review_diagram.eligible(files, self.import_graph):
             return review_diagram.UnavailableDiagram(reason="not_eligible")
+        if not self._has_budget():
+            return review_diagram.UnavailableDiagram(reason="generation_failed")
         stats = self._stats()
         change: JsonObject = {**_diff_packet(stats[:em.CHANGE_SUMMARY_MAX_FILES], stats, self.diff_by_file),
                               "changed_code_files": list[JsonValue](files),
                               "changed_line_ranges": {path: [list(r) for r in hunks[path]] for path in files}}
         grounder = review_diagram.Grounder(review_diagram.CapturedHead(inputs.captured), hunks)
-        proposed = await self._judge(self._diagram_judge("diagram", prompts.DIAGRAM_SEQUENCE_RULES, change), fork=fork)
+        rem_s, budget_s = self.ledger.remaining_s(), review_diagram_skeleton.SKELETON_CALLER_WALL_BUDGET_S
+        caller_deadline = clock.monotonic() + max(0.0, budget_s if rem_s is None else min(budget_s, rem_s))
+        skeleton = await anyio.to_thread.run_sync(partial(
+            review_diagram_skeleton.extract_coordinate_skeleton, grounder, files, self.import_graph, hunks,
+            find_files=lambda words: self.review.files_with_all(
+                "new", words, timeout=max(0.0, caller_deadline - clock.monotonic())),
+            caller_deadline=caller_deadline))
+        if skeleton is not None:
+            change["coordinate_skeleton"] = skeleton
+        proposed = await self._propose_diagram(change, has_skeleton=skeleton is not None, fork=fork)
         if proposed is None:
             return review_diagram.UnavailableDiagram(reason="generation_failed")
         grounding = grounder.ground(proposed[0])
@@ -238,11 +222,26 @@ class Enrichments:
         return review_diagram.SequenceDiagram(mermaid=review_diagram.render_sequence(grounding.spec),
                                               generator=review_diagram.DiagramGenerator(model=proposed[1].model))
 
-    def _diagram_judge(self, label: str, rubric: str, packet: JsonObject) -> _Judge[
-            review_diagram.SequenceSpec, tuple[review_diagram.SequenceSpec, em.Scorer]]:
+    async def _propose_diagram(
+        self, change: JsonObject, *, has_skeleton: bool, fork: EvidenceRecorder | None,
+    ) -> tuple[review_diagram.SequenceSpec, em.Scorer] | None:
+        if has_skeleton and self.one_shot_backend is not None and "diagram" not in self.backends and self._has_budget():
+            fast_judge = self._diagram_judge(
+                "diagram-oneshot", review_diagram_skeleton.DIAGRAM_SKELETON_RULES, change, one_shot=True)
+            if (fast := await self._ask(fast_judge, self.one_shot_backend, fork=fork)) is not None:
+                return fast
+        rules = (f"{prompts.DIAGRAM_SEQUENCE_RULES}\nWhen coordinate_skeleton is present, its coordinates are "
+                 "host-verified: emit the complete SequenceSpec directly when sufficient, or inspect captured source "
+                 "if additional coordinates are needed.") if has_skeleton else prompts.DIAGRAM_SEQUENCE_RULES
+        return await self._judge(self._diagram_judge("diagram", rules, change, one_shot=False), fork=fork)
+
+    def _diagram_judge(
+        self, label: str, rubric: str, packet: JsonObject, *, one_shot: bool = False,
+    ) -> _Judge[review_diagram.SequenceSpec, tuple[review_diagram.SequenceSpec, em.Scorer]]:
         return _Judge(label, review_diagram.SequenceSpec, rubric, packet, lambda spec, scorer: (spec, scorer),
                       self.backends.get("diagram", self.backends["discovery"]), phase=DaydreamPhase.REVIEW,
-                      framing=_SOURCE_FRAMING, allowance=(_DIAGRAM_CALLS, _DIAGRAM_S))
+                      framing=_FRAMING if one_shot else _SOURCE_FRAMING,
+                      allowance=(_JUDGE_CALLS, _JUDGE_S) if one_shot else (_DIAGRAM_CALLS, _DIAGRAM_S))
 
     async def _confidence(self) -> em.ScoredConfidence | em.UnscoredConfidence | None:
         review, findings = self.review, self.review.findings()
@@ -261,25 +260,25 @@ class Enrichments:
                               "findings": rows, "omitted_findings": max(0, len(ordered) - _FINDINGS_MAX)}
         levels = "\n".join(f"{level}. {item}" for level, item in enumerate(prompts.REVIEW_CONFIDENCE_CRITERIA))
         return await self._judge(_Judge(
-            "confidence", _ScoreAnswer, f"Rate how ready this reviewed change is to merge, given the review's "
-            f"confirmed findings, as an integer score 0 to 4:\n{levels}", packet,
+            "confidence", em.ConfidenceScoreAnswer, "Rate how ready this reviewed change is to merge, given the "
+            f"review's confirmed findings, as an integer score 0 to 4:\n{levels}", packet,
             lambda answer, scorer: scored_confidence(answer.score, findings, scorer), reviewer,
             system1_field="score"), em.UnscoredConfidence(reason="scorer_failed"))
 
-    def _risk_judge(self) -> _Judge[_RiskAnswer, em.RatedRisk]:
+    def _risk_judge(self) -> _Judge[em.RiskAnswer, em.RatedRisk]:
         stats = self._stats()
         packet = _diff_packet([row for row in stats if not row.binary][:_RISK_MAX_FILES], stats, self.diff_by_file)
         totals = (len(stats), sum(row.added_lines for row in stats), sum(row.removed_lines for row in stats))
         levels = "\n".join(f"- {level}: {criterion}" for level, criterion in prompts.REVIEW_RISK_CRITERIA.items())
-        return _Judge("risk", _RiskAnswer, f"{prompts.REVIEW_RISK_INSTRUCTION}\nLevels:\n{levels}", packet,
+        return _Judge("risk", em.RiskAnswer, f"{prompts.REVIEW_RISK_INSTRUCTION}\nLevels:\n{levels}", packet,
                       lambda answer, scorer: rated_risk(answer.level, totals, scorer), self._reviewer,
                       system1_field="level")
 
-    def _summary_judge(self) -> _Judge[_SummaryAnswer, em.BuiltChangeSummary]:
+    def _summary_judge(self) -> _Judge[em.SummaryAnswer, em.BuiltChangeSummary]:
         stats = self._stats()
         selected = stats[:em.CHANGE_SUMMARY_MAX_FILES]
         return _Judge(
-            "summary", _SummaryAnswer, prompts.SUMMARY_RULES, _diff_packet(selected, stats, self.diff_by_file),
+            "summary", em.SummaryAnswer, prompts.SUMMARY_RULES, _diff_packet(selected, stats, self.diff_by_file),
             lambda answer, scorer: _build_summary(answer, scorer, selected, len(stats)),
             self.summary_backend, phase=DaydreamPhase.REVIEW)
 
@@ -292,7 +291,7 @@ class Enrichments:
             return scored
         if judge.backend is None:
             return None if client is None else failed
-        if self.ledger.expired() or (self.ledger.remaining_tool_calls or 0) < 1:
+        if not self._has_budget():
             return failed
         return await self._ask(judge, judge.backend, fork=fork) or failed
 
@@ -396,7 +395,7 @@ def _plain(field: str, raw: str, limit: int, issues: list[str]) -> str:
     return value
 
 
-def _describe_files(files: Sequence[_FileAnswer], selected_paths: set[str], issues: list[str]) -> dict[str, str]:
+def _describe_files(files: Sequence[em.FileAnswer], selected_paths: set[str], issues: list[str]) -> dict[str, str]:
     described: dict[str, str] = {}
     for i, item in enumerate(files):
         text = _plain(f"files[{i}].description", item.description, em.CHANGE_SUMMARY_MAX_FILE_DESCRIPTION, issues)
@@ -413,7 +412,7 @@ def _describe_files(files: Sequence[_FileAnswer], selected_paths: set[str], issu
     return described
 
 
-def _build_summary(answer: _SummaryAnswer, scorer: em.Scorer, selected: Sequence[_Stat],
+def _build_summary(answer: em.SummaryAnswer, scorer: em.Scorer, selected: Sequence[em.FileStat],
                    total_files: int) -> em.BuiltChangeSummary:
     issues: list[str] = []
     overview = _plain("overview", answer.overview, em.CHANGE_SUMMARY_MAX_OVERVIEW, issues)
@@ -427,7 +426,9 @@ def _build_summary(answer: _SummaryAnswer, scorer: em.Scorer, selected: Sequence
         files=[em.SummaryFile(**row.model_dump(), description=described[row.path]) for row in selected])
 
 
-def _diff_packet(selected: Sequence[_Stat], stats: Sequence[_Stat], diff_by_file: Mapping[str, str]) -> JsonObject:
+def _diff_packet(
+    selected: Sequence[em.FileStat], stats: Sequence[em.FileStat], diff_by_file: Mapping[str, str],
+) -> JsonObject:
     """Selected files with excerpts water-filled smallest first within one budget, and change totals."""
     raw = {row.path: diff_by_file.get(row.path, "") for row in selected if not row.binary}
     excerpts, left = dict[str, str](), _EXCERPTS_MAX_BYTES

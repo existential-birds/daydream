@@ -37,6 +37,7 @@ _RETURN = re.compile(r"^\s*return\b")
 # A keyword opening a statement, not a variable of that name being assigned or dereferenced (``match = ...``).
 _BRANCH = re.compile(r"^\s*(?:\}\s*)?(?:if|elif|else|for|while|match|case|switch|select|try|except|catch|loop|"
                      r"default)\b(?!\s*(?:[-+*/%&|^]?=(?!=)|\.))")
+RETURN_LINE_RE, BRANCH_LINE_RE = _RETURN, _BRANCH
 # Mermaid statement, comment, entity, shape and escape syntax, dropped before the HTML escapes below.
 _DROPPED = ";`#|[]{}()\\"
 _ESCAPES = (("<", "#lt;"), (">", "#gt;"), ('"', "#quot;"))

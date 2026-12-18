@@ -437,13 +437,7 @@ GitHub enforces), not the grounded spec; `generator` is `{"id": "model", "versio
 and rendering. A requested diagram is eligible when the head side changes at least 3 non-test
 files in an indexable language (Python, TypeScript, JavaScript, Go, Rust) across at least 2 top-level
 directories, with at least one changed file importing a changed file in another; the import graph
-does not resolve JavaScript imports, so a change whose only crossing import is in `.js` is not eligible. After challenge and confidence complete, one fresh read-only call on the `discovery` backend
-(or configured `diagram` backend), running concurrently with any requested `risk` and `change_summary` enrichments,
-authors a typed spec from a host-token-framed packet of the captured change (the change
-summary's diff packet, the changed code files and their head-side line ranges,
-never PR title, body or author context) and the captured head tree, which it reads with
-read-only tools; hosted Pi uses its [submission grant](#hosted-operator-policy). Each call is
-charged to the review's ledger on its own carved allowance of 24 tool calls and 180 s. No
+does not resolve JavaScript imports, so a change whose only crossing import is in `.js` is not eligible. After challenge and confidence complete, [`review_diagram_skeleton.py`](../daydream/review_diagram_skeleton.py) pre-extracts a bounded (at most 16 KiB) deterministic tree-sitter coordinate skeleton of head-tree files, definitions, cross-file call sites, return lines, and branch lines from changed files and direct callees/callers. When the skeleton satisfies the grounding floors, `coordinate_skeleton` is attached to the packet: if `one_shot` is configured and no separate `diagram` phase override is set, diagram authoring first attempts a single-turn structured completion (allowance 4 calls / 120 s) on the shared pooled `OneShotHttpBackend`; otherwise, or if the one-shot call fails or skeleton extraction is insufficient, authoring runs the read-only head-tree call on the `diagram` / `discovery` backend (24 tool calls / 180 s), emitting directly when `coordinate_skeleton` is sufficient or inspecting captured source as needed. Diagram runs concurrently with any requested `risk` and `change_summary` enrichments, receives only the host-token-framed captured-change packet (never PR title, body or author context), and hosted Pi uses its [submission grant](#hosted-operator-policy). No
 System 1 call runs.
 
 The host grounds every element against the captured head tree through one `SourceReader`
