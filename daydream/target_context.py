@@ -77,9 +77,10 @@ def _deletion_new_defs(
     skip.update((d.line, d.end_line) for d in covered)
     innermost: dict[Span, Definition] = {(d.line, d.end_line): d for d in matched}
     for after_line in dict.fromkeys(after for _, after in deleted):
-        enclosing = [d for d in definitions if d.line <= after_line and after_line + 1 <= d.end_line]
-        if enclosing and ((best := min(enclosing, key=lambda d: d.end_line - d.line)).line, best.end_line) not in skip:
-            innermost.setdefault((best.line, best.end_line), best)
+        if enclosing := [d for d in definitions if d.line <= after_line and after_line + 1 <= d.end_line]:
+            best = min(enclosing, key=lambda d: d.end_line - d.line)
+            if (best.line, best.end_line) not in skip and (not old_all or best.name in old_names):
+                innermost.setdefault((best.line, best.end_line), best)
     return list(innermost.values())
 
 
@@ -182,8 +183,7 @@ def _load_old_index(
         return None
     old_paths = sorted(diff_old_paths(diff))
     old_path = old_paths[0] if old_paths else target.file
-    if (Path(old_path).suffix not in tsi.LANGUAGE_BY_SUFFIX or rp.path_is_hard_denied(old_path)
-            or not rp.git_observed_path_is_confined(repo, old_path)):
+    if Path(old_path).suffix not in tsi.LANGUAGE_BY_SUFFIX or not rp.git_observed_path_is_confined(repo, old_path):
         return None
     bounded = _bounded_text(repo, "old", old_path, read_side)
     old_index = None if bounded is None else tsi.index_for_path(old_path, bounded[1])

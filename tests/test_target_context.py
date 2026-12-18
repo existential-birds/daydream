@@ -208,7 +208,33 @@ def test_deletion_anchor_method_decorator_and_sibling_isolation(tmp_path: Path) 
     assert any("def bar" in body for body in new_bodies)
     assert all("def baz" not in body for body in new_bodies)
 
-    # 4. Rust attributes and TypeScript decorators extend decorated_definitions spans.
+
+def test_pure_method_deletion_and_hard_denied_old_context(tmp_path: Path) -> None:
+    # Pure deletion of a method inside a hard-denied class omits the enclosing class from enclosing_definition
+    # while still supplying old_definition for the deleted method and enclosing_container for the class.
+    old_cls_del = (
+        "class Vault:\n    def removed(self) -> int:\n        return 1\n"
+        "    def keep(self) -> int:\n        return 2\n"
+    )
+    new_cls_del = "class Vault:\n    def keep(self) -> int:\n        return 2\n"
+    cls_del_diff = (
+        "--- a/auth/vault.py\n+++ b/auth/vault.py\n@@ -1,5 +1,3 @@\n class Vault:\n"
+        "-    def removed(self) -> int:\n-        return 1\n     def keep(self) -> int:\n         return 2\n"
+    )
+    (tmp_path / "auth").mkdir(exist_ok=True)
+    (tmp_path / "auth/vault.py").write_text(new_cls_del, encoding="utf-8")
+    vault_blobs = {("old", "auth/vault.py"): old_cls_del, ("new", "auth/vault.py"): new_cls_del}
+    vault_blocks = target_context.supplied_target_context(
+        tmp_path, [(_target("auth/vault.py"), cls_del_diff)], {"auth/vault.py"},
+        read_side=lambda side, path: vault_blobs.get((side, path)),
+    )
+    assert _by_ctx(vault_blocks, "enclosing_definition") == []
+    assert [body for _, body in _by_ctx(vault_blocks, "old_definition")] == [
+        "    def removed(self) -> int:\n        return 1",
+    ]
+    assert any("class Vault:" in body for _, body in _by_ctx(vault_blocks, "enclosing_container"))
+
+    # 5. Rust attributes and TypeScript decorators extend decorated_definitions spans.
     rs_idx = tsi.index_for_path("a.rs", b"#[inline]\n// note\n#[cold]\npub fn go() -> i32 { 1 }\n")
     assert rs_idx is not None
     assert rs_idx.decorated_definitions[0].line == 1
