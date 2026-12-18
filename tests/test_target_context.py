@@ -440,3 +440,47 @@ def test_truncated_large_def_windows_around_hunk_and_dedups_across_hunk_parts(tm
     sig_diff = "--- a/longsig.py\n+++ b/longsig.py\n@@ -2,2 +2,2 @@\n     x = 1\n-    return 1\n+    return 2\n"
     sig_blocks = target_context.supplied_target_context(tmp_path, [(_target("longsig.py"), sig_diff)], {"longsig.py"})
     assert any("return 2" in body for _, body in _by_ctx(sig_blocks, "enclosing_definition"))
+
+
+def test_multi_hunk_large_def_emits_windows_for_all_hunks_and_special_char_caller_path(tmp_path: Path) -> None:
+    # 1. Two distant hunks inside one >12 KiB function get surrounding windows on both new and old sides.
+    pad = "\n".join(f"    line_{i} = '{'z' * 80}'" for i in range(1, 220))
+    old_src = f"def massive_multi() -> int:\n    early = 1\n{pad}\n    return 10\n"
+    new_src = f"def massive_multi() -> int:\n    early = 2\n{pad}\n    return 20\n"
+    (tmp_path / "multi.py").write_text(new_src, encoding="utf-8")
+    multi_diff = (
+        "--- a/multi.py\n+++ b/multi.py\n"
+        "@@ -2,1 +2,1 @@\n-    early = 1\n+    early = 2\n"
+        "@@ -222,1 +222,1 @@\n-    return 10\n+    return 20\n"
+    )
+    blobs = {("old", "multi.py"): old_src, ("new", "multi.py"): new_src}
+    blocks = target_context.supplied_target_context(
+        tmp_path, [(_target("multi.py"), multi_diff)], {"multi.py"},
+        read_side=lambda side, path: blobs.get((side, path)),
+    )
+    new_bodies = "\n".join(body for _, body in _by_ctx(blocks, "enclosing_definition"))
+    old_bodies = "\n".join(body for _, body in _by_ctx(blocks, "old_definition"))
+    assert "early = 2" in new_bodies
+    assert "return 20" in new_bodies
+    assert "early = 1" in old_bodies
+    assert "return 10" in old_bodies
+
+    # 2. Git-observed caller paths with bracket/dollar characters (e.g., pages/[id].tsx) are accepted.
+    caller_dir = tmp_path / "pages"
+    caller_dir.mkdir()
+    caller_rel = "pages/[id].tsx"
+    (tmp_path / caller_rel).write_text("export function Page() { return computeTotal(42); }\n", encoding="utf-8")
+    (tmp_path / "calc.ts").write_text("export function computeTotal(n: number) { return n + 2; }\n", encoding="utf-8")
+    ts_diff = (
+        "--- a/calc.ts\n+++ b/calc.ts\n@@ -1,1 +1,1 @@\n"
+        "-export function computeTotal(n: number) { return n + 1; }\n"
+        "+export function computeTotal(n: number) { return n + 2; }\n"
+    )
+    caller_blocks = target_context.supplied_target_context(
+        tmp_path, [(_target("calc.ts"), ts_diff)], {"calc.ts"},
+        find_files=lambda syms: [caller_rel] if "computeTotal" in syms else [],
+    )
+    callers = _by_ctx(caller_blocks, "direct_caller")
+    assert len(callers) == 1
+    assert callers[0][0]["path"] == caller_rel
+    assert "computeTotal(42)" in callers[0][1]
