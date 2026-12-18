@@ -219,18 +219,18 @@ def _old_side_blocks(  # noqa: PLR0913 -- gathers old-side definitions, containe
         return [], [], [], []
     old_path, old_index, old_lines = old_loaded
     old_all, old_covered = old_index.decorated_definitions, list[Span]()
-    named_pairs = tsi.match_counterpart_definitions(
-        old_all, new_all, new_defs, {(d.name, d.line, d.end_line) for d in del_defs},
-        candidate_owners=old_index.definition_owners, source_owners=new_owners)
-    named_defs, (skip_full, skip_fitted), (old_del_focus, new_focus) = [od for od, _ in named_pairs], new_bodies, focus
-    named_focus = [*old_del_focus, *(min(od.end_line, od.line + max(0, ln - nd.line))
-                                     for od, nd in named_pairs for ln in new_focus if nd.line <= ln <= nd.end_line)]
+    all_pairs = tsi.match_counterpart_definitions(
+        old_all, new_all, new_defs, set(), candidate_owners=old_index.definition_owners, source_owners=new_owners)
+    named_defs = [od for od, _ in all_pairs if od not in set(del_defs)]
+    (skip_full, skip_fitted), (old_del_focus, new_focus) = new_bodies, focus
+    old_focus = [*old_del_focus, *(min(od.end_line, od.line + max(0, ln - nd.line))
+                                   for od, nd in all_pairs for ln in new_focus if nd.line <= ln <= nd.end_line)]
     del_blocks = _fitted_def_blocks(target_id, old_path, old_lines, del_defs, max_bytes, context="old_definition",
-                                    side="old", focus_lines=old_del_focus, covered=old_covered)
-    used_old = sum(len(instruction_json(m).encode()) + len(b.encode()) for m, b in del_blocks)
+                                    side="old", focus_lines=old_focus, covered=old_covered)
+    used = sum(len(instruction_json(m).encode()) + len(b.encode()) for m, b in del_blocks)
     named_blocks = _fitted_def_blocks(
-        target_id, old_path, old_lines, named_defs, max(0, max_bytes - used_old), context="old_definition",
-        side="old", focus_lines=named_focus, skip_full=skip_full, skip_fitted=skip_fitted, covered=old_covered)
+        target_id, old_path, old_lines, named_defs, max(0, max_bytes - used), context="old_definition",
+        side="old", focus_lines=old_focus, skip_full=skip_full, skip_fitted=skip_fitted, covered=old_covered)
     old_defs = [*del_defs, *named_defs]
     old_containers = _container_signature_blocks(target_id, old_path, old_all, old_defs, old_lines, side="old")
     return old_defs, [*del_blocks, *named_blocks], old_containers, _make_import_blocks(

@@ -580,8 +580,13 @@ def test_decorated_test_match_renamed_pure_deletion_and_multifile_diff_scoping(t
     assert all(m.get("path") == "z_target.py" for m, _ in _by_ctx(scoped, "old_definition"))
 
 
-def test_per_target_caller_timeout_and_same_owner_overload_matching(tmp_path: Path) -> None:
-    # 1. Multi-target caller search passes per-target timeout share (strictly less than full batch budget).
+def test_per_target_caller_timeout_and_same_owner_overload_matching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daydream.diff_parser import file_diff_for_path  # noqa: PLC0415
+
+    # 1. Multi-target caller search passes deterministic per-target timeout shares (1.5/3, 1.5/2, 1.5/1).
+    monkeypatch.setattr("daydream.target_context.time.monotonic", lambda: 100.0)
     for name in ("t1.py", "t2.py", "t3.py"):
         (tmp_path / name).write_text("def shared_op() -> int:\n    return 2\n", encoding="utf-8")
     diffs = [(
@@ -597,8 +602,7 @@ def test_per_target_caller_timeout_and_same_owner_overload_matching(tmp_path: Pa
     target_context.supplied_target_context(
         tmp_path, diffs, {"t1.py", "t2.py", "t3.py"}, find_files=record_timeout,
     )
-    assert len(seen_timeouts) == 3
-    assert seen_timeouts[0] < target_context.CALLER_SCAN_WALL_BUDGET_S * 0.6
+    assert seen_timeouts == [0.5, 0.75, 1.5]
 
     # 2. Same-owner overloads: first target matches seen overload 1 (no dup), second matches unseen overload 2.
     cands = [tsi.Definition("parse", 1, 3), tsi.Definition("parse", 20, 25)]
@@ -606,3 +610,25 @@ def test_per_target_caller_timeout_and_same_owner_overload_matching(tmp_path: Pa
     seen = {("parse", 1, 3)}
     pairs = tsi.match_counterpart_definitions(cands, src, src, seen)
     assert pairs == [(tsi.Definition("parse", 20, 25), tsi.Definition("parse", 5, 8))]
+
+    # 3. Plain diff hunk lines starting with '--- ' / '+++ ' (e.g. SQL comments) are not split as file headers.
+    sql_diff = "--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,2 @@\n--- old comment\n+++ new comment\n SELECT 1;\n"
+    assert file_diff_for_path(sql_diff, "q.sql") == sql_diff
+
+    # 4. Large def with both deletion hunk and distant pure-addition hunk gets old-side context for both regions.
+    pad = "\n".join(f"    mid_{i} = '{'q' * 75}'" for i in range(1, 140))
+    old_mix = f"def mix_fn() -> int:\n    drop_top = 1\n{pad}\n    tail_anchor = 9\n"
+    new_mix = f"def mix_fn() -> int:\n{pad}\n    tail_anchor = 9\n    added_tail = 10\n"
+    (tmp_path / "mix.py").write_text(new_mix, encoding="utf-8")
+    mix_diff = (
+        "--- a/mix.py\n+++ b/mix.py\n"
+        "@@ -2,1 +1,0 @@\n-    drop_top = 1\n"
+        "@@ -142,0 +142,1 @@\n+    added_tail = 10\n"
+    )
+    mix_blocks = target_context.supplied_target_context(
+        tmp_path, [(_target("mix.py"), mix_diff)], {"mix.py"},
+        read_side=lambda side, path: (old_mix if side == "old" else new_mix) if path == "mix.py" else None,
+    )
+    old_bodies = "\n".join(body for _, body in _by_ctx(mix_blocks, "old_definition"))
+    assert "drop_top = 1" in old_bodies
+    assert "tail_anchor = 9" in old_bodies

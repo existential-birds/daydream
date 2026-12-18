@@ -236,18 +236,32 @@ def diff_hunk_lines(diff: str) -> tuple[list[tuple[int, int]], list[tuple[int, i
     return deleted, spans
 
 
+def _plain_section_path(minus_line: str, plus_line: str) -> str | None:
+    new_p = _header_path(plus_line)
+    raw_old = unquote_git_path(minus_line[4:].rstrip("\t"))
+    old_p = None if raw_old == "/dev/null" else raw_old.removeprefix("a/")
+    return new_p if new_p is not None else old_p
+
+
+def _step_hunk_rem(line: str, old_rem: int, new_rem: int) -> tuple[int, int]:
+    if old_rem + new_rem == 0:
+        return (int(m[2] or "1"), int(m[4] or "1")) if (m := HUNK_HEADER.match(line)) is not None else (0, 0)
+    return (old_rem - int(line[:1] in {"-", " ", ""} and old_rem > 0),
+            new_rem - int(line[:1] in {"+", " ", ""} and new_rem > 0))
+
+
 def _split_plain_file_sections(diff: str) -> list[tuple[str | None, str]]:
-    lines, sections, idx = diff.split("\n"), list[tuple[str | None, list[str]]](), 0
+    lines, sections, idx, old_rem, new_rem = diff.split("\n"), list[tuple[str | None, list[str]]](), 0, 0, 0
     while idx < len(lines):
-        if idx + 1 < len(lines) and lines[idx].startswith("--- ") and lines[idx + 1].startswith("+++ "):
-            new_p = _header_path(lines[idx + 1])
-            raw_old = unquote_git_path(lines[idx][4:].rstrip("\t"))
-            old_p = None if raw_old == "/dev/null" else raw_old.removeprefix("a/")
-            sections.append((new_p if new_p is not None else old_p, [lines[idx], lines[idx + 1]]))
+        line = lines[idx]
+        if (old_rem + new_rem == 0 and idx + 1 < len(lines)
+                and line.startswith("--- ") and lines[idx + 1].startswith("+++ ")):
+            sections.append((_plain_section_path(line, lines[idx + 1]), [line, lines[idx + 1]]))
             idx += 2
             continue
+        old_rem, new_rem = _step_hunk_rem(line, old_rem, new_rem)
         if sections:
-            sections[-1][1].append(lines[idx])
+            sections[-1][1].append(line)
         idx += 1
     return [(sec_path, "\n".join(body)) for sec_path, body in sections]
 
