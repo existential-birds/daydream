@@ -40,7 +40,7 @@ type Span = tuple[int, int]
 type Slice = tuple[int, int, str]
 type Side = Literal["old", "new"]
 type SideReader = Callable[[Side, str], str | None]
-type FileSearcher = Callable[[Sequence[str]], list[str]]
+type FileSearcher = Callable[[Sequence[str], float], list[str]]
 
 
 def _block_key(file_path: str, meta: JsonObject, body: str) -> tuple[str, str]:
@@ -301,10 +301,10 @@ def _caller_candidates(
     repo: Path, path: str, symbols: Sequence[str], find_files: FileSearcher, deadline: float,
 ) -> Iterable[tuple[str, str]]:
     for sym in symbols:
-        if time.monotonic() > deadline:
+        if (rem_s := deadline - time.monotonic()) <= 0.0:
             return
         try:
-            yield from ((norm, sym) for norm in _symbol_callers(repo, path, find_files([sym]), deadline))
+            yield from ((norm, sym) for norm in _symbol_callers(repo, path, find_files([sym], rem_s), deadline))
         except (GitError, OSError):
             continue
 

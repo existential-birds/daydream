@@ -198,12 +198,15 @@ def _node_owner(node: Node) -> str:
     return _go_receiver_owner(node) or _rust_impl_owner(node)
 
 
-def _owner_chain(definitions: Sequence[Definition], inner: Definition) -> tuple[str, ...]:
-    outers = sorted(
-        (d for d in definitions if d.line < inner.line and d.end_line >= inner.end_line),
-        key=lambda d: (d.line, -d.end_line),
-    )
-    return tuple(d.name for d in outers)
+def _owner_chains(definitions: Sequence[Definition]) -> dict[tuple[str, int, int], tuple[str, ...]]:
+    """Compute enclosing owner-name chain for every definition in O(N log N) via monotonic stack."""
+    chains, stack = dict[tuple[str, int, int], tuple[str, ...]](), list[Definition]()
+    for d in sorted(definitions, key=lambda item: (item.line, -item.end_line)):
+        while stack and stack[-1].end_line < d.end_line:
+            stack.pop()
+        chains[(d.name, d.line, d.end_line)] = tuple(item.name for item in stack if item.line < d.line)
+        stack.append(d)
+    return chains
 
 
 def match_counterpart_definitions(
@@ -212,21 +215,25 @@ def match_counterpart_definitions(
     candidate_owners: Mapping[tuple[str, int, int], str] = {},
     source_owners: Mapping[tuple[str, int, int], str] = {},
 ) -> list[tuple[Definition, Definition]]:
-    """Match each target in *source_targets* to its closest same-owner counterpart in *candidates* if unseen."""
-    matched: list[tuple[Definition, Definition]] = []
+    """Match each target in *source_targets* to its closest unclaimed same-owner counterpart in *candidates*."""
+    cand_chains, src_chains = _owner_chains(candidates), _owner_chains(source_all)
+    by_bucket: dict[tuple[str, tuple[str, ...], str], list[Definition]] = {}
+    for cand in candidates:
+        k = (cand.name, cand.line, cand.end_line)
+        by_bucket.setdefault((cand.name, cand_chains.get(k, ()), candidate_owners.get(k, "")), []).append(cand)
+    matched, claimed = list[tuple[Definition, Definition]](), set[tuple[str, int, int]]()
     for target in source_targets:
-        owner = (_owner_chain(source_all, target), source_owners.get((target.name, target.line, target.end_line), ""))
-        cands = [
-            cand for cand in candidates if cand.name == target.name
-            and (_owner_chain(candidates, cand), candidate_owners.get((cand.name, cand.line, cand.end_line), ""))
-            == owner
-        ]
-        if cands:
-            best = min(cands, key=lambda cand: abs(cand.line - target.line))
-            key = (best.name, best.line, best.end_line)
-            if key not in seen_keys:
-                seen_keys.add(key)
-                matched.append((best, target))
+        tk = (target.name, target.line, target.end_line)
+        bucket = by_bucket.get((target.name, src_chains.get(tk, ()), source_owners.get(tk, "")), ())
+        pool = [c for c in bucket if (c.name, c.line, c.end_line) not in claimed]
+        if not pool:
+            continue
+        best = min(pool, key=lambda cand: abs(cand.line - target.line))
+        bk = (best.name, best.line, best.end_line)
+        claimed.add(bk)
+        if bk not in seen_keys:
+            seen_keys.add(bk)
+            matched.append((best, target))
     return matched
 
 

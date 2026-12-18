@@ -84,8 +84,7 @@ async def _build_attempt_blocks(
         return supplied_target_context(
             review.root, [(review.targets[t], review.inputs.diffs[t]) for t in targets], diff_by_file.keys(),
             read_side=review.source_text, caller_deadline=deadline,
-            find_files=lambda words: review.files_with_all(
-                "new", words, timeout=max(0.0, deadline - time.monotonic())),
+            find_files=lambda words, timeout: review.files_with_all("new", words, timeout=timeout),
         )
 
     supplied = await anyio.to_thread.run_sync(_collect_supplied) if targets else []

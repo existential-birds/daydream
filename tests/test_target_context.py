@@ -91,7 +91,7 @@ def test_supplied_target_context_enriches_old_container_imports_callers_and_test
         [(_target("pkg/service.py"), diff)],
         {"pkg/service.py"},
         read_side=lambda side, path: blobs.get((side, path)),
-        find_files=lambda _words: ["pkg/service.py", "tests/test_service.py", "pkg/runner.py"],
+        find_files=lambda _words, _timeout: ["pkg/service.py", "tests/test_service.py", "pkg/runner.py"],
     )
 
     assert "return x * 2" in _by_ctx(blocks, "enclosing_definition")[0][1]
@@ -145,7 +145,7 @@ def test_deletion_anchor_selects_def_after_deleted_decorator_at_line_gt_1(tmp_pa
             [(_target("views.py"), diff)],
             {"views.py"},
             read_side=lambda side, path: blobs.get((side, path)),
-            find_files=lambda _words: ["entry.py"],
+            find_files=lambda _words, _timeout: ["entry.py"],
         )
         assert any("@dec2\ndef secret_view" in body for _, body in _by_ctx(blocks, "enclosing_definition"))
         assert any("@dec1" in body and "def secret_view" in body for _, body in _by_ctx(blocks, "old_definition"))
@@ -314,7 +314,7 @@ def test_single_target_budget_and_caller_failures(tmp_path: Path, monkeypatch: p
     (tmp_path / "small.py").write_text(small, encoding="utf-8")
     small_diff = "--- a/small.py\n+++ b/small.py\n@@ -1,2 +1,2 @@\n def ping() -> int:\n-    return 0\n+    return 1\n"
 
-    def boom(_words: object) -> list[str]:
+    def boom(_words: object, _timeout: float) -> list[str]:
         raise GitError("grep failed")
 
     blocks = target_context.supplied_target_context(
@@ -336,7 +336,7 @@ def test_single_target_budget_and_caller_failures(tmp_path: Path, monkeypatch: p
     monkeypatch.setattr(target_context, "CALLER_SCAN_WALL_BUDGET_S", -1.0)
     called = False
 
-    def spy(_words: object) -> list[str]:
+    def spy(_words: object, _timeout: float) -> list[str]:
         nonlocal called
         called = True
         return []
@@ -478,7 +478,7 @@ def test_multi_hunk_large_def_emits_windows_for_all_hunks_and_special_char_calle
     )
     caller_blocks = target_context.supplied_target_context(
         tmp_path, [(_target("calc.ts"), ts_diff)], {"calc.ts"},
-        find_files=lambda syms: [caller_rel] if "computeTotal" in syms else [],
+        find_files=lambda syms, _timeout: [caller_rel] if "computeTotal" in syms else [],
     )
     callers = _by_ctx(caller_blocks, "direct_caller")
     assert len(callers) == 1
@@ -578,3 +578,31 @@ def test_decorated_test_match_renamed_pure_deletion_and_multifile_diff_scoping(t
     assert all("def first" not in body for _, body in _by_ctx(scoped, "enclosing_definition"))
     assert any("def second" in body for _, body in _by_ctx(scoped, "enclosing_definition"))
     assert all(m.get("path") == "z_target.py" for m, _ in _by_ctx(scoped, "old_definition"))
+
+
+def test_per_target_caller_timeout_and_same_owner_overload_matching(tmp_path: Path) -> None:
+    # 1. Multi-target caller search passes per-target timeout share (strictly less than full batch budget).
+    for name in ("t1.py", "t2.py", "t3.py"):
+        (tmp_path / name).write_text("def shared_op() -> int:\n    return 2\n", encoding="utf-8")
+    diffs = [(
+        _target(name),
+        f"--- a/{name}\n+++ b/{name}\n@@ -2,1 +2,1 @@\n-    return 1\n+    return 2\n",
+    ) for name in ("t1.py", "t2.py", "t3.py")]
+    seen_timeouts: list[float] = []
+
+    def record_timeout(_syms: object, timeout: float) -> list[str]:
+        seen_timeouts.append(timeout)
+        return []
+
+    target_context.supplied_target_context(
+        tmp_path, diffs, {"t1.py", "t2.py", "t3.py"}, find_files=record_timeout,
+    )
+    assert len(seen_timeouts) == 3
+    assert seen_timeouts[0] < target_context.CALLER_SCAN_WALL_BUDGET_S * 0.6
+
+    # 2. Same-owner overloads: first target matches seen overload 1 (no dup), second matches unseen overload 2.
+    cands = [tsi.Definition("parse", 1, 3), tsi.Definition("parse", 20, 25)]
+    src = [tsi.Definition("parse", 1, 3), tsi.Definition("parse", 5, 8)]
+    seen = {("parse", 1, 3)}
+    pairs = tsi.match_counterpart_definitions(cands, src, src, seen)
+    assert pairs == [(tsi.Definition("parse", 20, 25), tsi.Definition("parse", 5, 8))]
