@@ -108,6 +108,22 @@ _MEMBER_FIELDS: Mapping[str, tuple[str, str]] = {
     "scoped_identifier": ("name", "path"),
 }
 _SELF_QUALIFIERS = frozenset({"self", "this", "cls", "Self"})
+_DECORATOR_SIBLINGS = frozenset({"decorator", "attribute_item"})
+_LEADING_COMMENTS = frozenset({"comment", "line_comment", "block_comment"})
+
+
+def _decorated_start_line(node: Node) -> int:
+    start, parent = node.start_point[0] + 1, node.parent
+    if parent is not None and parent.type == "decorated_definition":
+        return parent.start_point[0] + 1
+    if parent is not None and parent.type == "export_statement":
+        start = min((c.start_point[0] + 1 for c in parent.children if c.type == "decorator"), default=start)
+    sib = node.prev_sibling
+    while sib is not None and sib.type in (_DECORATOR_SIBLINGS | _LEADING_COMMENTS):
+        if sib.type in _DECORATOR_SIBLINGS:
+            start = min(start, sib.start_point[0] + 1)
+        sib = sib.prev_sibling
+    return start
 
 
 class CallSite(NamedTuple):
@@ -249,6 +265,13 @@ class FileAstIndex:
     def definitions(self) -> list[Definition]:
         """Named definitions with 1-based ranges that include bodies but exclude decorators."""
         return [Definition(_text(name), node.start_point[0] + 1, node.end_point[0] + 1)
+                for node in self._captures(self.spec.definition_query, "def")
+                if (name := node.child_by_field_name("name")) is not None]
+
+    @cached_property
+    def decorated_definitions(self) -> list[Definition]:
+        """Named definitions with 1-based ranges extending upward over attached decorators or attributes."""
+        return [Definition(_text(name), _decorated_start_line(node), node.end_point[0] + 1)
                 for node in self._captures(self.spec.definition_query, "def")
                 if (name := node.child_by_field_name("name")) is not None]
 

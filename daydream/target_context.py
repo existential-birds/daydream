@@ -78,36 +78,21 @@ def _non_trivial_symbols(names: Sequence[str], *, limit: int | None = None) -> l
     return [name for name in dict.fromkeys(names) if len(name) >= 3 and name not in _TRIVIAL_SYMBOLS][:limit]
 
 
-def _pick_deletion_def(
-    definitions: Sequence[Definition], old_all: Sequence[Definition], old_names: Collection[str],
-    old_ln: int, after_line: int,
-) -> Definition | None:
-    nxt = after_line + 1
-    old_hits = [d for d in old_all if d.line <= old_ln <= d.end_line]
-    old_enc = min(old_hits, key=lambda d: d.end_line - d.line) if old_hits else None
-    if following := [d for d in definitions if d.line == nxt]:
-        cand = min(following, key=lambda d: d.end_line - d.line)
-        if old_enc is None or any(
-            d.line < cand.line and d.end_line >= cand.end_line and d.name == old_enc.name for d in definitions
-        ):
-            return cand
-    enclosing = [d for d in definitions if d.line <= after_line and (
-        nxt <= d.end_line or (after_line <= d.end_line and d.name in old_names))]
-    return min(enclosing, key=lambda d: d.end_line - d.line) if enclosing else None
-
-
 def _deletion_new_defs(
     definitions: Sequence[Definition], deleted: Sequence[Span], old_all: Sequence[Definition],
-    old_names: Collection[str], existing: Sequence[Definition],
+    del_defs: Sequence[Definition], existing: Sequence[Definition],
 ) -> list[Definition]:
+    seen_existing = {(d.line, d.end_line) for d in existing}
+    matched = tsi.match_old_definitions(definitions, old_all, del_defs, set(seen_existing)) if old_all else []
+    old_names, covered = {d.name for d in del_defs}, [*existing, *matched]
     skip = {(d.line, d.end_line) for d in definitions
-            if d.name not in old_names and any(d.line <= e.line and e.end_line <= d.end_line for e in existing)}
-    skip.update((d.line, d.end_line) for d in existing)
-    innermost: dict[Span, Definition] = {}
-    for after_line, old_ln in {after: old for old, after in deleted}.items():
-        best = _pick_deletion_def(definitions, old_all, old_names, old_ln, after_line)
-        if best is not None and (best.line, best.end_line) not in skip:
-            innermost[(best.line, best.end_line)] = best
+            if d.name not in old_names and any(d.line <= e.line and e.end_line <= d.end_line for e in covered)}
+    skip.update((d.line, d.end_line) for d in covered)
+    innermost: dict[Span, Definition] = {(d.line, d.end_line): d for d in matched}
+    for after_line in dict.fromkeys(after for _, after in deleted):
+        enclosing = [d for d in definitions if d.line <= after_line and after_line + 1 <= d.end_line]
+        if enclosing and ((best := min(enclosing, key=lambda d: d.end_line - d.line)).line, best.end_line) not in skip:
+            innermost.setdefault((best.line, best.end_line), best)
     return list(innermost.values())
 
 
@@ -203,9 +188,9 @@ def _old_side_blocks(  # noqa: PLR0913 -- gathers old-side definitions, containe
     if old_loaded is None:
         return [], [], [], []
     old_path, old_index, old_lines = old_loaded
-    old_covered: list[Span] = []
+    old_all, old_covered = old_index.decorated_definitions, list[Span]()
     named_defs = tsi.match_old_definitions(
-        old_index.definitions, new_all, new_defs, {(d.line, d.end_line) for d in del_defs})
+        old_all, new_all, new_defs, {(d.line, d.end_line) for d in del_defs})
     skip_full, skip_fitted = new_bodies
     old_blocks = [
         *_fitted_def_blocks(target_id, old_path, old_lines, del_defs, max_bytes,
@@ -214,8 +199,7 @@ def _old_side_blocks(  # noqa: PLR0913 -- gathers old-side definitions, containe
                             side="old", skip_full=skip_full, skip_fitted=skip_fitted, covered=old_covered),
     ]
     old_defs = [*del_defs, *named_defs]
-    old_containers = _container_signature_blocks(
-        target_id, old_path, old_index.definitions, old_defs, old_lines, side="old")
+    old_containers = _container_signature_blocks(target_id, old_path, old_all, old_defs, old_lines, side="old")
     return old_defs, old_blocks, old_containers, _make_import_blocks(
         target_id, old_path, old_index.import_ranges, old_lines, side="old")
 
@@ -391,12 +375,12 @@ def _target_blocks(  # noqa: PLR0913 -- orchestrates head/base/caller/test block
     bounded = _bounded_text(repo, "new", path, read_side) if Path(path).suffix in tsi.LANGUAGE_BY_SUFFIX else None
     index = None if bounded is None else tsi.index_for_path(path, bounded[1])
     lines = [] if bounded is None else file_lines(bounded[0])
-    new_defs = index.definitions if index is not None else []
+    new_defs = index.decorated_definitions if index is not None else []
     inner_defs = _innermost_defs(new_defs, new_spans)
     old_loaded = _load_old_index(repo, target, diff, read_side) if (deleted or inner_defs) else None
-    old_all = () if old_loaded is None else old_loaded[1].definitions
+    old_all = () if old_loaded is None else old_loaded[1].decorated_definitions
     del_defs = _innermost_defs(list(old_all), [(ln, ln) for ln, _ in deleted]) if old_all else []
-    inner_defs.extend(_deletion_new_defs(new_defs, deleted, old_all, {d.name for d in del_defs}, inner_defs))
+    inner_defs.extend(_deletion_new_defs(new_defs, deleted, old_all, del_defs, inner_defs))
     new_blocks = _fitted_def_blocks(target.target_id, path, lines, inner_defs, def_cap)
     old_cap = min(def_cap, SUPPLIED_TARGET_CONTEXT_MAX_BYTES // 2)
     new_full = {"\n".join(lines[d.line - 1:d.end_line]) for d in inner_defs}

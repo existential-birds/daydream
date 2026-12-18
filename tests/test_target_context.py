@@ -108,49 +108,59 @@ def test_supplied_target_context_enriches_old_container_imports_callers_and_test
 
 
 def test_deletion_anchor_selects_def_after_deleted_decorator_at_line_gt_1(tmp_path: Path) -> None:
-    old_src = "x = 1\n@login_required\ndef secret_view() -> int:\n    return 1\n"
-    new_src = "x = 1\ndef secret_view() -> int:\n    return 1\n"
+    old_src = "x = 1\n@dec1\n# note\n@dec2\ndef secret_view() -> int:\n    return 1\n"
+    new_src = "x = 1\n# note\n@dec2\ndef secret_view() -> int:\n    return 1\n"
     caller_src = "def entry() -> int:\n    return secret_view()\n"
+    test_src = (
+        "def test_unrelated() -> None:\n    pass\n"
+        "def test_secret_view() -> None:\n    assert secret_view() == 1\n"
+    )
     (tmp_path / "views.py").write_text(new_src, encoding="utf-8")
     (tmp_path / "entry.py").write_text(caller_src, encoding="utf-8")
-
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_views.py").write_text(test_src, encoding="utf-8")
+    blobs = {
+        ("old", "views.py"): old_src,
+        ("new", "views.py"): new_src,
+        ("new", "entry.py"): caller_src,
+        ("new", "tests/test_views.py"): test_src,
+    }
     for diff in (
         textwrap.dedent("""\
             diff --git a/views.py b/views.py
             --- a/views.py
             +++ b/views.py
-            @@ -1,4 +1,3 @@
+            @@ -1,6 +1,5 @@
              x = 1
-            -@login_required
+            -@dec1
+             # note
+             @dec2
              def secret_view() -> int:
                  return 1
         """),
-        textwrap.dedent("""\
-            diff --git a/views.py b/views.py
-            --- a/views.py
-            +++ b/views.py
-            @@ -2,1 +1,0 @@
-            -@login_required
-        """),
+        "diff --git a/views.py b/views.py\n--- a/views.py\n+++ b/views.py\n@@ -2,1 +1,0 @@\n-@dec1\n",
     ):
-        blobs = {("old", "views.py"): old_src, ("new", "views.py"): new_src, ("new", "entry.py"): caller_src}
-        for reader in (lambda side, path, b=blobs: b.get((side, path)), None):
-            blocks = target_context.supplied_target_context(
-                tmp_path,
-                [(_target("views.py"), diff)],
-                {"views.py"},
-                read_side=reader,
-                find_files=lambda _words: ["entry.py"],
-            )
-            assert any("def secret_view" in body for _, body in _by_ctx(blocks, "enclosing_definition"))
-            assert any(meta["path"] == "entry.py" for meta, _ in _by_ctx(blocks, "direct_caller"))
+        blocks = target_context.supplied_target_context(
+            tmp_path,
+            [(_target("views.py"), diff)],
+            {"views.py"},
+            read_side=lambda side, path: blobs.get((side, path)),
+            find_files=lambda _words: ["entry.py"],
+        )
+        assert any("@dec2\ndef secret_view" in body for _, body in _by_ctx(blocks, "enclosing_definition"))
+        assert any("@dec1" in body and "def secret_view" in body for _, body in _by_ctx(blocks, "old_definition"))
+        assert any(meta["path"] == "entry.py" for meta, _ in _by_ctx(blocks, "direct_caller"))
+        assert "test_secret_view" in _by_ctx(blocks, "matching_test_snippet")[0][1]
 
 
 def test_deletion_anchor_method_decorator_and_sibling_isolation(tmp_path: Path) -> None:
-    # 1. Deleting a method decorator inside a class selects the method + enclosing container.
-    old_cls = "class Service:\n    @auth\n    def run(self) -> int:\n        return 1\n"
-    new_cls = "class Service:\n    def run(self) -> int:\n        return 1\n"
-    cls_diff = "--- a/svc.py\n+++ b/svc.py\n@@ -1,4 +1,3 @@\n class Service:\n-    @auth\n     def run(self) -> int:\n"
+    # 1. Deleting an early stacked method decorator selects only the method (not whole class) + container header.
+    old_cls = "class Service:\n    @auth\n    @cached\n    def run(self) -> int:\n        return 1\n"
+    new_cls = "class Service:\n    @cached\n    def run(self) -> int:\n        return 1\n"
+    cls_diff = (
+        "--- a/svc.py\n+++ b/svc.py\n@@ -1,5 +1,4 @@\n class Service:\n-    @auth\n"
+        "     @cached\n     def run(self) -> int:\n"
+    )
     (tmp_path / "svc.py").write_text(new_cls, encoding="utf-8")
     cls_blocks = target_context.supplied_target_context(
         tmp_path,
@@ -158,10 +168,13 @@ def test_deletion_anchor_method_decorator_and_sibling_isolation(tmp_path: Path) 
         {"svc.py"},
         read_side=lambda side, path: old_cls if side == "old" and path == "svc.py" else new_cls,
     )
-    assert any("def run" in body for _, body in _by_ctx(cls_blocks, "enclosing_definition"))
+    cls_new = [body for _, body in _by_ctx(cls_blocks, "enclosing_definition")]
+    assert len(cls_new) == 1
+    assert "def run" in cls_new[0]
+    assert "class Service:" not in cls_new[0]
     assert any("class Service:" in body for _, body in _by_ctx(cls_blocks, "enclosing_container"))
 
-    # 2. Pure deletion of a whole function omits untouched before/after neighbors.
+    # 2. Pure deletion of a whole function omits untouched neighbors both with and without old-side index.
     old_mid = "def before():\n    return 1\ndef removed():\n    return 2\ndef after():\n    return 3\n"
     new_mid = "def before():\n    return 1\ndef after():\n    return 3\n"
     mid_diff = (
@@ -169,14 +182,13 @@ def test_deletion_anchor_method_decorator_and_sibling_isolation(tmp_path: Path) 
         "-def removed():\n-    return 2\n def after():\n     return 3\n"
     )
     (tmp_path / "mod.py").write_text(new_mid, encoding="utf-8")
-    mid_blocks = target_context.supplied_target_context(
-        tmp_path,
-        [(_target("mod.py"), mid_diff)],
-        {"mod.py"},
-        read_side=lambda side, path: old_mid if side == "old" and path == "mod.py" else new_mid,
-    )
-    assert _by_ctx(mid_blocks, "enclosing_definition") == []
-    assert any("def removed" in body for _, body in _by_ctx(mid_blocks, "old_definition"))
+    for reader in (lambda side, path: old_mid if side == "old" and path == "mod.py" else new_mid, None):
+        mid_blocks = target_context.supplied_target_context(
+            tmp_path, [(_target("mod.py"), mid_diff)], {"mod.py"}, read_side=reader,
+        )
+        assert _by_ctx(mid_blocks, "enclosing_definition") == []
+        if reader is not None:
+            assert any("def removed" in body for _, body in _by_ctx(mid_blocks, "old_definition"))
 
     # 3. Deleting the last line of bar before untouched baz selects bar, not baz.
     old_end = "def bar():\n    a = 1\n    b = 2\ndef baz():\n    return 3\n"
@@ -192,6 +204,14 @@ def test_deletion_anchor_method_decorator_and_sibling_isolation(tmp_path: Path) 
     new_bodies = [body for _, body in _by_ctx(end_blocks, "enclosing_definition")]
     assert any("def bar" in body for body in new_bodies)
     assert all("def baz" not in body for body in new_bodies)
+
+    # 4. Rust attributes and TypeScript decorators extend decorated_definitions spans.
+    rs_idx = tsi.index_for_path("a.rs", b"#[inline]\n// note\n#[cold]\npub fn go() -> i32 { 1 }\n")
+    assert rs_idx is not None
+    assert rs_idx.decorated_definitions[0].line == 1
+    ts_idx = tsi.index_for_path("a.ts", b"@c1\n@c2\nexport class S {\n  @m1\n  @m2\n  run() { return 1; }\n}\n")
+    assert ts_idx is not None
+    assert [(d.name, d.line) for d in ts_idx.decorated_definitions] == [("S", 1), ("run", 4)]
 
 
 def test_rename_old_path_and_test_fallback_selection(tmp_path: Path) -> None:
