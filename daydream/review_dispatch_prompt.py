@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from daydream.review_admission import Attempt
     from daydream.review_engine import Review
     from daydream.review_system1_hooks import System1Hooks
+    from daydream.system1_triage import CoupledBatchPair
 
 VIRTUAL_WORKSPACE_ROOT = "/workspace"
 
@@ -142,11 +143,15 @@ async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch 
     diff_by_file: Mapping[str, str], *, supply: bool, incremental: bool, one_shot: bool = False,
     precompiled: VerifiedPrecompiledContext | None = None, operator: OperatorInstructions | None = None,
     preinlined: Sequence[tuple[JsonObject, str]] | None = None, captured_root: str = VIRTUAL_WORKSPACE_ROOT,
+    cross_pairs: Sequence[CoupledBatchPair] = (),
 ) -> tuple[str, str]:
     """Compose constant standing instructions and the token-framed first user message for one dispatch."""
     kind, supplied = attempt.kind, _supplies_targets(review, attempt, supply=supply)
     context = review.context(attempt.attempt_id)
     hints, pairs = system1.advisory(attempt)
+    if kind == "cross_assignment" and not pairs and cross_pairs:
+        pairs = cross_pairs
+        hints = {**(hints or {}), "coupled_batch_pairs": [p.advisory_entry() for p in pairs]}
     if hints is not None:
         context["advisory_hints"] = hints
     claims = [c for c in review.pending() if attempt.claims.get(c.uid) == c.revision]

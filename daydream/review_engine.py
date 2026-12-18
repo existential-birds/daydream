@@ -51,10 +51,11 @@ from daydream.review_admission import (
     hosted_findings_value,
     validate,
 )
+from daydream.review_budget import ReasonCode
 from daydream.review_stage_inputs import FrozenSourceCache, SourceResolver
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from pathlib import Path
 
     from pydantic import JsonValue
@@ -118,7 +119,7 @@ class Review(ReviewTables):
                 self.decisions[target.target_id] = System1SkippedDecision(
                     model=fast.model, p_non_behavioral=fast.probability, p_cross_file=fast.secondary,
                     threshold=fast.threshold, evidence_refs=refs)
-        self.claims: dict[str, Claim] = {}
+        self.claims, self.closed_attempts = dict[str, Claim](), set[str]()
         self.attempts, self.log = dict[str, Attempt](), list[AttemptRecord | HostStop]()
         self.owners, self.calibrated = dict[str, str](), dict[tuple[str, int], str]()
         self.cross_noop: JsonObject | None = None
@@ -128,6 +129,8 @@ class Review(ReviewTables):
         self.change_summary: ChangeSummaryResult | None = None
         self.diagram: DiagramResult | None = None
         self.sealed, self.provenance, self.navigator = False, ClaimProvenance(), Navigator(self, historical or {})
+        self.on_claims_admitted: Callable[[], None] | None = None
+        self.on_decisions_admitted: Callable[[], None] | None = None
         self._check_lock = threading.Lock()
         self._inflight: tuple[threading.Event, list[BaseException]] | None = None
         self._sources = FrozenSourceCache(self.subject, self.root, self.inputs.captured,
@@ -323,6 +326,10 @@ class Review(ReviewTables):
         attempt.admitted_claims.extend(revised)
         self.provenance.record(attempt.origin(), attempt.attempt_id, batch.verdicts, claims, revised)
         attempt.progress += len(batch.decisions) + len(revised) + len(settled)
+        if revised and self.on_claims_admitted is not None:
+            self.on_claims_admitted()
+        if batch.decisions and self.on_decisions_admitted is not None:
+            self.on_decisions_admitted()
         undecided = [t for t in attempt.targets if t not in self.decisions]
         return {"assignment": attempt.kind, "attempt_id": attempt.attempt_id, "final": final,
                 "admitted": {"decisions": len(batch.decisions) or len(batch.verdicts),
@@ -333,6 +340,7 @@ class Review(ReviewTables):
     def close(self, attempt_id: str) -> None:
         """Close one attempt's authority for good; whatever it left unfinished is released."""
         attempt = self.attempts[attempt_id]
+        self.closed_attempts.add(attempt_id)
         if attempt.binding is not None:
             attempt.binding.close_authority()
         self.owners = {key: owner for key, owner in self.owners.items() if owner != attempt_id}
@@ -358,9 +366,10 @@ class Review(ReviewTables):
                      if isinstance(entry, AttemptRecord) and entry.attempt_id == attempt_id), None)
 
     def unfinished(self) -> bool:
-        """Whether sealing can no longer call this review complete."""
+        """Whether sealing cannot call this review complete (non-interruption follow_up budget stops excepted)."""
         return bool(self.pending() or self.unfinished_target_count()
-                    or any(entry.stop is not None for entry in self.log if isinstance(entry, HostStop)))
+                    or any(isinstance(e, HostStop)
+                           and (e.kind != "follow_up" or e.stop.code == ReasonCode.INTERRUPTION) for e in self.log))
 
     def summaries(self, claims: Iterable[Claim], limit: int = 16 * 1024) -> list[JsonValue]:
         """One page of claim summaries, without their text."""

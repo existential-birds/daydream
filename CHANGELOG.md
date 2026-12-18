@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Streaming discovery-to-challenge DAG and parallel cross-assignment overlap:**
+  - Added an event-driven streaming micro-challenge pump (`daydream/review_streaming.py`) that dispatches fresh-context 1–3 claim micro-challenges on the isolated challenge reserve (`T' - I`) as soon as discovery admits unresolved revision-1 claims, running concurrently with remaining discovery/follow-up/cross-assignment under strict `uid@rev` ownership locking before the final challenge pass and confirmed-set dedup.
+  - Pre-inlined deterministic cross-batch boundary excerpts (`coupled_batch_pairs`) and overlapped `cross_assignment` on its protected `X`-call reserve with trailing decoupled local batches, with bounded overlap follow-up recovery when targets remain undecided.
 - **Confirmed-set deduplication, side-aware incremental challenge triage, and inline cross-assignment targets:**
   - Added post-challenge confirmed-set deduplication (`System1Hooks.dedup_confirmed_claims` / `Review.mark_confirmed_duplicate`, recording `host:dedup`) over confirmed findings from distinct challenge attempts, preserving same-attempt confirmations and guarding by file, `rule_id`, line/range overlap, and evidence `side` (with an optional sub-second System 1 semantic pass lazily capped at `MAX_DUPLICATE_PAIRS`).
   - Extended `System1Hooks.challenge_triage` and `prepare_challenge_triage` to triage newly arrived unowned pending claims incrementally against prior pending claims, emit `evidence_sides` on duplicate-pair briefs, merge overlapping clusters, and evict stale clusters and `fast_rejected` entries on revision; fixed `find_cross_batch_edges` to skip self-edges and co-located endpoints across hunk-split batches.
