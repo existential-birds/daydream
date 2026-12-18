@@ -100,14 +100,13 @@ _CANDIDATES = {".py": (".py", "/__init__.py"), ".go": (".go",), ".rs": (".rs", "
 _GRAPH_BUILD_WALL_BUDGET_S = 5.0
 _CALL_NODE_TYPES = frozenset({"call", "call_expression", "new_expression"})
 _CALL_LEAF_TYPES = frozenset({"identifier", "property_identifier", "field_identifier", "type_identifier"})
-_MEMBER_FIELDS: Mapping[str, tuple[str, str]] = {
-    "attribute": ("attribute", "object"),
-    "member_expression": ("property", "object"),
-    "selector_expression": ("field", "operand"),
-    "field_expression": ("field", "value"),
-    "scoped_identifier": ("name", "path"),
+_MEMBER_FIELDS: Mapping[str, str] = {
+    "attribute": "attribute",
+    "member_expression": "property",
+    "selector_expression": "field",
+    "field_expression": "field",
+    "scoped_identifier": "name",
 }
-_SELF_QUALIFIERS = frozenset({"self", "this", "cls", "Self"})
 _DECORATOR_SIBLINGS = frozenset({"decorator", "attribute_item"})
 _LEADING_COMMENTS = frozenset({"comment", "line_comment", "block_comment"})
 
@@ -130,23 +129,18 @@ class CallSite(NamedTuple):
     line: int
     column: int
     symbol: str
-    local_only: bool
 
 
-def _unwrap_callee(target: Node) -> tuple[Node, bool] | None:
+def _unwrap_callee(target: Node) -> Node | None:
     while target.type == "generic_function":
         if (nxt := target.child_by_field_name("function")) is None:
             return None
         target = nxt
-    local_only = True
     if target.type in _MEMBER_FIELDS:
-        leaf_field, qual_field = _MEMBER_FIELDS[target.type]
-        qual, leaf = target.child_by_field_name(qual_field), target.child_by_field_name(leaf_field)
-        if leaf is None:
+        if (leaf := target.child_by_field_name(_MEMBER_FIELDS[target.type])) is None:
             return None
-        local_only = ("" if qual is None else _text(qual).strip()) in _SELF_QUALIFIERS
         target = leaf
-    return (target, local_only) if target.type in _CALL_LEAF_TYPES else None
+    return target if target.type in _CALL_LEAF_TYPES else None
 
 
 def call_sites(root: Node | None) -> list[CallSite]:
@@ -159,9 +153,8 @@ def call_sites(root: Node | None) -> list[CallSite]:
         stack.extend(reversed(node.children))
         if (node.type in _CALL_NODE_TYPES
                 and (target := node.child_by_field_name("function") or node.child_by_field_name("constructor"))
-                is not None and (callee := _unwrap_callee(target)) is not None):
-            leaf, local_only = callee
-            found.append(CallSite(leaf.start_point[0] + 1, leaf.start_point[1], _text(leaf), local_only))
+                is not None and (leaf := _unwrap_callee(target)) is not None):
+            found.append(CallSite(leaf.start_point[0] + 1, leaf.start_point[1], _text(leaf)))
     found.sort(key=lambda c: (c.line, c.column))
     return found
 
@@ -187,23 +180,23 @@ def _owner_chain(definitions: Sequence[Definition], inner: Definition) -> tuple[
     return tuple(d.name for d in outers)
 
 
-def match_old_definitions(
-    old_defs: Sequence[Definition], new_all: Sequence[Definition], new_targets: Sequence[Definition],
-    seen_spans: set[tuple[int, int]],
-) -> list[Definition]:
-    """Match each target definition in *new_targets* to its closest unseen same-owner counterpart in *old_defs*."""
-    matched: list[Definition] = []
-    for target in new_targets:
-        owner = _owner_chain(new_all, target)
+def match_counterpart_definitions(
+    candidates: Sequence[Definition], source_all: Sequence[Definition], source_targets: Sequence[Definition],
+    seen_keys: set[tuple[str, int, int]],
+) -> list[tuple[Definition, Definition]]:
+    """Match each target in *source_targets* to its closest unseen same-owner counterpart in *candidates*."""
+    matched: list[tuple[Definition, Definition]] = []
+    for target in source_targets:
+        owner = _owner_chain(source_all, target)
         cands = [
-            od for od in old_defs
-            if (od.line, od.end_line) not in seen_spans and od.name == target.name
-            and _owner_chain(old_defs, od) == owner
+            cand for cand in candidates
+            if (cand.name, cand.line, cand.end_line) not in seen_keys and cand.name == target.name
+            and _owner_chain(candidates, cand) == owner
         ]
         if cands:
-            best = min(cands, key=lambda od: abs(od.line - target.line))
-            seen_spans.add((best.line, best.end_line))
-            matched.append(best)
+            best = min(cands, key=lambda cand: abs(cand.line - target.line))
+            seen_keys.add((best.name, best.line, best.end_line))
+            matched.append((best, target))
     return matched
 
 

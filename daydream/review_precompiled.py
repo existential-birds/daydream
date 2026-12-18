@@ -342,7 +342,7 @@ def read_confined_utf8(
         return None
 
 
-def fit_whole_lines(lines: list[str], start: int, end: int, max_bytes: int) -> tuple[int, str] | None:
+def fit_whole_lines(lines: Sequence[str], start: int, end: int, max_bytes: int) -> tuple[int, str] | None:
     """Fit the longest whole-line prefix of ``start..end`` (1-based inclusive) within ``max_bytes``."""
     lo, hi = max(1, start), min(len(lines), end)
     if lo > hi or max_bytes <= 0:

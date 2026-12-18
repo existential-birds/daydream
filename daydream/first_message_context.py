@@ -23,7 +23,7 @@ from daydream.repository_paths import conventional_test_paths
 from daydream.review_precompiled import read_confined_utf8
 from daydream.target_context import (
     SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES,
-    SUPPLIED_TARGET_CONTEXT_MAX_BYTES,
+    SUPPLIED_TARGET_SINGLE_MAX_BYTES,
     Block,
     SideReader,
     supplied_target_context,
@@ -48,7 +48,7 @@ __all__ = [
     "LOOKUP_PAGE_MAX_BYTES",
     "PREINLINED_CHALLENGE_MAX_BYTES",
     "SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES",
-    "SUPPLIED_TARGET_CONTEXT_MAX_BYTES",
+    "SUPPLIED_TARGET_SINGLE_MAX_BYTES",
     "Block",
     "Navigator",
     "SideReader",

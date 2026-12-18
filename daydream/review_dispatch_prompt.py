@@ -79,14 +79,16 @@ async def _build_attempt_blocks(
 ) -> list[tuple[str, JsonValue, str]]:
     """Build supplied targets, head/base context, pre-inlined claim blocks and verified precompiled blocks."""
     blocks: list[tuple[str, JsonValue, str]] = []
-    caller_deadline = time.monotonic() + CALLER_SCAN_WALL_BUDGET_S
-    supplied = await anyio.to_thread.run_sync(
-        lambda: supplied_target_context(
+    def _collect_supplied() -> list[tuple[JsonObject, str]]:
+        deadline = time.monotonic() + CALLER_SCAN_WALL_BUDGET_S
+        return supplied_target_context(
             review.root, [(review.targets[t], review.inputs.diffs[t]) for t in targets], diff_by_file.keys(),
-            read_side=review.source_text,
+            read_side=review.source_text, caller_deadline=deadline,
             find_files=lambda words: review.files_with_all(
-                "new", words, timeout=max(0.0, caller_deadline - time.monotonic())),
-        )) if targets else []
+                "new", words, timeout=max(0.0, deadline - time.monotonic())),
+        )
+
+    supplied = await anyio.to_thread.run_sync(_collect_supplied) if targets else []
     for target in targets:
         returned = review.navigator.lookup({"target_id": target, "path": None, "historical_context": None,
                                             "cursor": None})

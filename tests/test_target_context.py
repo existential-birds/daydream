@@ -159,7 +159,7 @@ def test_deletion_anchor_method_decorator_and_sibling_isolation(tmp_path: Path) 
     new_cls = "class Service:\n    @cached\n    def run(self) -> int:\n        return 1\n"
     cls_diff = (
         "--- a/svc.py\n+++ b/svc.py\n@@ -1,5 +1,4 @@\n class Service:\n-    @auth\n"
-        "     @cached\n     def run(self) -> int:\n"
+        "     @cached\n     def run(self) -> int:\n         return 1\n"
     )
     (tmp_path / "svc.py").write_text(new_cls, encoding="utf-8")
     cls_blocks = target_context.supplied_target_context(
@@ -193,7 +193,10 @@ def test_deletion_anchor_method_decorator_and_sibling_isolation(tmp_path: Path) 
     # 3. Deleting the last line of bar before untouched baz selects bar, not baz.
     old_end = "def bar():\n    a = 1\n    b = 2\ndef baz():\n    return 3\n"
     new_end = "def bar():\n    a = 1\ndef baz():\n    return 3\n"
-    end_diff = "--- a/end.py\n+++ b/end.py\n@@ -1,5 +1,4 @@\n def bar():\n     a = 1\n-    b = 2\n def baz():\n"
+    end_diff = (
+        "--- a/end.py\n+++ b/end.py\n@@ -1,5 +1,4 @@\n def bar():\n     a = 1\n"
+        "-    b = 2\n def baz():\n     return 3\n"
+    )
     (tmp_path / "end.py").write_text(new_end, encoding="utf-8")
     end_blocks = target_context.supplied_target_context(
         tmp_path,
@@ -301,7 +304,8 @@ def test_single_target_budget_and_caller_failures(tmp_path: Path, monkeypatch: p
     )
     med_blocks = target_context.supplied_target_context(tmp_path, [(_target("medium.py"), med_diff)], {"medium.py"})
     enc_bytes = len(_by_ctx(med_blocks, "enclosing_definition")[0][1].encode())
-    assert enc_bytes > target_context.SUPPLIED_TARGET_CONTEXT_MAX_BYTES
+    assert enc_bytes > 8 * 1024
+    assert enc_bytes <= target_context.SUPPLIED_TARGET_SINGLE_MAX_BYTES
 
     monkeypatch.setattr(target_context, "CALLER_SCAN_WALL_BUDGET_S", -1.0)
     called = False
@@ -319,8 +323,8 @@ def test_call_sites_and_first_call_line_across_languages() -> None:
     py = b"# foo()\ns = 'foo()'\nfoo(1)\nself.local(2)\nobj.remote(3)\n"
     py_idx = tsi.index_for_path("a.py", py)
     assert py_idx is not None
-    assert [(c.line, c.symbol, c.local_only) for c in tsi.call_sites(py_idx.tree.root_node)] == [
-        (3, "foo", True), (4, "local", True), (5, "remote", False),
+    assert [(c.line, c.symbol) for c in tsi.call_sites(py_idx.tree.root_node)] == [
+        (3, "foo"), (4, "local"), (5, "remote"),
     ]
     assert tsi.first_call_line(py_idx.tree.root_node, py.decode().splitlines(), "remote") == 5
     assert tsi.first_call_line(py_idx.tree.root_node, py.decode().splitlines(), "missing") is None
@@ -328,25 +332,38 @@ def test_call_sites_and_first_call_line_across_languages() -> None:
     ts = b"foo<number>(1);\nobj?.bar?.<string>(2);\nnew Widget<number>(3);\n"
     ts_idx = tsi.index_for_path("a.ts", ts)
     assert ts_idx is not None
-    assert [(c.symbol, c.local_only) for c in tsi.call_sites(ts_idx.tree.root_node)] == [
-        ("foo", True), ("bar", False), ("Widget", True),
-    ]
+    assert [c.symbol for c in tsi.call_sites(ts_idx.tree.root_node)] == ["foo", "bar", "Widget"]
 
     rs = b"fn f() { foo::<u32>(1); Self::bar(2); Mod::baz::<T>(3); }\n"
     rs_idx = tsi.index_for_path("a.rs", rs)
     assert rs_idx is not None
-    assert [(c.symbol, c.local_only) for c in tsi.call_sites(rs_idx.tree.root_node)] == [
-        ("foo", True), ("bar", True), ("baz", False),
-    ]
+    assert [c.symbol for c in tsi.call_sites(rs_idx.tree.root_node)] == ["foo", "bar", "baz"]
 
     go = b"package p\nfunc f(h []func(int)) { foo(1); pkg.Bar(2); h[0](3) }\n"
     go_idx = tsi.index_for_path("a.go", go)
     assert go_idx is not None
-    assert [(c.symbol, c.local_only) for c in tsi.call_sites(go_idx.tree.root_node)] == [
-        ("foo", True), ("Bar", False),
-    ]
+    assert [c.symbol for c in tsi.call_sites(go_idx.tree.root_node)] == ["foo", "Bar"]
 
-    assert diff_hunk_lines("@@ -2,1 +1,0 @@\n-old\n") == ([(2, 1)], [])
+    # Same-line distinct definitions match independently without colliding on span.
+    same_line = [tsi.Definition("a", 1, 1), tsi.Definition("b", 1, 1)]
+    assert [m.name for m, _ in tsi.match_counterpart_definitions(same_line, same_line, same_line, set())] == ["a", "b"]
+
+
+def test_diff_hunk_lines_covers_multi_hunk_context_omitted_counts_and_no_newline() -> None:
+    diff = textwrap.dedent("""\
+        @@ -2,1 +1,0 @@
+        -deleted_only
+        @@ -5 +5 @@
+        -old_single
+        +new_single
+        @@ -10,3 +10,3 @@
+         ctx_a
+        -old_mid
+        +new_mid
+         ctx_b
+        \\ No newline at end of file
+    """)
+    assert diff_hunk_lines(diff) == ([(2, 1), (5, 4), (11, 10)], [(5, 5), (11, 11)])
 
 
 def test_truncated_large_def_windows_around_hunk_and_dedups_across_hunk_parts(tmp_path: Path) -> None:
@@ -390,3 +407,10 @@ def test_truncated_large_def_windows_around_hunk_and_dedups_across_hunk_parts(tm
     )
     assert len(_by_ctx(part_blocks, "imports")) == 1
     assert len(_by_ctx(part_blocks, "matching_test_path")) == 1
+
+    # 3. A definition whose first line exceeds body_cap still windows around its short changed line.
+    long_sig = f"def long_sig(arg: str = '{'a' * 14000}') -> int:\n    x = 1\n    return 2\n"
+    (tmp_path / "longsig.py").write_text(long_sig, encoding="utf-8")
+    sig_diff = "--- a/longsig.py\n+++ b/longsig.py\n@@ -2,2 +2,2 @@\n     x = 1\n-    return 1\n+    return 2\n"
+    sig_blocks = target_context.supplied_target_context(tmp_path, [(_target("longsig.py"), sig_diff)], {"longsig.py"})
+    assert any("return 2" in body for _, body in _by_ctx(sig_blocks, "enclosing_definition"))
