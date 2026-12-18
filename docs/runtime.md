@@ -541,7 +541,9 @@ precedes background work and aggregate concurrency stays within the active fan-o
 `settings.assignment_policy` records `name` (`broad`), `decomposed`,
 `planned_assignments` and `cross_assignment` (`required` or `not_applicable`).
 
-Discovery and follow-up work's first message supplies each of its targets, in order, as a
+Discovery and follow-up work's first message — and `cross_assignment` when its undecided targets
+fit within one inline batch's file-count and byte bounds (`StageInputs.fits_inline_batch`) —
+supplies each of its targets, in order, as a
 `review_source` call returns its first page: the target as JSON, then its captured diff
 bytes. References to them use `basis: "supplied_diff"`, and Pi's capacity preflight counts
 them. If an unsplit discovery attempt stops on `native_capacity` before admitting anything,
@@ -654,10 +656,15 @@ again where one would hold over 64 KiB of claims, the preflight's largest-tool-r
 bound. Each challenge's `work.other_pending` summarizes, in one page, the pending claims
 other challenges judge, so a restatement split across challenges can be marked `duplicate`.
 Several challenges run like split discovery, concurrently on equal shares of the calls
-left. A round is re-dispatched for new revisions, after any challenge made progress, or
-once after a failure; a claim whose challenge failed stays unresolved and unfinished,
-never a finding. A round refused because the review's calls or time are spent is a host
-stop.
+left. System 1 pre-challenge triage runs incrementally on newly arrived or revised unowned pending
+claims (pairing against prior pending claims with `evidence_sides` and evicting stale clusters
+or `fast_rejected` entries on revision). A round is re-dispatched for new revisions, after any
+challenge made progress, or once after a failure; a claim whose challenge failed stays unresolved
+and unfinished, never a finding. A round refused because the review's calls or time are spent is
+a host stop. After challenge rounds finish, a fast confirmed-set deduplication pass (`host:dedup`)
+collapses duplicate confirmed findings produced by separate challenge attempts (guarded by file,
+`rule_id`, line/range overlap, and evidence `side`, with an optional sub-second System 1 semantic
+pass).
 
 The sealed result keeps one `AttemptRecord` per dispatch in execution order: `attempt_id`,
 `kind` (`discovery`, `follow_up`, `cross_assignment` or `challenge`), the `targets` and

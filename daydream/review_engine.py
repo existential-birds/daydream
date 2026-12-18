@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from daydream.committed_review_model import (
     ADMIT_TOOL,
     COVERED_STATUSES,
+    HOST_DEDUP_ATTEMPT,
     HOST_STATUSES,
     HOST_SYSTEM1_ATTEMPT,
     INVESTIGATION_KINDS,
@@ -40,7 +41,16 @@ from daydream.host_tools import HostTool, HostToolBinding, HostToolFatal, HostTo
 from daydream.json_utils import canonical_json
 from daydream.output_schema import strict_model_schema
 from daydream.prompt_budget import SanctionedInputUnavailable
-from daydream.review_admission import NO_CONTEXT, Attempt, Batch, ReviewTables, apply_claims, apply_verdicts, validate
+from daydream.review_admission import (
+    Attempt,
+    Batch,
+    ClaimProvenance,
+    ReviewTables,
+    apply_claims,
+    apply_verdicts,
+    hosted_findings_value,
+    validate,
+)
 from daydream.review_stage_inputs import FrozenSourceCache, SourceResolver
 
 if TYPE_CHECKING:
@@ -49,21 +59,19 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
-    from daydream.committed_review_model import (
-        ChallengeVerdict,
-        HostCachedUnchangedDecision,
-        HostNonBehavioralDecision,
-        SealedReview,
-        Side,
-    )
+    from daydream.committed_review_model import HostCachedUnchangedDecision, HostNonBehavioralDecision, Side
     from daydream.repository_rules import RepositoryRules
-    from daydream.review_admission import EvidenceContext
     from daydream.review_budget import BudgetLedger, StopRecord
     from daydream.review_diagram import DiagramResult
     from daydream.review_enrichment_models import ChangeSummaryResult, ConfidenceResult, RiskResult
     from daydream.review_result import AnalyzedSubject, JsonObject
     from daydream.review_stage_inputs import StageInputs
     from daydream.system1_triage import FastPath
+
+__all__ = [
+    "BATCH_OUTPUT_BYTES", "CLAIMS_MAX_BYTES", "LARGEST_TOOL_RESULT_BYTES", "RULE_SCHEMAS", "SCHEMAS",
+    "SUBMISSION_MAX_BYTES", "SYSTEM1_REJECTION_PREFIX", "ClaimProvenance", "Review", "hosted_findings_value",
+]
 
 SCHEMAS = {kind: strict_model_schema(model) for kind, model in (("discovery", DiscoverySubmission),
                                                                  ("challenge", ChallengeSubmission))}
@@ -79,59 +87,6 @@ _SOURCE_CACHE_MAX_ENTRIES = 128
 
 def _key(uid: str, revision: int) -> str:
     return f"{uid}@{revision}"
-
-
-class ClaimProvenance:
-    """The originating ``(trajectory_id, invocation_id)`` of each claim, latest revision and verdict."""
-
-    def __init__(self) -> None:
-        self.created: dict[str, EvidenceContext] = {}
-        self.revised: dict[str, EvidenceContext] = {}
-        self.verdicts: dict[tuple[str, int, str], EvidenceContext] = {}
-
-    def record(self, origin: EvidenceContext, attempt_id: str, verdicts: Mapping[str, ChallengeVerdict],
-               claims: Mapping[str, Claim], revised: Iterable[str]) -> None:
-        for uid, verdict in verdicts.items():
-            self.verdicts[uid, verdict.revision, attempt_id] = origin
-        for uid in revised:
-            if claims[uid].revision == 1:
-                self.created[uid] = origin
-            self.revised[uid] = origin
-
-    def candidate(self, claim: Claim, *, survived: bool) -> JsonObject:
-        """One ``candidate_claims`` entry: the claim, its disposition, its verdicts and where each originated."""
-        created, revised = self.created.get(claim.uid, NO_CONTEXT), self.revised.get(claim.uid, NO_CONTEXT)
-        latest = claim.verdicts[-1] if claim.verdicts else None
-        verdicts: list[JsonValue] = []
-        for verdict in claim.verdicts:
-            origin = self.verdicts.get((claim.uid, verdict.revision, verdict.attempt_id), NO_CONTEXT)
-            verdicts.append({**verdict.model_dump(mode="json", exclude={"uid"}),
-                             "trajectory_id": origin[0], "invocation_id": origin[1]})
-        return {**claim.model_dump(mode="json", include={"uid", "item_uid", "id", "revision", "title"}),
-                **claim.payload.model_dump(mode="json"), "disposition": claim.disposition, "survived": survived,
-                "subsumed_by": [latest.duplicate_of] if isinstance(latest, DuplicateVerdict) else [],
-                "attempt_id": claim.attempt_id, "revised_by": claim.revised_by,
-                "trajectory_id": created[0], "invocation_id": created[1],
-                "revised_trajectory_id": revised[0], "revised_invocation_id": revised[1],
-                "challenge_verdicts": verdicts}
-
-
-def hosted_findings_value(items: Sequence[JsonObject], sealed: SealedReview,
-                          provenance: ClaimProvenance | None) -> JsonObject:
-    """Line-1 run-envelope ``findings.value``: canonical items, coverage, every candidate claim and scorers."""
-    known, delivered = provenance or ClaimProvenance(), {claim.uid for claim in sealed.findings}
-    value: JsonObject = {
-        "items": list(items), "terminal_coverage": sealed.terminal_result.model_dump(mode="json"),
-        "candidate_claims": [known.candidate(claim, survived=claim.uid in delivered) for claim in sealed.claims]}
-    for key in ("system1_triage", "system1_cross_assignment", "system1_challenge_triage"):
-        if isinstance(rows := sealed.settings.get(key), dict):
-            value[key] = rows
-    for name, scorer in (("confidence", sealed.confidence), ("risk", sealed.risk)):
-        dumped: JsonObject = scorer.model_dump(mode="json")
-        if isinstance(system1 := sealed.settings.get(f"system1_{name}"), dict):
-            dumped["system1"] = dict(system1)
-        value[name] = dumped
-    return value
 
 
 class Review(ReviewTables):
@@ -237,28 +192,47 @@ class Review(ReviewTables):
             raise ValueError("Review is sealed")
         planned: list[tuple[tuple[str, ...], dict[str, int]]] = (
             [((), dict(chunk)) for chunk in claims] if kind == "challenge" else [(tuple(g), {}) for g in groups])
-        if any(not self._valid_items(targets, held, owner=None) for targets, held in planned):
-            raise ValueError("attempts take only undecided targets and pending revisions no live work holds")
+        seen: set[str] = set()
+        for targets, held in planned:
+            keys = [*targets, *(_key(uid, rev) for uid, rev in held.items())]
+            if (len(set(keys)) != len(keys) or not self._valid_items(targets, held, owner=None)
+                    or any(k in seen for k in keys)):
+                raise ValueError("attempts take only undecided targets and pending revisions no live work holds")
+            seen.update(keys)
         return [self._register_attempt(kind, targets, held) for targets, held in planned]
 
     def continue_attempt(self, attempt_id: str, targets: Sequence[str] = (),
                          claims: Mapping[str, int] | None = None) -> str:
         """Transfer undecided ownership from *attempt_id* to a new continuation before closing the old attempt."""
         held, items = dict(claims or {}), tuple(targets)
-        if self.sealed or not self._valid_items(items, held, owner=attempt_id):
+        if self.sealed or len(set(items)) != len(items) or not self._valid_items(items, held, owner=attempt_id):
             raise ValueError("continuation takes only undecided targets and pending revisions held by the attempt")
         continuation_id = self._register_attempt(self.attempts[attempt_id].kind, items, held)
         self.close(attempt_id)
         return continuation_id
 
-    def host_reject_claim(self, uid: str, fast: FastPath) -> None:
-        """Opt-in asymmetric System 1 fast rejection of a pending claim: the host never confirms."""
-        claim = self.claims[uid]
+    def host_reject_claim(self, uid: str, fast: FastPath) -> bool:
+        """Opt-in asymmetric System 1 fast rejection of an unowned pending claim: the host never confirms."""
+        claim = self.claims.get(uid)
+        if (self.sealed or claim is None or claim.disposition != "unresolved"
+                or _key(uid, claim.revision) in self.owners):
+            return False
         grounds = (f"{SYSTEM1_REJECTION_PREFIX}invalid/unsupported claim (p={fast.probability:.3f}, "
                    f"threshold={fast.threshold:.3f}, model={fast.model})")
         verdict = RejectedVerdict(uid=uid, revision=claim.revision, grounds=grounds, attempt_id=HOST_SYSTEM1_ATTEMPT,
                                   evidence_refs=claim.payload.evidence_refs)
         self.claims[uid] = claim.model_copy(update={"disposition": "rejected", "verdicts": [*claim.verdicts, verdict]})
+        return True
+
+    def mark_confirmed_duplicate(self, uid: str, *, duplicate_of: str, grounds: str) -> None:
+        """Mark a confirmed claim as a duplicate of another confirmed claim during confirmed-set dedup."""
+        claim, keeper = self.claims.get(uid), self.claims.get(duplicate_of)
+        if (self.sealed or claim is None or keeper is None or duplicate_of == uid
+                or claim.disposition != "confirmed" or keeper.disposition != "confirmed"):
+            return
+        verdict = DuplicateVerdict(uid=uid, revision=claim.revision, duplicate_of=duplicate_of, grounds=grounds,
+                                   attempt_id=HOST_DEDUP_ATTEMPT, evidence_refs=claim.payload.evidence_refs)
+        self.claims[uid] = claim.model_copy(update={"disposition": "duplicate", "verdicts": [*claim.verdicts, verdict]})
 
     def record_cross_noop(self, meta: JsonObject) -> None:
         """Host System 1 verified decoupled batches: cross_assignment is complete without a dispatch."""

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from itertools import combinations, islice
+from itertools import combinations, islice, zip_longest
 from typing import TYPE_CHECKING, Annotated, Literal
 
 import anyio
@@ -34,9 +34,10 @@ from daydream.system1 import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
     from pathlib import Path
 
+    from daydream.committed_review_model import Claim
     from daydream.first_message_context import SideReader
     from daydream.system1 import GateThresholds
 
@@ -124,6 +125,11 @@ class _View(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
 
+class EvidenceRefView(_View):
+    path: _Text = ""
+    side: _Text = ""
+
+
 class ClaimPayloadView(_View):
     file: _Text = ""
     line: int | None = None
@@ -132,6 +138,7 @@ class ClaimPayloadView(_View):
     trigger: _Text = ""
     consequence: _Text = ""
     grounds: _Text = ""
+    evidence_refs: tuple[EvidenceRefView, ...] = ()
 
 
 class ClaimView(_View):
@@ -148,7 +155,7 @@ def build_claim_triage_state(
 ) -> dict[str, JsonValue]:
     """The claim-triage state shared by live triage and shadow calibration."""
     view = ClaimView.model_validate(claim)
-    return {"title": view.title, **view.payload.model_dump(),
+    return {"title": view.title, **view.payload.model_dump(exclude={"evidence_refs"}),
             "cited_diff": truncate_utf8_to_budget(cited_diff, CLAIM_DIFF_EXCERPT_MAX_BYTES),
             "enclosing_source": enclosing_source}
 
@@ -187,6 +194,7 @@ class ChallengeTriagePlan:
     triages: Mapping[str, ClaimTriage] = field(default_factory=dict)
     duplicate_clusters: tuple[tuple[str, ...], ...] = ()
     search_max: float = 0.15
+    duplicate_pairs: tuple[tuple[str, str], ...] = ()
 
     def matching(self, uid: str, revision: int) -> ClaimTriage | None:
         """The triage of *uid* when it scored exactly this claim revision."""
@@ -255,7 +263,7 @@ def _claim_triage(revision: int, outcome: DecisionOutcome) -> ClaimTriage:
                        None if severity is None else _SEVERITIES[severity.choice], model=decided.response.model)
 
 
-def _connected_clusters(pairs: Sequence[tuple[str, str]]) -> tuple[tuple[str, ...], ...]:
+def connected_clusters(pairs: Sequence[tuple[str, str]]) -> tuple[tuple[str, ...], ...]:
     parent: dict[str, str] = {}
 
     def root(node: str) -> str:
@@ -271,36 +279,61 @@ def _connected_clusters(pairs: Sequence[tuple[str, str]]) -> tuple[tuple[str, ..
     return tuple(sorted(tuple(sorted(group)) for group in members.values() if len(group) >= 2))
 
 
-def _claim_brief(claim: ClaimView) -> dict[str, JsonValue]:
-    return {"title": claim.title, **claim.payload.model_dump(include={"line", "claim", "trigger"})}
+def _claim_brief(claim: Claim | ClaimView, allowed_paths: Collection[str] | None = None) -> dict[str, JsonValue]:
+    brief: dict[str, JsonValue] = {"title": claim.title,
+                                   **claim.payload.model_dump(include={"line", "claim", "trigger"})}
+    if refs := [r for r in claim.payload.evidence_refs if r.side]:
+        paths = {claim.payload.file} if allowed_paths is None else allowed_paths
+        sides = sorted({r.side for r in refs if r.path in paths} or {r.side for r in refs})
+        brief["evidence_sides"] = list(sides)
+    return brief
 
 
-async def prepare_challenge_triage(
+def duplicate_pair_item(
+    left: Claim | ClaimView, right: Claim | ClaimView, *, allowed_paths: Collection[str] | None = None,
+) -> DecisionItem:
+    """Build one System 1 duplicate-detection decision item shared by triage and confirmed-set dedup."""
+    return ({"file": left.payload.file, "claim_a": _claim_brief(left, allowed_paths),
+             "claim_b": _claim_brief(right, allowed_paths)}, CLAIM_DUPLICATE_QUESTIONS)
+
+
+def _duplicate_pairs(claims: Sequence[ClaimView], prior: Sequence[ClaimView]) -> list[tuple[ClaimView, ClaimView]]:
+    by_file: dict[str, list[ClaimView]] = {}
+    for claim in claims:
+        by_file.setdefault(claim.payload.file, []).append(claim)
+    intra_s = [combinations(g, 2) for g in by_file.values() if len(g) >= 2]
+    intra = (p for slot in zip_longest(*intra_s) for p in slot if p is not None)
+    cross_s = [[(left, r) for r in by_file.get(left.payload.file, ()) if left.uid != r.uid] for left in prior]
+    cross = (p for slot in zip_longest(*cross_s) for p in slot if p is not None)
+    return list(islice((p for slot in zip_longest(intra, cross) for p in slot if p is not None), MAX_DUPLICATE_PAIRS))
+
+
+async def prepare_challenge_triage(  # noqa: PLR0913 -- explicit keyword-only challenge triage inputs
     *, client: System1Client, repo: Path, pending_claims: Sequence[Mapping[str, object]],
     diff_by_file: Mapping[str, str], session_id: str | None = None, read_side: SideReader | None = None,
+    prior_claims: Sequence[Mapping[str, object]] = (), file_paths: Mapping[str, Collection[str]] = {},
 ) -> ChallengeTriagePlan:
-    """Evaluate pending claims and bounded same-file duplicate pairs in one parallel pass."""
+    """Evaluate pending claims and bounded intra/cross-wave same-file duplicate pairs in one parallel pass."""
     claims = [ClaimView.model_validate(claim) for claim in pending_claims]
+    prior = [ClaimView.model_validate(claim) for claim in prior_claims]
     contexts = await anyio.to_thread.run_sync(lambda: [
         claim_context(repo, p if isinstance(p := raw.get("payload"), Mapping) else {},
                       diff_by_file, read_side=read_side)
         for raw in pending_claims])
-    by_file: dict[str, list[ClaimView]] = {}
-    for claim in claims:
-        by_file.setdefault(claim.payload.file, []).append(claim)
-    pairs = list(islice((pair for group in by_file.values() for pair in combinations(group, 2)), MAX_DUPLICATE_PAIRS))
+    pairs = _duplicate_pairs(claims, prior)
     items: list[DecisionItem] = [
         *((build_claim_triage_state(raw, cited_diff=diff, enclosing_source=enclosing), CLAIM_TRIAGE_QUESTIONS)
           for raw, (diff, enclosing) in zip(pending_claims, contexts, strict=True)),
-        *(({"file": left.payload.file, "claim_a": _claim_brief(left), "claim_b": _claim_brief(right)},
-           CLAIM_DUPLICATE_QUESTIONS) for left, right in pairs),
+        *(duplicate_pair_item(left, right, allowed_paths=file_paths.get(left.payload.file)) for left, right in pairs),
     ]
     outcomes = iter(await client.evaluate_many(items, phase=DaydreamPhase.CHALLENGE, session_id=session_id))
     triages = {claim.uid: _claim_triage(claim.revision, next(outcomes)) for claim in claims}
     matched = [(left.uid, right.uid) for (left, right), outcome in zip(pairs, outcomes, strict=True)
                if (decided := usable(outcome)) is not None
                and (decided.noul("is_duplicate") or 0.0) >= CLAIM_DUPLICATE_THRESHOLD]
-    return ChallengeTriagePlan(triages, _connected_clusters(matched), client.config.gates.local_challenge_search_max)
+    edges = tuple(dict.fromkeys((min(a, b), max(a, b)) for a, b in matched))
+    return ChallengeTriagePlan(triages, connected_clusters(edges),
+                               client.config.gates.local_challenge_search_max, edges)
 
 
 # --- Cross-assignment gating (#1973): the host noop fails closed on any doubt ---
@@ -362,13 +395,18 @@ def find_cross_batch_edges(
     batch_files: Sequence[Sequence[str]], import_graph: Mapping[str, set[str]],
 ) -> dict[tuple[int, int], list[tuple[str, str]]]:
     """Directed import edges crossing between distinct batches, keyed by ``(min_idx, max_idx)``."""
-    batch_of = {path: idx for idx, files in reversed(list(enumerate(batch_files))) for path in files}
+    batch_sets = [set(files) for files in batch_files]
+    batches_of: dict[str, list[int]] = {}
+    for idx, files in enumerate(batch_files):
+        for path in dict.fromkeys(files):
+            batches_of.setdefault(path, []).append(idx)
     edges_by_pair: dict[tuple[int, int], list[tuple[str, str]]] = {}
-    for src, dst in sorted((src, dst) for src, dsts in import_graph.items() for dst in dsts):
-        a, b = batch_of.get(src, -1), batch_of.get(dst, -1)
-        if min(a, b) >= 0 and a != b:
+    for src, dst in sorted((src, dst) for src, dsts in import_graph.items() for dst in dsts if src != dst):
+        pairs = ((a, b) for a in batches_of.get(src, ()) for b in batches_of.get(dst, ())
+                 if a != b and not (dst in batch_sets[a] and src in batch_sets[b]))
+        for a, b in pairs:
             edges_by_pair.setdefault((min(a, b), max(a, b)), []).append((src, dst))
-    return edges_by_pair
+    return {pair: list(dict.fromkeys(edges)) for pair, edges in edges_by_pair.items()}
 
 
 async def prepare_cross_assignment_plan(

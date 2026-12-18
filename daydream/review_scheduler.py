@@ -156,17 +156,19 @@ class Schedule:
         """Challenge pending revisions; re-dispatch only for new revisions, after progress, or once after a stop."""
         review, ledger = self.review, self._budgets.ledger
         attempted, last, retried = set[tuple[str, int]](), list[str](), False
-        if review.pending():
+        while review.pending():
             await self.system1.challenge_triage(review, self.diff_by_file, ledger, self.settings)
-        while (pending := {(claim.uid, claim.revision) for claim in review.pending()}) and not self._spent():
+            if not (pending := {(claim.uid, claim.revision) for claim in review.pending()}) or self._spent():
+                break
             fresh = not pending <= attempted
             progressed = any(review.attempts[self._resolved(a)].progress for a in last)
             if not (fresh or progressed or (not retried and any(
                     review.stopped(self._resolved(a)) is not None for a in last))):
-                return
+                break
             retried, attempted = not fresh and not progressed, attempted | pending
             last = review.plan("challenge", claims=self._challenge_groups())
             await self._round(last, recorder, ledger, {"finalization_s": FINALIZATION_S})
+        await self.system1.dedup_confirmed_claims(review, ledger)
 
     def _spent(self) -> bool:
         """Refuse a challenge round, as a host stop, once the review's calls or time are spent."""

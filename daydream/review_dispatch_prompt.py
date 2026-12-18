@@ -128,6 +128,15 @@ def _has_precompiled(
     return bool(precompiled and precompiled.blocks) and (supplied or (kind == "challenge" and has_claims))
 
 
+def _supplies_targets(review: Review, attempt: Attempt, *, supply: bool) -> bool:
+    if not supply:
+        return False
+    if attempt.kind in {"discovery", "follow_up"}:
+        return True
+    return (attempt.kind == "cross_assignment" and bool(attempt.targets)
+            and review.inputs.fits_inline_batch(attempt.targets, by_id=review.targets))
+
+
 async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch inputs once
     review: Review, settings: Settings, system1: System1Hooks, attempt: Attempt, token: str,
     diff_by_file: Mapping[str, str], *, supply: bool, incremental: bool, one_shot: bool = False,
@@ -135,7 +144,7 @@ async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch 
     preinlined: Sequence[tuple[JsonObject, str]] | None = None, captured_root: str = VIRTUAL_WORKSPACE_ROOT,
 ) -> tuple[str, str]:
     """Compose constant standing instructions and the token-framed first user message for one dispatch."""
-    kind, supplied = attempt.kind, supply and attempt.kind in {"discovery", "follow_up"}
+    kind, supplied = attempt.kind, _supplies_targets(review, attempt, supply=supply)
     context = review.context(attempt.attempt_id)
     hints, pairs = system1.advisory(attempt)
     if hints is not None:
