@@ -34,7 +34,7 @@ from daydream.system1 import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
     from pathlib import Path
 
     from daydream.committed_review_model import Claim
@@ -278,19 +278,22 @@ def _connected_clusters(pairs: Sequence[tuple[str, str]]) -> tuple[tuple[str, ..
     return tuple(sorted(tuple(sorted(group)) for group in members.values() if len(group) >= 2))
 
 
-def _claim_brief(claim: Claim | ClaimView) -> dict[str, JsonValue]:
+def _claim_brief(claim: Claim | ClaimView, allowed_paths: Collection[str] | None = None) -> dict[str, JsonValue]:
     brief: dict[str, JsonValue] = {"title": claim.title,
                                    **claim.payload.model_dump(include={"line", "claim", "trigger"})}
     if refs := [r for r in claim.payload.evidence_refs if r.side]:
-        sides = sorted({r.side for r in refs if r.path == claim.payload.file} or {r.side for r in refs})
+        paths = {claim.payload.file} if allowed_paths is None else allowed_paths
+        sides = sorted({r.side for r in refs if r.path in paths} or {r.side for r in refs})
         brief["evidence_sides"] = list(sides)
     return brief
 
 
-def duplicate_pair_item(left: Claim | ClaimView, right: Claim | ClaimView) -> DecisionItem:
+def duplicate_pair_item(
+    left: Claim | ClaimView, right: Claim | ClaimView, *, allowed_paths: Collection[str] | None = None,
+) -> DecisionItem:
     """Build one System 1 duplicate-detection decision item shared by triage and confirmed-set dedup."""
-    return ({"file": left.payload.file, "claim_a": _claim_brief(left), "claim_b": _claim_brief(right)},
-            CLAIM_DUPLICATE_QUESTIONS)
+    return ({"file": left.payload.file, "claim_a": _claim_brief(left, allowed_paths),
+             "claim_b": _claim_brief(right, allowed_paths)}, CLAIM_DUPLICATE_QUESTIONS)
 
 
 def _duplicate_pairs(claims: Sequence[ClaimView], prior: Sequence[ClaimView]) -> list[tuple[ClaimView, ClaimView]]:
@@ -307,7 +310,7 @@ def _duplicate_pairs(claims: Sequence[ClaimView], prior: Sequence[ClaimView]) ->
 async def prepare_challenge_triage(  # noqa: PLR0913 -- explicit keyword-only challenge triage inputs
     *, client: System1Client, repo: Path, pending_claims: Sequence[Mapping[str, object]],
     diff_by_file: Mapping[str, str], session_id: str | None = None, read_side: SideReader | None = None,
-    prior_claims: Sequence[Mapping[str, object]] = (),
+    prior_claims: Sequence[Mapping[str, object]] = (), file_paths: Mapping[str, Collection[str]] = {},
 ) -> ChallengeTriagePlan:
     """Evaluate pending claims and bounded intra/cross-wave same-file duplicate pairs in one parallel pass."""
     claims = [ClaimView.model_validate(claim) for claim in pending_claims]
@@ -320,7 +323,7 @@ async def prepare_challenge_triage(  # noqa: PLR0913 -- explicit keyword-only ch
     items: list[DecisionItem] = [
         *((build_claim_triage_state(raw, cited_diff=diff, enclosing_source=enclosing), CLAIM_TRIAGE_QUESTIONS)
           for raw, (diff, enclosing) in zip(pending_claims, contexts, strict=True)),
-        *(duplicate_pair_item(left, right) for left, right in pairs),
+        *(duplicate_pair_item(left, right, allowed_paths=file_paths.get(left.payload.file)) for left, right in pairs),
     ]
     outcomes = iter(await client.evaluate_many(items, phase=DaydreamPhase.CHALLENGE, session_id=session_id))
     triages = {claim.uid: _claim_triage(claim.revision, next(outcomes)) for claim in claims}

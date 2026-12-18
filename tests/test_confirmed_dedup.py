@@ -331,6 +331,40 @@ async def test_semantic_dedup_range_guard_and_interleaved_cross_wave_pairs(tmp_p
         assert len(seen_pairs) == 16
         assert any(a != "Bug 1" for a, _ in seen_pairs)
         assert ("Bug 2", "Bug 3") in seen_pairs
+        # Transitive union-find collapses all 17 connected keepers (Bug 1..17) into Bug 1; only Bug 1 and Bug 18 remain.
+        assert sorted(c.title for c in review.findings()) == ["Bug 1", "Bug 18"]
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()
+
+
+async def test_confirmed_dedup_matches_pre_rename_old_side_evidence(tmp_path: Path) -> None:
+    """Renamed files match old-side refs by pre-rename path for both side compatibility and range overlap."""
+    seed_feature_branch(
+        repo := tmp_path / "rename_dedup",
+        base={"old.py": "def f(x: int) -> int:\n    return x + 1\n    # pad\n"},
+        feature={"new.py": "def f(x: int) -> int:\n    return x + 2\n    # pad\n"},
+    )
+    git(repo, "rm", "old.py")
+    git(repo, "commit", "--amend", "--no-edit")
+    review, _ = _review_from_repo(repo, tmp_path / "rename_state")
+    try:
+        opts = review.targets["new.py"].source_options
+        old_ref = next(o for o in opts if o.side == "old").model_copy(
+            update={"source_range": LineRange(start=1, end=2)})
+        new_ref = next(o for o in opts if o.side == "new").model_copy(
+            update={"source_range": LineRange(start=1, end=2)})
+        assert old_ref.path == "old.py"
+        for idx, (aid, refs) in enumerate((("c:1", [old_ref, new_ref]), ("c:2", [old_ref])), start=1):
+            uid = f"{review.run_id}:claim:{idx}"
+            payload = ClaimPayload(file="new.py", line=None, severity="high", claim="Same old-side defect.",
+                                   trigger="Call f.", consequence="Wrong.", grounds="Old.", evidence_refs=[*refs])
+            verdict = ConfirmedVerdict(uid=uid, revision=1, grounds="ok", attempt_id=aid, evidence_refs=[*refs])
+            review.claims[uid] = Claim(uid=uid, item_uid=f"i:{idx}", id=idx, revision=1, title=f"R{idx}",
+                                       payload=payload, disposition="confirmed", attempt_id="d:1", revised_by="d:1",
+                                       verdicts=[verdict])
+        await hooks.System1Hooks(client=None).dedup_confirmed_claims(review, BudgetLedger("root", limit=10))
+        assert [c.title for c in review.findings()] == ["R1"]
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()

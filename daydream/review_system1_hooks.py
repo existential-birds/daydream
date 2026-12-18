@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from daydream.review_engine import Review
     from daydream.review_stage_inputs import StageInputs
     from daydream.review_system1 import ReviewPrefetchHints, TargetTriage
-    from daydream.system1 import DecisionUsage, GateThresholds, System1Client, TargetDiffs
+    from daydream.system1 import DecisionOutcome, DecisionUsage, GateThresholds, System1Client, TargetDiffs
     from daydream.system1_triage import ChallengeTriagePlan, CoupledBatchPair, CrossAssignmentPlan, FastPath
 
 ENABLED_FLAG = "DAYDREAM_SYSTEM1_ENABLED"
@@ -117,32 +117,39 @@ def _norm_tokens(claim: Claim) -> set[str]:
     return set(_TOKEN_RE.findall(text))
 
 
-def _claim_sides(claim: Claim) -> frozenset[str]:
-    on_file = frozenset(r.side for r in claim.payload.evidence_refs if r.path == claim.payload.file)
+def _target_paths(review: Review) -> dict[str, frozenset[str]]:
+    by_file: dict[str, set[str]] = {}
+    for target in review.targets.values():
+        by_file.setdefault(target.file, {target.file}).update(opt.path for opt in target.source_options)
+    return {file: frozenset(paths) for file, paths in by_file.items()}
+
+
+def _claim_sides(claim: Claim, paths: Collection[str]) -> frozenset[str]:
+    on_file = frozenset(r.side for r in claim.payload.evidence_refs if r.path in paths)
     return on_file or frozenset(r.side for r in claim.payload.evidence_refs)
 
 
-def _sides_compatible(left: Claim, right: Claim) -> bool:
-    ls, rs = _claim_sides(left), _claim_sides(right)
+def _sides_compatible(left: Claim, right: Claim, paths: Collection[str]) -> bool:
+    ls, rs = _claim_sides(left, paths), _claim_sides(right, paths)
     return not (ls and rs) or bool(ls & rs)
 
 
-def _ranges_overlap(left: Claim, right: Claim) -> bool:
-    if not _sides_compatible(left, right):
+def _ranges_overlap(left: Claim, right: Claim, paths: Collection[str]) -> bool:
+    if not _sides_compatible(left, right, paths):
         return False
     if left.payload.line is not None and right.payload.line is not None:
         return abs(left.payload.line - right.payload.line) <= _DEDUP_LINE_RADIUS
-    file = left.payload.file
-    left_ranges = [(r.side, r.source_range) for r in left.payload.evidence_refs
-                   if r.path == file and r.source_range is not None]
-    right_ranges = [(r.side, r.source_range) for r in right.payload.evidence_refs
-                    if r.path == file and r.source_range is not None]
-    return any(ls == rs and a.start <= b.end and b.start <= a.end for ls, a in left_ranges for rs, b in right_ranges)
+    left_ranges = [(r.path, r.side, r.source_range) for r in left.payload.evidence_refs
+                   if r.path in paths and r.source_range is not None]
+    right_ranges = [(r.path, r.side, r.source_range) for r in right.payload.evidence_refs
+                    if r.path in paths and r.source_range is not None]
+    return any(lp == rp and ls == rs and a.start <= b.end and b.start <= a.end
+               for lp, ls, a in left_ranges for rp, rs, b in right_ranges)
 
 
-def _is_text_duplicate(keeper: Claim, candidate: Claim) -> bool:
+def _is_text_duplicate(keeper: Claim, candidate: Claim, paths: Collection[str]) -> bool:
     if (keeper.payload.file != candidate.payload.file or keeper.payload.rule_id != candidate.payload.rule_id
-            or not _ranges_overlap(keeper, candidate)):
+            or not _ranges_overlap(keeper, candidate, paths)):
         return False
     if " ".join(keeper.payload.claim.lower().split()) == " ".join(candidate.payload.claim.lower().split()):
         return True
@@ -155,18 +162,50 @@ def _confirmed_attempt(claim: Claim) -> str | None:
                  if v.revision == claim.revision and v.verdict == "confirmed"), None)
 
 
-def _same_group_pairs(group: Sequence[Claim]) -> Iterator[tuple[Claim, Claim]]:
+def _same_group_pairs(group: Sequence[Claim], paths: Collection[str]) -> Iterator[tuple[Claim, Claim]]:
     return ((group[i], group[i + gap]) for gap in range(1, len(group)) for i in range(len(group) - gap)
-            if (_ranges_overlap(group[i], group[i + gap])
+            if (_ranges_overlap(group[i], group[i + gap], paths)
                 and _confirmed_attempt(group[i]) != _confirmed_attempt(group[i + gap])))
 
 
-def _cross_attempt_same_file_pairs(keepers: Sequence[Claim], limit: int) -> list[tuple[Claim, Claim]]:
+def _cross_attempt_same_file_pairs(
+    keepers: Sequence[Claim], limit: int, file_paths: Mapping[str, frozenset[str]],
+) -> list[tuple[Claim, Claim]]:
     groups: dict[tuple[str, str | None], list[Claim]] = {}
     for claim in keepers:
         groups.setdefault((claim.payload.file, claim.payload.rule_id), []).append(claim)
-    streams = [_same_group_pairs(g) for g in groups.values() if len(g) >= 2]
+    streams = [_same_group_pairs(g, file_paths.get(file, frozenset({file})))
+               for (file, _), g in groups.items() if len(g) >= 2]
     return list(islice((p for slot in zip_longest(*streams) for p in slot if p is not None), limit))
+
+
+def _uf_root(parent: dict[str, str], uid: str) -> str:
+    while parent.get(uid, uid) != uid:
+        parent[uid] = parent.get(parent[uid], parent[uid])
+        uid = parent[uid]
+    return uid
+
+
+def _apply_semantic_dedup(
+    review: Review, keepers: Sequence[Claim], pairs: Sequence[tuple[Claim, Claim]],
+    outcomes: Sequence[DecisionOutcome],
+) -> None:
+    from daydream.system1 import usable  # noqa: PLC0415
+
+    rank, parent, probs = {c.uid: idx for idx, c in enumerate(keepers)}, dict[str, str](), dict[str, float]()
+    for (keeper, candidate), outcome in zip(pairs, outcomes, strict=True):
+        decided = usable(outcome)
+        if decided is None or (prob := decided.noul("is_duplicate")) is None or prob < _DEDUP_S1_THRESHOLD:
+            continue
+        rk, rc = _uf_root(parent, keeper.uid), _uf_root(parent, candidate.uid)
+        if rk != rc:
+            winner, loser = (rk, rc) if rank[rk] < rank[rc] else (rc, rk)
+            parent[loser], probs[loser] = winner, max(probs.get(loser, 0.0), prob)
+    for claim in keepers:
+        if (canonical := _uf_root(parent, claim.uid)) != claim.uid:
+            review.mark_confirmed_duplicate(
+                claim.uid, duplicate_of=canonical,
+                grounds=f"confirmed_set_dedup: semantic duplicate of {canonical} (p={probs[claim.uid]:.3f})")
 
 
 @dataclass
@@ -312,7 +351,8 @@ class System1Hooks:
             plan = await prepare_challenge_triage(
                 client=ready, repo=review.root, pending_claims=[c.model_dump(mode="json") for c in pending],
                 prior_claims=[c.model_dump(mode="json") for c in prior],
-                diff_by_file=diff_by_file, session_id=review.run_id, read_side=review.source_text)
+                diff_by_file=diff_by_file, session_id=review.run_id, read_side=review.source_text,
+                file_paths=_target_paths(review))
         self._apply_challenge_triage(review, pending, plan, ready.config.model, ready.config.gates, settings)
 
     async def dedup_confirmed_claims(self, review: Review, ledger: BudgetLedger) -> None:
@@ -320,46 +360,41 @@ class System1Hooks:
         confirmed = sorted(review.findings(), key=lambda c: (SEVERITY_RANK[c.payload.severity], c.id))
         if len(confirmed) < 2:
             return
+        file_paths = _target_paths(review)
         keepers: list[Claim] = []
         for candidate in confirmed:
             cand_attempt = _confirmed_attempt(candidate)
+            paths = file_paths.get(candidate.payload.file, frozenset({candidate.payload.file}))
             dup_of = next((k for k in keepers if _confirmed_attempt(k) != cand_attempt
-                           and _is_text_duplicate(k, candidate)), None)
+                           and _is_text_duplicate(k, candidate, paths)), None)
             if dup_of is not None:
                 review.mark_confirmed_duplicate(
                     candidate.uid, duplicate_of=dup_of.uid,
                     grounds=f"confirmed_set_dedup: restates confirmed finding {dup_of.uid}")
             else:
                 keepers.append(candidate)
-        await self._dedup_confirmed_system1(review, ledger, keepers)
+        await self._dedup_confirmed_system1(review, ledger, keepers, file_paths)
 
     async def _dedup_confirmed_system1(
         self, review: Review, ledger: BudgetLedger, keepers: Sequence[Claim],
+        file_paths: Mapping[str, frozenset[str]],
     ) -> None:
         """Optional sub-second System 1 semantic dedup for same-file pairs from distinct challenge attempts."""
         if self.client is None:
             return
-        from daydream.system1 import usable  # noqa: PLC0415
         from daydream.system1_triage import MAX_DUPLICATE_PAIRS, duplicate_pair_item  # noqa: PLC0415
 
-        if not (capped := _cross_attempt_same_file_pairs(keepers, MAX_DUPLICATE_PAIRS)):
+        if not (capped := _cross_attempt_same_file_pairs(keepers, MAX_DUPLICATE_PAIRS, file_paths)):
             return
         remaining_s = ledger.remaining_s()
         budget_s = _DEDUP_S1_BUDGET_S if remaining_s is None else min(_DEDUP_S1_BUDGET_S, remaining_s)
         if (ready := self.client.with_remaining_budget(budget_s)) is None:
             return
-        items = [duplicate_pair_item(left, right) for left, right in capped]
+        items = [duplicate_pair_item(left, right, allowed_paths=file_paths.get(left.payload.file))
+                 for left, right in capped]
         async with phase_scope(DaydreamPhase.CHALLENGE, stage="system1-confirmed-dedup"):
             outcomes = await ready.evaluate_many(items, phase=DaydreamPhase.CHALLENGE, session_id=review.run_id)
-        for (keeper, candidate), outcome in zip(capped, outcomes, strict=True):
-            decided = usable(outcome)
-            if (decided is not None and (prob := decided.noul("is_duplicate")) is not None
-                    and prob >= _DEDUP_S1_THRESHOLD
-                    and review.claims[keeper.uid].disposition == "confirmed"
-                    and review.claims[candidate.uid].disposition == "confirmed"):
-                review.mark_confirmed_duplicate(
-                    candidate.uid, duplicate_of=keeper.uid,
-                    grounds=f"confirmed_set_dedup: semantic duplicate of {keeper.uid} (p={prob:.3f})")
+        _apply_semantic_dedup(review, keepers, capped, outcomes)
 
     def challenge_groups(self, allowances: Mapping[str, int], sizes: Mapping[str, int], *, has_fast: bool,
                          available: Mapping[str, int], max_bytes: int) -> list[dict[str, int]] | None:
