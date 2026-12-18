@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Literal
 
 from daydream import repository_paths as rp, tree_sitter_index as tsi
 from daydream.committed_review_prompts import instruction_json
-from daydream.diff_parser import diff_hunk_lines, diff_old_paths
+from daydream.diff_parser import diff_hunk_lines, diff_old_paths, file_diff_for_path
 from daydream.git.models import GitError
 from daydream.review_precompiled import confined_file, file_lines, fit_whole_lines, read_confined_utf8
 
@@ -76,7 +76,7 @@ def _deletion_new_defs(
     matched = ([m for m, _ in tsi.match_counterpart_definitions(
         definitions, old_all, del_defs, {(d.name, d.line, d.end_line) for d in existing},
         candidate_owners=owners[0], source_owners=owners[1])] if old_all else [])
-    old_names, covered = {d.name for d in del_defs}, [*existing, *matched]
+    old_names, old_all_names, covered = {d.name for d in del_defs}, {d.name for d in old_all}, [*existing, *matched]
     skip = {(d.line, d.end_line) for d in definitions
             if d.name not in old_names and any(d.line <= e.line and e.end_line <= d.end_line for e in covered)}
     skip.update((d.line, d.end_line) for d in covered)
@@ -84,7 +84,8 @@ def _deletion_new_defs(
     for after_line in dict.fromkeys(after for _, after in deleted):
         if enclosing := [d for d in definitions if d.line <= after_line and after_line + 1 <= d.end_line]:
             best = min(enclosing, key=lambda d: d.end_line - d.line)
-            if (best.line, best.end_line) not in skip and (not old_all or best.name in old_names):
+            if (best.line, best.end_line) not in skip and (
+                    not old_all or best.name in old_names or best.name not in old_all_names):
                 innermost.setdefault((best.line, best.end_line), best)
     return list(innermost.values())
 
@@ -278,7 +279,7 @@ def _caller_for_file(
     index = tsi.index_for_path(norm, bounded[1])
     hit = None if index is None else tsi.first_call_line(index.tree.root_node, lines, sym)
     sliced = None if hit is None or index is None else _slice_around_line(
-        index.definitions, lines, hit, _CALLER_BLOCK_MAX_BYTES)
+        index.decorated_definitions, lines, hit, _CALLER_BLOCK_MAX_BYTES)
     return None if sliced is None else (
         {"target_id": target_id, "context": "direct_caller", "path": norm, "side": "new",
          "source_range": {"start": sliced[0], "end": sliced[1]}}, sliced[2])
@@ -378,8 +379,8 @@ def _matching_test_blocks(
     if (text is None or len(text) > _MAX_INDEX_BLOB_BYTES
             or len(raw := text.encode("utf-8")) > _MAX_INDEX_BLOB_BYTES or not (lines := file_lines(text))):
         return blocks
-    idx = tsi.index_for_path(test, raw)
-    start, end = _choose_test_span(lines, () if idx is None else idx.definitions, _non_trivial_symbols(modified_names))
+    defs = () if (idx := tsi.index_for_path(test, raw)) is None else idx.decorated_definitions
+    start, end = _choose_test_span(lines, defs, _non_trivial_symbols(modified_names))
     if (fitted := fit_whole_lines(lines, start, end, _TEST_SNIPPET_MAX_BYTES)) is not None:
         blocks.append(({"target_id": target_id, "context": "matching_test_snippet", "path": test, "side": "new",
                         "source_range": {"start": start, "end": fitted[0]}}, fitted[1]))
@@ -390,14 +391,14 @@ def _target_blocks(  # noqa: PLR0913 -- orchestrates head/base/caller/test block
     repo: Path, target: ReviewTarget, diff: str, changed_files: Collection[str], *,
     per_target: int, caller_deadline: float, read_side: SideReader | None, find_files: FileSearcher | None,
 ) -> list[Block]:
-    path, def_cap = target.file, per_target // 2
-    deleted, new_spans = diff_hunk_lines(diff)
+    path, def_cap, target_diff = target.file, per_target // 2, file_diff_for_path(diff, target.file)
+    deleted, new_spans = diff_hunk_lines(target_diff)
     bounded = _bounded_text(repo, "new", path, read_side) if Path(path).suffix in tsi.LANGUAGE_BY_SUFFIX else None
     index = None if bounded is None else tsi.index_for_path(path, bounded[1])
     lines = [] if bounded is None else file_lines(bounded[0])
     new_defs, new_owners = (index.decorated_definitions, index.definition_owners) if index is not None else ([], {})
     inner_defs = _innermost_defs(new_defs, new_spans)
-    old_loaded = _load_old_index(repo, target, diff, read_side) if (deleted or inner_defs) else None
+    old_loaded = _load_old_index(repo, target, target_diff, read_side) if (deleted or inner_defs) else None
     old_all, old_owners = ((old_loaded[1].decorated_definitions, old_loaded[1].definition_owners)
                            if old_loaded else ((), {}))
     del_defs = _innermost_defs(list(old_all), [(ln, ln) for ln, _ in deleted]) if old_all else []

@@ -528,3 +528,53 @@ def test_receiver_owner_disambiguation_old_budget_sharing_and_last_line_deletion
         read_side=lambda side, path: (old_shared if side == "old" else new_shared) if path == "shared.py" else None,
     )
     assert _by_ctx(sh_blocks, "imports")
+
+
+def test_decorated_test_match_renamed_pure_deletion_and_multifile_diff_scoping(tmp_path: Path) -> None:
+    # 1. Decorated test snippet matches symbols in decorator and includes decorator lines.
+    (tmp_path / "svc.py").write_text("def compute_fee(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    test_src = (
+        "def test_other() -> None:\n    assert True\n\n"
+        "@patch('svc.compute_fee')\ndef test_patched(mock_fn) -> None:\n    assert mock_fn is not None\n"
+    )
+    (tmp_path / "tests/test_svc.py").write_text(test_src, encoding="utf-8")
+    svc_diff = "--- a/svc.py\n+++ b/svc.py\n@@ -2,1 +2,1 @@\n-    return x\n+    return x * 2\n"
+    dec_blocks = target_context.supplied_target_context(tmp_path, [(_target("svc.py"), svc_diff)], {"svc.py"})
+    snippet = _by_ctx(dec_blocks, "matching_test_snippet")
+    assert len(snippet) == 1
+    assert "@patch('svc.compute_fee')" in snippet[0][1]
+    assert "def test_patched" in snippet[0][1]
+
+    # 2. Pure-deletion hunk inside a renamed function still emits the renamed head definition when old AST exists.
+    old_ren = "def old_name() -> int:\n    drop_me = 1\n    return 2\n"
+    new_ren = "def new_name() -> int:\n    return 2\n"
+    (tmp_path / "ren.py").write_text(new_ren, encoding="utf-8")
+    ren_diff = "--- a/ren.py\n+++ b/ren.py\n@@ -2,1 +1,0 @@\n-    drop_me = 1\n"
+    ren_blocks = target_context.supplied_target_context(
+        tmp_path, [(_target("ren.py"), ren_diff)], {"ren.py"},
+        read_side=lambda side, path: (old_ren if side == "old" else new_ren) if path == "ren.py" else None,
+    )
+    assert any("def new_name" in body for _, body in _by_ctx(ren_blocks, "enclosing_definition"))
+
+    # 3. Multi-file diff only applies hunks and old path belonging to target.file.
+    other_src = "def unrelated() -> int:\n    return 1\n"
+    (tmp_path / "a_other.py").write_text(other_src, encoding="utf-8")
+    target_src = "def first() -> int:\n    return 1\n\ndef second() -> int:\n    return 2\n"
+    (tmp_path / "z_target.py").write_text(target_src, encoding="utf-8")
+    multi_diff = (
+        "diff --git a/a_other.py b/a_other.py\n--- a/a_other.py\n+++ b/a_other.py\n"
+        "@@ -1,2 +1,2 @@\n def unrelated() -> int:\n-    return 0\n+    return 1\n"
+        "diff --git a/z_target.py b/z_target.py\n--- a/z_target.py\n+++ b/z_target.py\n"
+        "@@ -4,2 +4,2 @@\n def second() -> int:\n-    return 0\n+    return 2\n"
+    )
+    blobs = {("old", "a_other.py"): "def unrelated() -> int:\n    return 0\n", ("new", "a_other.py"): other_src,
+             ("old", "z_target.py"): "def first() -> int:\n    return 1\n\ndef second() -> int:\n    return 0\n",
+             ("new", "z_target.py"): target_src}
+    scoped = target_context.supplied_target_context(
+        tmp_path, [(_target("z_target.py"), multi_diff)], {"a_other.py", "z_target.py"},
+        read_side=lambda side, path: blobs.get((side, path)),
+    )
+    assert all("def first" not in body for _, body in _by_ctx(scoped, "enclosing_definition"))
+    assert any("def second" in body for _, body in _by_ctx(scoped, "enclosing_definition"))
+    assert all(m.get("path") == "z_target.py" for m, _ in _by_ctx(scoped, "old_definition"))

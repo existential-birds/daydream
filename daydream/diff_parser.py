@@ -236,6 +236,31 @@ def diff_hunk_lines(diff: str) -> tuple[list[tuple[int, int]], list[tuple[int, i
     return deleted, spans
 
 
+def _split_plain_file_sections(diff: str) -> list[tuple[str | None, str]]:
+    lines, sections, idx = diff.split("\n"), list[tuple[str | None, list[str]]](), 0
+    while idx < len(lines):
+        if idx + 1 < len(lines) and lines[idx].startswith("--- ") and lines[idx + 1].startswith("+++ "):
+            new_p = _header_path(lines[idx + 1])
+            raw_old = unquote_git_path(lines[idx][4:].rstrip("\t"))
+            old_p = None if raw_old == "/dev/null" else raw_old.removeprefix("a/")
+            sections.append((new_p if new_p is not None else old_p, [lines[idx], lines[idx + 1]]))
+            idx += 2
+            continue
+        if sections:
+            sections[-1][1].append(lines[idx])
+        idx += 1
+    return [(sec_path, "\n".join(body)) for sec_path, body in sections]
+
+
+def file_diff_for_path(diff: str, path: str) -> str:
+    """Return only the diff section(s) belonging to *path* (preserving headerless single-file hunks)."""
+    if blocks := list(iter_diff_blocks(diff)):
+        return "".join(block for blk_path, block in blocks if blk_path == path)
+    if sections := _split_plain_file_sections(diff):
+        return "\n".join(body for sec_path, body in sections if sec_path == path)
+    return diff
+
+
 def diff_old_paths(file_diff: str) -> set[str]:
     """Old-side paths declared in *file_diff* block headers (``--- a/...`` and ``rename from ...``)."""
     paths: set[str] = set()
