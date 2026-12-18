@@ -265,10 +265,10 @@ async def test_scheduler_runs_confirmed_dedup_after_challenge(
         ref = [{"source_id": sid, "basis": "supplied_diff", "source_range": None}]
         value["claims"] = [
             {"uid": "", "revision": 0, "title": title, "payload": {
-                "claim": f"Division by zero in f ({note}).", "trigger": "Call f(0).",
+                "claim": f"Division by {spacing}zero in f.", "trigger": "Call f(0).",
                 "consequence": "ZeroDivisionError crashes.", "grounds": "Diff.", "file": "a.py", "line": 2,
                 "severity": sev, "evidence_refs": ref}}
-            for title, note, sev in (("Fast bug", "zero", "high"), ("Full bug", "zero ", "medium"))]
+            for title, spacing, sev in (("Fast bug", "", "high"), ("Full bug", "  ", "medium"))]
         return value
 
     reviewer = Reviewer(hooks={"discovery": _disc})
@@ -435,7 +435,7 @@ async def test_bridge_guards_and_prior_round_robin_in_triage_and_dedup(tmp_path:
 
 
 async def test_text_dedup_does_not_collapse_distinct_trigger_and_consequence(tmp_path: Path) -> None:
-    """Identical normalized claim text with distinct trigger/consequence is preserved."""
+    """Host text dedup only collapses exact normalized (claim, trigger, consequence), never fuzzy/operator variants."""
     seed_feature_branch(repo := tmp_path / "txt_guard", base={"a.py": "x = 1\n"}, feature={"a.py": "x = 2\n"})
     review, _ = _review_from_repo(repo, tmp_path / "txt_guard_state")
     try:
@@ -443,8 +443,12 @@ async def test_text_dedup_does_not_collapse_distinct_trigger_and_consequence(tmp
                        trigger="Empty username passed.", consequence="Bypasses login check.")
         _add_confirmed(review, 2, attempt_id="att:2", claim="Incorrect validation.",
                        trigger="Negative amount passed.", consequence="Credits balance infinitely.")
+        _add_confirmed(review, 3, attempt_id="att:3", claim="Boundary check uses <= instead of < for upper limit.",
+                       trigger="Pass limit 1.", consequence="Returns 1 instead of error.")
+        _add_confirmed(review, 4, attempt_id="att:4", claim="Boundary check uses >= instead of > for upper limit.",
+                       trigger="Pass limit 2.", consequence="Returns 2 instead of error.")
         await hooks.System1Hooks(client=None).dedup_confirmed_claims(review, BudgetLedger("root", limit=10))
-        assert sorted(c.title for c in review.findings()) == ["Bug 1", "Bug 2"]
+        assert sorted(c.title for c in review.findings()) == ["Bug 1", "Bug 2", "Bug 3", "Bug 4"]
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()

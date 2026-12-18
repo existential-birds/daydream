@@ -9,7 +9,6 @@ only when a flag enables it.
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import asdict, dataclass, field
 from itertools import islice, zip_longest
 from typing import TYPE_CHECKING
@@ -38,8 +37,7 @@ if TYPE_CHECKING:
 
 ENABLED_FLAG = "DAYDREAM_SYSTEM1_ENABLED"
 FAST_CHALLENGE_CALL_CAP = 6
-_DEDUP_LINE_RADIUS, _DEDUP_JACCARD_MIN, _DEDUP_S1_THRESHOLD, _DEDUP_S1_BUDGET_S = 2, 0.85, 0.90, 0.9
-_TOKEN_RE = re.compile(r"[a-z0-9_]{3,}")
+_DEDUP_LINE_RADIUS, _DEDUP_S1_THRESHOLD, _DEDUP_S1_BUDGET_S = 2, 0.90, 0.9
 
 
 def resolve_system1_client(env: Mapping[str, str] | None = None, *, flag: str = ENABLED_FLAG) -> System1Client | None:
@@ -93,10 +91,6 @@ def _norm_text(claim: Claim) -> str:
     return " ".join(f"{claim.payload.claim} {claim.payload.trigger} {claim.payload.consequence}".lower().split())
 
 
-def _norm_tokens(claim: Claim) -> set[str]:
-    return set(_TOKEN_RE.findall(_norm_text(claim)))
-
-
 def _target_paths(review: Review) -> dict[str, frozenset[str]]:
     by_file: dict[str, set[str]] = {}
     for target in review.targets.values():
@@ -128,13 +122,8 @@ def _ranges_overlap(left: Claim, right: Claim, paths: Collection[str]) -> bool:
 
 
 def _is_text_duplicate(keeper: Claim, candidate: Claim, paths: Collection[str]) -> bool:
-    if (keeper.payload.file != candidate.payload.file or keeper.payload.rule_id != candidate.payload.rule_id
-            or not _ranges_overlap(keeper, candidate, paths)):
-        return False
-    if _norm_text(keeper) == _norm_text(candidate):
-        return True
-    a, b = _norm_tokens(keeper), _norm_tokens(candidate)
-    return bool(a and b) and len(a & b) / len(a | b) >= _DEDUP_JACCARD_MIN
+    return (keeper.payload.file == candidate.payload.file and keeper.payload.rule_id == candidate.payload.rule_id
+            and _ranges_overlap(keeper, candidate, paths) and _norm_text(keeper) == _norm_text(candidate))
 
 
 def _confirmed_attempt(claim: Claim) -> str | None:
