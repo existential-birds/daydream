@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Confirmed-set deduplication, side-aware incremental challenge triage, and inline cross-assignment targets:**
+  - Added post-challenge confirmed-set deduplication (`System1Hooks.dedup_confirmed_claims` / `Review.mark_confirmed_duplicate`, recording `host:dedup`) over confirmed findings from distinct challenge attempts, preserving same-attempt confirmations and guarding by file, `rule_id`, line/range overlap, and evidence `side` (with an optional sub-second System 1 semantic pass lazily capped at `MAX_DUPLICATE_PAIRS`).
+  - Extended `System1Hooks.challenge_triage` and `prepare_challenge_triage` to triage newly arrived unowned pending claims incrementally against prior pending claims, emit `evidence_sides` on duplicate-pair briefs, merge overlapping clusters, and evict stale clusters and `fast_rejected` entries on revision; fixed `find_cross_batch_edges` to skip self-edges and co-located endpoints across hunk-split batches.
+  - Added `StageInputs.fits_inline_batch` and pre-inlined `cross_assignment` targets in `compose_first_message` whenever undecided targets fit within one inline batch's file-count and byte bounds.
 - **Enriched first-message target context:**
   - Extended `supplied_target_context` (`daydream/target_context.py`) with pre-change `side="old"` definitions, enclosing container headers, bounded AST-verified direct callers (`tree_sitter_index.call_sites` / `first_call_line`), and matching test snippets, scaling per-target budgets up to 24 KiB within the 32 KiB message cap.
 - **Concurrent multi-batch discovery (`B >= 2`) and risk/LPT batch ordering:**

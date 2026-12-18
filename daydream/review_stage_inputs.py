@@ -91,6 +91,13 @@ class StageInputs:
     def options(self) -> dict[str, AssignedRef]:
         return {ref.source_id: ref for target in self.targets for ref in target.source_options}
 
+    def fits_inline_batch(self, target_ids: Sequence[str], *,
+                          by_id: Mapping[str, ReviewTarget] | None = None) -> bool:
+        """Whether *target_ids* fits within one inline batch's file-count and UTF-8 diff-byte bounds."""
+        targets = {target.target_id: target for target in self.targets} if by_id is None else by_id
+        return (len({targets[member].file for member in target_ids}) <= BATCH_MAX_FILES
+                and sum(len(self.diffs[member].encode()) for member in target_ids) <= BATCH_MAX_BYTES)
+
     def batches(self, target_ids: Iterable[str], graph: Mapping[str, set[str]]) -> list[tuple[str, ...]]:
         """Pack targets in order into import-coupled batches of at most four files and the inline byte budget."""
         by_id = {target.target_id: target for target in self.targets}
@@ -98,9 +105,7 @@ class StageInputs:
         for unit in _components([by_id[target_id] for target_id in target_ids], graph):
             for target_id in unit:
                 candidate = [*batches[-1], target_id] if batches else []
-                files = {by_id[member].file for member in candidate}
-                size = sum(len(self.diffs[member].encode()) for member in candidate)
-                if not candidate or len(files) > BATCH_MAX_FILES or size > BATCH_MAX_BYTES:
+                if not candidate or not self.fits_inline_batch(candidate, by_id=by_id):
                     batches.append([])
                 batches[-1].append(target_id)
         return [tuple(batch) for batch in batches]

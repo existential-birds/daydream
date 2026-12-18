@@ -9,7 +9,9 @@ only when a flag enables it.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import asdict, dataclass, field
+from itertools import islice
 from typing import TYPE_CHECKING
 
 from daydream.config import system1_flag_enabled
@@ -17,6 +19,7 @@ from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase
 from daydream.redaction import redact_value
 from daydream.repository_paths import path_is_hard_denied
+from daydream.severity import SEVERITY_RANK
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -24,16 +27,19 @@ if TYPE_CHECKING:
     from pydantic import JsonValue
 
     from daydream.backends import Backend
+    from daydream.committed_review_model import Claim
     from daydream.review_admission import Attempt
     from daydream.review_budget import BudgetLedger
     from daydream.review_engine import Review
     from daydream.review_stage_inputs import StageInputs
     from daydream.review_system1 import ReviewPrefetchHints, TargetTriage
-    from daydream.system1 import DecisionUsage, System1Client, TargetDiffs
+    from daydream.system1 import DecisionUsage, GateThresholds, System1Client, TargetDiffs
     from daydream.system1_triage import ChallengeTriagePlan, CoupledBatchPair, CrossAssignmentPlan, FastPath
 
 ENABLED_FLAG = "DAYDREAM_SYSTEM1_ENABLED"
 FAST_CHALLENGE_CALL_CAP = 6
+_DEDUP_LINE_RADIUS, _DEDUP_JACCARD_MIN, _DEDUP_S1_THRESHOLD, _DEDUP_S1_BUDGET_S = 2, 0.85, 0.90, 0.9
+_TOKEN_RE = re.compile(r"[a-z0-9_]{3,}")
 
 
 def resolve_system1_client(env: Mapping[str, str] | None = None, *, flag: str = ENABLED_FLAG) -> System1Client | None:
@@ -81,6 +87,81 @@ async def triage_skips(inputs: StageInputs, env: Mapping[str, str] | None, run_i
             "threshold": gates.skip_threshold, "skipped_targets": list(hooks.skipped), "decisions": rows}
         settings["system1_triage"] = redact_value(evidence)
     return hooks
+
+
+def _merge_clusters(
+    prev: Sequence[tuple[str, ...]], fresh: Sequence[tuple[str, ...]],
+) -> tuple[tuple[str, ...], ...]:
+    """Merge overlapping duplicate clusters into pairwise-disjoint connected components."""
+    parent: dict[str, str] = {}
+
+    def root(uid: str) -> str:
+        while parent.setdefault(uid, uid) != uid:
+            parent[uid] = parent[parent[uid]]
+            uid = parent[uid]
+        return uid
+
+    for cluster in (*prev, *fresh):
+        if cluster:
+            head = root(cluster[0])
+            for uid in cluster[1:]:
+                parent[root(uid)] = head
+    grouped: dict[str, list[str]] = {}
+    for uid in parent:
+        grouped.setdefault(root(uid), []).append(uid)
+    return tuple(tuple(members) for members in grouped.values() if len(members) >= 2)
+
+
+def _norm_tokens(claim: Claim) -> set[str]:
+    text = f"{claim.payload.claim} {claim.payload.trigger} {claim.payload.consequence}".lower()
+    return set(_TOKEN_RE.findall(text))
+
+
+def _claim_sides(claim: Claim) -> frozenset[str]:
+    on_file = frozenset(r.side for r in claim.payload.evidence_refs if r.path == claim.payload.file)
+    return on_file or frozenset(r.side for r in claim.payload.evidence_refs)
+
+
+def _sides_compatible(left: Claim, right: Claim) -> bool:
+    ls, rs = _claim_sides(left), _claim_sides(right)
+    return not (ls and rs) or bool(ls & rs)
+
+
+def _ranges_overlap(left: Claim, right: Claim) -> bool:
+    if not _sides_compatible(left, right):
+        return False
+    if left.payload.line is not None and right.payload.line is not None:
+        return abs(left.payload.line - right.payload.line) <= _DEDUP_LINE_RADIUS
+    file = left.payload.file
+    left_ranges = [(r.side, r.source_range) for r in left.payload.evidence_refs
+                   if r.path == file and r.source_range is not None]
+    right_ranges = [(r.side, r.source_range) for r in right.payload.evidence_refs
+                    if r.path == file and r.source_range is not None]
+    return any(ls == rs and a.start <= b.end and b.start <= a.end for ls, a in left_ranges for rs, b in right_ranges)
+
+
+def _is_text_duplicate(keeper: Claim, candidate: Claim) -> bool:
+    if (keeper.payload.file != candidate.payload.file or keeper.payload.rule_id != candidate.payload.rule_id
+            or not _ranges_overlap(keeper, candidate)):
+        return False
+    if " ".join(keeper.payload.claim.lower().split()) == " ".join(candidate.payload.claim.lower().split()):
+        return True
+    a, b = _norm_tokens(keeper), _norm_tokens(candidate)
+    return bool(a and b) and len(a & b) / len(a | b) >= _DEDUP_JACCARD_MIN
+
+
+def _confirmed_attempt(claim: Claim) -> str | None:
+    return next((v.attempt_id for v in reversed(claim.verdicts)
+                 if v.revision == claim.revision and v.verdict == "confirmed"), None)
+
+
+def _cross_attempt_same_file_pairs(keepers: Sequence[Claim], limit: int) -> list[tuple[Claim, Claim]]:
+    return list(islice(
+        ((left, right) for idx, left in enumerate(keepers) for right in keepers[idx + 1:]
+         if (left.payload.file == right.payload.file and left.payload.rule_id == right.payload.rule_id
+             and _sides_compatible(left, right) and _confirmed_attempt(left) != _confirmed_attempt(right))),
+        limit,
+    ))
 
 
 @dataclass
@@ -175,32 +256,105 @@ class System1Hooks:
                                                     "focused_pairs": len(plan.focused_pairs)}
         return False
 
-    async def challenge_triage(self, review: Review, diff_by_file: Mapping[str, str], ledger: BudgetLedger,
-                               settings: dict[str, JsonValue]) -> None:
-        """Triage pending claims: calibrated severities, duplicate clusters and opt-in fast rejection."""
-        if (ready := self._ready(ledger)) is None:
-            return
-        from daydream.system1_triage import FastPath, prepare_challenge_triage  # noqa: PLC0415
+    def _apply_challenge_triage(
+        self, review: Review, pending: Sequence[Claim], fresh: ChallengeTriagePlan,
+        model: str, gates: GateThresholds, settings: dict[str, JsonValue],
+    ) -> None:
+        from daydream.system1_triage import ChallengeTriagePlan, FastPath  # noqa: PLC0415
 
-        pending = review.pending()
-        async with phase_scope(DaydreamPhase.CHALLENGE, stage="system1-challenge-triage"):
-            plan = self.challenge = await prepare_challenge_triage(
-                client=ready, repo=review.root, pending_claims=[c.model_dump(mode="json") for c in pending],
-                diff_by_file=diff_by_file, session_id=review.run_id, read_side=review.source_text)
-        review.calibrated.update({(uid, t.revision): t.calibrated_severity for uid, t in plan.triages.items()
+        prev = self.challenge
+        retriaged = set(fresh.triages)
+        retained = tuple(
+            kept for cluster in (prev.duplicate_clusters if prev is not None else ())
+            if len(kept := tuple(uid for uid in cluster if uid not in retriaged)) >= 2
+        )
+        plan = self.challenge = ChallengeTriagePlan(
+            {**(prev.triages if prev is not None else {}), **fresh.triages},
+            _merge_clusters(retained, fresh.duplicate_clusters),
+            fresh.search_max)
+        review.calibrated.update({(uid, t.revision): t.calibrated_severity for uid, t in fresh.triages.items()
                                   if t.calibrated_severity})
-        gates, rejected = ready.config.gates, list[str]()
+        prior_raw = settings.get("system1_challenge_triage")
+        prior_rejected = prior_raw.get("fast_rejected") if isinstance(prior_raw, dict) else None
+        rejected = ([uid for uid in prior_rejected if isinstance(uid, str) and uid not in retriaged]
+                    if isinstance(prior_rejected, list) else [])
         for claim in pending:
-            triage = plan.matching(claim.uid, claim.revision)
-            if triage is not None and isinstance(fast := triage.reject_decision(gates), FastPath):
-                review.host_reject_claim(claim.uid, fast)
+            if ((triage := fresh.matching(claim.uid, claim.revision)) is not None
+                    and isinstance(fast := triage.reject_decision(gates), FastPath)
+                    and review.host_reject_claim(claim.uid, fast) and claim.uid not in rejected):
                 rejected.append(claim.uid)
         if plan.triages:
             settings["system1_challenge_triage"] = {
-                "model": redact_value(ready.config.model), "triaged_claims": len(plan.triages),
-                "fast_rejected": [*rejected],
-                "duplicate_clusters": [[*c] for c in plan.duplicate_clusters],
-                "decisions": plan.evidence(gates)}
+                "model": redact_value(model), "triaged_claims": len(plan.triages), "fast_rejected": [*rejected],
+                "duplicate_clusters": [[*c] for c in plan.duplicate_clusters], "decisions": plan.evidence(gates)}
+
+    async def challenge_triage(self, review: Review, diff_by_file: Mapping[str, str], ledger: BudgetLedger,
+                               settings: dict[str, JsonValue]) -> None:
+        """Triage newly arrived unowned pending claims: calibrated severities, duplicate clusters and fast reject."""
+        if (ready := self._ready(ledger)) is None:
+            return
+        from daydream.system1_triage import prepare_challenge_triage  # noqa: PLC0415
+
+        prev = self.challenge
+        all_pending = review.pending()
+        unowned = [c for c in all_pending if f"{c.uid}@{c.revision}" not in review.owners]
+        pending = [c for c in unowned if prev is None or prev.matching(c.uid, c.revision) is None]
+        if not pending:
+            return
+        pending_uids = {c.uid for c in pending}
+        prior = [c for c in all_pending if c.uid not in pending_uids]
+        async with phase_scope(DaydreamPhase.CHALLENGE, stage="system1-challenge-triage"):
+            plan = await prepare_challenge_triage(
+                client=ready, repo=review.root, pending_claims=[c.model_dump(mode="json") for c in pending],
+                prior_claims=[c.model_dump(mode="json") for c in prior],
+                diff_by_file=diff_by_file, session_id=review.run_id, read_side=review.source_text)
+        self._apply_challenge_triage(review, pending, plan, ready.config.model, ready.config.gates, settings)
+
+    async def dedup_confirmed_claims(self, review: Review, ledger: BudgetLedger) -> None:
+        """Lightweight (<1s) deduplication over confirmed claims from distinct challenge attempts."""
+        confirmed = sorted(review.findings(), key=lambda c: (SEVERITY_RANK[c.payload.severity], c.id))
+        if len(confirmed) < 2:
+            return
+        keepers: list[Claim] = []
+        for candidate in confirmed:
+            cand_attempt = _confirmed_attempt(candidate)
+            dup_of = next((k for k in keepers if _confirmed_attempt(k) != cand_attempt
+                           and _is_text_duplicate(k, candidate)), None)
+            if dup_of is not None:
+                review.mark_confirmed_duplicate(
+                    candidate.uid, duplicate_of=dup_of.uid,
+                    grounds=f"confirmed_set_dedup: restates confirmed finding {dup_of.uid}")
+            else:
+                keepers.append(candidate)
+        await self._dedup_confirmed_system1(review, ledger, keepers)
+
+    async def _dedup_confirmed_system1(
+        self, review: Review, ledger: BudgetLedger, keepers: Sequence[Claim],
+    ) -> None:
+        """Optional sub-second System 1 semantic dedup for same-file pairs from distinct challenge attempts."""
+        if self.client is None:
+            return
+        from daydream.system1 import usable  # noqa: PLC0415
+        from daydream.system1_triage import MAX_DUPLICATE_PAIRS, duplicate_pair_item  # noqa: PLC0415
+
+        if not (capped := _cross_attempt_same_file_pairs(keepers, MAX_DUPLICATE_PAIRS)):
+            return
+        remaining_s = ledger.remaining_s()
+        budget_s = _DEDUP_S1_BUDGET_S if remaining_s is None else min(_DEDUP_S1_BUDGET_S, remaining_s)
+        if (ready := self.client.with_remaining_budget(budget_s)) is None:
+            return
+        items = [duplicate_pair_item(left, right) for left, right in capped]
+        async with phase_scope(DaydreamPhase.CHALLENGE, stage="system1-confirmed-dedup"):
+            outcomes = await ready.evaluate_many(items, phase=DaydreamPhase.CHALLENGE, session_id=review.run_id)
+        for (keeper, candidate), outcome in zip(capped, outcomes, strict=True):
+            decided = usable(outcome)
+            if (decided is not None and (prob := decided.noul("is_duplicate")) is not None
+                    and prob >= _DEDUP_S1_THRESHOLD
+                    and review.claims[keeper.uid].disposition == "confirmed"
+                    and review.claims[candidate.uid].disposition == "confirmed"):
+                review.mark_confirmed_duplicate(
+                    candidate.uid, duplicate_of=keeper.uid,
+                    grounds=f"confirmed_set_dedup: semantic duplicate of {keeper.uid} (p={prob:.3f})")
 
     def challenge_groups(self, allowances: Mapping[str, int], sizes: Mapping[str, int], *, has_fast: bool,
                          available: Mapping[str, int], max_bytes: int) -> list[dict[str, int]] | None:

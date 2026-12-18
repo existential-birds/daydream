@@ -42,10 +42,11 @@ from tests.harness.trajectory import read_trajectory
 from tests.test_deep_orchestrator import _profile_with_pipeline
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
+    from collections.abc import Callable, Coroutine, Sequence
     from pathlib import Path
 
     from daydream.host_tools import HostToolBinding
+    from daydream.review_engine import Review
 
 type Handler = (Callable[[httpx.Request], httpx.Response]
                | Callable[[httpx.Request], Coroutine[None, None, httpx.Response]])
@@ -1070,3 +1071,109 @@ async def test_hosted_policy_fast_phase_overrides_and_env_fallback(
         with pytest.raises(UnsupportedHostedPolicy, match=match):
             await run_committed_review(CommittedReviewRequest(repo, base_sha, hosted_policy=bad_policy))
         assert (len(reviewer.calls), bad_policy.output_dir.exists()) == (before, False)
+
+
+async def _submit_review_payload(review: Review, aid: str, deadline: float, payload: dict[str, Any]) -> None:
+    from daydream.host_tools import HostToolEndpoint  # noqa: PLC0415
+    from daydream.review_budget import BudgetLedger  # noqa: PLC0415
+
+    b, _ = review.open(
+        aid, budget=BudgetLedger("d", limit=4, deadline=deadline), reserves={}, incremental=False)
+    async with b.attempt(HostToolEndpoint):
+        b.admit(f"s-{aid}", "structured_output", payload, terminal=True)
+        b.submit(f"s-{aid}", payload)
+    review.close(aid)
+
+
+def _inc_s1_client(dup_prob: list[float], pair_calls: list[int], batch_calls: list[int],
+                   monkeypatch: pytest.MonkeyPatch) -> s1.System1Client:
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        if "is_duplicate" in body.get("questions", {}):
+            pair_calls[0] += 1
+            titles = {str(body["state"]["claim_a"]["title"]), str(body["state"]["claim_b"]["title"])}
+            non_dup = titles == {"Bug A", "Bug C"} or any(t.startswith("Nit") for t in titles)
+            return _s1_response({"is_duplicate": _noul(0.05 if non_dup else dup_prob[0]), **_GUARD_OK})
+        nit = str(body["state"]["title"]).startswith("Nit")
+        return _s1_response({"obviously_invalid": _noul(0.99 if nit else 0.05),
+                             "needs_repo_search": _noul(0.05 if nit else 0.8),
+                             "severity": _choice("high"), **_GUARD_OK})
+
+    cfg = s1.System1Config(client=s1.ClientConfig(enabled=True, api_key="k"),
+                           gates=s1.GateThresholds(fast_reject_claims=True))
+    client = _CLIENT(cfg, transport=httpx.MockTransport(_handler))
+    orig_eval = client.evaluate_many
+
+    async def _spy(items: Sequence[s1.DecisionItem], *, phase: DaydreamPhase,
+                   session_id: str | None = None) -> list[s1.DecisionOutcome]:
+        batch_calls[0] += 1
+        return await orig_eval(items, phase=phase, session_id=session_id)
+
+    monkeypatch.setattr(client, "evaluate_many", _spy)
+    return client
+
+
+async def test_incremental_challenge_triage_pairs_cross_wave_claims_and_evicts_stale_clusters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daydream import clock  # noqa: PLC0415
+    from daydream.review_budget import BudgetLedger  # noqa: PLC0415
+    from tests.test_review_oneshot import _review_from_repo  # noqa: PLC0415
+
+    seed_feature_branch(repo := tmp_path / "inc_triage", base={"a.py": "def f(x: int) -> int:\n    return x + 1\n"},
+                        feature={"a.py": "def f(x: int) -> int:\n    return x / 0\n"})
+    review, _ = _review_from_repo(repo, tmp_path / "inc_state")
+    try:
+        deadline, opt = clock.monotonic() + 30.0, review.targets["a.py"].source_options[0]
+        ref = {"source_id": opt.source_id, "basis": "supplied_diff",
+               "source_range": None if opt.source_range is None else opt.source_range.model_dump()}
+
+        def _c(title: str, claim_text: str, *, uid: str = "", rev: int = 0) -> dict[str, Any]:
+            return {"uid": uid, "revision": rev, "title": title, "payload": {
+                "claim": claim_text, "trigger": "Call f.", "consequence": "Crash.", "grounds": "Diff.",
+                "file": "a.py", "line": 1, "severity": "high", "evidence_refs": [ref]}}
+
+        dup_prob, pair_calls, batch_calls = [0.92], [0], [0]
+        client = _inc_s1_client(dup_prob, pair_calls, batch_calls, monkeypatch)
+        s1_hooks, ledger = hooks.System1Hooks(client, {}), BudgetLedger("triage", limit=10, deadline=deadline)
+        settings: dict[str, Any] = {}
+        # Wave 1: Bug A + Nit X -> Nit X fast-rejected.
+        await _submit_review_payload(review, review.plan("discovery", [("a.py",)])[0], deadline,
+                                     {"targets": [], "claims": [_c("Bug A", "Div0."), _c("Nit X", "Style.")]})
+        await s1_hooks.challenge_triage(review, review.inputs.diffs, ledger, settings)
+        uid_a, uid_x = list(review.claims)
+        assert s1_hooks.challenge is not None
+        w1 = (s1_hooks.challenge.duplicate_clusters, list(settings["system1_challenge_triage"]["fast_rejected"]))
+        # Wave 2: Bug B arrives while Bug A is owned -> 1 parallel evaluate_many pass pairs (A, B) & keeps Nit X.
+        (c_own,) = review.plan("challenge", claims=[{uid_a: 1}])
+        await _submit_review_payload(review, review.plan("cross_assignment", [()])[0], deadline,
+                                     {"targets": [], "claims": [_c("Bug B", "Zero.")]})
+        await s1_hooks.challenge_triage(review, review.inputs.diffs, ledger, settings)
+        review.close(c_own)
+        uid_b = list(review.claims)[-1]
+        w2 = (batch_calls[0], pair_calls[0], s1_hooks.challenge.duplicate_clusters,
+              list(settings["system1_challenge_triage"]["fast_rejected"]))
+        # Wave 3: Bug C matches Bug B (not A) + Nit Y -> _merge_clusters merges (A,B)+(B,C) into (A,B,C).
+        await _submit_review_payload(review, review.plan("cross_assignment", [()])[0], deadline,
+                                     {"targets": [], "claims": [_c("Bug C", "Denom."), _c("Nit Y", "Naming.")]})
+        await s1_hooks.challenge_triage(review, review.inputs.diffs, ledger, settings)
+        uid_c, uid_y = list(review.claims)[-2:]
+        w3 = (batch_calls[0], tuple(sorted(s1_hooks.challenge.duplicate_clusters[0])),
+              list(settings["system1_challenge_triage"]["fast_rejected"]))
+        # Wave 4: revise uid_a to revision 2 with low dup probability -> stale uid_a evicted, (B, C) retained.
+        dup_prob[0] = 0.05
+        await _submit_review_payload(
+            review, review.plan("challenge", claims=[{uid_a: 1}])[0], deadline,
+            {"claims": [_c("Bug A v2", "Overflow wrap.", uid=uid_a, rev=1)], "verdicts": []})
+        await s1_hooks.challenge_triage(review, review.inputs.diffs, ledger, settings)
+        # Wave 5: uid_x (previously fast_rejected) revised to a valid revision -> evicted from fast_rejected.
+        review.claims[uid_x] = review.claims[uid_x].model_copy(
+            update={"revision": 2, "title": "Bug X v2", "disposition": "unresolved"})
+        await s1_hooks.challenge_triage(review, review.inputs.diffs, ledger, settings)
+        assert (w1, w2, w3, s1_hooks.challenge.duplicate_clusters,
+                list(settings["system1_challenge_triage"]["fast_rejected"])) == (
+            ((), [uid_x]), (2, 2, (tuple(sorted((uid_a, uid_b))),), [uid_x]),
+            (3, tuple(sorted((uid_a, uid_b, uid_c))), [uid_x, uid_y]), (tuple(sorted((uid_b, uid_c))),), [uid_y])
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()
