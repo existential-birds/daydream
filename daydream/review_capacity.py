@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import secrets
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -11,21 +12,22 @@ import anyio
 
 from daydream.backends import effective_fanout_concurrency
 from daydream.committed_review_prompts import ReviewGuidance
-from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE
 from daydream.evidence.lifecycle import maybe_fork
 from daydream.evidence.models import DaydreamPhase
 from daydream.review_budget import BudgetLedger
 from daydream.review_oneshot import PreparedAcceleration, ReviewAcceleration
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator, Mapping
+    from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from daydream.backends import Backend
     from daydream.evidence.recorder import EvidenceRecorder
+    from daydream.review_engine import Review
     from daydream.review_enrichment_models import BuiltChangeSummary
     from daydream.review_enrichments import Enrichments, SummaryTask
     from daydream.review_result import AnalyzedSubject, ImmutableReviewInput, JsonObject
+    from daydream.review_system1_hooks import System1Hooks
 
 logger = logging.getLogger(__name__)
 MIN_WORK_CALLS = 2
@@ -108,7 +110,7 @@ class ScheduleBudgets:
         ledger = BudgetLedger("committed", deadline=deadline, limit=tool_calls, start_floor=1)
         investigation_calls = tool_calls // 2
         cross_calls = max(MIN_WORK_CALLS, investigation_calls // 4)
-        decompose = batch_count > REVIEWER_BATCHES_PER_ALLOWANCE and (
+        decompose = batch_count >= 2 and (
             investigation_calls - cross_calls >= MIN_WORK_CALLS * batch_count)
         span = deadline - started
         cross_deadline = started + span / 2
@@ -154,6 +156,93 @@ def emit_schedule_event(recorder: EvidenceRecorder | None, kind: str, name: str,
     if recorder is not None:
         recorder.emit_phase_event(DaydreamPhase.CHALLENGE if kind == "challenge" else DaydreamPhase.REVIEW, name,
                                   metadata=metadata)
+
+
+def emit_review_plan(
+    recorder: EvidenceRecorder | None, budgets: ScheduleBudgets, batches: list[tuple[str, ...]],
+    total_targets: int, concurrency_limit: int,
+) -> None:
+    """Emit the root ``review_plan`` schedule event."""
+    emit_schedule_event(recorder, "discovery", "review_plan", {
+        "decomposed": budgets.decompose, "batch_count": len(batches), "total_targets": total_targets,
+        "concurrency_limit": concurrency_limit,
+        "budgets": {"investigation_s": round(budgets.span, 3), "finalization_s": FINALIZATION_S,
+                    "tool_calls": budgets.ledger.limit, "local_calls": budgets.local.limit,
+                    "cross_calls": budgets.cross_calls if budgets.decompose else 0},
+        "work_items": [{"batch_index": i, "target_count": len(b_targets), "targets": list(b_targets)}
+                       for i, b_targets in enumerate(batches)]})
+
+
+def plan_round(
+    attempt_ids: list[str], kind: str, concurrency_limit: int, recorder: EvidenceRecorder | None,
+    parent: BudgetLedger, reserves: Reserves,
+) -> list[DispatchSpec]:
+    """Allocate fixed challenge/cross-assignment shares or a pooled local budget and emit ``work_round``."""
+    base_event: JsonObject = {
+        "kind": kind, "attempt_ids": list(attempt_ids), "concurrency_limit": concurrency_limit,
+        "wall_remaining_s": round_seconds(parent.remaining_s()),
+    }
+    if kind in {"challenge", "cross_assignment"}:
+        allocations = split_calls(remaining_calls(parent), len(attempt_ids))
+        emit_schedule_event(recorder, kind, "work_round", {**base_event, "allocations": list(allocations)})
+        return [DispatchSpec(parent, reserves, allocation=alloc) for alloc in allocations]
+    shared_calls = remaining_calls(parent)
+    pool = parent.carve_pool(f"committed:{kind}", len(attempt_ids), minimum=MIN_WORK_CALLS)
+    assert pool is not None
+    emit_schedule_event(recorder, kind, "work_round", {
+        **base_event, "allocations": [], "shared_calls": shared_calls, "minimum_per_assignment": MIN_WORK_CALLS})
+    return [DispatchSpec(parent, reserves, budget=budget, assignment_id=attempt_id)
+            for attempt_id, budget in zip(attempt_ids, pool, strict=True)]
+
+
+def capacity_stopped(review: Review, attempt_id: str) -> bool:
+    """Whether *attempt_id* stopped on ``native_capacity`` before admitting progress."""
+    attempt = review.attempts[attempt_id]
+    fatal = attempt.binding.fatal_error if attempt.binding is not None else None
+    return fatal is not None and fatal.code == "native_capacity" and not attempt.progress
+
+
+def _attempt_follow_ups(
+    review: Review, system1: System1Hooks, attempt_id: str, retried_unsupplied: set[str],
+) -> list[tuple[list[str], bool]]:
+    attempt = review.attempts[attempt_id]
+    left = [t for t in attempt.targets if t not in review.decisions and t not in review.owners]
+    if not left:
+        return []
+    if capacity_stopped(review, attempt_id):
+        if len(left) > 1:
+            return [(left[:len(left) // 2], True), (left[len(left) // 2:], True)]
+        # Retry a solo capacity-stopped target once with supply=False; stop if already retried unsupplied.
+        return [(left, False)] if left[0] not in retried_unsupplied else []
+    return [(system1.order(left, review), True)] if attempt.progress else []
+
+
+def follow_up_groups(
+    review: Review, system1: System1Hooks, followed: set[str], retried_unsupplied: set[str],
+) -> list[tuple[list[str], bool]]:
+    """Collect ``(targets, supply)`` follow-up groups from closed local attempts that progressed or hit capacity."""
+    groups: list[tuple[list[str], bool]] = []
+    for attempt in list(review.attempts.values()):
+        aid = attempt.attempt_id
+        if attempt.kind not in {"discovery", "follow_up"} or aid in followed:
+            continue
+        followed.add(aid)
+        groups.extend(_attempt_follow_ups(review, system1, aid, retried_unsupplied))
+    return groups
+
+
+@contextmanager
+def shared_round_tokens(round_tokens: dict[str, str], kind: str, attempt_ids: Sequence[str]) -> Iterator[None]:
+    """Bind one shared framing token across sibling discovery or challenge attempts."""
+    if kind not in {"discovery", "challenge"}:
+        yield
+        return
+    round_tokens.update(dict.fromkeys(attempt_ids, secrets.token_hex(16)))
+    try:
+        yield
+    finally:
+        for attempt_id in attempt_ids:
+            round_tokens.pop(attempt_id, None)
 
 
 class CapacityGate:

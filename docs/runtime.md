@@ -525,16 +525,18 @@ selector still requires a UTF-8 file. Changed canonical bytes are refused, never
 
 The remaining targets pack, in canonical order, into batches of at most four files within
 64 KiB of diff, keeping directly importing changed files
-([`tree_sitter_index.py`](../daydream/tree_sitter_index.py)) adjacent. One conversation holds at
-most four batches (`REVIEWER_BATCHES_PER_ALLOWANCE`), so the review splits into one local
-discovery attempt per batch when:
+([`tree_sitter_index.py`](../daydream/tree_sitter_index.py)) adjacent. A single-batch change
+(`B == 1`) stays on the single-batch fast path; multi-batch changes split into one concurrent
+local discovery attempt per batch as soon as local capacity covers `MIN_WORK_CALLS` per batch:
 
 ```text
-split  <=>  B > 4  and  I - X >= 2 * B
+split  <=>  B >= 2  and  I - X >= 2 * B
 ```
 
 `B` is the number of batches; `I` and `X` are the discovery and cross-assignment
-allowances defined below. Otherwise one discovery attempt holds every target. A change of
+allowances defined below. Split batches are ordered by hybrid `(risk_tier, -diff_bytes)`
+(Longest-Processing-Time-first within each risk tier, prioritizing hard-denied paths first when
+System 1 is off) so the largest/riskiest batch starts at `t=0`. Otherwise one discovery attempt holds every target. A change of
 only host-decided targets plans no attempt. No setting selects another rule; a profile
 that still sets `[pipeline] assignment_policy` is refused before any review work. Split
 attempts and optional background enrichments share one review-wide `CapacityGate` bounded by

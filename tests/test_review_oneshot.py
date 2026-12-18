@@ -1453,3 +1453,21 @@ def test_fulfill_old_side_word_window_and_frozen_source_cache(tmp_path: Path) ->
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
+
+
+async def test_one_shot_pool_shares_lazily_and_closes_cleanly(tmp_path: Path) -> None:
+    from daydream.review_oneshot import OneShotPool  # noqa: PLC0415
+
+    review, _ = _make_review(tmp_path)
+    empty = OneShotPool(None, review)
+    assert empty.get() is None
+    await empty.aclose()
+
+    cfg = _config(httpx.MockTransport(lambda _req: _chat_response({"targets": [], "claims": []})))
+    pool = OneShotPool(cfg, review)
+    first = pool.get()
+    assert first is not None
+    assert pool.get() is first
+    await pool.aclose()
+    assert pool.get() is None
+    await pool.aclose()

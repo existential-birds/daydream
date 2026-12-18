@@ -410,3 +410,25 @@ def record_one_shot_settings(
     bucket["attempts"] = _counter(bucket, "attempts") + 1
     bucket["settled"] = _counter(bucket, "settled") + int(outcome.settled)
     bucket["escalations"] = _counter(bucket, "escalations") + int(outcome.escalate)
+
+
+class OneShotPool:
+    """Lazily owns one shared ``OneShotHttpBackend`` across a review and closes it cleanly on teardown."""
+
+    def __init__(self, config: OneShotConfig | None, review: Review, env: Mapping[str, str] | None = None) -> None:
+        self._config, self._review, self._env = config, review, env
+        self._backend: OneShotHttpBackend | None = None
+        self._closed = False
+
+    def get(self) -> OneShotHttpBackend | None:
+        if self._closed or self._config is None:
+            return None
+        if self._backend is None:
+            self._backend = create_one_shot_backend(self._config, self._review, env=self._env)
+        return self._backend
+
+    async def aclose(self) -> None:
+        backend, self._backend, self._closed = self._backend, None, True
+        if backend is not None:
+            with anyio.CancelScope(shield=True):
+                await backend.cancel()
