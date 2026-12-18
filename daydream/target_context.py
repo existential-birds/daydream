@@ -232,32 +232,33 @@ def _old_side_blocks(  # noqa: PLR0913 -- gathers old-side definitions, containe
         target_id, old_path, old_lines, named_defs, max(0, max_bytes - used), context="old_definition",
         side="old", focus_lines=old_focus, skip_full=skip_full, skip_fitted=skip_fitted, covered=old_covered)
     old_defs = [*del_defs, *named_defs]
-    old_containers = _container_signature_blocks(target_id, old_path, old_all, old_defs, old_lines, side="old")
+    old_containers = _container_signature_blocks(target_id, old_path, old_index, old_defs, old_lines, side="old")
     return old_defs, [*del_blocks, *named_blocks], old_containers, _make_import_blocks(
         target_id, old_path, old_index.import_ranges, old_lines, side="old")
 
 
 def _container_signature_blocks(
-    target_id: str, path: str, definitions: Sequence[Definition], inner_defs: Sequence[Definition],
+    target_id: str, path: str, index: tsi.FileAstIndex | None, inner_defs: Sequence[Definition],
     lines: list[str], *, side: Side = "new",
 ) -> list[Block]:
-    seen, blocks = set[Span](), list[Block]()
+    if index is None:
+        return []
+    defs, seen, blocks = index.decorated_definitions, set[Span](), list[Block]()
     for inner in inner_defs:
-        if (container := tsi.enclosing_container(definitions, inner)) is None:
+        c = tsi.enclosing_container(defs, inner, owners=index.definition_owners, extra_containers=index.impl_containers)
+        if c is None:
             continue
-        first_child = min((d.line for d in definitions if container.line < d.line <= container.end_line),
-                          default=container.end_line + 1)
-        sig_end = min(container.end_line, first_child - 1, container.line + _CONTAINER_HEADER_MAX_LINES - 1)
-        if sig_end < container.line:
+        first_child = min((d.line for d in defs if c.line < d.line <= c.end_line), default=c.end_line + 1)
+        sig_end = min(c.end_line, first_child - 1, c.line + _CONTAINER_HEADER_MAX_LINES - 1)
+        if sig_end < c.line:
             continue
         meta: JsonObject = {"target_id": target_id, "context": "enclosing_container", "path": path, "side": side,
-                            "source_range": {"start": container.line, "end": sig_end}}
+                            "source_range": {"start": c.line, "end": sig_end}}
         body_cap = _CONTAINER_MAX_BYTES - len(instruction_json(meta).encode())
-        fitted = None if body_cap <= 0 else fit_whole_lines(lines, container.line, sig_end, body_cap)
-        if fitted is None or (container.line, fitted[0]) in seen:
-            continue
-        seen.add((container.line, fitted[0]))
-        blocks.append(({**meta, "source_range": {"start": container.line, "end": fitted[0]}}, fitted[1]))
+        fitted = None if body_cap <= 0 else fit_whole_lines(lines, c.line, sig_end, body_cap)
+        if fitted is not None and (c.line, fitted[0]) not in seen:
+            seen.add((c.line, fitted[0]))
+            blocks.append(({**meta, "source_range": {"start": c.line, "end": fitted[0]}}, fitted[1]))
     return blocks
 
 
@@ -291,8 +292,7 @@ def _symbol_callers(repo: Path, path: str, matches: Sequence[str], deadline: flo
         if time.monotonic() > deadline:
             return
         if (Path(rel).suffix in tsi.LANGUAGE_BY_SUFFIX and rel not in seen
-                and rp.git_observed_path_is_confined(repo, rel)
-                and not rp.path_is_hard_denied(rel) and not rp.is_test_path(rel)):
+                and rp.git_observed_path_is_confined(repo, rel) and not rp.is_test_path(rel)):
             seen.add(rel)
             yield rel
 
@@ -329,7 +329,7 @@ def _find_matching_test(
     repo: Path, path: str, changed_files: Collection[str], read_side: SideReader | None,
 ) -> tuple[str, str | None] | None:
     for c in rp.conventional_test_paths(path):
-        if c in changed_files or rp.path_is_hard_denied(c) or not rp.git_observed_path_is_confined(repo, c):
+        if c in changed_files or not rp.git_observed_path_is_confined(repo, c):
             continue
         if read_side is not None:
             if (text := read_side("new", c)) is not None:
@@ -350,15 +350,15 @@ def _fallback_test_def(defs: Sequence[Definition]) -> Definition:
 
 
 def _choose_test_span(lines: list[str], defs: Sequence[Definition], symbols: Sequence[str]) -> Span:
+    joined = "|".join(re.escape(sym) for sym in symbols)
+    body_pat = re.compile(rf"(?<!\w)(?:{joined})(?!\w)") if joined else None
     if not defs:
-        return 1, min(len(lines), _TEST_HEAD_LINES)
-    if symbols:
-        joined = "|".join(re.escape(sym) for sym in symbols)
-        body_pat = re.compile(rf"(?<!\w)(?:{joined})(?!\w)")
-        matched = [d for d in defs if body_pat.search("\n".join(lines[d.line - 1:d.end_line])) is not None]
-        if not matched:
-            name_pat = re.compile(rf"(?:^|test_?|_)(?:{joined})(?:$|_|test)", re.IGNORECASE)
-            matched = [d for d in defs if name_pat.search(d.name) is not None]
+        hit = next((i for i, ln in enumerate(lines, 1) if body_pat and body_pat.search(ln)), None)
+        start = 1 if hit is None else max(1, hit - 4)
+        return start, min(len(lines), start + _TEST_HEAD_LINES - 1)
+    if body_pat is not None:
+        matched = ([d for d in defs if body_pat.search("\n".join(lines[d.line - 1:d.end_line]))]
+                   or [d for d in defs if re.search(rf"(?:^|test_?|_)(?:{joined})(?:$|_|test)", d.name, re.I)])
         if matched:
             chosen = min(matched, key=lambda d: (d.end_line - d.line, d.line))
             return chosen.line, chosen.end_line
@@ -379,7 +379,7 @@ def _matching_test_blocks(
     if (text is None or len(text) > _MAX_INDEX_BLOB_BYTES
             or len(raw := text.encode("utf-8")) > _MAX_INDEX_BLOB_BYTES or not (lines := file_lines(text))):
         return blocks
-    defs = () if (idx := tsi.index_for_path(test, raw)) is None else idx.decorated_definitions
+    defs = () if (idx := tsi.index_for_path(test, raw)) is None else idx.test_definitions
     start, end = _choose_test_span(lines, defs, _non_trivial_symbols(modified_names))
     if (fitted := fit_whole_lines(lines, start, end, _TEST_SNIPPET_MAX_BYTES)) is not None:
         blocks.append(({"target_id": target_id, "context": "matching_test_snippet", "path": test, "side": "new",
@@ -413,7 +413,7 @@ def _target_blocks(  # noqa: PLR0913 -- orchestrates head/base/caller/test block
         max_bytes=min(def_cap, _OLD_DEF_MAX_BYTES))
     if index is None and not (old_blocks or old_containers or old_imports):
         return []
-    new_containers = _container_signature_blocks(target.target_id, path, new_defs, inner_defs, lines)
+    new_containers = _container_signature_blocks(target.target_id, path, index, inner_defs, lines)
     containers = [*new_containers, *(b for b in old_containers if b[1] not in {x[1] for x in new_containers})]
     new_imports = _make_import_blocks(target.target_id, path, index.import_ranges if index is not None else [], lines)
     imports = [*new_imports, *(b for b in old_imports if b[1] not in {x[1] for x in new_imports})]

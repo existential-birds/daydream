@@ -632,3 +632,61 @@ def test_per_target_caller_timeout_and_same_owner_overload_matching(
     old_bodies = "\n".join(body for _, body in _by_ctx(mix_blocks, "old_definition"))
     assert "drop_top = 1" in old_bodies
     assert "tail_anchor = 9" in old_bodies
+
+
+def test_hard_denied_tests_go_rust_containers_and_js_call_tests(tmp_path: Path) -> None:
+    # 1. Hard-denied conventional tests (tests/test_auth.py) and callers (auth/gate.py) are NOT suppressed.
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "auth").mkdir()
+    auth_src = "def verify_session(tok: str) -> bool:\n    return bool(tok)\n"
+    auth_test = "def test_verify_session() -> None:\n    assert verify_session('ok')\n"
+    auth_caller = "def check_req(tok: str) -> bool:\n    return verify_session(tok)\n"
+    (tmp_path / "auth.py").write_text(auth_src, encoding="utf-8")
+    (tmp_path / "tests/test_auth.py").write_text(auth_test, encoding="utf-8")
+    (tmp_path / "auth/gate.py").write_text(auth_caller, encoding="utf-8")
+    auth_diff = "--- a/auth.py\n+++ b/auth.py\n@@ -2,1 +2,1 @@\n-    return False\n+    return bool(tok)\n"
+    auth_blocks = target_context.supplied_target_context(
+        tmp_path, [(_target("auth.py"), auth_diff)], {"auth.py"},
+        find_files=lambda syms, _timeout: ["auth/gate.py"] if "verify_session" in syms else [],
+    )
+    assert any(body == "tests/test_auth.py" for _, body in _by_ctx(auth_blocks, "matching_test_path"))
+    assert any("test_verify_session" in body for _, body in _by_ctx(auth_blocks, "matching_test_snippet"))
+    assert any(meta["path"] == "auth/gate.py" for meta, _ in _by_ctx(auth_blocks, "direct_caller"))
+
+    # 2. Go methods resolve receiver type struct headers; Rust impl methods resolve impl headers (not outer mod).
+    go_src = "package p\ntype Service[T any] struct {\n\tx T\n}\nfunc (s *Service[T]) Run() int {\n\treturn 2\n}\n"
+    (tmp_path / "svc.go").write_text(go_src, encoding="utf-8")
+    go_diff = "--- a/svc.go\n+++ b/svc.go\n@@ -6,1 +6,1 @@\n-\treturn 1\n+\treturn 2\n"
+    go_blocks = target_context.supplied_target_context(tmp_path, [(_target("svc.go"), go_diff)], {"svc.go"})
+    go_containers = [body for _, body in _by_ctx(go_blocks, "enclosing_container")]
+    assert len(go_containers) == 1
+    assert "type Service[T any] struct" in go_containers[0]
+
+    rs_src = (
+        "mod inner {\n    pub struct S { x: i32 }\n    #[allow(dead_code)]\n"
+        "    impl S {\n        pub fn run(&self) -> i32 {\n            self.x + 1\n        }\n    }\n}\n"
+    )
+    (tmp_path / "lib.rs").write_text(rs_src, encoding="utf-8")
+    rs_diff = "--- a/lib.rs\n+++ b/lib.rs\n@@ -6,1 +6,1 @@\n-            self.x\n+            self.x + 1\n"
+    rs_blocks = target_context.supplied_target_context(tmp_path, [(_target("lib.rs"), rs_diff)], {"lib.rs"})
+    rs_containers = [body for _, body in _by_ctx(rs_blocks, "enclosing_container")]
+    assert len(rs_containers) == 1
+    assert "impl S {" in rs_containers[0]
+    assert "mod inner" not in rs_containers[0]
+
+    # 3. JS/TS Vitest/Jest call-style tests match the specific it()/test() block rather than head lines.
+    ts_src = "export function computeTotal(n: number): number {\n  return n + 1;\n}\n"
+    ts_pad = "\n".join(f"// header line {i}" for i in range(1, 50))
+    ts_test = (
+        f"import {{ computeTotal }} from './billing';\n{ts_pad}\n"
+        "describe('billing', () => {\n  it('other', () => { expect(1).toBe(1); });\n"
+        "  it.only('computeTotal handles tax', () => {\n    expect(computeTotal(10)).toBe(11);\n  });\n});\n"
+    )
+    (tmp_path / "billing.ts").write_text(ts_src, encoding="utf-8")
+    (tmp_path / "billing.test.ts").write_text(ts_test, encoding="utf-8")
+    ts_diff = "--- a/billing.ts\n+++ b/billing.ts\n@@ -2,1 +2,1 @@\n-  return n;\n+  return n + 1;\n"
+    ts_blocks = target_context.supplied_target_context(tmp_path, [(_target("billing.ts"), ts_diff)], {"billing.ts"})
+    ts_snips = [body for _, body in _by_ctx(ts_blocks, "matching_test_snippet")]
+    assert len(ts_snips) == 1
+    assert "computeTotal handles tax" in ts_snips[0]
+    assert "// header line 1" not in ts_snips[0]
