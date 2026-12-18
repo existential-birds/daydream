@@ -197,6 +197,45 @@ def select_cited_hunks(file_diff: str, cited_ranges: Sequence[tuple[Literal["old
     return _render_hunks([hunk for hunk, dist in scored if dist == best])
 
 
+def _after_new_line(new_ln: int, header: tuple[int, int, int, int]) -> int:
+    return new_ln - 1 if header[3] > 0 else header[2]
+
+
+def _scan_hunk(
+    lines: Sequence[str], start: int, header: tuple[int, int, int, int],
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    old_ln, old_rem, new_ln, new_rem = header
+    deleted, added = list[tuple[int, int]](), list[tuple[int, int]]()
+    for idx in range(start, len(lines)):
+        line = lines[idx]
+        if old_rem + new_rem <= 0 or line.startswith("@@ "):
+            break
+        prefix = line[:1]
+        if prefix == "-" and old_rem > 0:
+            deleted.append((old_ln, _after_new_line(new_ln, header)))
+            old_ln, old_rem = old_ln + 1, old_rem - 1
+        elif prefix == "+" and new_rem > 0:
+            added.append((new_ln, new_ln))
+            new_ln, new_rem = new_ln + 1, new_rem - 1
+        elif prefix in {"", " "}:
+            step_old, step_new = int(old_rem > 0), int(new_rem > 0)
+            old_ln, old_rem = old_ln + step_old, old_rem - step_old
+            new_ln, new_rem = new_ln + step_new, new_rem - step_new
+    return deleted, added
+
+
+def diff_hunk_lines(diff: str) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Return ``(deleted_pairs, new_spans)`` across every hunk; each deletion is ``(old_ln, after_new_ln)``."""
+    lines, deleted, spans = diff.split("\n"), list[tuple[int, int]](), list[tuple[int, int]]()
+    for idx, line in enumerate(lines):
+        if (m := HUNK_HEADER.match(line)) is not None:
+            header = (int(m[1]), int(m[2] or "1"), int(m[3]), int(m[4] or "1"))
+            d_pairs, n_spans = _scan_hunk(lines, idx + 1, header)
+            deleted.extend(d_pairs)
+            spans.extend(n_spans)
+    return deleted, spans
+
+
 def diff_old_paths(file_diff: str) -> set[str]:
     """Old-side paths declared in *file_diff* block headers (``--- a/...`` and ``rename from ...``)."""
     paths: set[str] = set()

@@ -10,6 +10,7 @@ byte budget covering both host metadata JSON and body text.
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import re
 from collections.abc import Sequence
@@ -309,3 +310,48 @@ def render_precompiled_blocks(
             seen_spans.add(span)
         rendered.append((meta, body))
     return rendered
+
+
+def confined_file(repo: Path, rel_path: str) -> Path | None:
+    """Return *repo/rel_path* when it is a confined regular non-symlink file, else ``None``."""
+    full = repo / rel_path
+    try:
+        return full if (
+            git_observed_path_is_confined(repo, rel_path) and not full.is_symlink() and full.is_file()
+        ) else None
+    except OSError:
+        return None
+
+
+def read_confined_utf8(
+    repo: Path, rel_path: str, *, max_bytes: int | None = None, reject_oversize: bool = False,
+) -> str | None:
+    """Read a confined regular UTF-8 file (optionally bounded); reject symlinks, escapes, and binaries."""
+    full = confined_file(repo, rel_path)
+    try:
+        if full is None:
+            return None
+        with full.open("rb") as handle:
+            raw = handle.read() if max_bytes is None else handle.read(max_bytes + 1)
+        truncated = max_bytes is not None and len(raw) > max_bytes
+        if truncated and reject_oversize:
+            return None
+        return None if b"\x00" in raw else codecs.getincrementaldecoder("utf-8")().decode(
+            raw[:max_bytes] if truncated else raw, final=not truncated)
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def fit_whole_lines(lines: list[str], start: int, end: int, max_bytes: int) -> tuple[int, str] | None:
+    """Fit the longest whole-line prefix of ``start..end`` (1-based inclusive) within ``max_bytes``."""
+    lo, hi = max(1, start), min(len(lines), end)
+    if lo > hi or max_bytes <= 0:
+        return None
+    fitted, acc = lo - 1, 0
+    for line_no in range(lo, hi + 1):
+        line_bytes = len(lines[line_no - 1].encode("utf-8")) + (1 if line_no > lo else 0)
+        if acc + line_bytes > max_bytes:
+            break
+        acc += line_bytes
+        fitted = line_no
+    return None if fitted < lo else (fitted, "\n".join(lines[lo - 1:fitted]))

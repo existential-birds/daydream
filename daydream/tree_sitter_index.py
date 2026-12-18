@@ -19,7 +19,7 @@ from tree_sitter import Language, Parser, Query, QueryCursor
 from daydream.repository_paths import git_observed_path_is_confined
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
     from tree_sitter import Node, Tree
 
@@ -98,6 +98,97 @@ _CANDIDATES = {".py": (".py", "/__init__.py"), ".go": (".go",), ".rs": (".rs", "
                **dict.fromkeys((".ts", ".tsx", ".jsx"), (".ts", ".tsx", ".jsx", "/index.ts", "/index.tsx",
                                                          "/index.jsx"))}
 _GRAPH_BUILD_WALL_BUDGET_S = 5.0
+_CALL_NODE_TYPES = frozenset({"call", "call_expression", "new_expression"})
+_CALL_LEAF_TYPES = frozenset({"identifier", "property_identifier", "field_identifier", "type_identifier"})
+_MEMBER_FIELDS: Mapping[str, tuple[str, str]] = {
+    "attribute": ("attribute", "object"),
+    "member_expression": ("property", "object"),
+    "selector_expression": ("field", "operand"),
+    "field_expression": ("field", "value"),
+    "scoped_identifier": ("name", "path"),
+}
+_SELF_QUALIFIERS = frozenset({"self", "this", "cls", "Self"})
+
+
+class CallSite(NamedTuple):
+    line: int
+    column: int
+    symbol: str
+    local_only: bool
+
+
+def _unwrap_callee(target: Node) -> tuple[Node, bool] | None:
+    while target.type == "generic_function":
+        if (nxt := target.child_by_field_name("function")) is None:
+            return None
+        target = nxt
+    local_only = True
+    if target.type in _MEMBER_FIELDS:
+        leaf_field, qual_field = _MEMBER_FIELDS[target.type]
+        qual, leaf = target.child_by_field_name(qual_field), target.child_by_field_name(leaf_field)
+        if leaf is None:
+            return None
+        local_only = ("" if qual is None else _text(qual).strip()) in _SELF_QUALIFIERS
+        target = leaf
+    return (target, local_only) if target.type in _CALL_LEAF_TYPES else None
+
+
+def call_sites(root: Node | None) -> list[CallSite]:
+    """Return every AST-verified call site under *root* in source order."""
+    if root is None:
+        return []
+    found, stack = list[CallSite](), [root]
+    while stack:
+        node = stack.pop()
+        stack.extend(reversed(node.children))
+        if (node.type in _CALL_NODE_TYPES
+                and (target := node.child_by_field_name("function") or node.child_by_field_name("constructor"))
+                is not None and (callee := _unwrap_callee(target)) is not None):
+            leaf, local_only = callee
+            found.append(CallSite(leaf.start_point[0] + 1, leaf.start_point[1], _text(leaf), local_only))
+    found.sort(key=lambda c: (c.line, c.column))
+    return found
+
+
+def first_call_line(root: Node | None, lines: Sequence[str], symbol: str) -> int | None:
+    """Return the first 1-based line containing an AST-verified call to *symbol*, or ``None``."""
+    if root is None or not any(symbol in text for text in lines):
+        return None
+    return next((c.line for c in call_sites(root) if c.symbol == symbol), None)
+
+
+def enclosing_container(definitions: Sequence[Definition], inner: Definition) -> Definition | None:
+    """Return the innermost definition starting before and enclosing *inner*, or ``None``."""
+    outers = [d for d in definitions if d.line < inner.line and d.end_line >= inner.end_line]
+    return min(outers, key=lambda d: d.end_line - d.line) if outers else None
+
+
+def _owner_chain(definitions: Sequence[Definition], inner: Definition) -> tuple[str, ...]:
+    outers = sorted(
+        (d for d in definitions if d.line < inner.line and d.end_line >= inner.end_line),
+        key=lambda d: (d.line, -d.end_line),
+    )
+    return tuple(d.name for d in outers)
+
+
+def match_old_definitions(
+    old_defs: Sequence[Definition], new_all: Sequence[Definition], new_targets: Sequence[Definition],
+    seen_spans: set[tuple[int, int]],
+) -> list[Definition]:
+    """Match each target definition in *new_targets* to its closest unseen same-owner counterpart in *old_defs*."""
+    matched: list[Definition] = []
+    for target in new_targets:
+        owner = _owner_chain(new_all, target)
+        cands = [
+            od for od in old_defs
+            if (od.line, od.end_line) not in seen_spans and od.name == target.name
+            and _owner_chain(old_defs, od) == owner
+        ]
+        if cands:
+            best = min(cands, key=lambda od: abs(od.line - target.line))
+            seen_spans.add((best.line, best.end_line))
+            matched.append(best)
+    return matched
 
 
 @cache

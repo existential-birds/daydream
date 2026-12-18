@@ -163,3 +163,29 @@ def path_is_hard_denied(path: str) -> bool:
         or any(normalized.full_match(pattern) for pattern in HARD_DENY_GLOBS)
         or any(set(_NON_ALNUM_RE.split(segment)) & _HARD_DENY_STEM_TOKENS for segment in segments)
     )
+
+
+def safe_frozen_path(repo: Path, raw_path: str) -> str | None:
+    """Validate and confine a non-hard-denied repository path."""
+    norm = strip_dot_slash(raw_path)
+    ok = (valid_repository_file_path(norm) and not path_is_hard_denied(norm)
+          and git_observed_path_is_confined(repo, norm))
+    return norm if ok else None
+
+
+def conventional_test_paths(file_path: str) -> tuple[str, ...]:
+    """Generate conventional test-file counterpart paths for a changed source file."""
+    posix = PurePosixPath(file_path)
+    suffix, stem = posix.suffix.lower(), posix.stem
+    parent = "" if str(posix.parent) == "." else f"{posix.parent}/"
+    if suffix == ".py" and not stem.startswith("test_") and not stem.endswith("_test"):
+        nested = [f"tests/{parent.split('/', 1)[1]}test_{stem}.py"] if parent.count("/") > 1 else []
+        candidates = [f"tests/test_{stem}.py", f"{parent}test_{stem}.py", f"{parent}tests/test_{stem}.py", *nested]
+    elif suffix in {".ts", ".tsx", ".js", ".jsx"} and not stem.endswith((".test", ".spec")):
+        candidates = [f"{parent}{stem}.test{suffix}", f"{parent}{stem}.spec{suffix}",
+                      f"{parent}__tests__/{stem}.test{suffix}"]
+    elif suffix in {".go", ".rs"} and not stem.endswith("_test"):
+        candidates = [f"{parent}{stem}_test.go"] if suffix == ".go" else [f"tests/{stem}_test.rs", f"tests/{stem}.rs"]
+    else:
+        return ()
+    return tuple(dict.fromkeys(candidates))

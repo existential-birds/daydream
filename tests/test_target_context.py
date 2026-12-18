@@ -1,0 +1,329 @@
+"""Tests for enriched first-message target context, deletion anchors, and AST call sites."""
+from __future__ import annotations
+
+import textwrap
+from typing import TYPE_CHECKING
+
+from daydream import target_context, tree_sitter_index as tsi
+from daydream.committed_review_model import FileTarget
+from daydream.diff_parser import diff_hunk_lines, diff_old_paths
+from daydream.git.models import GitError
+from daydream.repository_paths import conventional_test_paths, safe_frozen_path
+from daydream.review_precompiled import fit_whole_lines, read_confined_utf8
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    import pytest
+
+
+def _target(path: str) -> FileTarget:
+    return FileTarget(target_id=path, file=path, kind="file", source_options=[])
+
+
+def _by_ctx(blocks: list[target_context.Block], ctx: str) -> list[target_context.Block]:
+    return [block for block in blocks if block[0].get("context") == ctx]
+
+
+def test_supplied_target_context_enriches_old_container_imports_callers_and_tests(tmp_path: Path) -> None:
+    old_src = textwrap.dedent("""\
+        import os
+
+        class Service:
+            \"\"\"Handles billing.\"\"\"
+            scale = 1
+
+            def compute(self, x: int) -> int:
+                return x + 1
+    """)
+    new_src = textwrap.dedent("""\
+        import os
+
+        class Service:
+            \"\"\"Handles billing.\"\"\"
+            scale = 1
+
+            def compute(self, x: int) -> int:
+                return x * 2
+    """)
+    caller_src = textwrap.dedent("""\
+        from pkg.service import Service
+
+        def run_job(svc: Service) -> int:
+            # compute(0) in comment must be ignored
+            return svc.compute(42)
+    """)
+    test_src = textwrap.dedent("""\
+        from pkg.service import Service
+
+        def helper() -> int:
+            return 1
+
+        def test_compute_doubles() -> None:
+            assert Service().compute(3) == 6
+    """)
+    for rel, body in (
+        ("pkg/service.py", new_src),
+        ("pkg/runner.py", caller_src),
+        ("tests/test_service.py", test_src),
+    ):
+        full = tmp_path / rel
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_text(body, encoding="utf-8")
+
+    diff = textwrap.dedent("""\
+        diff --git a/pkg/service.py b/pkg/service.py
+        --- a/pkg/service.py
+        +++ b/pkg/service.py
+        @@ -7,2 +7,2 @@ class Service:
+             def compute(self, x: int) -> int:
+        -        return x + 1
+        +        return x * 2
+    """)
+    blobs = {
+        ("old", "pkg/service.py"): old_src,
+        ("new", "pkg/service.py"): new_src,
+        ("new", "pkg/runner.py"): caller_src,
+        ("new", "tests/test_service.py"): test_src,
+    }
+    blocks = target_context.supplied_target_context(
+        tmp_path,
+        [(_target("pkg/service.py"), diff)],
+        {"pkg/service.py"},
+        read_side=lambda side, path: blobs.get((side, path)),
+        find_files=lambda _words: ["pkg/service.py", "tests/test_service.py", "pkg/runner.py"],
+    )
+
+    assert "return x * 2" in _by_ctx(blocks, "enclosing_definition")[0][1]
+    assert "return x + 1" in _by_ctx(blocks, "old_definition")[0][1]
+    assert _by_ctx(blocks, "old_definition")[0][0]["side"] == "old"
+    assert "class Service:" in _by_ctx(blocks, "enclosing_container")[0][1]
+    assert "import os" in _by_ctx(blocks, "imports")[0][1]
+    callers = _by_ctx(blocks, "direct_caller")
+    assert len(callers) == 1
+    assert callers[0][0]["path"] == "pkg/runner.py"
+    assert "svc.compute(42)" in callers[0][1]
+    assert _by_ctx(blocks, "matching_test_path")[0][1] == "tests/test_service.py"
+    assert "def test_compute_doubles" in _by_ctx(blocks, "matching_test_snippet")[0][1]
+
+
+def test_deletion_anchor_selects_def_after_deleted_decorator_at_line_gt_1(tmp_path: Path) -> None:
+    old_src = "x = 1\n@login_required\ndef secret_view() -> int:\n    return 1\n"
+    new_src = "x = 1\ndef secret_view() -> int:\n    return 1\n"
+    caller_src = "def entry() -> int:\n    return secret_view()\n"
+    (tmp_path / "views.py").write_text(new_src, encoding="utf-8")
+    (tmp_path / "entry.py").write_text(caller_src, encoding="utf-8")
+
+    for diff in (
+        textwrap.dedent("""\
+            diff --git a/views.py b/views.py
+            --- a/views.py
+            +++ b/views.py
+            @@ -1,4 +1,3 @@
+             x = 1
+            -@login_required
+             def secret_view() -> int:
+                 return 1
+        """),
+        textwrap.dedent("""\
+            diff --git a/views.py b/views.py
+            --- a/views.py
+            +++ b/views.py
+            @@ -2,1 +1,0 @@
+            -@login_required
+        """),
+    ):
+        blobs = {("old", "views.py"): old_src, ("new", "views.py"): new_src, ("new", "entry.py"): caller_src}
+        for reader in (lambda side, path, b=blobs: b.get((side, path)), None):
+            blocks = target_context.supplied_target_context(
+                tmp_path,
+                [(_target("views.py"), diff)],
+                {"views.py"},
+                read_side=reader,
+                find_files=lambda _words: ["entry.py"],
+            )
+            assert any("def secret_view" in body for _, body in _by_ctx(blocks, "enclosing_definition"))
+            assert any(meta["path"] == "entry.py" for meta, _ in _by_ctx(blocks, "direct_caller"))
+
+
+def test_deletion_anchor_method_decorator_and_sibling_isolation(tmp_path: Path) -> None:
+    # 1. Deleting a method decorator inside a class selects the method + enclosing container.
+    old_cls = "class Service:\n    @auth\n    def run(self) -> int:\n        return 1\n"
+    new_cls = "class Service:\n    def run(self) -> int:\n        return 1\n"
+    cls_diff = "--- a/svc.py\n+++ b/svc.py\n@@ -1,4 +1,3 @@\n class Service:\n-    @auth\n     def run(self) -> int:\n"
+    (tmp_path / "svc.py").write_text(new_cls, encoding="utf-8")
+    cls_blocks = target_context.supplied_target_context(
+        tmp_path,
+        [(_target("svc.py"), cls_diff)],
+        {"svc.py"},
+        read_side=lambda side, path: old_cls if side == "old" and path == "svc.py" else new_cls,
+    )
+    assert any("def run" in body for _, body in _by_ctx(cls_blocks, "enclosing_definition"))
+    assert any("class Service:" in body for _, body in _by_ctx(cls_blocks, "enclosing_container"))
+
+    # 2. Pure deletion of a whole function omits untouched before/after neighbors.
+    old_mid = "def before():\n    return 1\ndef removed():\n    return 2\ndef after():\n    return 3\n"
+    new_mid = "def before():\n    return 1\ndef after():\n    return 3\n"
+    mid_diff = (
+        "--- a/mod.py\n+++ b/mod.py\n@@ -1,6 +1,4 @@\n def before():\n     return 1\n"
+        "-def removed():\n-    return 2\n def after():\n     return 3\n"
+    )
+    (tmp_path / "mod.py").write_text(new_mid, encoding="utf-8")
+    mid_blocks = target_context.supplied_target_context(
+        tmp_path,
+        [(_target("mod.py"), mid_diff)],
+        {"mod.py"},
+        read_side=lambda side, path: old_mid if side == "old" and path == "mod.py" else new_mid,
+    )
+    assert _by_ctx(mid_blocks, "enclosing_definition") == []
+    assert any("def removed" in body for _, body in _by_ctx(mid_blocks, "old_definition"))
+
+    # 3. Deleting the last line of bar before untouched baz selects bar, not baz.
+    old_end = "def bar():\n    a = 1\n    b = 2\ndef baz():\n    return 3\n"
+    new_end = "def bar():\n    a = 1\ndef baz():\n    return 3\n"
+    end_diff = "--- a/end.py\n+++ b/end.py\n@@ -1,5 +1,4 @@\n def bar():\n     a = 1\n-    b = 2\n def baz():\n"
+    (tmp_path / "end.py").write_text(new_end, encoding="utf-8")
+    end_blocks = target_context.supplied_target_context(
+        tmp_path,
+        [(_target("end.py"), end_diff)],
+        {"end.py"},
+        read_side=lambda side, path: old_end if side == "old" and path == "end.py" else new_end,
+    )
+    new_bodies = [body for _, body in _by_ctx(end_blocks, "enclosing_definition")]
+    assert any("def bar" in body for body in new_bodies)
+    assert all("def baz" not in body for body in new_bodies)
+
+
+def test_rename_old_path_and_test_fallback_selection(tmp_path: Path) -> None:
+    old_src = "def renamed_fn() -> int:\n    return 1\n"
+    new_src = "def renamed_fn() -> int:\n    return 2\n"
+    test_src = textwrap.dedent("""\
+        class Suite:
+            def helper(self) -> None:
+                pass
+
+            def test_renamed_fn_case(self) -> None:
+                assert True
+    """)
+    (tmp_path / "new_mod.py").write_text(new_src, encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_new_mod.py").write_text(test_src, encoding="utf-8")
+
+    diff = (
+        "diff --git a/old_mod.py b/new_mod.py\nrename from old_mod.py\nrename to new_mod.py\n"
+        "--- a/old_mod.py\n+++ b/new_mod.py\n@@ -1,2 +1,2 @@\n def renamed_fn() -> int:\n-    return 1\n+    return 2\n"
+    )
+    assert diff_old_paths(diff) == {"old_mod.py"}
+    blobs = {("old", "old_mod.py"): old_src, ("new", "new_mod.py"): new_src, ("new", "tests/test_new_mod.py"): test_src}
+    blocks = target_context.supplied_target_context(
+        tmp_path,
+        [(_target("new_mod.py"), diff)],
+        {"new_mod.py"},
+        read_side=lambda side, path: blobs.get((side, path)),
+    )
+    assert _by_ctx(blocks, "old_definition")[0][0]["path"] == "old_mod.py"
+    assert "test_renamed_fn_case" in _by_ctx(blocks, "matching_test_snippet")[0][1]
+
+    # When no symbol matches, fallback prefers a leaf test definition over enclosing container.
+    no_match_src = "def alpha() -> int:\n    return 9\n"
+    (tmp_path / "other.py").write_text(no_match_src, encoding="utf-8")
+    (tmp_path / "tests/test_other.py").write_text(test_src, encoding="utf-8")
+    other_diff = "--- a/other.py\n+++ b/other.py\n@@ -1,2 +1,2 @@\n def alpha() -> int:\n-    return 1\n+    return 9\n"
+    other_blocks = target_context.supplied_target_context(tmp_path, [(_target("other.py"), other_diff)], {"other.py"})
+    assert _by_ctx(other_blocks, "matching_test_snippet")[0][1].startswith("    def test_renamed_fn_case")
+
+
+def test_bounds_oversize_and_confinement(tmp_path: Path) -> None:
+    multi = tmp_path / "multi.py"
+    multi.write_bytes(("é" * 20).encode("utf-8"))  # 40 bytes
+    assert read_confined_utf8(tmp_path, "multi.py", max_bytes=39, reject_oversize=True) is None
+    assert read_confined_utf8(tmp_path, "multi.py", max_bytes=40, reject_oversize=True) == "é" * 20
+    assert fit_whole_lines(["abc", "def"], 1, 2, 3) == (1, "abc")
+    assert fit_whole_lines(["abcdef"], 1, 1, 3) is None
+
+    outside = tmp_path / "outside.py"
+    outside.write_text("x = 1\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "link.py").symlink_to(outside)
+    assert safe_frozen_path(repo, "link.py") is None
+    assert safe_frozen_path(repo, "auth/tokens.py") is None
+    assert conventional_test_paths("pkg/sub/foo.py")[0] == "tests/test_foo.py"
+    assert conventional_test_paths("pkg/foo.ts")[0] == "pkg/foo.test.ts"
+    assert conventional_test_paths("pkg/foo.go") == ("pkg/foo_test.go",)
+    assert conventional_test_paths("src/foo.rs") == ("tests/foo_test.rs", "tests/foo.rs")
+    assert conventional_test_paths("README.md") == ()
+
+    big = "def huge():\n" + ("    x = 1\n" * 30_000)
+    (repo / "big.py").write_text(big, encoding="utf-8")
+    big_diff = "--- a/big.py\n+++ b/big.py\n@@ -1,2 +1,2 @@\n def huge():\n-    x = 0\n+    x = 1\n"
+    assert target_context.supplied_target_context(repo, [(_target("big.py"), big_diff)], {"big.py"}) == []
+
+
+def test_single_target_budget_and_caller_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    small = "def ping() -> int:\n    return 1\n"
+    (tmp_path / "small.py").write_text(small, encoding="utf-8")
+    small_diff = "--- a/small.py\n+++ b/small.py\n@@ -1,2 +1,2 @@\n def ping() -> int:\n-    return 0\n+    return 1\n"
+
+    def boom(_words: object) -> list[str]:
+        raise GitError("grep failed")
+
+    blocks = target_context.supplied_target_context(
+        tmp_path, [(_target("small.py"), small_diff)], {"small.py"}, find_files=boom,
+    )
+    assert len(_by_ctx(blocks, "enclosing_definition")) == 1
+
+    val = "x" * 70
+    body_lines = "\n".join(f"    v_{i} = '{val}'" for i in range(130))
+    (tmp_path / "medium.py").write_text(f"def roomy() -> None:\n{body_lines}\n", encoding="utf-8")
+    med_diff = (
+        f"--- a/medium.py\n+++ b/medium.py\n@@ -1,2 +1,2 @@\n def roomy() -> None:\n-    pass\n+    v_0 = '{val}'\n"
+    )
+    med_blocks = target_context.supplied_target_context(tmp_path, [(_target("medium.py"), med_diff)], {"medium.py"})
+    enc_bytes = len(_by_ctx(med_blocks, "enclosing_definition")[0][1].encode())
+    assert enc_bytes > target_context.SUPPLIED_TARGET_CONTEXT_MAX_BYTES
+
+    monkeypatch.setattr(target_context, "CALLER_SCAN_WALL_BUDGET_S", -1.0)
+    called = False
+
+    def spy(_words: object) -> list[str]:
+        nonlocal called
+        called = True
+        return []
+
+    target_context.supplied_target_context(tmp_path, [(_target("small.py"), small_diff)], {"small.py"}, find_files=spy)
+    assert not called
+
+
+def test_call_sites_and_first_call_line_across_languages() -> None:
+    py = b"# foo()\ns = 'foo()'\nfoo(1)\nself.local(2)\nobj.remote(3)\n"
+    py_idx = tsi.index_for_path("a.py", py)
+    assert py_idx is not None
+    assert [(c.line, c.symbol, c.local_only) for c in tsi.call_sites(py_idx.tree.root_node)] == [
+        (3, "foo", True), (4, "local", True), (5, "remote", False),
+    ]
+    assert tsi.first_call_line(py_idx.tree.root_node, py.decode().splitlines(), "remote") == 5
+    assert tsi.first_call_line(py_idx.tree.root_node, py.decode().splitlines(), "missing") is None
+
+    ts = b"foo<number>(1);\nobj?.bar?.<string>(2);\nnew Widget<number>(3);\n"
+    ts_idx = tsi.index_for_path("a.ts", ts)
+    assert ts_idx is not None
+    assert [(c.symbol, c.local_only) for c in tsi.call_sites(ts_idx.tree.root_node)] == [
+        ("foo", True), ("bar", False), ("Widget", True),
+    ]
+
+    rs = b"fn f() { foo::<u32>(1); Self::bar(2); Mod::baz::<T>(3); }\n"
+    rs_idx = tsi.index_for_path("a.rs", rs)
+    assert rs_idx is not None
+    assert [(c.symbol, c.local_only) for c in tsi.call_sites(rs_idx.tree.root_node)] == [
+        ("foo", True), ("bar", True), ("baz", False),
+    ]
+
+    go = b"package p\nfunc f(h []func(int)) { foo(1); pkg.Bar(2); h[0](3) }\n"
+    go_idx = tsi.index_for_path("a.go", go)
+    assert go_idx is not None
+    assert [(c.symbol, c.local_only) for c in tsi.call_sites(go_idx.tree.root_node)] == [
+        ("foo", True), ("Bar", False),
+    ]
+
+    assert diff_hunk_lines("@@ -2,1 +1,0 @@\n-old\n") == ([(2, 1)], [])

@@ -1,0 +1,442 @@
+"""Enriched first-message target context for committed-review discovery and follow-up.
+
+Supplies bounded, confined frozen-blob context for discovery/follow-up targets: head-side
+enclosing definitions, pre-change ``side="old"`` definitions, enclosing class/struct signatures,
+imports, direct callers, and matching test snippets, scaling per-target caps across the batch.
+"""
+from __future__ import annotations
+
+import re
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
+
+from daydream import tree_sitter_index as tsi
+from daydream.committed_review_prompts import instruction_json
+from daydream.diff_parser import diff_hunk_lines, diff_old_paths
+from daydream.git.models import GitError
+from daydream.repository_paths import (
+    conventional_test_paths,
+    git_observed_path_is_confined,
+    is_test_path,
+    path_is_hard_denied,
+    safe_frozen_path,
+)
+from daydream.review_precompiled import (
+    confined_file,
+    file_lines,
+    fit_whole_lines,
+    read_confined_utf8,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Collection, Iterable, Sequence
+
+    from daydream.committed_review_model import ReviewTarget
+    from daydream.review_result import JsonObject
+    from daydream.tree_sitter_index import Definition
+
+SUPPLIED_TARGET_CONTEXT_MAX_BYTES = 8 * 1024
+SUPPLIED_TARGET_SINGLE_MAX_BYTES = 24 * 1024
+SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES = 32 * 1024
+
+_CONTAINER_HEADER_MAX_LINES, _CONTAINER_MAX_BYTES, _IMPORT_BLOCK_MAX_BYTES = 20, 2048, 2048
+_CALLER_MAX_BLOCKS, _CALLER_BLOCK_MAX_BYTES, _CALLER_WINDOW_RADIUS = 2, 2048, 8
+_MAX_INDEX_BLOB_BYTES = 256 * 1024
+CALLER_SCAN_WALL_BUDGET_S = 1.5
+_TEST_SNIPPET_MAX_BYTES, _TEST_HEAD_LINES = 2560, 40
+_TRIVIAL_SYMBOLS = frozenset({
+    "__init__", "__str__", "__repr__", "__eq__", "__hash__", "__enter__", "__exit__",
+    "__new__", "__call__", "constructor", "toString", "valueOf", "main", "init", "setup", "teardown",
+})
+
+type Block = tuple[JsonObject, str]
+type Span = tuple[int, int]
+type Side = Literal["old", "new"]
+type SideReader = Callable[[Side, str], str | None]
+type FileSearcher = Callable[[Sequence[str]], list[str]]
+
+
+def _read_text(
+    repo: Path, side: Side, path: str, read_side: SideReader | None, *,
+    max_bytes: int | None = None, reject_oversize: bool = False,
+) -> str | None:
+    return read_side(side, path) if read_side is not None else (
+        read_confined_utf8(repo, path, max_bytes=max_bytes, reject_oversize=reject_oversize) if side == "new" else None)
+
+
+def _bounded_text(
+    repo: Path, side: Side, path: str, read_side: SideReader | None, *, max_bytes: int = _MAX_INDEX_BLOB_BYTES,
+) -> tuple[str, bytes] | None:
+    text = _read_text(repo, side, path, read_side, max_bytes=max_bytes, reject_oversize=True)
+    if text is None or len(text) > max_bytes or len(raw := text.encode("utf-8")) > max_bytes:
+        return None
+    return text, raw
+
+
+def _non_trivial_symbols(names: Sequence[str], *, limit: int | None = None) -> list[str]:
+    return [name for name in dict.fromkeys(names) if len(name) >= 3 and name not in _TRIVIAL_SYMBOLS][:limit]
+
+
+def _pick_deletion_def(
+    definitions: Sequence[Definition], old_all: Sequence[Definition], old_names: Collection[str],
+    old_ln: int, after_line: int,
+) -> Definition | None:
+    nxt = after_line + 1
+    old_hits = [d for d in old_all if d.line <= old_ln <= d.end_line]
+    old_enc = min(old_hits, key=lambda d: d.end_line - d.line) if old_hits else None
+    if following := [d for d in definitions if d.line == nxt]:
+        cand = min(following, key=lambda d: d.end_line - d.line)
+        if old_enc is None or any(
+            d.line < cand.line and d.end_line >= cand.end_line and d.name == old_enc.name for d in definitions
+        ):
+            return cand
+    enclosing = [d for d in definitions if d.line <= after_line and (
+        nxt <= d.end_line or (after_line <= d.end_line and d.name in old_names))]
+    return min(enclosing, key=lambda d: d.end_line - d.line) if enclosing else None
+
+
+def _deletion_new_defs(
+    definitions: Sequence[Definition], deleted: Sequence[Span], old_all: Sequence[Definition],
+    old_names: Collection[str], existing: Sequence[Definition],
+) -> list[Definition]:
+    skip = {(d.line, d.end_line) for d in definitions
+            if d.name not in old_names and any(d.line <= e.line and e.end_line <= d.end_line for e in existing)}
+    skip.update((d.line, d.end_line) for d in existing)
+    innermost: dict[Span, Definition] = {}
+    for after_line, old_ln in {after: old for old, after in deleted}.items():
+        best = _pick_deletion_def(definitions, old_all, old_names, old_ln, after_line)
+        if best is not None and (best.line, best.end_line) not in skip:
+            innermost[(best.line, best.end_line)] = best
+    return list(innermost.values())
+
+
+def _innermost_defs(definitions: list[Definition], spans: list[Span]) -> list[Definition]:
+    innermost: dict[Span, Definition] = {}
+    for low, high in spans:
+        if enclosing := [d for d in definitions if d.line <= low and high <= d.end_line]:
+            best = min(enclosing, key=lambda d: d.end_line - d.line)
+            innermost[(best.line, best.end_line)] = best
+    return list(innermost.values())
+
+
+def _import_blocks(ranges: list[Span], lines: list[str]) -> list[Span]:
+    merged: list[Span] = []
+    for start, end in ranges:
+        if merged and all(not line.strip() for line in lines[merged[-1][1]:start - 1]):
+            merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _budget_prefix(blocks: Iterable[Block], max_bytes: int) -> list[Block]:
+    kept: list[Block] = []
+    for meta, body in blocks:
+        cost = len(instruction_json(meta).encode()) + len(body.encode())
+        if cost <= max_bytes:
+            max_bytes -= cost
+            kept.append((meta, body))
+    return kept
+
+
+def _make_import_blocks(
+    target_id: str, path: str, ranges: list[Span], lines: list[str], *, side: Side = "new",
+) -> list[Block]:
+    out: list[Block] = []
+    for start, end in _import_blocks(ranges, lines):
+        meta: JsonObject = {"target_id": target_id, "context": "imports", "path": path, "side": side,
+                            "source_range": {"start": start, "end": end}}
+        body_cap = _IMPORT_BLOCK_MAX_BYTES - len(instruction_json(meta).encode())
+        if body_cap > 0 and (fitted := fit_whole_lines(lines, start, end, body_cap)) is not None:
+            out.append(({**meta, "source_range": {"start": start, "end": fitted[0]}}, fitted[1]))
+    return out
+
+
+def _matches_fitted_prefix(body: str, skip_fitted: Collection[str]) -> bool:
+    return any(nb == body or nb.startswith(f"{body}\n") for nb in skip_fitted)
+
+
+def _fitted_def_blocks(  # noqa: PLR0913 -- shared head/base fitted definition block builder
+    target_id: str, path: str, lines: list[str], defs: Sequence[Definition], max_bytes: int, *,
+    context: str = "enclosing_definition", side: Side = "new",
+    skip_full: Collection[str] = (), skip_fitted: Collection[str] = (), covered: list[Span] | None = None,
+) -> list[Block]:
+    out, spans = list[Block](), list[Span]() if covered is None else covered
+    for d in sorted(defs, key=lambda item: (item.line, -item.end_line)):
+        if (any(lo <= d.line and d.end_line <= hi for lo, hi in spans)
+                or "\n".join(lines[d.line - 1:d.end_line]) in skip_full):
+            continue
+        meta: JsonObject = {"target_id": target_id, "context": context, "path": path, "side": side,
+                            "source_range": {"start": d.line, "end": d.end_line}}
+        body_cap = max_bytes - len(instruction_json(meta).encode())
+        if body_cap <= 0 or (fitted := fit_whole_lines(lines, d.line, d.end_line, body_cap)) is None:
+            continue
+        if fitted[0] < d.end_line and _matches_fitted_prefix(fitted[1], skip_fitted):
+            continue
+        out.append(({**meta, "source_range": {"start": d.line, "end": fitted[0]}}, fitted[1]))
+        spans.append((d.line, fitted[0]))
+    return out
+
+
+def _load_old_index(
+    repo: Path, target: ReviewTarget, diff: str, read_side: SideReader | None,
+) -> tuple[str, tsi.FileAstIndex, list[str]] | None:
+    if read_side is None:
+        return None
+    old_paths = sorted(diff_old_paths(diff))
+    old_path = old_paths[0] if old_paths else target.file
+    if (Path(old_path).suffix not in tsi.LANGUAGE_BY_SUFFIX or path_is_hard_denied(old_path)
+            or not git_observed_path_is_confined(repo, old_path)):
+        return None
+    bounded = _bounded_text(repo, "old", old_path, read_side)
+    old_index = None if bounded is None else tsi.index_for_path(old_path, bounded[1])
+    return None if bounded is None or old_index is None else (old_path, old_index, file_lines(bounded[0]))
+
+
+def _old_side_blocks(  # noqa: PLR0913 -- gathers old-side definitions, containers, and imports in one pass
+    target_id: str, old_loaded: tuple[str, tsi.FileAstIndex, list[str]] | None,
+    del_defs: Sequence[Definition], new_defs: Sequence[Definition],
+    new_bodies: tuple[Collection[str], Collection[str]], *,
+    new_all: Sequence[Definition], max_bytes: int,
+) -> tuple[list[Definition], list[Block], list[Block], list[Block]]:
+    if old_loaded is None:
+        return [], [], [], []
+    old_path, old_index, old_lines = old_loaded
+    old_covered: list[Span] = []
+    named_defs = tsi.match_old_definitions(
+        old_index.definitions, new_all, new_defs, {(d.line, d.end_line) for d in del_defs})
+    skip_full, skip_fitted = new_bodies
+    old_blocks = [
+        *_fitted_def_blocks(target_id, old_path, old_lines, del_defs, max_bytes,
+                            context="old_definition", side="old", covered=old_covered),
+        *_fitted_def_blocks(target_id, old_path, old_lines, named_defs, max_bytes, context="old_definition",
+                            side="old", skip_full=skip_full, skip_fitted=skip_fitted, covered=old_covered),
+    ]
+    old_defs = [*del_defs, *named_defs]
+    old_containers = _container_signature_blocks(
+        target_id, old_path, old_index.definitions, old_defs, old_lines, side="old")
+    return old_defs, old_blocks, old_containers, _make_import_blocks(
+        target_id, old_path, old_index.import_ranges, old_lines, side="old")
+
+
+def _container_signature_blocks(
+    target_id: str, path: str, definitions: Sequence[Definition], inner_defs: Sequence[Definition],
+    lines: list[str], *, side: Side = "new",
+) -> list[Block]:
+    seen, blocks = set[Span](), list[Block]()
+    for inner in inner_defs:
+        if (container := tsi.enclosing_container(definitions, inner)) is None:
+            continue
+        first_child = min((d.line for d in definitions if container.line < d.line <= container.end_line),
+                          default=container.end_line + 1)
+        sig_end = min(container.end_line, first_child - 1, container.line + _CONTAINER_HEADER_MAX_LINES - 1)
+        if sig_end < container.line:
+            continue
+        meta: JsonObject = {"target_id": target_id, "context": "enclosing_container", "path": path, "side": side,
+                            "source_range": {"start": container.line, "end": sig_end}}
+        body_cap = _CONTAINER_MAX_BYTES - len(instruction_json(meta).encode())
+        fitted = None if body_cap <= 0 else fit_whole_lines(lines, container.line, sig_end, body_cap)
+        if fitted is None or (container.line, fitted[0]) in seen:
+            continue
+        seen.add((container.line, fitted[0]))
+        blocks.append(({**meta, "source_range": {"start": container.line, "end": fitted[0]}}, fitted[1]))
+    return blocks
+
+
+def _slice_around_line(
+    definitions: Sequence[Definition], lines: list[str], line_no: int, max_bytes: int,
+) -> tuple[int, int, str] | None:
+    if enclosing := [d for d in definitions if d.line <= line_no <= d.end_line]:
+        defn = min(enclosing, key=lambda d: d.end_line - d.line)
+        fitted = fit_whole_lines(lines, defn.line, defn.end_line, max_bytes)
+        if fitted is not None and fitted[0] >= line_no:
+            return defn.line, fitted[0], fitted[1]
+    start, end = max(1, line_no - _CALLER_WINDOW_RADIUS), min(len(lines), line_no + _CALLER_WINDOW_RADIUS)
+    fitted = fit_whole_lines(lines, start, end, max_bytes)
+    if fitted is not None and fitted[0] >= line_no:
+        return start, fitted[0], fitted[1]
+    fitted = fit_whole_lines(lines, line_no, end, max_bytes)
+    return (line_no, fitted[0], fitted[1]) if fitted is not None and fitted[0] >= line_no else None
+
+
+def _caller_for_file(
+    repo: Path, target_id: str, norm: str, sym: str, read_side: SideReader | None, *, deadline: float,
+) -> Block | None:
+    if time.monotonic() > deadline or (bounded := _bounded_text(repo, "new", norm, read_side)) is None:
+        return None
+    if time.monotonic() > deadline or not (lines := file_lines(bounded[0])):
+        return None
+    index = tsi.index_for_path(norm, bounded[1])
+    hit = None if index is None else tsi.first_call_line(index.tree.root_node, lines, sym)
+    sliced = None if hit is None or index is None else _slice_around_line(
+        index.definitions, lines, hit, _CALLER_BLOCK_MAX_BYTES)
+    return None if sliced is None else (
+        {"target_id": target_id, "context": "direct_caller", "path": norm, "side": "new",
+         "source_range": {"start": sliced[0], "end": sliced[1]}}, sliced[2])
+
+
+def _symbol_callers(repo: Path, path: str, matches: Sequence[str], deadline: float) -> Iterable[str]:
+    seen: set[str] = {path}
+    for rel in matches:
+        if time.monotonic() > deadline:
+            return
+        if (Path(rel).suffix in tsi.LANGUAGE_BY_SUFFIX and (norm := safe_frozen_path(repo, rel))
+                and norm not in seen and not is_test_path(norm)):
+            seen.add(norm)
+            yield norm
+
+
+def _caller_candidates(
+    repo: Path, path: str, symbols: Sequence[str], find_files: FileSearcher, deadline: float,
+) -> Iterable[tuple[str, str]]:
+    for sym in symbols:
+        if time.monotonic() > deadline:
+            return
+        try:
+            matches = find_files([sym])
+        except (GitError, OSError):
+            continue
+        yield from ((norm, sym) for norm in _symbol_callers(repo, path, matches, deadline))
+
+
+def _caller_blocks(  # noqa: PLR0913 -- bounded batch caller scan
+    repo: Path, target_id: str, path: str, modified_names: Sequence[str],
+    read_side: SideReader | None, find_files: FileSearcher | None, *, deadline: float,
+) -> list[Block]:
+    if find_files is None or is_test_path(path) or time.monotonic() > deadline:
+        return []
+    symbols, blocks = _non_trivial_symbols(modified_names, limit=4), dict[str, Block]()
+    for norm, sym in _caller_candidates(repo, path, symbols, find_files, deadline):
+        if len(blocks) >= _CALLER_MAX_BLOCKS or time.monotonic() > deadline:
+            break
+        if norm not in blocks and (block := _caller_for_file(
+                repo, target_id, norm, sym, read_side, deadline=deadline)) is not None:
+            blocks[norm] = block
+    return list(blocks.values())
+
+
+def _probe_test_candidate(repo: Path, candidate: str, read_side: SideReader | None) -> tuple[str, str | None] | None:
+    if path_is_hard_denied(candidate):
+        return None
+    if read_side is not None:
+        return None if (text := read_side("new", candidate)) is None else (candidate, text)
+    return (candidate, None) if confined_file(repo, candidate) is not None else None
+
+
+def _find_matching_test(
+    repo: Path, path: str, changed_files: Collection[str], read_side: SideReader | None,
+) -> tuple[str, str | None] | None:
+    for candidate in conventional_test_paths(path):
+        if (candidate not in changed_files and git_observed_path_is_confined(repo, candidate)
+                and (hit := _probe_test_candidate(repo, candidate, read_side)) is not None):
+            return hit
+    return None
+
+
+def _is_test_def(defn: Definition) -> bool:
+    low = defn.name.lower()
+    return low.startswith(("test", "it_", "should_")) or low.endswith("_test")
+
+
+def _fallback_test_def(defs: Sequence[Definition]) -> Definition:
+    leaves = [d for d in defs if not any(o is not d and d.line <= o.line and o.end_line <= d.end_line for o in defs)]
+    return next((d for d in leaves if _is_test_def(d)), None) or next((d for d in defs if _is_test_def(d)), defs[0])
+
+
+def _choose_test_span(lines: list[str], defs: Sequence[Definition], symbols: Sequence[str]) -> Span:
+    if not defs:
+        return 1, min(len(lines), _TEST_HEAD_LINES)
+    if symbols:
+        joined = "|".join(re.escape(sym) for sym in symbols)
+        body_pat = re.compile(rf"(?<!\w)(?:{joined})(?!\w)")
+        matched = [d for d in defs if body_pat.search("\n".join(lines[d.line - 1:d.end_line])) is not None]
+        if not matched:
+            name_pat = re.compile(rf"(?:^|test_?|_)(?:{joined})(?:$|_|test)", re.IGNORECASE)
+            matched = [d for d in defs if name_pat.search(d.name) is not None]
+        if matched:
+            chosen = min(matched, key=lambda d: (d.end_line - d.line, d.line))
+            return chosen.line, chosen.end_line
+    chosen = _fallback_test_def(defs)
+    return chosen.line, chosen.end_line
+
+
+def _matching_test_blocks(
+    repo: Path, target_id: str, path: str, changed_files: Collection[str],
+    modified_names: Sequence[str], read_side: SideReader | None,
+) -> list[Block]:
+    if (found := _find_matching_test(repo, path, changed_files, read_side)) is None:
+        return []
+    test, preloaded = found
+    blocks: list[Block] = [({"target_id": target_id, "context": "matching_test_path"}, test)]
+    text = preloaded if preloaded is not None else _read_text(
+        repo, "new", test, read_side, max_bytes=_MAX_INDEX_BLOB_BYTES, reject_oversize=True)
+    if (text is None or len(text) > _MAX_INDEX_BLOB_BYTES
+            or len(raw := text.encode("utf-8")) > _MAX_INDEX_BLOB_BYTES or not (lines := file_lines(text))):
+        return blocks
+    idx = tsi.index_for_path(test, raw)
+    start, end = _choose_test_span(lines, () if idx is None else idx.definitions, _non_trivial_symbols(modified_names))
+    if (fitted := fit_whole_lines(lines, start, end, _TEST_SNIPPET_MAX_BYTES)) is not None:
+        blocks.append(({"target_id": target_id, "context": "matching_test_snippet", "path": test, "side": "new",
+                        "source_range": {"start": start, "end": fitted[0]}}, fitted[1]))
+    return blocks
+
+
+def _target_blocks(  # noqa: PLR0913 -- orchestrates head/base/caller/test blocks for one target
+    repo: Path, target: ReviewTarget, diff: str, changed_files: Collection[str], *,
+    per_target: int, caller_deadline: float, read_side: SideReader | None, find_files: FileSearcher | None,
+) -> list[Block]:
+    path, def_cap = target.file, per_target // 2
+    deleted, new_spans = diff_hunk_lines(diff)
+    bounded = _bounded_text(repo, "new", path, read_side) if Path(path).suffix in tsi.LANGUAGE_BY_SUFFIX else None
+    index = None if bounded is None else tsi.index_for_path(path, bounded[1])
+    lines = [] if bounded is None else file_lines(bounded[0])
+    new_defs = index.definitions if index is not None else []
+    inner_defs = _innermost_defs(new_defs, new_spans)
+    old_loaded = _load_old_index(repo, target, diff, read_side) if (deleted or inner_defs) else None
+    old_all = () if old_loaded is None else old_loaded[1].definitions
+    del_defs = _innermost_defs(list(old_all), [(ln, ln) for ln, _ in deleted]) if old_all else []
+    inner_defs.extend(_deletion_new_defs(new_defs, deleted, old_all, {d.name for d in del_defs}, inner_defs))
+    new_blocks = _fitted_def_blocks(target.target_id, path, lines, inner_defs, def_cap)
+    old_cap = min(def_cap, SUPPLIED_TARGET_CONTEXT_MAX_BYTES // 2)
+    new_full = {"\n".join(lines[d.line - 1:d.end_line]) for d in inner_defs}
+    old_defs, old_blocks, old_containers, old_imports = _old_side_blocks(
+        target.target_id, old_loaded, del_defs, inner_defs, (new_full, {body for _, body in new_blocks}),
+        new_all=new_defs, max_bytes=old_cap)
+    if index is None and not (old_blocks or old_containers or old_imports):
+        return []
+    new_containers = _container_signature_blocks(target.target_id, path, new_defs, inner_defs, lines)
+    containers = [*new_containers, *(b for b in old_containers if b[1] not in {x[1] for x in new_containers})]
+    new_imports = _make_import_blocks(target.target_id, path, index.import_ranges if index is not None else [], lines)
+    imports = [*new_imports, *(b for b in old_imports if b[1] not in {x[1] for x in new_imports})]
+    modified_names = [*(d.name for d in inner_defs), *(d.name for d in old_defs)]
+    return [
+        *new_blocks, *old_blocks, *containers, *imports,
+        *_caller_blocks(repo, target.target_id, path, modified_names, read_side, find_files, deadline=caller_deadline),
+        *_matching_test_blocks(repo, target.target_id, path, changed_files, modified_names, read_side),
+    ]
+
+
+def supplied_target_context(
+    repo: Path, targets: Sequence[tuple[ReviewTarget, str]], changed_files: Collection[str], *,
+    read_side: SideReader | None = None, find_files: FileSearcher | None = None,
+) -> list[Block]:
+    """Bounded context for ``(target, diff)`` pairs in target order, scaling per-target cap across the batch."""
+    if not targets:
+        return []
+    per_target = min(SUPPLIED_TARGET_SINGLE_MAX_BYTES, max(1, SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES // len(targets)))
+    caller_deadline = time.monotonic() + CALLER_SCAN_WALL_BUDGET_S
+
+    def key(target_id: str, meta: JsonObject) -> tuple[str, str]:
+        return target_id, instruction_json([meta.get(k) for k in ("context", "path", "side", "source_range")])
+
+    def blocks() -> Iterable[Block]:
+        held: set[tuple[str, str]] = set()
+        for target, diff in targets:
+            raw = _target_blocks(repo, target, diff, changed_files, per_target=per_target,
+                                 caller_deadline=caller_deadline, read_side=read_side, find_files=find_files)
+            kept = _budget_prefix([(m, b) for m, b in raw if key(target.target_id, m) not in held], per_target)
+            held.update(key(target.target_id, m) for m, _ in kept)
+            yield from kept
+
+    return _budget_prefix(blocks(), SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES)

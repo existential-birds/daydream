@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Enriched first-message target context:**
+  - Extended `supplied_target_context` (`daydream/target_context.py`) with pre-change `side="old"` definitions, enclosing container headers, bounded AST-verified direct callers (`tree_sitter_index.call_sites` / `first_call_line`), and matching test snippets, scaling per-target budgets up to 24 KiB within the 32 KiB message cap.
 - **Concurrent multi-batch discovery (`B >= 2`) and risk/LPT batch ordering:**
   - Lowered the decomposition threshold in `ScheduleBudgets.carve()` from `B > 4` to `B >= 2` whenever `I - X >= MIN_WORK_CALLS * B` (preserving the single-batch fast path for `B == 1`), so 2–4 batch PRs immediately fan out concurrently across the shared `CapacityGate`.
   - Ordered decomposed discovery batches by hybrid `(risk_tier, -diff_bytes)` (Longest-Processing-Time-first within each risk tier, prioritizing hard-denied paths first when System 1 is off) and extracted lazy `OneShotPool` management into `daydream/review_oneshot.py`.

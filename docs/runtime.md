@@ -553,16 +553,18 @@ bytes. References to them use `basis: "supplied_diff"`, and Pi's capacity prefli
 them. If an unsplit discovery attempt stops on `native_capacity` before admitting anything,
 the host re-plans it once with nothing supplied and `review_admit` exposed, so it navigates
 with `review_source`; both attempt records are kept. Each supplied target is followed by
-bounded context the host reads from the captured head tree alone, with no model or network
+bounded context the host reads from the captured revision, with no model or network
 call, when its file has a tree-sitter language (`LANGUAGE_BY_SUFFIX` in
 [`tree_sitter_index.py`](../daydream/tree_sitter_index.py)): the
-innermost definition enclosing each hunk's added lines, the file's top-level import block,
-and the path of the first conventionally named test file that exists and is not a changed
-file. Each block names `target_id`, `context` and, for source lines, the `path`,
-`side: "new"` and `source_range` it holds, so a model cites it with an ordinary supporting
-selector. Context already given for the same file is not repeated; a target keeps the
-longest prefix of its blocks within 8 KiB and the message within 32 KiB
-([`first_message_context.py`](../daydream/first_message_context.py)), dropping context,
+innermost definition enclosing each modified hunk, pre-change `side: "old"` definitions
+for modified or deleted symbols, enclosing class/struct headers, the file's top-level
+import block, bounded AST-verified direct callers (within a 1.5s wall budget), and the
+path plus matched test snippet of the first conventionally named test file that exists
+and is not a changed file. Each block names `target_id`, `context` and, for source lines,
+the `path`, `side` (`"new"` or `"old"`) and `source_range` it holds, so a model cites it
+with an ordinary supporting selector. Context already given for the same target is not
+repeated; per-target budgets scale across the batch up to 24 KiB (within 32 KiB per
+message, [`target_context.py`](../daydream/target_context.py)), dropping context,
 never target bytes.
 
 When an embedder supplies `CommittedReviewRequest.precompiled_context` (a sequence of at most
