@@ -1159,10 +1159,13 @@ async def test_cancel_during_context_resolution_skips_turn2(tmp_path: Path) -> N
     def handler(_req: httpx.Request) -> httpx.Response:
         nonlocal http_calls
         http_calls += 1
-        return _chat_response({
-            "targets": [], "claims": [],
-            "need_more_context": {"reason": "need helper", "paths": ["pkg/h.py"], "symbols": []},
-        })
+        return _chat_response(
+            {
+                "targets": [], "claims": [],
+                "need_more_context": {"reason": "need helper", "paths": ["pkg/h.py"], "symbols": []},
+            },
+            usage={"prompt_tokens": 55, "completion_tokens": 11},
+        )
 
     def slow_resolver(_need: object, _tok: str, _budget_s: float | None = None) -> str:
         resolver_entered.set()
@@ -1174,15 +1177,20 @@ async def test_cancel_during_context_resolution_skips_turn2(tmp_path: Path) -> N
     )
     backend = OneShotHttpBackend(cfg, context_resolver=slow_resolver)
     binding = HostToolBinding(accept=lambda v: v, deadline=clock.monotonic() + 30.0)
+    seen_events: list[Any] = []
 
     async def _run() -> list[Any]:
-        return [ev async for ev in backend.execute(
+        async for ev in backend.execute(
             tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], binding)),
-        )]
+        ):
+            seen_events.extend([ev])
+        return seen_events
 
     task = asyncio.create_task(_run())
     try:
         assert await anyio.to_thread.run_sync(resolver_entered.wait, 5.0)
+        # UsageEvent for completed Turn 1 must already have been emitted BEFORE context resolution finishes.
+        assert any(isinstance(ev, UsageEvent) and ev.usage.input_tokens == 55 for ev in seen_events)
     finally:
         await backend.cancel()
         resolver_release.set()
@@ -1408,6 +1416,21 @@ def test_fulfill_old_side_word_window_and_frozen_source_cache(tmp_path: Path) ->
     assert "MAX_RETRIES = 5" in resolved
     assert "from cfg import MAX_RETRIES" not in resolved
     assert "huge.py" not in resolved
+
+    # Exact full-cap single-line body fills FULFILL_BLOCK_MAX_BYTES including trailing newline without being dropped.
+    from daydream.committed_review_prompts import instruction_json  # noqa: PLC0415
+    from daydream.context_fulfillment import FULFILL_BLOCK_MAX_BYTES  # noqa: PLC0415
+
+    exact_meta = {"context": "requested_path", "path": "exact.py", "side": "new",
+                  "source_range": {"start": 1, "end": 1}}
+    overhead = len(f"\ntok Fulfilled context block:\ntok {instruction_json(exact_meta)}\n\n".encode())
+    exact_line = "x" * (FULFILL_BLOCK_MAX_BYTES - overhead)
+    exact_res = fulfill_context_need(
+        tmp_path, ["exact.py"], [], read_side=lambda side, p: exact_line if side == "new" and p == "exact.py" else None,
+        find_files=lambda _w: [], changed_files=(), token="tok",
+    )
+    assert exact_res is not None
+    assert exact_line in exact_res
 
     # 2. FrozenSourceCache handles max_entries=0, eviction, ASCII-only keys, and invalid grep words safely.
     repo = tmp_path / "cache_repo"

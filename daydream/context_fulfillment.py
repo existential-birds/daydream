@@ -73,7 +73,7 @@ def _fit_whole_lines(lines: Sequence[str], start: int, end: int, max_bytes: int)
 
 
 def _body_cap(meta: JsonObject, prefix: str) -> int:
-    overhead = f"\n{prefix}Fulfilled context block:\n{prefix}{instruction_json(meta)}\n"
+    overhead = f"\n{prefix}Fulfilled context block:\n{prefix}{instruction_json(meta)}\n\n"
     return FULFILL_BLOCK_MAX_BYTES - len(overhead.encode("utf-8"))
 
 

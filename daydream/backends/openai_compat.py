@@ -247,12 +247,11 @@ class OneShotHttpBackend:
     def _terminal_events(  # noqa: PLR0913 -- bundles final turn + result fields once
         self, binding: HostToolBinding, *, msg_id: str, finish_reason: str | None, turn_ms: float | None,
         total_ms: float | None, structured_output: JsonObject | None = None,
-        diagnostic: core.DiagnosticEvent | None = None, usage: core.UsageEvent | None = None,
+        diagnostic: core.DiagnosticEvent | None = None,
     ) -> list[core.AgentEvent]:
         binding.native_settled = True
         provider = self._config.provider
         return [*([] if diagnostic is None else [diagnostic]),
-                *([] if usage is None else [usage]),
                 core.TurnEndEvent(message_id=msg_id, finish_reason=finish_reason, model_name=self.model,
                                   provider_name=provider, duration_ms=turn_ms),
                 core.ResultEvent(structured_output=structured_output, continuation=None, model_name=self.model,
@@ -309,31 +308,26 @@ class OneShotHttpBackend:
                 "Captured review input is unavailable", code="input_unavailable", preacceptance=True)) from exc
         binding.validated = True
 
-    async def _admit_submission(  # noqa: PLR0913 -- mirrors terminal event metadata
+    async def _admit_submission(
         self, binding: HostToolBinding, submission_payload: JsonObject, *, msg_id: str,
-        finish_reason: str | None, turn_ms: float, total_ms: float, usage: core.UsageEvent | None = None,
+        finish_reason: str | None, turn_ms: float, total_ms: float,
     ) -> AsyncGenerator[core.AgentEvent]:
         admitted, diag = None, None
+        await self._validate_binding(binding)
+        call_id = f"oneshot:{uuid.uuid4().hex[:16]}"
+        yield core.ToolStartEvent(id=call_id, name=NATIVE_SUBMIT, input=submission_payload)
         try:
-            await self._validate_binding(binding)
-            call_id = f"oneshot:{uuid.uuid4().hex[:16]}"
-            yield core.ToolStartEvent(id=call_id, name=NATIVE_SUBMIT, input=submission_payload)
-            try:
-                binding.admit(call_id, NATIVE_SUBMIT, submission_payload, terminal=True)
-                admitted = binding.submit(call_id, submission_payload)
-            except (HostToolRejected, ValidationError) as exc:
-                yield core.ToolResultEvent(id=call_id, output=str(exc), is_error=True)
-                diag = core.DiagnosticEvent(code="one_shot_rejected", message=str(exc))
-            else:
-                yield core.ToolResultEvent(id=call_id, output=canonical_json(admitted), is_error=False)
-            finally:
-                binding.validated = False
-        except Exception:
-            if usage is not None:
-                yield usage
-            raise
+            binding.admit(call_id, NATIVE_SUBMIT, submission_payload, terminal=True)
+            admitted = binding.submit(call_id, submission_payload)
+        except (HostToolRejected, ValidationError) as exc:
+            yield core.ToolResultEvent(id=call_id, output=str(exc), is_error=True)
+            diag = core.DiagnosticEvent(code="one_shot_rejected", message=str(exc))
+        else:
+            yield core.ToolResultEvent(id=call_id, output=canonical_json(admitted), is_error=False)
+        finally:
+            binding.validated = False
         for ev in self._terminal_events(binding, msg_id=msg_id, finish_reason=finish_reason, turn_ms=turn_ms,
-                                        total_ms=total_ms, structured_output=admitted, diagnostic=diag, usage=usage):
+                                        total_ms=total_ms, structured_output=admitted, diagnostic=diag):
             yield ev
 
     def _decode_turn(
@@ -363,15 +357,13 @@ class OneShotHttpBackend:
         return (need, content, followup) if followup and not self._closed else None
 
     def _fulfill_events(
-        self, need: ContextNeed, followup: str, *, msg_id: str, finish: str | None,
-        duration_ms: float, usage: core.UsageEvent | None,
+        self, need: ContextNeed, followup: str, *, msg_id: str, finish: str | None, duration_ms: float,
     ) -> list[core.AgentEvent]:
         return [
             core.DiagnosticEvent(
                 code="one_shot_context_fulfilled", message=need.reason,
                 metadata={"paths": list(need.paths), "symbols": list(need.symbols),
                           "followup_bytes": len(followup.encode())}),
-            *([] if usage is None else [usage]),
             core.TurnEndEvent(message_id=msg_id, finish_reason=finish, model_name=self.model,
                               provider_name=self._config.provider, duration_ms=duration_ms),
         ]
@@ -386,18 +378,19 @@ class OneShotHttpBackend:
         self, turn: int, state: _TurnState, payload: dict[str, object], duration_ms: float,
     ) -> AsyncGenerator[core.AgentEvent]:
         msg_id = self._next_msg_id(payload, turn, state)
-        usage = self._usage_event(payload, msg_id)
+        if (usage := self._usage_event(payload, msg_id)) is not None:
+            yield usage
         submission, need, diag, content, finish = self._decode_turn(payload, state.schema, api_key=state.api_key)
         if submission is not None:
             async for ev in self._admit_submission(
                 state.binding, submission, msg_id=msg_id, finish_reason=finish,
-                turn_ms=duration_ms, total_ms=state.total_ms, usage=usage,
+                turn_ms=duration_ms, total_ms=state.total_ms,
             ):
                 yield ev
             return
         if (resolved := await self._resolve_followup(turn, need, content, state)) is not None:
             for ev in self._fulfill_events(resolved[0], resolved[2], msg_id=msg_id, finish=finish,
-                                           duration_ms=duration_ms, usage=usage):
+                                           duration_ms=duration_ms):
                 yield ev
             state.messages.extend([{"role": "assistant", "content": resolved[1]},
                                    {"role": "user", "content": resolved[2]}])
@@ -405,7 +398,7 @@ class OneShotHttpBackend:
             return
         final_diag = diag or (None if need is None else _escalated_diagnostic(need))
         for ev in self._terminal_events(state.binding, msg_id=msg_id, finish_reason=finish, turn_ms=duration_ms,
-                                        total_ms=state.total_ms, diagnostic=final_diag, usage=usage):
+                                        total_ms=state.total_ms, diagnostic=final_diag):
             yield ev
 
     async def _run_turns(
