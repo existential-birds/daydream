@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING
 
 import anyio
@@ -16,6 +17,7 @@ from daydream.committed_review_prompts import (
 )
 from daydream.first_message_context import historical_context_preview, preinlined_claim_blocks, supplied_target_context
 from daydream.review_precompiled import PRECOMPILED_CONTEXT_LABEL, VerifiedPrecompiledContext, render_precompiled_blocks
+from daydream.target_context import CALLER_SCAN_WALL_BUDGET_S
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -75,11 +77,17 @@ async def _build_attempt_blocks(
     precompiled: VerifiedPrecompiledContext | None,
     preinlined: Sequence[tuple[JsonObject, str]] | None = None,
 ) -> list[tuple[str, JsonValue, str]]:
-    """Build supplied targets, head context, pre-inlined claim blocks and verified precompiled blocks."""
+    """Build supplied targets, head/base context, pre-inlined claim blocks and verified precompiled blocks."""
     blocks: list[tuple[str, JsonValue, str]] = []
-    supplied = await anyio.to_thread.run_sync(
-        supplied_target_context, review.root,
-        [(review.targets[t], review.inputs.diffs[t]) for t in targets], diff_by_file.keys()) if targets else []
+    def _collect_supplied() -> list[tuple[JsonObject, str]]:
+        deadline = time.monotonic() + CALLER_SCAN_WALL_BUDGET_S
+        return supplied_target_context(
+            review.root, [(review.targets[t], review.inputs.diffs[t]) for t in targets], diff_by_file.keys(),
+            read_side=review.source_text, caller_deadline=deadline,
+            find_files=lambda words, timeout: review.files_with_all("new", words, timeout=timeout),
+        )
+
+    supplied = await anyio.to_thread.run_sync(_collect_supplied) if targets else []
     for target in targets:
         returned = review.navigator.lookup({"target_id": target, "path": None, "historical_context": None,
                                             "cursor": None})

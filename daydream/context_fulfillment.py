@@ -12,13 +12,8 @@ from typing import TYPE_CHECKING, Literal
 
 from daydream.committed_review_prompts import instruction_json
 from daydream.git.models import GitError
-from daydream.repository_paths import (
-    git_observed_path_is_confined,
-    path_is_hard_denied,
-    strip_dot_slash,
-    valid_repository_file_path,
-)
-from daydream.review_precompiled import file_lines
+from daydream.repository_paths import path_is_hard_denied, safe_frozen_path
+from daydream.review_precompiled import file_lines, fit_whole_lines
 from daydream.tree_sitter_index import direct_import_paths_for_source, index_for_path
 
 if TYPE_CHECKING:
@@ -41,13 +36,6 @@ type FileSearcher = Callable[[Sequence[str]], list[str]]
 type LoadedFile = tuple[str, Side, list[str], bytes]
 
 
-def _safe_frozen_path(repo: Path, raw_path: str) -> str | None:
-    norm = strip_dot_slash(raw_path)
-    ok = (valid_repository_file_path(norm) and not path_is_hard_denied(norm)
-          and git_observed_path_is_confined(repo, norm))
-    return norm if ok else None
-
-
 def _valid_symbol(symbol: str) -> bool:
     if not symbol or any(ch in "\x00\n\r" for ch in symbol):
         return False
@@ -56,20 +44,6 @@ def _valid_symbol(symbol: str) -> bool:
     except UnicodeEncodeError:
         return False
     return True
-
-
-def _fit_whole_lines(lines: Sequence[str], start: int, end: int, max_bytes: int) -> tuple[int, str] | None:
-    lo, hi = max(1, start), min(len(lines), end)
-    if lo > hi or max_bytes <= 0:
-        return None
-    fitted, acc = lo - 1, 0
-    for line_no in range(lo, hi + 1):
-        line_bytes = len(lines[line_no - 1].encode("utf-8")) + (1 if line_no > lo else 0)
-        if acc + line_bytes > max_bytes:
-            break
-        acc += line_bytes
-        fitted = line_no
-    return None if fitted < lo else (fitted, "\n".join(lines[lo - 1:fitted]))
 
 
 def _body_cap(meta: JsonObject, prefix: str) -> int:
@@ -87,7 +61,7 @@ def _matched_ast_blocks(
     for d in (defn for defn in index.definitions if defn.name in symbols):
         meta: JsonObject = {"context": "requested_symbol", "symbol": d.name, "path": path, "side": side,
                             "source_range": {"start": d.line, "end": d.end_line}}
-        if (fitted := _fit_whole_lines(lines, d.line, d.end_line, _body_cap(meta, prefix))) is None:
+        if (fitted := fit_whole_lines(lines, d.line, d.end_line, _body_cap(meta, prefix))) is None:
             continue
         if (span := (path, side, d.line, fitted[0])) not in seen and span not in emitted:
             emitted.add(span)
@@ -103,7 +77,7 @@ def _resolve_requested_path(
     path, side, lines, _ = loaded
     meta: JsonObject = {"context": "requested_path", "path": path, "side": side,
                         "source_range": {"start": 1, "end": len(lines)}}
-    fitted = _fit_whole_lines(lines, 1, len(lines), _body_cap(meta, prefix))
+    fitted = fit_whole_lines(lines, 1, len(lines), _body_cap(meta, prefix))
     if fitted is None or (path, side, 1, fitted[0]) in seen:
         return []
     return [({**meta, "source_range": {"start": 1, "end": fitted[0]}}, fitted[1])]
@@ -128,11 +102,11 @@ def _symbol_window_block(
     meta: JsonObject = {"context": "requested_symbol", "symbol": symbol, "path": path, "side": side,
                         "source_range": {"start": start, "end": end}}
     cap = _body_cap(meta, prefix)
-    fitted = _fit_whole_lines(lines, start, end, cap)
+    fitted = fit_whole_lines(lines, start, end, cap)
     if fitted is None or fitted[0] < hit:
         start = hit
         meta = {**meta, "source_range": {"start": hit, "end": end}}
-        fitted = _fit_whole_lines(lines, hit, end, _body_cap(meta, prefix))
+        fitted = fit_whole_lines(lines, hit, end, _body_cap(meta, prefix))
     if fitted is None or fitted[0] < hit or (path, side, start, fitted[0]) in seen:
         return None
     return {**meta, "source_range": {"start": start, "end": fitted[0]}}, fitted[1]
@@ -193,7 +167,7 @@ class _FulfillCollector:
         return self._cache[key]
 
     def load(self, raw_path: str, *, side: Side | None = None) -> LoadedFile | None:
-        if self.stop() or (norm := _safe_frozen_path(self._repo, raw_path)) is None:
+        if self.stop() or (norm := safe_frozen_path(self._repo, raw_path)) is None:
             return None
         for cur in (("new", "old") if side is None else (side,)):
             if (entry := self._read_cached(cur, norm)) is not None:

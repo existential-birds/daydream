@@ -19,7 +19,7 @@ from tree_sitter import Language, Parser, Query, QueryCursor
 from daydream.repository_paths import git_observed_path_is_confined
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
     from tree_sitter import Node, Tree
 
@@ -37,32 +37,28 @@ class LanguageSpec:
 
 _TYPESCRIPT = LanguageSpec(
     grammar=_grammar("tree_sitter_typescript", "language_typescript"),
-    import_query="""
-(import_statement source: (string) @import)
-(call_expression function: (identifier) @fn arguments: (arguments (string) @import) (#eq? @fn "require"))
-""",
-    definition_query="""
-(function_declaration name: (identifier)) @def
-(generator_function_declaration name: (identifier)) @def
-(function_signature name: (identifier)) @def
-(method_definition name: (property_identifier)) @def
-(method_signature name: (property_identifier)) @def
-(class_declaration name: (type_identifier)) @def
-(abstract_class_declaration name: (type_identifier)) @def
-(interface_declaration name: (type_identifier)) @def
-(type_alias_declaration name: (type_identifier)) @def
-(enum_declaration name: (identifier)) @def
-(variable_declarator name: (identifier) value: [(arrow_function) (function_expression)]) @def
-""",
+    import_query=(
+        '(import_statement source: (string) @import) '
+        '(call_expression function: (identifier) @fn arguments: (arguments (string) @import) (#eq? @fn "require"))'
+    ),
+    definition_query=(
+        "(function_declaration name: (identifier)) @def (generator_function_declaration name: (identifier)) @def "
+        "(function_signature name: (identifier)) @def (method_definition name: (property_identifier)) @def "
+        "(method_signature name: (property_identifier)) @def (class_declaration name: (type_identifier)) @def "
+        "(abstract_class_declaration name: (type_identifier)) @def "
+        "(interface_declaration name: (type_identifier)) @def "
+        "(type_alias_declaration name: (type_identifier)) @def (enum_declaration name: (identifier)) @def "
+        "(variable_declarator name: (identifier) value: [(arrow_function) (function_expression)]) @def"
+    ),
 )
 LANGUAGE_SPECS: Mapping[str, LanguageSpec] = {
     "python": LanguageSpec(
         grammar=_grammar("tree_sitter_python", "language"),
-        import_query="""
-(import_statement name: (dotted_name) @import)
-(import_from_statement module_name: (dotted_name) @import)
-(import_from_statement module_name: (relative_import)) @import
-""",
+        import_query=(
+            "(import_statement name: (dotted_name) @import) "
+            "(import_from_statement module_name: (dotted_name) @import) "
+            "(import_from_statement module_name: (relative_import)) @import"
+        ),
         definition_query="(function_definition) @def (class_definition) @def",
     ),
     "typescript": _TYPESCRIPT,
@@ -71,12 +67,10 @@ LANGUAGE_SPECS: Mapping[str, LanguageSpec] = {
     "go": LanguageSpec(
         grammar=_grammar("tree_sitter_go", "language"),
         import_query="(import_spec path: (interpreted_string_literal) @import)",
-        definition_query="""
-(function_declaration name: (identifier)) @def
-(method_declaration name: (field_identifier)) @def
-(type_spec name: (type_identifier)) @def
-(type_alias name: (type_identifier)) @def
-""",
+        definition_query=(
+            "(function_declaration name: (identifier)) @def (method_declaration name: (field_identifier)) @def "
+            "(type_spec name: (type_identifier)) @def (type_alias name: (type_identifier)) @def"
+        ),
     ),
     "rust": LanguageSpec(
         grammar=_grammar("tree_sitter_rust", "language"),
@@ -98,6 +92,174 @@ _CANDIDATES = {".py": (".py", "/__init__.py"), ".go": (".go",), ".rs": (".rs", "
                **dict.fromkeys((".ts", ".tsx", ".jsx"), (".ts", ".tsx", ".jsx", "/index.ts", "/index.tsx",
                                                          "/index.jsx"))}
 _GRAPH_BUILD_WALL_BUDGET_S = 5.0
+_CALL_NODE_TYPES = frozenset({"call", "call_expression", "new_expression"})
+_CALL_LEAF_TYPES = frozenset({"identifier", "property_identifier", "field_identifier", "type_identifier"})
+_MEMBER_FIELDS: Mapping[str, str] = {
+    "attribute": "attribute", "member_expression": "property",
+    "selector_expression": "field", "field_expression": "field", "scoped_identifier": "name",
+}
+_DECORATOR_SIBLINGS = frozenset({"decorator", "attribute_item"})
+_LEADING_COMMENTS = frozenset({"comment", "line_comment", "block_comment"})
+_JS_TEST_CALLS = frozenset({"test", "it", "describe", "suite"})
+
+
+def _decorated_start_line(node: Node) -> int:
+    start, parent = node.start_point[0] + 1, node.parent
+    if parent is not None and parent.type == "decorated_definition":
+        return parent.start_point[0] + 1
+    if parent is not None and parent.type == "export_statement":
+        start = min((c.start_point[0] + 1 for c in parent.children if c.type == "decorator"), default=start)
+    sib = node.prev_sibling
+    while sib is not None and sib.type in (_DECORATOR_SIBLINGS | _LEADING_COMMENTS):
+        if sib.type in _DECORATOR_SIBLINGS:
+            start = min(start, sib.start_point[0] + 1)
+        sib = sib.prev_sibling
+    return start
+
+
+class CallSite(NamedTuple):
+    line: int
+    column: int
+    symbol: str
+
+
+def _unwrap_callee(target: Node) -> Node | None:
+    while target.type == "generic_function":
+        if (nxt := target.child_by_field_name("function")) is None:
+            return None
+        target = nxt
+    if target.type in _MEMBER_FIELDS:
+        if (leaf := target.child_by_field_name(_MEMBER_FIELDS[target.type])) is None:
+            return None
+        target = leaf
+    return target if target.type in _CALL_LEAF_TYPES else None
+
+
+def call_sites(root: Node | None) -> list[CallSite]:
+    """Return every AST-verified call site under *root* in source order."""
+    if root is None:
+        return []
+    found, stack = list[CallSite](), [root]
+    while stack:
+        node = stack.pop()
+        stack.extend(reversed(node.children))
+        if (node.type in _CALL_NODE_TYPES
+                and (target := node.child_by_field_name("function") or node.child_by_field_name("constructor"))
+                is not None and (leaf := _unwrap_callee(target)) is not None):
+            found.append(CallSite(leaf.start_point[0] + 1, leaf.start_point[1], _text(leaf)))
+    found.sort(key=lambda c: (c.line, c.column))
+    return found
+
+
+def first_call_line(root: Node | None, lines: Sequence[str], symbol: str) -> int | None:
+    """Return the first 1-based line containing an AST-verified call to *symbol*, or ``None``."""
+    if root is None or not any(symbol in text for text in lines):
+        return None
+    return next((c.line for c in call_sites(root) if c.symbol == symbol), None)
+
+
+def enclosing_container(
+    definitions: Sequence[Definition], inner: Definition, *,
+    owners: Mapping[tuple[str, int, int], str] = {},
+    extra_containers: Sequence[Definition] = (),
+) -> Definition | None:
+    """Return the innermost container enclosing *inner* (or matching receiver type for Go methods)."""
+    outers = [
+        *[d for d in definitions if d.line < inner.line and d.end_line >= inner.end_line],
+        *[d for d in extra_containers if d.line <= inner.line and d.end_line >= inner.end_line],
+    ]
+    if outers:
+        return min(outers, key=lambda d: d.end_line - d.line)
+    if base := owners.get((inner.name, inner.line, inner.end_line), "").split("[", 1)[0].strip():
+        matches = [d for d in definitions if d.name == base and d != inner
+                   and (d.name, d.line, d.end_line) not in owners]
+        if matches:
+            return min(matches, key=lambda d: abs(d.line - inner.line))
+    return None
+
+
+def _go_receiver_owner(node: Node) -> str:
+    recv = node.child_by_field_name("receiver")
+    if node.type != "method_declaration" or recv is None:
+        return ""
+    for child in recv.children:
+        if child.type == "parameter_declaration" and (typ := child.child_by_field_name("type")) is not None:
+            return _text(typ).strip().lstrip("*")
+    return ""
+
+
+def _rust_impl_header(impl_node: Node) -> str:
+    tp = _text(t).strip() if (t := impl_node.child_by_field_name("type")) is not None else ""
+    tr = _text(x).strip() if (x := impl_node.child_by_field_name("trait")) is not None else ""
+    return f"{tr} for {tp}" if tr else tp
+
+
+def _rust_impl_owner(node: Node) -> str:
+    cur = node.parent
+    while cur is not None and cur.type != "impl_item":
+        cur = cur.parent
+    return "" if cur is None else _rust_impl_header(cur)
+
+
+def _js_test_call_def(node: Node) -> Definition | None:
+    parent = node.parent
+    if parent is not None and parent.type == "call_expression" and parent.child_by_field_name("function") == node:
+        return None
+    fn = node.child_by_field_name("function")
+    while fn is not None and fn.type in {"member_expression", "call_expression"}:
+        fn = fn.child_by_field_name("object" if fn.type == "member_expression" else "function")
+    if fn is None or fn.type != "identifier" or (root := _text(fn)) not in _JS_TEST_CALLS:
+        return None
+    args = node.child_by_field_name("arguments")
+    if args is None or len(args.named_children) < 2:
+        return None
+    first = args.named_children[0]
+    label = _text(first).strip("\"'`") if first.type in {"string", "template_string"} else ""
+    return Definition(f"{root}_{label}" if label else root, node.start_point[0] + 1, node.end_point[0] + 1)
+
+
+def _node_owner(node: Node) -> str:
+    """Normalized receiver/impl owner for Go methods and Rust impl items, else empty string."""
+    return _go_receiver_owner(node) or _rust_impl_owner(node)
+
+
+def _owner_chains(definitions: Sequence[Definition]) -> dict[tuple[str, int, int], tuple[str, ...]]:
+    """Compute enclosing owner-name chain for every definition in O(N log N) via monotonic stack."""
+    chains, stack = dict[tuple[str, int, int], tuple[str, ...]](), list[Definition]()
+    for d in sorted(definitions, key=lambda item: (item.line, -item.end_line)):
+        while stack and stack[-1].end_line < d.end_line:
+            stack.pop()
+        chains[(d.name, d.line, d.end_line)] = tuple(item.name for item in stack if item.line < d.line)
+        stack.append(d)
+    return chains
+
+
+def match_counterpart_definitions(
+    candidates: Sequence[Definition], source_all: Sequence[Definition], source_targets: Sequence[Definition],
+    seen_keys: set[tuple[str, int, int]], *,
+    candidate_owners: Mapping[tuple[str, int, int], str] = {},
+    source_owners: Mapping[tuple[str, int, int], str] = {},
+) -> list[tuple[Definition, Definition]]:
+    """Match each target in *source_targets* to its closest unclaimed same-owner counterpart in *candidates*."""
+    cand_chains, src_chains = _owner_chains(candidates), _owner_chains(source_all)
+    by_bucket: dict[tuple[str, tuple[str, ...], str], list[Definition]] = {}
+    for cand in candidates:
+        k = (cand.name, cand.line, cand.end_line)
+        by_bucket.setdefault((cand.name, cand_chains.get(k, ()), candidate_owners.get(k, "")), []).append(cand)
+    matched, claimed = list[tuple[Definition, Definition]](), set[tuple[str, int, int]]()
+    for target in source_targets:
+        tk = (target.name, target.line, target.end_line)
+        bucket = by_bucket.get((target.name, src_chains.get(tk, ()), source_owners.get(tk, "")), ())
+        pool = [c for c in bucket if (c.name, c.line, c.end_line) not in claimed]
+        if not pool:
+            continue
+        best = min(pool, key=lambda cand: abs(cand.line - target.line))
+        bk = (best.name, best.line, best.end_line)
+        claimed.add(bk)
+        if bk not in seen_keys:
+            seen_keys.add(bk)
+            matched.append((best, target))
+    return matched
 
 
 @cache
@@ -160,6 +322,39 @@ class FileAstIndex:
         return [Definition(_text(name), node.start_point[0] + 1, node.end_point[0] + 1)
                 for node in self._captures(self.spec.definition_query, "def")
                 if (name := node.child_by_field_name("name")) is not None]
+
+    @cached_property
+    def decorated_definitions(self) -> list[Definition]:
+        """Named definitions with 1-based ranges extending upward over attached decorators or attributes."""
+        return [Definition(_text(name), _decorated_start_line(node), node.end_point[0] + 1)
+                for node in self._captures(self.spec.definition_query, "def")
+                if (name := node.child_by_field_name("name")) is not None]
+
+    @cached_property
+    def definition_owners(self) -> dict[tuple[str, int, int], str]:
+        """Receiver or impl owner keyed by ``(name, decorated_line, end_line)`` for methods."""
+        owners: dict[tuple[str, int, int], str] = {}
+        for node in self._captures(self.spec.definition_query, "def"):
+            if (name := node.child_by_field_name("name")) is not None and (owner := _node_owner(node)):
+                owners[(_text(name), _decorated_start_line(node), node.end_point[0] + 1)] = owner
+        return owners
+
+    @cached_property
+    def impl_containers(self) -> list[Definition]:
+        """Enclosing Rust ``impl_item`` spans for container-header resolution."""
+        if self.spec is not LANGUAGE_SPECS["rust"]:
+            return []
+        return [Definition(_rust_impl_header(node), _decorated_start_line(node), node.end_point[0] + 1)
+                for node in self._captures("(impl_item) @impl", "impl")]
+
+    @cached_property
+    def test_definitions(self) -> list[Definition]:
+        """Decorated definitions plus JS/TS call-style ``test``/``it``/``describe`` blocks."""
+        defs = list(self.decorated_definitions)
+        if self.spec.definition_query == _TYPESCRIPT.definition_query:
+            defs.extend(d for node in self._captures("(call_expression) @call", "call")
+                        if (d := _js_test_call_def(node)) is not None)
+        return defs
 
 
 def _text(node: Node) -> str:
