@@ -41,7 +41,7 @@ from daydream.json_utils import canonical_json
 from daydream.output_schema import strict_model_schema
 from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.review_admission import NO_CONTEXT, Attempt, Batch, ReviewTables, apply_claims, apply_verdicts, validate
-from daydream.review_stage_inputs import SourceResolver
+from daydream.review_stage_inputs import FrozenSourceCache, SourceResolver
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -173,9 +173,10 @@ class Review(ReviewTables):
         self.change_summary: ChangeSummaryResult | None = None
         self.diagram: DiagramResult | None = None
         self.sealed, self.provenance, self.navigator = False, ClaimProvenance(), Navigator(self, historical or {})
-        self._check_lock, self._source_lock = threading.Lock(), threading.Lock()
+        self._check_lock = threading.Lock()
         self._inflight: tuple[threading.Event, list[BaseException]] | None = None
-        self._source_cache: dict[tuple[Side, str, str | None], str | None] = {}
+        self._sources = FrozenSourceCache(self.subject, self.root, self.inputs.captured,
+                                          max_entries=_SOURCE_CACHE_MAX_ENTRIES)
 
     def check(self) -> None:
         """The complete input check, coalescing concurrent worker threads into one flight."""
@@ -200,19 +201,11 @@ class Review(ReviewTables):
 
     def source_text(self, side: Side, path: str) -> str | None:
         """Frozen UTF-8 regular blob text for *path* on *side* (cached per snapshot), or ``None`` if unavailable."""
-        key = (side, path, self.worktree_snapshot)
-        with self._source_lock:
-            if key in self._source_cache:
-                return self._source_cache[key]
-        sources = SourceResolver(self.subject, self.root, {}, captured=self.inputs.captured,
-                                 worktree_snapshot=self.worktree_snapshot)
-        text = sources.read_utf8(side, path)
-        with self._source_lock:
-            if key not in self._source_cache:
-                if len(self._source_cache) >= _SOURCE_CACHE_MAX_ENTRIES:
-                    self._source_cache.pop(next(iter(self._source_cache)))
-                self._source_cache[key] = text
-        return text
+        return self._sources.source_text(side, path, self.worktree_snapshot)
+
+    def files_with_all(self, side: Side, words: Sequence[str], *, timeout: float = 60.0) -> list[str]:
+        """Frozen text blobs on *side* holding every word (cached per snapshot); [] if frozen search fails."""
+        return self._sources.files_with_all(side, words, self.worktree_snapshot, timeout=timeout)
 
     def undecided(self) -> list[str]:
         return [target_id for target_id in self.targets if target_id not in self.decisions]

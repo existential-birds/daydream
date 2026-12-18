@@ -274,11 +274,11 @@ _PRECOMPILED_CONTEXT_INSTRUCTIONS = (
 )
 
 _ONE_SHOT_INSTRUCTIONS = (
-    "\nOne-shot dispatch: this dispatch runs in a single turn without read, search or review_source tools. "
-    "Decide every assigned target or judge every assigned claim directly when the supplied diff and verified "
-    "context suffice. If required context is missing, never guess: return a non-null need_more_context object "
-    "(with reason, paths and symbols) alongside empty targets/claims/verdicts so the host escalates cleanly "
-    "to the full multi-turn loop.\n"
+    "\nOne-shot dispatch: this dispatch runs without read, search or review_source tools. Decide every assigned "
+    "target or judge every assigned claim directly when the supplied diff and verified context suffice. If required "
+    "context is missing, never guess: return a non-null need_more_context object (with reason, paths and symbols) "
+    "alongside empty targets/claims/verdicts so the host can fulfill frozen excerpts in one follow-up turn or "
+    "escalate cleanly to the full multi-turn loop.\n"
 )
 
 OPERATOR_GUIDANCE_INSTRUCTIONS = (

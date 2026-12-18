@@ -744,13 +744,13 @@ def _assert_doc_allowlist_and_source_cache(tmp_path: Path, monkeypatch: pytest.M
     (extra / "README.md").symlink_to(tmp_path / "outside.txt")
     symlink_review = Review(StageInputs.capture(extra_diff, ["README.md"], None), "run-sym", extra_subj, root=extra)
     read_calls: list[tuple[str, str]] = []
-    orig_read = review_stage_inputs.SourceResolver.read_utf8
+    orig_read = review_stage_inputs.SourceResolver.require_utf8
 
     def _spy_read(self: review_stage_inputs.SourceResolver, side: Side, path: str) -> str | None:
         read_calls.append((side, path))
         return orig_read(self, side, path)
 
-    monkeypatch.setattr(review_stage_inputs.SourceResolver, "read_utf8", _spy_read)
+    monkeypatch.setattr(review_stage_inputs.SourceResolver, "require_utf8", _spy_read)
     assert symlink_review.source_text("new", "README.md") == "b\n"
     assert symlink_review.source_text("new", "README.md") == "b\n"
     assert read_calls == [("new", "README.md")]

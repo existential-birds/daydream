@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
     from daydream.backends import Backend
+    from daydream.backends.openai_compat import OneShotHttpBackend
     from daydream.committed_review_model import Settings
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.review_admission import Attempt
@@ -66,13 +67,16 @@ class Schedule:
         settings["assignment_policy"] = {
             "name": "broad", "decomposed": self._budgets.decompose, "planned_assignments": self.planned_assignments,
             "cross_assignment": "required" if self._budgets.decompose else "not_applicable"}
-        self._gate = cap.CapacityGate(FANOUT_CEILING)
-        self._discovery_entered = anyio.Event()
+        self._gate, self._discovery_entered = cap.CapacityGate(FANOUT_CEILING), anyio.Event()
         self._followed: set[str] = set()
-        self._queued: dict[str, int] = {}
-        self._round_tokens: dict[str, str] = {}
-        self._escalated_to: dict[str, str] = {}
+        self._queued, self._round_tokens, self._escalated_to = dict[str, int](), dict[str, str](), dict[str, str]()
         self._preinlined: dict[str, list[tuple[JsonObject, str]]] = {}
+        self._one_shot_backend: OneShotHttpBackend | None = None
+
+    def _shared_one_shot_backend(self) -> OneShotHttpBackend | None:
+        if (cfg := self.plan.prepared.one_shot) is not None and self._one_shot_backend is None:
+            self._one_shot_backend = oneshot.create_one_shot_backend(cfg, self.review, env=self.plan.system1_env)
+        return self._one_shot_backend
 
     def _resolved(self, attempt_id: str) -> str:
         while attempt_id in self._escalated_to:
@@ -159,6 +163,10 @@ class Schedule:
                        for entry in self.review.log):
                 self.refuse("schedule", b.ledger.stop(ReasonCode.INTERRUPTION))
             raise
+        finally:
+            if self._one_shot_backend is not None:
+                with anyio.CancelScope(shield=True):
+                    await self._one_shot_backend.cancel()
 
     async def _challenge(self, recorder: EvidenceRecorder | None) -> None:
         """Challenge pending revisions; re-dispatch only for new revisions, after progress, or once after a stop."""
@@ -336,7 +344,8 @@ class Schedule:
             attempt, token, supply=dispatch.supply, incremental=False, preinlined=preinlined)
         outcome = await oneshot.run_one_shot_attempt(
             cfg, review, attempt, instructions=instructions, prompt=prompt, budget=budget, reserves=dispatch.reserves,
-            recorded_system_prompt=self._recorded(attempt), env=self.plan.system1_env, keep_ownership=True)
+            recorded_system_prompt=self._recorded(attempt), env=self.plan.system1_env, keep_ownership=True,
+            backend=self._shared_one_shot_backend())
         oneshot.record_one_shot_settings(self.settings, cfg, outcome, attempt.kind)
         cont_budget: BudgetLedger | None = None
         try:
@@ -408,8 +417,7 @@ class Schedule:
     def _announce(self, attempt: Attempt, route: str, budget: BudgetLedger, *, supply: bool,
                   assignment_id: str | None = None) -> bool:
         """Emit the dispatch event; review_admit is exposed when one batch may not hold the work, or without supply."""
-        incremental = self._is_incremental(attempt, supply=supply)
-        recorder = get_current_recorder()
+        incremental, recorder = self._is_incremental(attempt, supply=supply), get_current_recorder()
         if recorder is not None:
             # Host callbacks run outside the attempt's task context, so they read this captured recorder.
             attempt.origin = lambda: (recorder.trajectory_id, recorder.active_invocation_id)
@@ -418,9 +426,8 @@ class Schedule:
             "trajectory_id": None if recorder is None else recorder.trajectory_id, "allocation": budget.limit,
             "wall_remaining_s": cap.round_seconds(budget.remaining_s()),
             "queue_wait_ns": self._queued.pop(attempt.attempt_id, 0), "incremental_admission": incremental,
+            **({} if assignment_id is None else {"assignment_id": assignment_id}),
         }
-        if assignment_id is not None:
-            metadata["assignment_id"] = assignment_id
         cap.emit_schedule_event(recorder, attempt.kind, "work_dispatch", metadata)
         return incremental
 
