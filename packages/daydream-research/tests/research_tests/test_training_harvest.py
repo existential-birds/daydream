@@ -135,13 +135,31 @@ def test_cli_harvest_retains_every_scoped_reply_and_explicit_content_availabilit
         "301": ("excluded:bot", "ambiguous"), "302": ("excluded:self-reply", "ambiguous"),
         "303": ("excluded:non-qualifying", "accepted"), "304": ("excluded:bot", "ambiguous"),
         "305": ("excluded:bot", "ambiguous")}
+    assert judgments["item:2"]["valid_at"] == "2026-10-04T13:00:00Z"
     captures = [capture for judgment in judgments.values() for capture in judgment["reply_captures"]]
     assert {capture["source_reply_id"] for capture in captures} == {
         "101", "102", "103", "201", "202", "203", "204", "301", "302", "303", "304", "305"}
+    by_id = {capture["source_reply_id"]: capture for capture in captures}
+    assert judgments["item:0"]["valid_at"] == "2026-10-04T13:00:00Z"
+    assert [by_id["101"][key] for key in ("text", "created_at", "updated_at", "html_url")] == [
+        "Applied\nπ 👩🏽‍💻\n", "2026-10-04T11:00:00Z", "2026-10-05T12:00:00Z",
+        "https://github.com/owner/repo/pull/1#discussion_r101"]
+    assert (by_id["103"]["text"], by_id["201"]["status"], by_id["201"]["text"], by_id["201"]["captured_sha256"]) == (
+        "Applied by visitor\n", "available", "", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert {reply_id: [by_id[reply_id][key] for key in ("status", "reason", "text", "captured_sha256")]
+            for reply_id in ("202", "203", "204")} == {
+        "202": ["unproduced", "reply_body_missing", None, None],
+        "203": ["unavailable", "reply_body_malformed", None, None],
+        "204": ["unproduced", "reply_body_missing", None, None]}
     for judgment in judgments.values():
+        assert len(judgment["evidence_digest"]) == 64
+        assert set(judgment["evidence_digest"]) <= set("0123456789abcdef")
         for capture in judgment["reply_captures"]:
-            assert next(reply for reply in judgment["semantic_evidence"]
-                if str(reply["reply_id"]) == capture["source_reply_id"])["body_sha256"] == capture["body_sha256"]
+            source = next(reply for reply in judgment["semantic_evidence"]
+                if str(reply["reply_id"]) == capture["source_reply_id"])
+            assert source["body_sha256"] == capture["body_sha256"]
+            assert "text" not in source
+            assert "updated_at" not in source
     annotations = [o for o in store.read_records()["observations"] if o["payload"]["type"] == "harvest-annotation"]
     assert "reply_captures" not in annotations[0]["semantic_evidence"]["rubric_json"]
     frozen = store.read_records()
@@ -295,6 +313,7 @@ def test_harvest_rate_limit_preserves_successful_record_progress(tmp_path: Path,
         (tmp_path / "cache" / "progress.jsonl").read_text().splitlines()] == ["one"]
     judgments = [o for o in store.read_records()["observations"] if o["payload"]["type"] == "finding-judgment"]
     assert (len(judgments), judgments[0]["run_id"]) == (1, "one")
+    assert judgments[0]["reply_captures"][0]["text"] == "applied\nCaptured before rate limit"
     assert store.read_records()["runs"] == original
 def harvest_cli(store: LocalRecordStore, cache: Path, *extra: str) -> int:
     return cli_main(["harvest", "--store", str(store.root), "--snapshot-id", snapshot_id(store),

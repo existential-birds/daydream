@@ -77,18 +77,27 @@ def _assert_replayed_pinned_and_exported(
 def test_cli_complete_population_report_export_materialize(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     store = record_store(tmp_path / "records", ("unanswered", "ambiguous", "ambiguous", "unanswered", "missing"))
     assert command(store, "report") == 0
+    initial_report = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert (initial_report["outcome_coverage"], initial_report["silver_task_only_count"]) == ({"adjudicated": 0}, 5)
     for obs in (judgment(store), judgment(store, "rejected", item_index=1),
         judgment(store, item_index=2, role="model-suggested", author="model")):
         store.append_observation(obs)
     state = tmp_path / "state"
     assert command(store, "build", "--state-dir", str(state)) == 0
     assert command(store, "report") == 0
-    assert json.loads(capsys.readouterr().out.splitlines()[-1])["outcome_coverage"] == {"adjudicated": 2}
+    report = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert {key: report[key] for key in ("outcome_coverage", "silver_task_only_count", "class_balance",
+        "unresolved", "inter_rater", "strata")} == {
+        "outcome_coverage": {"adjudicated": 2}, "silver_task_only_count": 3,
+        "class_balance": {"accepted": 1, "rejected": 1}, "unresolved": 0,
+        "inter_rater": {"items": 0, "agreeing": 0}, "strata": [{"profile": "pr_review", "count": 5}]}
+    assert report["admission_gate"]["class_balance_ok"] is True
     sessions = sessions_from_snapshot(store.read_snapshot(snapshot_id(store)))
     open_queue, complete_queue = build_queue(sessions), build_queue(sessions, include_decisive=True)
     reversed_sessions = [{**session, "resolutions": list(reversed(session["resolutions"]))}
         for session in reversed(sessions)]
     assert build_queue(reversed_sessions) == open_queue
+    assert {item["item_uid"] for item in open_queue} == {"item:2", "item:3", "item:4"}
     assert sorted((str(item["item_uid"]), item["status"]) for item in complete_queue) == [
         (f"item:{index}", "open") for index in range(5)]
     assert [item["record_id"] for item in complete_queue] == sorted(str(item["record_id"]) for item in complete_queue)
@@ -96,6 +105,9 @@ def test_cli_complete_population_report_export_materialize(tmp_path: Path, capsy
     out = tmp_path / "materialized"
     assert command(store, "materialize", "--out-dir", str(out)) == 0
     rows = [json.loads(line) for line in (out / "annotations.jsonl").read_text().splitlines()]
+    assert {row["item_uid"]: row["disposition"] for row in rows} == {
+        "item:0": "accepted", "item:1": "rejected", "item:2": "ambiguous",
+        "item:3": "unanswered", "item:4": "missing"}
     assert [row["record_id"] for row in rows] == sorted(
         record_finding_id("run-1", "run-1", "run-1", uid) for uid in ("item:0", "item:1", "item:2", "item:3", "item:4"))
     automatic = {row["item_uid"]: row for row in before["observations"] if row["role"] == "automatic"}
@@ -140,14 +152,21 @@ def test_cli_conflicting_raters_resolve_only_with_adjudicator(tmp_path: Path, ca
     assert command(store, "report", "--conflicts") == 0
     assert len(capsys.readouterr().out.strip()) == 64
     assert command(store, "report") == 0
-    assert json.loads(capsys.readouterr().out.splitlines()[-1])["outcome_coverage"] == {"adjudicated": 0}
+    disputed_report = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert disputed_report["inter_rater"] == {"items": 1, "agreeing": 0}
+    assert disputed_report["outcome_coverage"] == {"adjudicated": 0}
     store.append_observation(judgment(store, role="adjudicator", author="carol", observed_at="2026-10-05T10:30:00Z"))
     store.append_observation(judgment(store, "rejected", author="dave", observed_at="2026-10-05T12:00:00Z"))
     resolved = store.read_snapshot(snapshot_id(store))
+    verdict = effective_judgment(resolved, "run-1", "item:0")
+    assert (verdict["labeler"], verdict["disposition"], verdict["conflict"], verdict["gold_eligible"]) == (
+        "carol", "accepted", False, True)
     assert command(store, "report", "--conflicts") == 0
     assert capsys.readouterr().out == ""
     assert command(store, "report") == 0
-    assert json.loads(capsys.readouterr().out.splitlines()[-1])["inter_rater"] == {"items": 1, "agreeing": 1}
+    report = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert report["inter_rater"] == {"items": 1, "agreeing": 1}
+    assert report["outcome_coverage"] == {"adjudicated": 1}
     row = sessions_from_snapshot(resolved)[0]["resolutions"][0]
     assert (row["disposition"], row["gold_eligible"], effective_judgment(resolved, "run-1", "item:0")["labeler"]) == (
         "accepted", True, "carol")
@@ -270,7 +289,8 @@ def test_digest_drift_reopens_item_and_missing_digest_fails_closed() -> None:
     fresh = build_queue([_session("s1", "fp-a", "ambiguous", "d" * 64)], prior_observations={record_id_val: prior})
     assert (fresh[0]["status"], fresh[0]["prior_disposition"], fresh[0]["review_required"]) == (("open"), None, True)
     drifted = build_queue([_session("s1", "fp-a", "ambiguous", "e" * 64)], prior_observations={record_id_val: prior})
-    assert (drifted[0]["status"], drifted[0]["prior_disposition"]) == ("reopened", "accepted")
+    assert (drifted[0]["status"], drifted[0]["prior_disposition"], drifted[0]["review_required"]) == (
+        "reopened", "accepted", True)
     auto = dict(prior, role="automatic")
     auto_item = build_queue([_session("s1", "fp-a", "ambiguous", "e" * 64)], prior_observations={record_id_val: auto})
     assert auto_item[0]["status"] == "open"
@@ -285,6 +305,19 @@ def test_decisive_adjudication_entry_fails_closed(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(queue_module, "project_findings", _forge_decisive)
     with pytest.raises(ValueError, match="fp-a"):
         build_queue([_session("s1", "fp-a", "ambiguous", "d1")])
+def test_report_separates_outcome_bearing_from_task_only_and_flags_as_of() -> None:
+    items = [
+        {"record_id": "r1", "disposition": "accepted", "profile": "pr_review", "tier": "gold",
+            "posterior_eligible": True, "observations": [], "evidence_after_as_of": False},
+        {"record_id": "r2", "disposition": "rejected", "profile": "local_branch", "tier": "task-only",
+            "posterior_eligible": False, "observations": [], "evidence_after_as_of": False},
+        {"record_id": "r3", "disposition": "accepted", "profile": "pr_review", "tier": "gold",
+            "posterior_eligible": False, "observations": [], "evidence_after_as_of": True},
+    ]
+    report = build_report(items)
+    assert report["outcome_coverage"] == {"adjudicated": 1}
+    assert report["evidence_after_as_of"] == ["r3"]
+    assert report["admission_gate"] == {"class_balance_ok": False, "gate_version": 2}
 def test_missing_required_field_raises_value_error() -> None:
     with pytest.raises(ValueError, match="record_id"):
         build_report([{"disposition": "accepted", "profile": "pr_review"}])

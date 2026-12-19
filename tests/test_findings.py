@@ -81,12 +81,22 @@ def test_untrusted_and_oversized_reads_fail_closed(tmp_path: Path, monkeypatch: 
         unparsed.setattr(json, "loads", lambda *_a, **_k: pytest.fail("Oversized raw input reached JSON parsing"))
         _reject_load(path, "size")
     path.write_text("{}")
-    real_stat = Path.stat
+    real_stat, real_open, read_sizes = Path.stat, Path.open, list[int]()
     def grow_after_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:  # noqa: ANN401
         metadata = real_stat(self, *args, **kwargs)
         return (self.write_bytes(b"x" * (_MAX + 1)), metadata)[1] if self == path else metadata
+    def observed_open(self: Path, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        stream: Any = real_open(self, *args, **kwargs)
+        read = stream.read
+        def observed_read(size: int = -1) -> bytes:
+            read_sizes.append(size)
+            return bytes(read(size))
+        stream.read = observed_read
+        return stream
     monkeypatch.setattr(Path, "stat", grow_after_stat)
+    monkeypatch.setattr(Path, "open", observed_open)
     _reject_load(path, "size")
+    assert read_sizes == [_MAX + 1], "Bound the actual read before decode or parsing"
     cited, uncited = {**_FINDING, "rule_id": "no-raw-sql"}, {**_FINDING, "fingerprint": "e" * 64, "rule_id": None}
     cases = ((fnd.FINDINGS_SCHEMA_VERSION, findings_artifact([_FINDING]), _load, [None]),
              (fnd.IMMUTABLE_FINDINGS_SCHEMA_VERSION, immutable_findings_artifact([_FINDING]), _imm, [None]),
@@ -97,8 +107,18 @@ def test_untrusted_and_oversized_reads_fail_closed(tmp_path: Path, monkeypatch: 
         fnd.write_findings_artifact(rule_path, artifact)
         assert ((loaded := loader(rule_path)).schema_version,
                 [p.finding.rule_id for p in loaded.findings]) == (version, expected)
+    bad_rule_writes = (
+        findings_artifact([{**_FINDING, "rule_id": "r1"}], schema_version=fnd.FINDINGS_SCHEMA_VERSION),
+        immutable_findings_artifact([{**_FINDING, "rule_id": None}]),
+        findings_artifact([_FINDING], schema_version=fnd.RULES_FINDINGS_SCHEMA_VERSION),
+        findings_artifact([{**_FINDING, "rule_id": "bad id!"}], schema_version=fnd.RULES_FINDINGS_SCHEMA_VERSION),
+        findings_artifact([{**_FINDING, "rule_id": ""}], schema_version=fnd.RULES_FINDINGS_SCHEMA_VERSION),
+        findings_artifact([{**_FINDING, "rule_id": "r" * 65}], schema_version=fnd.RULES_FINDINGS_SCHEMA_VERSION),
+    )
+    for index, artifact in enumerate(bad_rule_writes):
+        _reject_write(tmp_path / f"bad-rules-{index}.json", artifact)
 def test_optional_context_fits_remaining_budget_without_changing_findings(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
     key = ExecutionKey(session_id="s", argv=("uv", "run", "pytest"), tree_key="t", head_sha="h" * 40,
                        package=PackageFacts(runner="uv", interpreter=None, config_digest="d" * 64))
     verdict = {"runs": [TestPassed(key=key, output_tree_key="t").model_dump(mode="json")]}
@@ -116,9 +136,11 @@ def test_optional_context_fits_remaining_budget_without_changing_findings(
     path = tmp_path / "fitted.json"
     fnd.write_findings_artifact(path, core | {"review_context": context})
     assert (path.stat().st_size, json.loads(path.read_text()), _load(path).analysis_complete) == (_MAX, core, True)
+    assert "Optional review context omitted" in caplog.text
     warned = core | {"review_warnings": ["challenge: host_wall_budget_exhaustion"]}
     fits = warned | {"run_info": core["run_info"][_size(warned) - _size(core):]}
     fnd.write_findings_artifact(path, fits | {"review_context": context})
     assert json.loads(path.read_text()) == fits
     fnd.write_findings_artifact(path, warned | {"review_context": context})
     assert json.loads(path.read_text()) == core
+    assert "Optional review context, review warnings omitted" in caplog.text

@@ -5,7 +5,7 @@ import copy
 import hashlib
 import os
 import threading
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import anyio
 import pytest
@@ -21,7 +21,7 @@ from daydream.host_tools import NATIVE_SUBMIT, HostToolBinding, HostToolRejected
 from daydream.non_behavioral import detect_non_behavioral_targets, is_ast_equivalent
 from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.repo_config import RepoConfig
-from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
+from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord, reason_for_exception
 from daydream.review_capacity import CapacityGate
 from daydream.review_engine import Review
 from daydream.review_enrichment_models import BuiltChangeSummary, Scorer, SummaryFile
@@ -62,7 +62,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
-    from daydream.committed_review_model import Side
+    from daydream.committed_review_model import Settings, Side
     from daydream.first_message_context import Navigator
     from daydream.git.snapshot import IsolatedRepo
     from daydream.review_planning import ReviewProgram
@@ -138,11 +138,12 @@ async def test_one_invalid_item_refuses_the_whole_batch_and_decisions_are_final(
     with pytest.raises(ValueError, match='undecided targets'):
         review.plan('follow_up', [['api.py']])
     async with _attempt(review, 'challenge', claims={'run:claim:1': 1}) as binding:
-        with pytest.raises(HostToolRejected):
+        with pytest.raises(HostToolRejected) as restated:
             _submit(binding, {'verdicts': [], 'claims': [_claim(review), _claim(review, uid='run:claim:9', \
              revision=1)]})
         with pytest.raises(HostToolRejected, match='already states exactly this claim'):
             _submit(binding, {'verdicts': [], 'claims': [_claim(review, claim='Twin.'), _claim(review, claim='Twin.')]})
+    assert all(text in str(restated.value) for text in ("already states exactly", "revise a claim assigned"))
 async def test_incremental_admission_survives_a_later_refused_batch(review: Review) -> None:
     async with _attempt(review, 'discovery', ('api.py', 'caller.py'), incremental=True) as binding:
         first = _tool(binding, 'review_admit', {'targets': _reviewed('api.py'), 'claims': [_claim(review)]})
@@ -153,6 +154,42 @@ async def test_incremental_admission_survives_a_later_refused_batch(review: Revi
          (['caller.py'], ['run:claim:1'], ['caller.py'])
         final = _submit(binding, {'targets': _reviewed('caller.py'), 'claims': []})
     assert (final['final'], review.undecided()) == (True, [])
+
+
+async def test_semantic_revision_resets_challenge_and_only_a_fresh_context_settles_it(review: Review) -> None:
+    """A title edit keeps the revision; a semantic edit needs another context."""
+    (uid,) = await _discover(review, _claim(review))
+    claim = review.claims[uid]
+    # A challenge revising the claim's grounds judged revision 1; the new revision is pending again.
+    revised = _claim(review, uid=uid, revision=1, grounds="The caller divides on every request.")
+    accepted = await _challenge(review, [_verdict(claim)], [revised])
+    claim = review.claims[uid]
+    assert (accepted["admitted"]["claims"], claim.revision, claim.disposition, claim.revised_by) == (
+        [{"uid": uid, "revision": 2}], 2, "unresolved", "attempt:2")
+    # The revising context cannot judge its own revision: it holds only revision 1.
+    with pytest.raises(ValueError, match="pending revisions"):
+        review.plan("challenge", claims=[{uid: 1}])
+    accepted = await _challenge(review, [_verdict(claim)], [_claim(review, uid=uid, revision=2, title="Renamed",
+                                                                   grounds="The caller divides on every request.")])
+    claim = review.claims[uid]
+    assert (accepted["admitted"]["claims"], claim.revision, claim.title, claim.disposition, claim.judged_fresh(),
+            [f.uid for f in review.findings()]) == ([], 2, "Renamed", "confirmed", True, [uid])
+    # Severity normalization to the calibrated level keeps a confirmed revision; any other severity resets it.
+    (second,) = await _discover_more(review, _claim(review, file="caller.py", title="Caller fails"))
+    review.calibrated[(second, 1)] = "high"
+    await _challenge(review, [_verdict(review.claims[second])], [_claim(
+        review, uid=second, revision=1, file="caller.py", title="Caller fails", severity="high")])
+    assert (review.claims[second].revision, review.claims[second].disposition,
+            review.claims[second].payload.severity) == (1, "confirmed", "high")
+
+
+async def _discover_more(review: Review, *claims: dict[str, Any]) -> list[str]:
+    """A cross-assignment over no targets proposing *claims*, after every target is decided."""
+    async with _attempt(review, "cross_assignment") as binding:
+        accepted = _submit(binding, {"targets": [], "claims": list(claims)})
+    return [claim["uid"] for claim in accepted["admitted"]["claims"]]
+
+
 async def test_duplicate_verdicts_name_another_retained_claim_without_cycles(review: Review) -> None:
     first, second = await _discover(review, _claim(review), _claim(review, file='caller.py', title='Same defect'))
     one, two = (review.claims[first], review.claims[second])
@@ -192,9 +229,11 @@ async def _assert_plain_binding_validation_error_fails_closed() -> None:
     assert plain.fatal_error is not None
     assert (plain.fatal_error.code, plain.fatal_error.__cause__ is boom) == ('callback_failed', True)
 def _assert_diff_integrity_failure_modes(tmp_path: Path) -> None:
+    """Canonical diff revalidation catches same-size restored-mtime edits, appends, symlinks, and deletion."""
     fresh = _make_review(tmp_path / 'diff_cases')
     diff, text = (fresh.inputs.canonical.path, fresh.inputs.text)
     info, tampered = (diff.stat(), text.replace('VALUE = 0', 'VALUE = 9', 1))
+    assert len(tampered.encode()) == len(text.encode())
     diff.write_text(tampered)
     os.utime(diff, ns=(info.st_atime_ns, info.st_mtime_ns))
     with pytest.raises(SanctionedInputUnavailable, match='changed after capture'):
@@ -386,8 +425,29 @@ async def test_seal_derives_truthful_coverage_from_typed_evidence(tmp_path: Path
     confidence = sealed.confidence.kind if outcome == 'complete' else getattr(sealed.confidence, 'reason', None)
     assert (terminal.analysis_state, terminal.pipeline_state, terminal.reason_codes, confidence, getattr(sealed.risk, \
      'reason', None)) == expected
+    assert getattr(sealed.change_summary, "reason", None) == "generation_failed"
     if outcome == 'incomplete':
         assert ([c.disposition for c in sealed.claims], terminal.targets['reviewed']) == (['unresolved'], 2)
+        assert (terminal.phases["discovery"].status, terminal.cause is not None) == ("complete", True)
+
+
+async def test_seal_requires_an_accepted_cross_assignment_and_a_valid_projection(review: Review) -> None:
+    await _discover(review)
+    decomposed: Settings = {"assignment_policy": {"decomposed": True}}
+    sealed = seal(review, decomposed, projection_valid=False, requested=frozenset(), immutable_input=None)
+    terminal = sealed.terminal_result
+    assert (terminal.phases["cross_assignment"].reason_codes, terminal.phases["challenge"].status,
+            terminal.analysis_state, "malformed_artifact" in terminal.reason_codes) == (
+        ["evidence_incomplete"], "incomplete", "failed", True)
+    assert (sealed.risk.kind, getattr(sealed.risk, "reason", None), getattr(sealed.change_summary, "reason", None)) == (
+        "unrated", "not_requested", "not_requested")
+    # phase_stops() must materialize one-shot iterators so all matching stops are retained.
+    disc_stop = _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:discovery")
+    chal_stop = _stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "committed:challenge")
+    review.host_stop("discovery", disc_stop)
+    review.host_stop("cross_assignment", _stop(ReasonCode.EVIDENCE_INCOMPLETE, "committed:cross"))
+    review.host_stop("challenge", chal_stop)
+    assert review.phase_stops(k for k in ("discovery", "challenge")) == [disc_stop, chal_stop]
 async def test_rendered_report_and_summary_present_every_disposition(review: Review) -> None:
     first, second, third = await _discover(review, _claim(review), _claim(review, file='caller.py', title='<b>X</b>') \
     , _claim(review, title='Unjudged', claim='Other.'))
@@ -430,6 +490,26 @@ def test_terminal_result_is_strict_and_bound_to_the_outer_head() -> None:
             validate_terminal_result(result)
     with pytest.raises(ValueError, match='head'):
         validate_terminal_result(valid, expected_head_sha='different-head')
+
+
+def test_exception_classification_records_only_bounded_host_facts() -> None:
+    class ProviderError(RuntimeError):
+        reason_code: str | None = "provider-specific-error"
+
+    error = ProviderError("invalid api key")
+    assert reason_for_exception(error) == ReasonCode.BACKEND_FAILURE
+    error.reason_code, error.category, error.status = None, "AUTH_CONFIG", 401  # type: ignore[attr-defined]
+    record = StopRecord.of(error, "pipeline").to_dict()
+    assert (record["code"], record["error"]) == ("authentication_failure", {
+        "type": "ProviderError", "failure_class": "AUTH_CONFIG", "category": "AUTH_CONFIG", "status": 401,
+        "retryable": False})
+    # A value outside its bounded vocabulary is not recorded, so no free text reaches the result.
+    error.category, error.status = "invalid api key sk-123", 99  # type: ignore[attr-defined]
+    facts = StopRecord.of(error, "pipeline").error
+    assert facts is not None
+    assert facts["category"] is None
+
+
 def test_item_identities_and_deep_ast() -> None:
     items: list[dict[str, Any]] = [{'id': 1}, {'id': 2, 'item_uid': 'item:1'}, {'id': 3}]
     stamp_item_uids(items)
@@ -599,6 +679,51 @@ async def test_detect_non_behavioral_and_plan_review_fail_closed(tmp_path: Path,
     assert list(detect_non_behavioral_targets(uncaptured, repo, review.subject)) == ['fmt.py']
     assert TextSource(oid='0' * 40, content=b'x = 1\n').mode is None
     _assert_doc_allowlist_and_source_cache(tmp_path, monkeypatch)
+
+
+async def test_all_host_non_behavioral_review_seals_complete_v3_and_renders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An all-host-non-behavioral change (including multi-hunk files) seals complete at v3 with zero model work."""
+    monkeypatch.setattr(review_stage_inputs, "TARGET_MAX_BYTES", 160)
+    middle = "".join(f"LINE_{i} = {i}\n" for i in range(25))
+    base: dict[str, str | bytes] = {
+        "fmt.py": f"TOP = 1\n{middle}BOTTOM = 2\n", "uv.lock": "v = 1\n",
+        "ui.snap": "a\n", "docs/guide.md": "# Hi\nold\n",
+    }
+    feature: dict[str, str | bytes] = {
+        "fmt.py": f"# top\nTOP =   1\n{middle}# bottom\nBOTTOM =   2\n", "uv.lock": "v = 2\n",
+        "ui.snap": "b\n", "docs/guide.md": "# Hi\nnew\n",
+    }
+    repo = tmp_path / "repo"
+    head = seed_feature_branch(repo, base=base, feature=feature)
+    base_sha = git(repo, "rev-parse", "main")
+
+    class _NoModelBackend:
+        model = "unused"
+        capabilities = BackendCapabilities(host_tools=True)
+
+        def execute(self, *_args: object, **_kwargs: object) -> NoReturn:
+            raise AssertionError("all-host-decided review must not dispatch to a model")
+
+    unused = _NoModelBackend()
+    program, _, _, _ = await _plan_captured(tmp_path, repo, base_sha, head,
+                                            backends={"discovery": unused, "challenge": unused})
+    fmt_targets = [t.target_id for t in program.review.inputs.targets if t.file == "fmt.py"]
+    assert (len(fmt_targets), program.review.undecided(), program.schedule.batches) == (2, [], [])
+    await program.dispatch(None)
+    sealed = program.seal()
+    assert (sealed.schema_version, sealed.terminal_result.analysis_state, sealed.terminal_result.pipeline_state,
+            sealed.terminal_result.targets["host_non_behavioral"]) == (3, "complete", "completed", len(sealed.targets))
+    report = render_committed_review(sealed)
+    assert "Decided by the host as deterministic non-behavioral changes:" in report
+    for name in ("fmt.py", "uv.lock", "ui.snap", "docs/guide.md"):
+        assert f"<code>{name}</code>" in report
+    summary = build_review_summary(sealed, models=ModelPolicy(ModelChoice(backend="pi"), RepoConfig()),
+                                   recorder=None, delivered=0)
+    assert summary.result_schema_version == 3
+
+
 class _CapBackend:
     """Minimal backend stub with configurable fanout concurrency for ``CapacityGate`` tests."""
 

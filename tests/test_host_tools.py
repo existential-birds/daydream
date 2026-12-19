@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Annotated, Unpack
 
 import anyio
 import pytest
-from pydantic import Field, JsonValue, ValidationError, create_model
+from pydantic import Field, JsonValue, ValidationError
 
 from daydream import host_tools as policy
 from daydream.backends.host_endpoint import McpHostEndpoint
@@ -38,17 +38,44 @@ def _validation_error(model: type[StrictModel], payload: Json) -> ValidationErro
         model.model_validate(payload)
     return raised.value
 def _assert_validation_rejection_packing() -> None:
-    p300 = "^" + "a" * 300 + "$"
-    wide = create_model(
-        "M", __base__=StrictModel,
-        f0=(Annotated[str, Field(pattern=p300)], ...), f1=(Annotated[str, Field(pattern=p300)], ...),
-        f2=(Annotated[str, Field(pattern=p300)], ...), f3=(Annotated[str, Field(pattern=p300)], ...))
-    assert str(rejection("tool", _validation_error(wide, {"f0": "x", "f1": "x", "f2": "x", "f3": "x"}))) == (
-        f'Invalid tool arguments at $["f0"]: String should match pattern {p300!r}; '
-        f'$["f1"]: String should match pattern {p300!r}; +2 more')
-    small = _validation_error(_Lookup, {})
-    assert (str(rejection("x" * MAX_REJECTION_BYTES, small)), str(rejection("/Users/a/" * 50, small))) == (
-        "Invalid arguments", "Invalid arguments")
+    p300, p450 = "^" + "a" * 300 + "$", "^" + "a" * 450 + "$"
+    p_expand_pair = "^" + "/Users/a/" * 10 + "b" * 350 + "$"
+    p_expand_single = "^" + "/Users/a/" * 10 + "x" * 850 + "$"
+    class _Five(StrictModel):
+        f0: str
+        f1: str
+        f2: str
+        f3: str
+        f4: str
+    class _Wide(StrictModel):
+        f0: Annotated[str, Field(pattern=p300)]
+        f1: Annotated[str, Field(pattern=p300)]
+        f2: Annotated[str, Field(pattern=p300)]
+        f3: Annotated[str, Field(pattern=p300)]
+    class _RedactPair(StrictModel):
+        f0: Annotated[str, Field(pattern=p450)]
+        f1: Annotated[str, Field(pattern=p_expand_pair)]
+    class _Oversized(StrictModel):
+        a: Annotated[str, Field(pattern="^" + "a" * 1050 + "$")]
+    class _ShrinkOversized(StrictModel):
+        a: Annotated[str, Field(pattern="^/Users/" + "u" * 1050 + "$")]
+    class _RedactSingle(StrictModel):
+        a: Annotated[str, Field(pattern=p_expand_single)]
+    five = str(rejection("tool", _validation_error(_Five, {})))
+    assert five == ('Invalid tool arguments at $["f0"]: Field required; $["f1"]: Field required; '
+                    '$["f2"]: Field required; $["f3"]: Field required; +1 more')
+    wide = str(rejection("tool", _validation_error(_Wide, {"f0": "x", "f1": "x", "f2": "x", "f3": "x"})))
+    assert wide == (f'Invalid tool arguments at $["f0"]: String should match pattern {p300!r}; '
+                    f'$["f1"]: String should match pattern {p300!r}; +2 more')
+    pair = str(rejection("tool", _validation_error(_RedactPair, {"f0": "x", "f1": "x"})))
+    assert pair == f'Invalid tool arguments at $["f0"]: String should match pattern {p450!r}; +1 more'
+    small_err = _validation_error(_Lookup, {})
+    assert str(rejection("tool", _validation_error(_Oversized, {"a": "x"}))) == "Invalid tool arguments"
+    assert str(rejection("tool", _validation_error(_ShrinkOversized, {"a": "x"}))) == "Invalid tool arguments"
+    assert str(rejection("tool", _validation_error(_RedactSingle, {"a": "x"}))) == "Invalid tool arguments"
+    assert str(rejection("x" * MAX_REJECTION_BYTES, small_err)) == "Invalid arguments"
+    assert str(rejection("/Users/a/" * 50, small_err)) == "Invalid arguments"
+    assert all(len(text.encode()) <= MAX_REJECTION_BYTES for text in (five, wide, pair))
 _SCHEMA: Json = strict_model_schema(_Result)
 _LOOKUP: Json = strict_model_schema(_Lookup)
 _RESULT: Json = {"verdict": "complete", "findings": []}
@@ -159,6 +186,35 @@ async def test_broken_native_correlation_is_terminal_without_acceptance(fault: s
             attempts[fault]()
         assert (raised.value.code,binding.authority_open,binding.possibly_accepted)==("native_correlation",False,False)
     assert (installed, binding.calls, binding.cleanup_complete) == ([], 1, True)
+@pytest.mark.parametrize("fault", ["known-input", "value-error", "mutated-value-error"])
+async def test_callback_failure_guarantees_are_host_owned_and_preserve_causes(fault: str) -> None:
+    installed: list[Json] = []
+    original = FileNotFoundError("private-captured-input") if fault == "known-input" else ValueError("private-token")
+    def accept(value: Json) -> Json:
+        if fault == "known-input":
+            raise policy.HostToolFatal("Frozen input for target.py is unavailable; TOKEN=callback-secret-123",
+                                        code="input_unavailable") from original
+        if fault == "mutated-value-error":
+            installed.append(value)
+        raise original
+    binding = policy.HostToolBinding(deadline=110.0, accept=accept)
+    preacceptance = fault == "known-input"
+    async with _endpoint(binding) as client:
+        assert (await _ready(client))["ready"]
+        response = await _submit(client, "terminal", _RESULT)
+        error = str(response["error"])
+        assert (binding.possibly_accepted, binding.accepted, binding.authority_open) == (
+            not preacceptance, False, False)
+        assert (response["outcome"], response["code"]) == (("fatal", "input_unavailable") if preacceptance else
+                                                          ("indeterminate", "callback_failed"))
+        assert ("private-" in error, "callback-secret" in error, "do not resubmit" in error) == (
+            False, False, not preacceptance)
+        assert binding.fatal_error is not None
+        assert binding.fatal_error.__cause__ is original
+    with pytest.raises(policy.HostToolFatal):
+        async with binding.attempt(policy.HostToolEndpoint):
+            pytest.fail("terminal callback outcome must not reopen")
+    assert installed == ([_RESULT] if fault == "mutated-value-error" else [])
 @pytest.mark.parametrize("order", ["deadline-first", "acceptance-first"])
 async def test_acceptance_and_authority_closure_have_one_synchronous_order(
     monkeypatch: pytest.MonkeyPatch, order: str,
@@ -264,7 +320,129 @@ def _pooled_binding(ledger: BudgetLedger, *, reject_once: bool = False) -> polic
     binding = policy.HostToolBinding(budget=ledger, accept=accept, protected_submission=True)
     binding.configure_schema(_SCHEMA)
     return binding
+async def _assert_pooled_surplus_and_protection() -> None:
+    parent = BudgetLedger("committed:local", deadline=110.0, limit=7, start_floor=1)
+    assert parent.carve_pool("committed:discovery", 4, minimum=2) is None
+    a_led, b_led, c_led = parent.carve_pool("committed:discovery", 3, minimum=2) or []
+    a_bind, b_bind, c_bind = _pooled_binding(a_led, reject_once=True), _pooled_binding(b_led), _pooled_binding(c_led)
+    async with a_bind.attempt(policy.HostToolEndpoint):
+        assert (a_led.limit, a_led.remaining_tool_calls, b_led.remaining_tool_calls) == (None, 3, 3)
+        a_bind.admit("a-r1", "read", None)
+        assert (a_led.remaining_tool_calls, b_led.remaining_tool_calls, c_led.remaining_tool_calls) == (2, 3, 3)
+        a_bind.admit("a-r2", "read", None)
+        assert (a_led.remaining_tool_calls, b_led.remaining_tool_calls, c_led.remaining_tool_calls) == (1, 2, 2)
+        with pytest.raises(policy.HostToolRejected) as denied:
+            a_bind.admit("a-r3", "read", None)
+        assert (denied.value.code, a_led.charged, a_bind.denied_starts) == ("capacity_protected", 2, 1)
+        a_bind.admit("a-sub1", policy.NATIVE_SUBMIT, _RESULT, terminal=True)
+        assert (a_led.remaining_tool_calls, b_led.remaining_tool_calls, c_led.remaining_tool_calls) == (0, 2, 2)
+        with pytest.raises(policy.HostToolRejected) as blocked:
+            a_bind.admit("a-during", "read", None)
+        assert (blocked.value.code, a_led.charged, a_bind.denied_starts) == ("capacity_protected", 3, 2)
+        with pytest.raises(policy.HostToolRejected, match="fix field"):
+            a_bind.submit("a-sub1", _RESULT)
+        assert (a_led.charged, a_led.remaining_tool_calls, a_bind.denied_starts) == (2, 1, 3)
+        a_bind.admit("a-sub2", policy.NATIVE_SUBMIT, _RESULT, terminal=True)
+        assert a_bind.submit("a-sub2", _RESULT) == _RESULT
+    a_led.release()
+    for name, binding, led in (("b", b_bind, b_led), ("c", c_bind, c_led)):
+        async with binding.attempt(policy.HostToolEndpoint):
+            binding.admit(f"{name}-r1", "read", None)
+            with pytest.raises(policy.HostToolRejected) as sib_denied:
+                binding.admit(f"{name}-r2", "read", None)
+            assert sib_denied.value.code == "capacity_protected"
+            binding.admit(f"{name}-sub", policy.NATIVE_SUBMIT, _RESULT, terminal=True)
+            assert binding.submit(f"{name}-sub", _RESULT) == _RESULT
+        led.release()
+    assert (parent.charged, parent.remaining_tool_calls) == (7, 0)
+
+
+async def _assert_pooled_race(first: str, second: str) -> None:
+    parent = BudgetLedger("committed:local", deadline=110.0, limit=7, start_floor=1)
+    la, lb, lc = parent.carve_pool("committed:discovery", 3, minimum=2) or []
+    ledgers = {"A": la, "B": lb}
+    bindings = {k: policy.HostToolBinding(budget=v, accept=lambda x: x, protected_submission=True)
+                for k, v in ledgers.items()}
+    for binding in bindings.values():
+        binding.configure_schema(_SCHEMA)
+    both_read, first_done, second_tried = anyio.Event(), anyio.Event(), anyio.Event()
+    reads_done, winners, denied_who = 0, list[str](), list[str]()
+
+    async def racer(who: str) -> None:
+        nonlocal reads_done
+        async with bindings[who].attempt(policy.HostToolEndpoint):
+            bindings[who].admit(f"{who}-r1", "read", None)
+            reads_done += 1
+            if reads_done == 2:
+                both_read.set()
+            await both_read.wait()
+            if who == second:
+                await first_done.wait()
+            try:
+                bindings[who].admit(f"{who}-r2", "read", None)
+                winners.append(who)
+            except policy.HostToolRejected as exc:
+                denied_who.append(f"{who}:{exc.code}")
+            if who == first:
+                first_done.set()
+                await second_tried.wait()
+            else:
+                second_tried.set()
+            bindings[who].admit(f"{who}-sub", policy.NATIVE_SUBMIT, _RESULT, terminal=True)
+            bindings[who].submit(f"{who}-sub", _RESULT)
+        ledgers[who].release()
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(racer, "A")
+        group.start_soon(racer, "B")
+    assert (winners, denied_who, lc.remaining_tool_calls) == ([first], [f"{second}:capacity_protected"], 2)
+    lc.release()
+
+
+async def _assert_pooled_reclaim_and_floor() -> None:
+    p1 = BudgetLedger("committed:local", deadline=110.0, limit=7, start_floor=1)
+    a1, b1, c1 = p1.carve_pool("committed:discovery", 3, minimum=2) or []
+    a_bind = _pooled_binding(a1)
+    async with a_bind.attempt(policy.HostToolEndpoint):
+        with pytest.raises(policy.HostToolRejected, match="Submit structured_output alone"):
+            a_bind.admit("a-ord", policy.NATIVE_SUBMIT, _RESULT, terminal=False)
+        assert (a1.charged, a_bind.denied_starts, a1.remaining_tool_calls) == (1, 0, 2)
+        a_bind.admit("a-ok", policy.NATIVE_SUBMIT, _RESULT, terminal=True)
+        a_bind.submit("a-ok", _RESULT)
+    a1.release()
+    assert (b1.remaining_tool_calls, c1.remaining_tool_calls) == (3, 3)
+    c1.release()
+    assert b1.remaining_tool_calls == 5
+    b1.release()
+    p_early = BudgetLedger("committed:local", deadline=110.0, limit=7, start_floor=1)
+    ea, eb, ec = p_early.carve_pool("committed:discovery", 3, minimum=2) or []
+    assert ea.charge(terminal=True)
+    ea.clear_held_terminal()
+    ea.release()
+    assert (eb.remaining_tool_calls, ec.remaining_tool_calls) == (4, 4)
+    eb.release()
+    ec.release()
+    p_floor = BudgetLedger("committed:local", deadline=110.0, limit=6, start_floor=1)
+    for idx, led in enumerate(p_floor.carve_pool("committed:discovery", 3, minimum=2) or []):
+        bind = _pooled_binding(led)
+        async with bind.attempt(policy.HostToolEndpoint):
+            bind.admit(f"r-{idx}", "read", None)
+            with pytest.raises(policy.HostToolRejected) as exc_info:
+                bind.admit(f"r2-{idx}", "read", None)
+            assert exc_info.value.code == "capacity_protected"
+            bind.admit(f"s-{idx}", policy.NATIVE_SUBMIT, _RESULT, terminal=True)
+            bind.submit(f"s-{idx}", _RESULT)
+        led.release()
+    assert (p_floor.charged, p_floor.remaining_tool_calls) == (6, 0)
+
+
 async def _assert_pooled_exhaustion_and_concurrent_release() -> None:
+    empty = policy.HostToolBinding(budget=BudgetLedger("empty", deadline=110.0, limit=0),
+                                   accept=lambda x: x, protected_submission=True)
+    async with empty.attempt(policy.HostToolEndpoint):
+        with pytest.raises(policy.HostToolCallBudgetExceeded) as exhausted:
+            empty.admit("r0", "read", None)
+        assert (exhausted.value.code, empty.authority_open) == ("capacity_exhausted", False)
     p_rel = BudgetLedger("committed:local", deadline=110.0, limit=7, start_floor=1)
     sa, sb, sc = p_rel.carve_pool("committed:discovery", 3, minimum=2) or []
     a4 = _pooled_binding(sa, reject_once=True)
@@ -349,6 +527,10 @@ async def test_http_parallel_batch_cannot_consume_the_protected_submission_start
         extra = await _post(client, "/admit", {"id": "extra", "name": "read"})
         assert (extra["outcome"], extra["code"], binding.accepted) == ("correctable", "authority_closed", True)
     assert (installed, binding.calls, binding.denied_starts) == ([_RESULT], 100, 4)
+    await _assert_pooled_surplus_and_protection()
+    await _assert_pooled_race("A", "B")
+    await _assert_pooled_race("B", "A")
+    await _assert_pooled_reclaim_and_floor()
     await _assert_pooled_exhaustion_and_concurrent_release()
     await _assert_async_validate_blocks_concurrent_start()
 @pytest.mark.parametrize("stray", ["uncorrelated", "host-call"])

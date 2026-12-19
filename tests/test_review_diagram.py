@@ -12,11 +12,13 @@ from daydream.evidence.models import DaydreamPhase, DaydreamRunFlow
 from daydream.git.models import GitError
 from daydream.review_budget import BudgetLedger
 from daydream.review_diagram import CapturedHead, Grounder, UnavailableDiagram, eligible, render_sequence
-from daydream.review_diagram_skeleton import extract_coordinate_skeleton
+from daydream.review_diagram_skeleton import extract_coordinate_skeleton, is_local_only_call
 from daydream.review_enrichments import Enrichments
+from daydream.tree_sitter_index import call_sites, index_for_path as real_index_for_path
 from tests.harness.diagram import (
     GROUNDED,
     LAYERED,
+    TREE as _TREE,
     MapTree as _MapTree,
     by_path as _by_path,
     edit as _edit,
@@ -61,6 +63,14 @@ def test_grounding_drops_each_unproven_element_then_floors_what_survives(
     kept = {r.ref for r in grounding.rejected if r.element == "message"}
     assert (len(grounding.spec.messages) == len(spec["messages"]) - len(kept),
             _ground(GROUNDED, {"store/db.py": [(9, 9)]}).omitted) == (True, ["NO_CHANGED_INTERACTION"])
+def test_lines_count_lf_only_as_git_hunks_do() -> None:
+    _TREE["paged.py"] = "def a():\f  # page\r\n    return 1\n"
+    try:
+        grounder = Grounder(_Tree(), {})
+        assert (grounder.text("paged.py", 2), grounder.lines("paged.py")) == (
+            "    return 1", ["def a():\f  # page\r", "    return 1"])
+    finally:
+        del _TREE["paged.py"]
 def test_caps_keep_only_participants_and_blocks_the_kept_messages_use(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(review_diagram, "MAX_MESSAGES", 2)
     monkeypatch.setattr(review_diagram, "MAX_BLOCKS", 1)
@@ -154,8 +164,10 @@ def test_coordinate_skeleton_extracts_trims_budget_and_handles_local_vs_qualifie
     ret_hunks = {"b/svc.py": [(1, 4)]}
     assert extract_coordinate_skeleton(
         Grounder(_MapTree(ret_heavy), ret_hunks), ["b/svc.py"], {"a/caller.py": {"b/svc.py"}}, ret_hunks) is None
-def test_coordinate_skeleton_filters_non_code_hard_denied_and_oversize_blobs() -> None:
+def test_coordinate_skeleton_filters_non_code_hard_denied_and_oversize_blobs(
+    monkeypatch: pytest.MonkeyPatch,) -> None:
     huge = "def huge_fn():\n    return 1\n" + ("# " + "x" * 100 + "\n") * 2600
+    assert len(huge.encode()) > 256 * 1024
     files = {
         "api/handler.py": (
             "from svc.worker import execute_job\n\ndef handle_request(p: str) -> str:\n"
@@ -166,7 +178,12 @@ def test_coordinate_skeleton_filters_non_code_hard_denied_and_oversize_blobs() -
         "secrets/caller.py": "from api.handler import handle_request\ndef boot():\n    return handle_request('x')\n",
         "big/generated.py": huge,
         "big/caller.py": f"from api.handler import handle_request\ndef go():\n    return handle_request('b')\n{huge}"}
-    reads = list[str]()
+    reads, indexed = list[str](), list[str]()
+    def _spy_index(path: str, source: bytes) -> object:
+        indexed.append(path)
+        return real_index_for_path(path, source)
+    monkeypatch.setattr(review_diagram_skeleton, "index_for_path", _spy_index)
+    monkeypatch.setattr(review_diagram, "index_for_path", _spy_index)
     class Tree(_MapTree):
         def read(self, path: str) -> bytes | None:
             reads.append(path)
@@ -179,6 +196,7 @@ def test_coordinate_skeleton_filters_non_code_hard_denied_and_oversize_blobs() -
         hunks, find_files=lambda _w: ["secrets/caller.py", "big/caller.py"]))
     assert set(by_path) == {"api/handler.py", "svc/worker.py"}
     assert not ({"auth/secret.py", "auth/tokens.py", "secrets/caller.py"} & set(reads))
+    assert not ({"big/generated.py", "big/caller.py"} & set(indexed))
     handler = by_path["api/handler.py"]
     assert ([c["line"] for c in handler["calls"]], [r["line"] for r in handler["returns"]], handler["branches"]) == (
         [6], [7], [])
@@ -209,6 +227,27 @@ def test_coordinate_skeleton_unchanged_callers_caps_and_external_calls_ground() 
         grounder, ["api/handler.py", "svc/worker.py"], {"api/handler.py": {"svc/worker.py"}}, hunks,
         find_files=_record_grep, caller_deadline=clock.monotonic() - 1.0) is not None
     assert grep_calls == []
+def test_is_local_only_call_classifies_self_super_and_collaborator_receivers() -> None:
+    def _classify(path: str, src: bytes) -> list[tuple[str, bool]]:
+        idx = real_index_for_path(path, src)
+        assert idx is not None
+        root = idx.tree.root_node
+        return [(c.symbol, is_local_only_call(root, c)) for c in call_sites(root)]
+    py = (b"foo(1)\nself.local(2)\ncls.make(3)\nobj.remote(4)\n"
+          b"super().base(5)\nsuper(C, self).base2(6)\nself.client.collab(7)\n")
+    assert _classify("a.py", py) == [
+        ("foo", True), ("local", True), ("make", True), ("remote", False),
+        ("super", True), ("base", True), ("super", True), ("base2", True), ("collab", False),
+    ]
+    ts = (b"class B { f() { foo<number>(1); this.local(2); obj?.bar?.<string>(3); "
+          b"new Widget<number>(4); super.base(5); this.client.fetch(6); } }\n")
+    assert _classify("a.ts", ts) == [
+        ("foo", True), ("local", True), ("bar", False), ("Widget", True), ("base", True), ("fetch", False),
+    ]
+    assert _classify("a.rs", b"fn f() { foo::<u32>(1); Self::bar(2); self.own(3); Mod::baz::<T>(4); }\n") == [
+        ("foo", True), ("bar", True), ("own", True), ("baz", False),
+    ]
+    assert _classify("a.go", b"package p\nfunc f() { foo(1); pkg.Bar(2) }\n") == [("foo", True), ("Bar", False)]
 def _install_diagram_routing(monkeypatch: pytest.MonkeyPatch, rev: Reviewer) -> None:
     install(monkeypatch, rev)
     fake_agent: Any = cast("Any", review_enrichments).agent
@@ -273,6 +312,7 @@ async def test_exhausted_diagram_budget_emits_warning_without_skeleton_or_agent(
     async with recorder:
         await exhausted.run()
     events = [cast("dict[str, Any]", event) for event in recorder.phase_event_summaries()]
-    assert (events[0]["phase"], events[0]["metadata"], fake_review.diagram, skeleton_called, agent_called) == (
-        DaydreamPhase.REVIEW.value, {"component": "diagram", "code": "budget_exhausted"},
+    assert [(event["phase"], event["event"], event["metadata"]) for event in events] == [
+        (DaydreamPhase.REVIEW.value, "diagnostic_warning", {"component": "diagram", "code": "budget_exhausted"})]
+    assert (fake_review.diagram, skeleton_called, agent_called) == (
         UnavailableDiagram(reason="generation_failed"), False, False)

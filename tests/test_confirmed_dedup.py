@@ -116,6 +116,28 @@ async def test_confirmed_dedup_system1_semantic_cap_and_fail_closed(tmp_path: Pa
              trigger=f'Send {tag} frame.', consequence=f'Corrupts {tag} state.')
         await s1_hooks.dedup_confirmed_claims(review, live)
         assert len(seen) == tri.MAX_DUPLICATE_PAIRS
+def test_claim_brief_evidence_sides_and_cross_batch_edges() -> None:
+    """Triage state omits evidence_refs; duplicate briefs emit evidence_sides; cross-batch edges skip co-located."""
+    ref_file = {"path": "a.py", "side": "new"}
+    ref_other = {"path": "b.py", "side": "old"}
+    c_new = tri.ClaimView.model_validate({"uid": "c1", "revision": 1, "title": "A", "payload": {
+        "file": "a.py", "line": 2, "claim": "Bug A", "trigger": "T", "evidence_refs": [ref_file, ref_other]}})
+    c_fallback = tri.ClaimView.model_validate({"uid": "c2", "revision": 1, "title": "B", "payload": {
+        "file": "a.py", "line": 2, "claim": "Bug B", "trigger": "T", "evidence_refs": [ref_other]}})
+    c_empty = tri.ClaimView.model_validate({"uid": "c3", "revision": 1, "title": "C", "payload": {
+        "file": "a.py", "line": 2, "claim": "Bug C", "trigger": "T", "evidence_refs": [{"path": "a.py", "side": ""}]}})
+    triage_state = tri.build_claim_triage_state(c_new.model_dump(), cited_diff="+x=1")
+    assert "evidence_refs" not in triage_state
+    pair_state, _ = tri.duplicate_pair_item(c_new, c_fallback)
+    assert isinstance(pair_state, dict)
+    assert (pair_state["claim_a"]["evidence_sides"], pair_state["claim_b"]["evidence_sides"]) == (["new"], ["old"])
+    empty_state, _ = tri.duplicate_pair_item(c_empty, c_new)
+    assert isinstance(empty_state, dict)
+    assert "evidence_sides" not in empty_state["claim_a"]
+    edges = tri.find_cross_batch_edges(
+        [["a.py", "b.py"], ["a.py", "b.py"], ["c.py"]],
+        {"a.py": {"a.py", "b.py", "c.py"}, "b.py": {"a.py"}})
+    assert edges == {(0, 2): [("a.py", "c.py")], (1, 2): [("a.py", "c.py")]}
 async def test_fits_inline_batch_and_cross_assignment_preinlined_targets(tmp_path: Path) -> None:
     base: dict[str, str | bytes] = {f'f{i}.py': f'X = {i}\n' for i in range(5)}
     with _open_review(tmp_path, 'inline_cross', base, {f'f{i}.py': f'X = {i + 10}\n' for i in range(5)}) as review:

@@ -45,8 +45,9 @@ def test_custom_renderers_are_framed_by_the_host_and_fall_back_on_error(
         return "**Custom Summary**\n\n" + "\n".join(rows)
     body = _body(pr, note, renderers=ReviewRenderers(summary=collapsible), run_info=_RUN_INFO)
     assert (body.startswith("Actionable comments posted: 1\n\n"),
-            body.index("Reviewed commit") < body.index("**Custom Summary**"), parse_finding_markers(body),
-            "forged" not in body) == (True, True, ["b" * 64], True)
+            body.index("Reviewed commit") < body.index("**Custom Summary**"),
+            "<summary>b.py — File note</summary>" in body, parse_finding_markers(body),
+            "forged" not in body, body.rstrip().endswith("</sub>")) == (True, True, True, ["b" * 64], True, True)
     def boom_finding(*_args: object) -> str:
         raise RuntimeError("boom")
     def boom_summary(_ctx: m.SummaryContext) -> str:
@@ -73,9 +74,11 @@ def test_review_body_keeps_warning_display_bounded(pr: m.PRInfo) -> None:
                                             review_warnings=warnings, review_summary=summary), ())
         if with_terminal_result:
             assert all(body.count(warning) == 1 for warning in warnings[:3])
+        assert f"{9 if with_terminal_result else 4} additional" in body
         assert (body.count("reviewer timed out") == (4 if with_terminal_result else 8),
                 "&lt;unsafe&gt; &amp;" in body, ("challenge: synthesis failure" in body) is with_terminal_result,
                 "Transport evidence unavailable." not in body) == (True, True, True, True)
+        assert "stack-11:" not in body
 def _feature_pr(repo: Path, fake_gh: FakeGitHubClient, *, slug: str = "o/r", head_owner: str = "o") -> tuple[str, str]:
     base = _git(repo, "rev-parse", "HEAD")
     _git(repo, "checkout", "-b", "feature")
@@ -100,8 +103,9 @@ def test_pr_lookup_binds_fork_identity_to_the_upstream_base(git_repo: Path, fake
     by_number = placement.find_pr_by_number(git_repo, 7, client=client)
     assert by_number is not None
     assert (placement.find_open_pr(git_repo, client=client) == by_number,
-            (by_number.owner, by_number.repo, by_number.head_repo), (by_number.base_sha, by_number.head_sha)) == (
-        True, ("acme", "widgets", "forky/r"), (base, head))
+            (by_number.owner, by_number.repo, by_number.head_repo),
+            (by_number.base_sha, by_number.head_sha, by_number.pr_base_sha)) == (
+        True, ("acme", "widgets", "forky/r"), (base, head, base))
     body = _body(by_number)
     assert (f"- **Reviewed commit:** [`{head[:7]}`](https://github.com/forky/r/commit/{head})" in body,
             f"https://github.com/acme/widgets/commit/{head}" in body,
@@ -155,7 +159,11 @@ def test_place_findings_against_real_changed_ranges(git_repo: Path) -> None:
         [*(("x.py", line) for line in (10, 7, 13, 21, 27, 24, 24, 7)), ("cache.yaml", 15), ("cache.yaml", 15)],
         ["before outside tolerance", "between outside tolerance", "after outside tolerance"],
         ["unchanged", "unreadable at head"])
-    assert "posted on line 7; reviewer cited line 4" in DEFAULT_RENDERERS.comment_body(inline[1])
+    assert all(p.finding is f for p, f in zip(placed, findings, strict=True))
+    note = "**Placement:** posted on line 7; reviewer cited line 4."
+    assert DEFAULT_RENDERERS.comment_body(inline[1]).count(note) == 1
+    assert "posted on line 24; reviewer cited line 2" in DEFAULT_RENDERERS.comment_body(inline[5])
+    assert all("**Placement:**" not in DEFAULT_RENDERERS.comment_body(p) for p in inline[-2:])
     assert extract_anchors(f"{_PROSE_HEAVY.title}\n{_PROSE_HEAVY.body}") == [
         "environment", "unavailable", "immediately", "Expiration", "downstream", "additional", "collapses", "override"]
     assert [p.kind for p in placement.place_findings(git, "f" * 40, findings[:1], diff=git.diff(base, head),
@@ -179,6 +187,7 @@ async def test_live_publication_follows_review_state(git_repo: Path, fake_gh: Fa
         replace(unreadable, review_summary=outcome))] == [
         ("posted", "COMMENT", ["feature.py"]), ("posted", "APPROVE", ["feature.py"]),
         ("posted", "COMMENT", ["feature.py"]), ("nothing", None, []), ("posted", "COMMENT", [])]
+    assert outcome in fake_gh.calls("POST", "repos/o/r/pulls/7/reviews")[-1].payload["body"]
     printed = StringIO()
     assert (isinstance(publish_sealed_review(SealedReview(findings=(low,), run_info=""), replace(target, pr_number=8),
                                              auth=None, console=Console(file=printed, width=300)), NoPullRequest),
@@ -216,6 +225,8 @@ async def test_pinned_publication_revalidates_and_places_the_captured_comparison
         else:
             (review,) = written
             assert (review.payload["commit_id"],[c["path"]for c in review.payload["comments"]])==(head,list(paths))
+        assert (git_repo / "feature.py").read_text() == 'value = "LOCAL_ONLY"\n' * 10
+    assert printed.getvalue().count("PR #7: 3 inline, 0 file-level, 0 folded into body") == 1
     fake_gh.serve_pull("o/r", 7, head=("feature", head), base=("main", base), head_repo="o/r")
     notice = review_body(ReviewSubmission(pr=pinned, placements=(), run_info=_RUN_INFO,
                                           review_warnings=("structure: Review limit exhausted",)), ())

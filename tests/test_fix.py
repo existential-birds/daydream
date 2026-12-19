@@ -63,8 +63,9 @@ def test_command_resolution_names_each_miss_and_cli_outranks_config(tmp_path: Pa
     (tmp_path / "uv.lock").mkdir()
     (tmp_path / ".python-version").write_bytes(b"\xff\xfe")
     package = resolve_recipe(None, config, repo=tmp_path).package
-    assert isinstance(cli.command, fm.ResolvedCommand)
-    assert isinstance(configured.command, fm.UnresolvedCommand)
+    assert cli.command == fm.ResolvedCommand(argv=(sys.executable, "-V"), source="cli")
+    assert configured.command == fm.UnresolvedCommand(reason="unavailable", source="config")
+    assert "test execution is blocked" in configured.command.message
     assert (cli.command.argv, cli.required_suites, cli.package.interpreter, configured.command.reason,
             package.runner, package.config_digest, package.interpreter) == (
         (sys.executable, "-V"), ("unit",), ">=3.14", "unavailable", "uv", None, None)
@@ -93,6 +94,10 @@ async def test_run_suite_binds_each_outcome_to_its_tree_and_reuse_needs_complete
             "output" in failed.model_dump(), redact_test_output("REDACTED", env={"STUCK": "REDACTED"}),
             blocked.command.reason, isinstance(unresolved_blocked, fm.TestBlocked)) == (
         True, True, "before", None, True, True, False, False, "[REDACTION_FAILED]", "spawn-failed", True)
+    assert (passed.key.head_sha, truncated.reusable_key, failed.outcome) == (
+        GitRepo(git_repo).head_sha(), None, "failed")
+    assert "[REDACTED" in failed.output
+    assert blocked == fm.TestBlocked(command=fm.UnresolvedCommand(reason="spawn-failed", source="cli"), tree_key="t")
 @pytest.mark.parametrize("reviewed_path", ["plain.py", "odd\n$name[1].txt", "native-\udcff.py"])
 def test_footprint_authorizes_git_spelled_reviewed_primary_and_related_paths_only(
     git_repo: Path, reviewed_path: str,
@@ -195,6 +200,7 @@ def test_gitlinks_dirty_ones_are_untouchable_and_a_moved_pre_run_checkout_is_res
     _raises(lambda: worktree_state.snapshot_worktree_paths(git_repo, ["dependency"]), "dirty gitlink")
     _raises(lambda: worktree_state.restore_group_from_snapshot(git_repo, snapshot, ["dependency"]), "dirty gitlink")
     assert (nested / "source.py").read_bytes() == b"owner dirty bytes\n"
+    assert worktree_state.snapshot_index(git_repo) == snapshot.index
     git(git_repo, "reset", "-q")
     (git_repo / "agent-staged.txt").unlink()
     git(nested, "checkout", "--", ".")
@@ -282,6 +288,9 @@ async def test_heal_loop_bounds_repairs_and_only_passes_on_a_green_suite(
         result = await Healer(cycle=cycle, recipe=_recipe(), backend=dummy, items=[], handoff=handoff).run()
     assert (result.outcome, len(result.repairs), len(result.runs), next(scripted, None), next(scripted_turns, None),
             handoff.exists()) == (outcome, len(turns), len(runs), None, None, outcome == "failed")
+    if outcome == "failed":
+        assert "the heal loop aborted" in handoff.read_text()
+        assert handoff.read_text().count("changed a.py") == len(turns)
 def test_group_budget_items_outrank_wall_time_and_deadline_tracks_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     budget = FileGroupBudget(max_wall_seconds=0.0, max_serial_items=1)
     budget.record_item()
@@ -319,11 +328,14 @@ async def test_fix_verdicts_default_to_unresolved_and_check_claims_need_declared
     backend = cast("Any", object())
     verdicts = await verify_fixes(backend, git_repo, items, patch="", pass_number=1, recipe=_recipe())
     confirmed = await verify_fixes(backend, git_repo, items[:1], patch="x", pass_number=2, recipe=_recipe())
-    await verify_fixes(backend, git_repo, items[:1], patch="", pass_number=3, recipe=_recipe())
+    malformed = await verify_fixes(backend, git_repo, items[:1], patch="", pass_number=3, recipe=_recipe())
     assert ([(v.verdict, v.reason[:12]) for v in verdicts],
-            [(v.verdict, v.path) for v in confirmed]) == (
+            [(v.verdict, v.path, len(v.checks)) for v in confirmed]) == (
         [("resolved", "r"), ("unresolved", "no verifier "), ("unresolved", "Unsupported ")],
-        [("regressed", "a.py")])
+        [("regressed", "a.py", 1)])
+    assert [(check.command, check.passed) for check in verdicts[2].checks] == [
+        ((sys.executable, "-c", "pass"), True)]
+    assert malformed[0].reason == "no verifier verdict"
     for match in ("not repository-declared", "typecheck check unavailable"):
         with pytest.raises(CheckClaimUnavailable, match=match):
             await verify_fixes(backend, git_repo, items[:1], patch="", pass_number=4, recipe=_recipe())

@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 from daydream import target_context, tree_sitter_index as tsi
 from daydream.committed_review_model import FileTarget
-from daydream.diff_parser import diff_hunk_lines
+from daydream.diff_parser import diff_hunk_lines, diff_old_paths
 from daydream.git.models import GitError
 from daydream.repository_paths import conventional_test_paths, safe_frozen_path
 from daydream.review_precompiled import fit_whole_lines, read_confined_utf8
@@ -84,6 +84,10 @@ def test_bounds_oversize_and_confinement(tmp_path: Path) -> None:
             conventional_test_paths("README.md")) == (
         None, "é" * 20, (1, "abc"), None, None, None, "tests/test_foo.py", "pkg/foo.test.ts",
         ("pkg/foo_test.go",), ("tests/foo_test.rs", "tests/foo.rs"), ())
+    big = "def huge():\n" + ("    x = 1\n" * 30_000)
+    _write(repo, "big.py", big)
+    big_diff = "--- a/big.py\n+++ b/big.py\n@@ -1,2 +1,2 @@\n def huge():\n-    x = 0\n+    x = 1\n"
+    assert target_context.supplied_target_context(repo, [(_target("big.py"), big_diff)], {"big.py"}) == []
 def test_single_target_budget_and_caller_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write(tmp_path, "small.py", "def ping() -> int:\n    return 1\n")
     small_diff = "--- a/small.py\n+++ b/small.py\n@@ -1,2 +1,2 @@\n def ping() -> int:\n-    return 0\n+    return 1\n"
@@ -126,6 +130,9 @@ def test_call_sites_and_first_call_line_across_languages() -> None:
         idx = tsi.index_for_path(name, src)
         assert idx is not None
         assert [c.symbol for c in tsi.call_sites(idx.tree.root_node)] == expected
+    same_line = [tsi.Definition("a", 1, 1), tsi.Definition("b", 1, 1)]
+    matched = tsi.match_counterpart_definitions(same_line, same_line, same_line, set())
+    assert [m.name for m, _ in matched] == ["a", "b"]
 def test_receiver_owner_disambiguation_old_budget_sharing_and_last_line_deletion(tmp_path: Path) -> None:
     old_go = "package p\n\nfunc (a *Alpha) Run() int {\n\treturn 1\n}\n\nfunc (b *Beta) Run() int {\n\treturn 99\n}\n"
     new_go = old_go.replace("return 1", "return 2")
@@ -229,3 +236,26 @@ def test_hard_denied_tests_go_rust_containers_and_js_call_tests(tmp_path: Path) 
     tb = target_context.supplied_target_context(tmp_path, [(_target("billing.ts"), ts_diff)], {"billing.ts"})
     ts = [body for _, body in _by_ctx(tb, "matching_test_snippet")]
     assert (len(ts), "computeTotal handles tax" in ts[0], "// header line 1" in ts[0]) == (1, True, False)
+def test_rename_old_path_and_test_fallback_selection(tmp_path: Path) -> None:
+    old_src = "def renamed_fn() -> int:\n    return 1\n"
+    new_src = "def renamed_fn() -> int:\n    return 2\n"
+    test_src = ("class Suite:\n    def helper(self) -> None:\n        pass\n\n"
+                "    def test_renamed_fn_case(self) -> None:\n        assert True\n")
+    _write(tmp_path, "new_mod.py", new_src)
+    _write(tmp_path, "tests/test_new_mod.py", test_src)
+    diff = ("diff --git a/old_mod.py b/new_mod.py\nrename from old_mod.py\nrename to new_mod.py\n"
+            "--- a/old_mod.py\n+++ b/new_mod.py\n@@ -1,2 +1,2 @@\n def renamed_fn() -> int:\n"
+            "-    return 1\n+    return 2\n")
+    assert diff_old_paths(diff) == {"old_mod.py"}
+    blobs = {("old", "old_mod.py"): old_src, ("new", "new_mod.py"): new_src,
+             ("new", "tests/test_new_mod.py"): test_src}
+    blocks = target_context.supplied_target_context(
+        tmp_path, [(_target("new_mod.py"), diff)], {"new_mod.py"}, read_side=_read(blobs))
+    assert _by_ctx(blocks, "old_definition")[0][0]["path"] == "old_mod.py"
+    assert "test_renamed_fn_case" in _by_ctx(blocks, "matching_test_snippet")[0][1]
+    _write(tmp_path, "other.py", "def alpha() -> int:\n    return 9\n")
+    _write(tmp_path, "tests/test_other.py", test_src)
+    other_diff = ("--- a/other.py\n+++ b/other.py\n@@ -1,2 +1,2 @@\n def alpha() -> int:\n"
+                  "-    return 1\n+    return 9\n")
+    other_blocks = target_context.supplied_target_context(tmp_path, [(_target("other.py"), other_diff)], {"other.py"})
+    assert _by_ctx(other_blocks, "matching_test_snippet")[0][1].startswith("    def test_renamed_fn_case")

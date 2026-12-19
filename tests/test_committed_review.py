@@ -47,7 +47,16 @@ from daydream.hooks import Hooks
 from daydream.host_tools import HostToolBinding, HostToolRejected
 from daydream.observability.config import ObservabilityConfig
 from daydream.review_dispatch_prompt import VIRTUAL_WORKSPACE_ROOT
-from daydream.review_precompiled import PrecompiledContextBlock
+from daydream.review_enrichment_models import FileStat
+from daydream.review_enrichment_packets import (
+    EXCERPTS_MAX_BYTES,
+    FIELD_MAX_BYTES,
+    OTHER_FILES_SAMPLE,
+    cut,
+    diff_packet,
+)
+from daydream.review_output import render_committed_review
+from daydream.review_precompiled import PRECOMPILED_CONTEXT_LABEL, PrecompiledContextBlock
 from daydream.review_prior import PriorReviewDecisions, PriorTargetDecision, compute_target_cache_keys
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_result import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput, analyzed_subject
@@ -85,6 +94,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from daydream.committed_review_model import CommittedReviewResult
+    from tests.harness.fake_clock import FakeClock
     from tests.harness.fake_gh import FakeGitHubClient
 SUPPLIED = "Supplied target, as review_source returns it:"
 SENTINEL = "OPERATOR-SENTINEL-7f3a"
@@ -140,13 +150,20 @@ def _summarize_after_rejections( rejections: list[str], monkeypatch: pytest.Monk
 
 def _assert_enrichment_rejections(rejections: list[str], extra_rejections: dict[str, str]) -> None:
     assert (len(rejections), len(extra_rejections)) == (8, 2)
-    assert all(token in rejections[0] for token in ("overview:", "600", "key_changes[1]:", "240"))
-    assert (len(rejections[0].encode()) <= 1024, all(x not in rejections[0] for x in ("é", "bbbb", "dddd"))) == (
-        True, True)
-    assert all(token in rejections[1] for token in ("HTML tags/comments", "control or bidi", "duplicate path"))
-    assert all(x not in rejections[1] for x in ("invented.py", "<!--", "\u202e"))
+    assert all(token in rejections[0] for token in ("overview:", "600", "key_changes[1]:", "240",
+                                                    "files[0].description:", "200", " more"))
+    assert len(rejections[0].encode("utf-8")) <= 1024
+    assert all(leaked not in rejections[0] for leaked in ("é", "bbbb", "dddd"))
+    assert all(token in rejections[1] for token in ("overview:", "HTML tags/comments", "key_changes[0]:", "blank",
+                                                    "files[0].description:", "control or bidi", "files[0].path:",
+                                                    "unexpected path", "files[2].path:", "duplicate path",
+                                                    "by its exact path"))
+    assert all(leaked not in rejections[1] for leaked in ("invented.py", "<!--", "\u202e"))
     assert ("files[0]: unexpected field" in rejections[2], rejections[2].count("unexpected field")) == (True, 3)
-    assert all(x not in rejections[2] for x in ("unexpected_canary_key", "nested_canary", "kkkk"))
+    assert all(leaked not in rejections[2] for leaked in ("unexpected_canary_key", "nested_canary", "kkkk"))
+    assert len(rejections[2].encode("utf-8")) <= 1024
+    assert (rejections[3], len(rejections[3].encode("utf-8")) <= 50) == ("summary: invalid schema", True)
+    assert (rejections[4], len(rejections[4].encode("utf-8")) <= 64) == ("summary: invalid schema", True)
     assert rejections[5] == "summary: overview: String should have at most 600 characters; +1 more"
     assert len(rejections[5].encode("utf-8")) == 69
     assert (rejections[6], rejections[7]) == ("summary: invalid schema", "invalid schema")
@@ -163,6 +180,7 @@ def _exhaust(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[st
 
 
 def _assert_guidance_withheld(reviewer: Reviewer, value: dict[str, Any], repo: Path) -> None:
+    """Operator guidance reaches each review dispatch once, never evidence or enrichment judges."""
     digest = hashlib.sha256(GUIDANCE.encode()).hexdigest()
     marker = f"{OPERATOR_GUIDANCE_LINE}[withheld: {len(GUIDANCE)} characters, sha256 {digest}]"
     assert value["settings"]["operator_instructions"] == {"characters": len(GUIDANCE), "sha256": digest}
@@ -173,38 +191,69 @@ def _assert_guidance_withheld(reviewer: Reviewer, value: dict[str, Any], repo: P
             assert SENTINEL not in instructions
             continue
         (line,) = [line for line in instructions.split("\n") if line.startswith(OPERATOR_GUIDANCE_LINE)]
-        assert marker in call["recorded_system_prompt"](instructions)
         assert json.loads(line.removeprefix(OPERATOR_GUIDANCE_LINE)) == GUIDANCE
+        recorded = call["recorded_system_prompt"](instructions)
+        assert marker in recorded
+        assert SENTINEL not in recorded
     assert not evidence_holds(repo, SENTINEL)
 
 
 async def test_single_batch_review_seals_findings_enrichments_and_outputs(
-tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ) -> None:
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Discovery, a fresh challenge and enrichments seal a review; guidance and secrets stay out of evidence."""
     repo = subject_repo(tmp_path)
     rejections: list[str] = []
     extra_rejections: dict[str, str] = {}
-    reviewer = Reviewer(hooks={ "discovery": _exhaust, "summary": _summarize_after_rejections(rejections,
-        monkeypatch), "confidence": _reject_extra_field(extra_rejections, "confidence", "confidence_canary_key"),
-    "risk": _reject_extra_field(extra_rejections, "risk", "risk_canary_key")})
+    reviewer = Reviewer(hooks={
+        "discovery": _exhaust,
+        "summary": _summarize_after_rejections(rejections, monkeypatch),
+        "confidence": _reject_extra_field(extra_rejections, "confidence", "confidence_canary_key"),
+        "risk": _reject_extra_field(extra_rejections, "risk", "risk_canary_key"),
+    })
     install(monkeypatch, reviewer)
-    result = await run_committed_review(request_for(
-        repo, author="Draws\u2028line breaks: guard the divisor.", change_summary=True, risk=True,
-        diagram=True, operator_instructions=GUIDANCE))
+    description = "Draws\u2028line breaks: guard the divisor."
+    result = await run_committed_review(request_for(repo, author=description, change_summary=True, risk=True,
+                                                    diagram=True, operator_instructions=GUIDANCE))
     value = sealed_of(result)
     assert (result.complete, result.capture_state, value["decisions"]["logo.bin"]["status"]) == (
-    True, "complete", "host_binary")
+        True, "complete", "host_binary")
+    assert ([k for k in reviewer.kinds() if k != "summary"], reviewer.kinds().count("summary")) == (
+        ["discovery", "challenge", "confidence", "risk"], 1)
+    assert [outcome(e) for e in value["attempts"]] == [("discovery", True, None), ("challenge", True, None)]
     (finding,) = value["findings"]
-    assert (finding["title"], finding["disposition"], value["risk"]["level"],
-            value["change_summary"]["total_files"]) == ("Zero in api.py", "confirmed", "low", 3)
+    assert (finding["title"], finding["disposition"], finding["item_uid"]) == (
+        "Zero in api.py", "confirmed", f"{value['run_id']}:item:1")
+    assert (finding["verdicts"][0]["attempt_id"] != finding["revised_by"], value["confidence"]["score"],
+            value["confidence"]["scorer"]["id"]) == (True, 3, "model")
+    assert (value["risk"]["level"], value["change_summary"]["total_files"]) == ("low", 3)
+    # Two root-module files are below the diagram's eligibility thresholds: no diagram call runs.
+    assert value["diagram"] == {"kind": "unavailable", "reason": "not_eligible"}
+    assert ("sk-secret" not in value["change_summary"]["overview"],
+            len(value["change_summary"]["overview"]) == 600,
+            value["change_summary"]["overview"].endswith("é" * 500),
+            len(value["change_summary"]["key_changes"][0]) == 240,
+            len(value["change_summary"]["files"][0]["description"]) == 200,
+            len({f["path"] for f in value["change_summary"]["files"]}) == len(value["change_summary"]["files"]) == 3
+            ) == (True, True, True, True, True, True)
+    summary_instructions = next(c["review_system_instructions"] for c in reviewer.calls if c["kind"] == "summary")
+    assert all(token in summary_instructions for token in ("<= 350", "600", "1-8", "<= 150", "240", "<= 120", "200"))
     _assert_enrichment_rejections(rejections, extra_rejections)
-    json.loads((repo / ".daydream/review-summary.json").read_text())
+    # Outputs: the sealed result, its report and the summary the result offers.
+    assert json.loads((repo / ".daydream/committed-review.json").read_text()) == value
+    summary = json.loads((repo / ".daydream/review-summary.json").read_text())
+    assert (summary, summary["counts"]["findings"]) == (result.summary, {"confirmed": 1, "delivered": 1})
+    report = (repo / ".review-output.md").read_text()
+    assert all(text in report for text in ("### 1. Zero in api.py", "## Change summary", "Risk: low."))
     _assert_guidance_withheld(reviewer, value, repo)
     discovery = next(call for call in reviewer.calls if call["kind"] == "discovery")
+    assert "\u2028" not in discovery["prompt"]  # line separators reach the model only JSON-escaped
     _assert_canonical_captured_root(reviewer.calls, discovery["cwd"])
+    # The challenge sees only the claim it judges, in its own dispatch, with the whole protected reserve.
     challenge = next(call for call in reviewer.calls if call["kind"] == "challenge")
     assert (challenge["budget"].limit, [c["uid"] for c in challenge["work"]["claims"]],
-    challenge["prompt"].count(SUPPLIED)) == (
-    value["settings"]["limits"]["protected_challenge_tool_calls"], [finding["uid"]], 0)
+            challenge["prompt"].count(SUPPLIED)) == (
+        value["settings"]["limits"]["protected_challenge_tool_calls"], [finding["uid"]], 0)
 
 
 async def _assert_summary_order(repo: Path, monkeypatch: pytest.MonkeyPatch, order: str) -> None:
@@ -229,7 +278,10 @@ async def _assert_summary_order(repo: Path, monkeypatch: pytest.MonkeyPatch, ord
     res = await run_committed_review(request_for(repo, change_summary=True, risk=True))
     sealed = sealed_of(res)
     assert (res.complete, len(sealed["findings"]), sealed["change_summary"]["kind"],
-    reviewer.kinds().count("summary")) == (True, 1, "built", 1)
+            reviewer.kinds().count("summary")) == (True, 1, "built", 1)
+    assert events.index("summary:start") < events.index("discovery:end")
+    assert (events.index("summary:end") < events.index("discovery:end")) is (order == "summary-first")
+    assert [k for k in reviewer.kinds() if k != "summary"] == ["discovery", "challenge", "confidence", "risk"]
 
 
 def _saturation_hooks(total_batches: int) -> tuple[dict[str, Any], Callable[[], tuple[int, int]]]:
@@ -330,9 +382,91 @@ tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ) -> None:
     [outcome(e) for e in value["attempts"]], value["change_summary"], value["diagram"]) == (
     True, True, "cancelled", "incomplete", True, [("discovery", True, None), ("challenge", False, "interruption")],
     {"kind": "unavailable", "reason": "incomplete_review"}, {"kind": "unavailable", "reason": "incomplete_review"})
+    assert terminal["targets"]["reviewed"] == 2
+    assert [c["disposition"] for c in value["claims"]] == ["unresolved"]
     assert ({(s["kind"], s["stop"]["code"], s["cleanup_complete"]) for s in value["host_stops"]},
     json.loads((repo / ".daydream/review-summary.json").read_text())["counts"]["findings"]["delivered"]) == (
     {("cleanup", "backend_failure", False)}, 0)
+
+
+def test_enrichment_diff_packet_waterfills_excerpts_and_samples_other_files() -> None:
+    """Packet excerpts water-fill the byte budget on UTF-8 boundaries; binaries and other-file counts stay exact."""
+    small_diff = "+x\n"
+    huge_two = "é" * 20_000
+    huge_three = "€" * 15_000
+    selected = [
+        FileStat(path="tiny.py", added_lines=1, removed_lines=0, binary=False),
+        FileStat(path="binary.bin", added_lines=0, removed_lines=0, binary=True),
+        FileStat(path="huge_two.py", added_lines=2, removed_lines=1, binary=False),
+        FileStat(path="huge_three.py", added_lines=3, removed_lines=2, binary=False),
+    ]
+    rest = [FileStat(path=f"other_{index:02d}.py", added_lines=1, removed_lines=1, binary=False)
+            for index in range(57)]
+    packet = diff_packet(
+        selected,
+        [*selected, *rest],
+        {"tiny.py": small_diff, "binary.bin": "+should-not-be-used\n",
+         "huge_two.py": huge_two, "huge_three.py": huge_three},
+    )
+    files = cast("list[dict[str, Any]]", packet["selected_files"])
+    assert [row["path"] for row in files] == ["tiny.py", "binary.bin", "huge_two.py", "huge_three.py"]
+    tiny, binary, two, three = files
+    assert (tiny["diff_excerpt"], tiny["truncated"]) == (small_diff, False)
+    assert (binary["diff_excerpt"], binary["truncated"]) == (None, False)
+    two_excerpt, three_excerpt = cast("str", two["diff_excerpt"]), cast("str", three["diff_excerpt"])
+    assert (two["truncated"], three["truncated"]) == (True, True)
+    sizes = [len(text.encode("utf-8")) for text in (small_diff, two_excerpt, three_excerpt)]
+    assert sum(sizes) <= EXCERPTS_MAX_BYTES
+    assert all(excerpt and set(excerpt) == {char}
+               for excerpt, char in ((two_excerpt, "é"), (three_excerpt, "€")))
+    assert abs(sizes[1] - sizes[2]) <= 3
+    assert packet["change"] == {
+        "total_files": 61, "more_files": 57, "total_added_lines": 63, "total_removed_lines": 60}
+    assert packet["other_files_sample"] == [f"other_{index:02d}.py" for index in range(OTHER_FILES_SAMPLE)]
+    assert packet["other_files_omitted"] == 7
+
+
+def test_enrichment_cut_keeps_utf8_boundaries_within_field_budget() -> None:
+    """Excerpt cutting respects FIELD_MAX_BYTES without splitting a multibyte character."""
+    assert cut("short") == "short"
+    text = "a" + "é" * 400
+    bounded = cut(text)
+    encoded = bounded.encode("utf-8")
+    assert text.startswith(bounded)
+    assert bounded
+    assert len(encoded) <= FIELD_MAX_BYTES
+    assert len(encoded) > FIELD_MAX_BYTES - len("é".encode())
+    assert set(bounded) == {"a", "é"}
+    assert cut("€" * 400) == "€" * (FIELD_MAX_BYTES // 3)
+
+
+async def test_spent_wall_clock_refuses_challenge_at_the_host_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock,
+) -> None:
+    """The host ledger, not the model, refuses work past its deadline."""
+    repo = subject_repo(tmp_path)
+
+    def spend(binding: HostToolBinding) -> None:
+        root = binding.budget
+        while root.parent is not None:
+            root = root.parent
+        assert root.deadline is not None
+        fake_clock.monotonic_value = root.deadline + 1
+
+    reviewer = Reviewer(after={"discovery": spend})
+    install(monkeypatch, reviewer)
+    result = await run_committed_review(request_for(repo, risk=True))
+    value = sealed_of(result)
+    assert reviewer.kinds() == ["discovery"]
+    assert [(s["kind"], s["stop"]["code"]) for s in value["host_stops"]] == [
+        ("challenge", "host_wall_budget_exhaustion")]
+    terminal = value["terminal_result"]
+    assert (terminal["analysis_state"], terminal["pipeline_state"], terminal["phases"]["challenge"]["reason_codes"]
+            ) == ("incomplete", "failed", ["host_wall_budget_exhaustion"])
+    assert ([c["disposition"] for c in value["claims"]], value["findings"], value["risk"], value["diagram"]) == (
+        ["unresolved"], [], {"kind": "unrated", "reason": "incomplete_coverage"},
+        {"kind": "unavailable", "reason": "not_requested"})
+    assert (result.output_installed, result.output_error, (repo / ".review-output.md").exists()) == (True, None, True)
 
 
 @pytest.mark.parametrize(("hosted", "repaired"), [(False, GROUNDED), (True, GROUNDED), (False, UNGROUNDED)],
@@ -1095,7 +1229,7 @@ tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPo
     "challenge": HostedPhaseOverride(provider="openrouter", model="chal-m"),
     "change_summary": HostedPhaseOverride(thinking="off"),
     "diagram": HostedPhaseOverride(provider="openrouter", model="diag-m", thinking="minimal")})
-    sat_hooks, _read_sat = _saturation_hooks(5)
+    sat_hooks, read_sat = _saturation_hooks(5)
     reviewer = Reviewer(claimed=lambda file: file == "m00.py", hooks={**sat_hooks, "diagram": lambda *_: GROUNDED})
     install(monkeypatch, reviewer)
     validated, providers = list[Backend](), dict[Backend, str | None]()
@@ -1112,18 +1246,22 @@ tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPo
     monkeypatch.setattr(committed_review, "create_backend", record_create)
     result = await run_committed_review(CommittedReviewRequest(
     source, git(source, "rev-parse", "main"), hosted_policy=policy, change_summary=True, diagram=True))
-    sealed_of(result)
+    value = sealed_of(result)
     dispatched = {(call["kind"], providers[call["backend"]], call["backend"].model,
         call["backend"].reasoning_effort) for call in reviewer.calls}
     assert dispatched == {
     ("discovery", "nous", "disc-m", "high"), ("cross_assignment", "openrouter", "cross-m", "xhigh"),
     ("challenge", "openrouter", "chal-m", "medium"), ("summary", "nous", "primary-m", "off"),
     ("diagram", "openrouter", "diag-m", "minimal")}
+    assert (set(validated), len(validated), read_sat()) == (set(providers), 5, (2, 4))
     expected_phases = { "discovery": {"provider": "nous", "model": "disc-m", "reasoning_effort": "high"},
     "cross_assignment": {"provider": "openrouter", "model": "cross-m", "reasoning_effort": "xhigh"},
     "challenge": {"provider": "openrouter", "model": "chal-m", "reasoning_effort": "medium"},
     "change_summary": {"provider": "nous", "model": "primary-m", "reasoning_effort": "off"},
     "diagram": {"provider": "openrouter", "model": "diag-m", "reasoning_effort": "minimal"}}
+    assert (value["settings"]["hosted_policy"]["thinking"], value["settings"]["hosted_policy"]["phases"]) == (
+        "medium", expected_phases)
+    assert set(expected_phases) <= set(value["settings"]["native_contexts"])
     summary = json.loads((policy.output_dir / "review-summary.json").read_text())
     assert (summary["hosted_phases"], summary["phases"]["review"]["provider"], summary["phases"]["review"]["model"],
     summary["phases"]["review"]["reasoning_effort"], summary["phases"]["arbiter"]["provider"],
@@ -1193,6 +1331,9 @@ tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ) -> None:
     cached_sealed = sealed_of(cached_res)
     assert (cached_sealed["schema_version"], cached_sealed["terminal_result"]["analysis_state"],
     cached_sealed["terminal_result"]["targets"]["host_cached_unchanged"], reviewer.calls) == ( 3, "complete", 2, [])
+    assert cached_sealed["settings"]["prior_decisions"] == {
+        "prior_run_id": "run-prior-e2e", "submitted": 2, "admitted": 2, "rejected": 0}
+    assert "Reused by the host from verified unchanged prior review:" in render_committed_review(cached_res.sealed)
     write_and_stage(repo, "worker.py", "TOTAL = 20 / 0\n")
     commit(repo, "edit worker")
     seen_prompts: list[str] = []
@@ -1211,6 +1352,17 @@ tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ) -> None:
     assert (mixed_sealed["terminal_result"]["analysis_state"],
     mixed_sealed["terminal_result"]["targets"]["host_cached_unchanged"],
     mixed_sealed["terminal_result"]["targets"]["reviewed"], len(mixed_sealed["findings"])) == ( "complete", 1, 1, 1)
+    assert ([c["kind"] for c in reviewer.calls], len(seen_prompts)) == (["confidence"], 2)
+    assert (PRECOMPILED_CONTEXT_LABEL in seen_prompts[0], "def ok() -> int:" in seen_prompts[0],
+            "FORGED-UNTRUSTED-LINE" not in seen_prompts[0],
+            PRECOMPILED_CONTEXT_LABEL in seen_prompts[1], "def ok() -> int:" in seen_prompts[1]) == (
+        True, True, True, True, True)
+    assert (mixed_sealed["settings"]["precompiled_context"]["admitted"],
+            mixed_sealed["settings"]["precompiled_context"]["dropped"],
+            mixed_sealed["settings"]["one_shot"]["settled"],
+            mixed_sealed["settings"]["one_shot"]["escalations"]) == (1, 1, 2, 0)
+    assert [(a["kind"], a["accepted"], a["route"], a["stop"]) for a in mixed_sealed["attempts"]] == [
+        ("discovery", True, "one_shot", None), ("challenge", True, "one_shot", None)]
     assert not evidence_holds(repo, SENTINEL)
 
 
@@ -1229,7 +1381,19 @@ tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ) -> None:
     sealed = sealed_of(await run_committed_review(request_for(repo, profile=profile, one_shot=one_shot)))
     assert (sealed["terminal_result"]["analysis_state"], sealed["terminal_result"]["reason_codes"],
     len(sealed["findings"])) == ("complete", [], 1)
-    json.loads((repo / ".daydream/review-summary.json").read_text())
+    assert [(a["kind"], a["accepted"], a["route"], a["stop"]) for a in sealed["attempts"]] == [
+        ("discovery", False, "one_shot_escalated", None),
+        ("discovery", True, None, None),
+        ("challenge", False, "one_shot_escalated", None),
+        ("challenge", True, None, None),
+    ]
+    assert sealed["settings"]["one_shot"]["attempts"] == 2
+    assert sealed["settings"]["one_shot"]["escalations"] == 2
+    assert sealed["settings"]["one_shot"]["settled"] == 0
+    assert sealed["settings"]["one_shot"]["by_reason"] == {"need_more_context": 2}
+    summary = json.loads((repo / ".daydream/review-summary.json").read_text())
+    assert summary["runtime_telemetry"]["one_shot"] == {
+        "attempts": 2, "settled": 0, "escalations": 2, "by_reason": {"need_more_context": 2}}
     from daydream.host_tools import HostToolFatal  # noqa: PLC0415
     cap_hit = False
     def fail_first_discovery(binding: HostToolBinding, work: dict[str, Any], _idx: int) -> dict[str, Any]:
@@ -1253,6 +1417,24 @@ tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ) -> None:
     await _assert_pooled_oneshot_continuation_and_scheduler_bounds(tmp_path, monkeypatch)
 
 
+async def test_one_shot_http_429_escalation_records_bounded_reason_and_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rate-limited one-shot attempt escalates with http_429 and breaks down counters by reason."""
+    repo = subject_repo(tmp_path)
+    profile = _profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=40)
+    install(monkeypatch, Reviewer())
+    one_shot = fast_one_shot(lambda _req: httpx.Response(429, json={"error": {"message": "slow down"}}))
+    res = await run_committed_review(request_for(repo, profile=profile, one_shot=one_shot))
+    sealed = sealed_of(res)
+    assert sealed["terminal_result"]["analysis_state"] == "complete"
+    assert (sealed["settings"]["one_shot"]["attempts"], sealed["settings"]["one_shot"]["escalations"],
+            sealed["settings"]["one_shot"]["by_reason"]) == (2, 2, {"http_429": 2})
+    summary = json.loads((repo / ".daydream/review-summary.json").read_text())
+    assert summary["runtime_telemetry"]["one_shot"] == {
+        "attempts": 2, "settled": 0, "escalations": 2, "by_reason": {"http_429": 2}}
+
+
 def _assert_pooled_oneshot_evidence(split: Path, sealed: dict[str, Any], sibling_denied: list[str]) -> None:
     first_att = next(a for a in sealed["attempts"] if a["attempt_id"] == "attempt:1")
     assert (len(sealed["findings"]), sibling_denied, first_att["route"], first_att["settled"],
@@ -1264,6 +1446,11 @@ def _assert_pooled_oneshot_evidence(split: Path, sealed: dict[str, Any], sibling
                    if e["event"] == "work_round" and e["metadata"]["kind"] == "discovery"]
     assert [(r["allocations"], r["shared_calls"], r["minimum_per_assignment"]) for r in disc_rounds] == [([], 12,
         2)]
+    a1_dispatches = [e["metadata"] for e in phase_events
+                     if e["event"] == "work_dispatch" and e["metadata"].get("assignment_id") == "attempt:1"]
+    assert ([(d["route"], d["allocation"]) for d in a1_dispatches], a1_dispatches[0]["attempt_id"],
+            a1_dispatches[1]["attempt_id"] != "attempt:1") == ([("one_shot", None), ("discovery", None)],
+                                                               "attempt:1", True)
 
 
 async def _assert_pooled_oneshot_continuation_and_scheduler_bounds( tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -1318,6 +1505,13 @@ async def _assert_pooled_followup_and_queued_cancel(split: Path, monkeypatch: py
     install(monkeypatch, Reviewer(claimed=lambda _: False, hooks={"discovery": leave_two_incomplete_ok}))
     ok_res = await run_committed_review(request_for(split, profile=fu_ok_profile))
     assert ok_res.complete
+    ok_events = read_trajectory(
+        split / ".daydream/runs" / sealed_of(ok_res)["run_id"] / RUN_DOCUMENT_NAME)["extra"]["phase_events"]
+    fu_rounds = [e["metadata"] for e in ok_events
+                 if e["event"] == "work_round" and e["metadata"]["kind"] == "follow_up"]
+    assert [(r["allocations"], r["minimum_per_assignment"], r["shared_calls"] >= 4) for r in fu_rounds] == [
+        ([], 2, True)]
+    # Queued cancellation under fanout=2 cancels queued pooled siblings with allocation=None and releases reserves.
     monkeypatch.setenv("DAYDREAM_FANOUT_CONCURRENCY", "2")
     started_count = 0
     observed_locals: list[Any] = []
@@ -1334,13 +1528,18 @@ async def _assert_pooled_followup_and_queued_cancel(split: Path, monkeypatch: py
     running_task.append(asyncio.create_task(run_committed_review(request_for(split, profile=fu_ok_profile))))
     with pytest.raises(asyncio.CancelledError, match="cancel pooled queue"):
         await running_task[0]
-    json.loads((split / ".daydream/committed-review.json").read_text())
+    cancelled = json.loads((split / ".daydream/committed-review.json").read_text())
+    disc_attempts = [a for a in cancelled["attempts"] if a["kind"] == "discovery"]
+    assert (len(disc_attempts) >= 2, all(a["allocation"] is None for a in disc_attempts),
+            observed_locals[0].reserve.subtree) == (True, True, 0)
 
 
 async def _assert_insufficient_capacity_and_followup_refusal(split: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     tiny = _profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=4)
     install(monkeypatch, Reviewer(claimed=lambda _: False))
-    sealed_of(await run_committed_review(request_for(split, profile=tiny)))
+    unsplit = sealed_of(await run_committed_review(request_for(split, profile=tiny)))
+    assert (unsplit["settings"]["assignment_policy"]["decomposed"], type(unsplit["attempts"][0]["allocation"])) == (
+        False, int)
     followup_profile = _profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=14)
     incomplete_batches = {"m00.py", "m04.py"}
     def leave_two_incomplete(binding: HostToolBinding, value: dict[str, Any], _idx: int) -> dict[str, Any]:
@@ -1355,6 +1554,8 @@ async def _assert_insufficient_capacity_and_followup_refusal(split: Path, monkey
     hooks={"discovery": leave_two_incomplete, "cross_assignment": skip_cross})
     install(monkeypatch, fu_reviewer)
     fu_sealed = sealed_of(await run_committed_review(request_for(split, profile=followup_profile)))
+    assert any(s["kind"] == "follow_up" and s["stop"]["code"] == "host_tool_budget_exhaustion"
+               for s in fu_sealed["host_stops"])
     assert (fu_sealed["terminal_result"]["analysis_state"], len(fu_sealed["findings"])) == ("incomplete", 1)
     await _assert_pooled_followup_and_queued_cancel(split, monkeypatch)
 
@@ -1388,11 +1589,16 @@ def _cross_claim_for_spanning_defect(callee_target: dict[str, Any], *, caller_en
 
 
 def _run_batched_cross_hook(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
+    start_charged = binding.budget.charged
+    # Generation 1: two independent lookups admitted and correlated separately in one generation.
     q_callee, q_caller = _lookup_query(target_id="a_callee.py"), _lookup_query(target_id="z_caller.py")
     binding.admit("gen1-callee", "review_source", q_callee)
     binding.admit("gen1-caller", "review_source", q_caller)
     res_callee = cast("dict[str, Any]", binding.call("gen1-callee", "review_source", q_callee))
-    cast("dict[str, Any]", binding.call("gen1-caller", "review_source", q_caller))
+    res_caller = cast("dict[str, Any]", binding.call("gen1-caller", "review_source", q_caller))
+    assert (binding.budget.charged - start_charged, res_callee["status"], res_caller["target"]["file"]) == (
+        2, "partial", "z_caller.py")
+    # Generation 2: dependent continuation cursor read(s) after inspecting page 1.
     content, cursor, cursor_calls = res_callee["content"], res_callee["next_cursor"], 0
     while cursor is not None:
         cursor_calls += 1
@@ -1401,58 +1607,80 @@ def _run_batched_cross_hook(binding: HostToolBinding, value: dict[str, Any], _: 
         page = cast("dict[str, Any]", binding.call(f"gen2-cursor-{cursor_calls}", "review_source", q_next))
         content += page["content"]
         cursor = page["next_cursor"]
+    assert (cursor_calls >= 1, "strict: bool" in content) == (True, True)
+    # Refused lookup is charged and correctable without closing authority.
     q_bad = _lookup_query(target_id="a_callee.py", path="a_callee.py")
     binding.admit("gen3-bad-lookup", "review_source", q_bad)
     with pytest.raises(HostToolRejected, match="at most one"):
         binding.call("gen3-bad-lookup", "review_source", q_bad)
+    assert binding.authority_open
+    # Mixed lookup + non-terminal structured_output refuses submit while keeping lookup correlation and authority open.
     valid_claim = _cross_claim_for_spanning_defect(res_callee["target"], caller_end=3)
     binding.admit("gen4-mixed-lookup", "review_source", q_caller)
     with pytest.raises(HostToolRejected, match="alone"):
         binding.admit("gen4-mixed-submit", "structured_output", {**value, "claims": [valid_claim]}, terminal=False)
     assert cast("dict[str, Any]", binding.call("gen4-mixed-lookup", "review_source", q_caller))[
-    "target"]["file"] == "z_caller.py"
+        "target"]["file"] == "z_caller.py"
+    # Independent frozen side/range validation refuses an out-of-range supporting selector.
     forged = {**value, "claims": [_cross_claim_for_spanning_defect(res_callee["target"], caller_end=99)]}
     binding.admit("gen5-bad-range", "structured_output", forged, terminal=True)
     with pytest.raises(HostToolRejected, match=r"source_range allowed 1\.\.3"):
         binding.submit("gen5-bad-range", forged)
+    assert (binding.authority_open, binding.budget.charged - start_charged) == (True, 6 + cursor_calls)
     return {**value, "claims": [valid_claim]}
 
 
 async def test_cross_assignment_batched_lookups_spanning_defect_and_clean_twin(
-tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ) -> None:
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise batched, dependent, refused, mixed, and sequential cross-assignment lookups on defect/clean twins."""
     monkeypatch.setattr(first_message_context, "LOOKUP_PAGE_MAX_BYTES", 96)
     defect_repo = _seed_spanning_split_repo(tmp_path / "defect", caller_line="RESULT = compute(1)")
     clean_repo = _seed_spanning_split_repo(tmp_path / "clean", caller_line="RESULT = compute(1, strict=True)")
+    guidance = "When two or more read-only lookups are already known and independent"
+
     defect_reviewer = Reviewer(claimed=lambda _: False, hooks={"cross_assignment": _run_batched_cross_hook})
     install(monkeypatch, defect_reviewer)
     defect_res = await run_committed_review(request_for(defect_repo))
     defect_sealed = sealed_of(defect_res)
     batches = [set(call["work"]["work"]["targets"]["ids"])
-    for call in defect_reviewer.calls if call["kind"] == "discovery"]
+               for call in defect_reviewer.calls if call["kind"] == "discovery"]
     assert any("a_callee.py" in b and "z_caller.py" not in b for b in batches)
+    assert any("z_caller.py" in b and "a_callee.py" not in b for b in batches)
     assert (defect_res.complete, defect_reviewer.kinds().count("cross_assignment"),
-    defect_reviewer.kinds().count("challenge"), len(defect_sealed["findings"])) == (True, 1, 1, 1)
-    for _call in defect_reviewer.calls:
-        pass
-    unresolved_reviewer = Reviewer( claimed=lambda _: False, hooks={"cross_assignment": _run_batched_cross_hook,
-    "challenge": lambda _b, val, _i: {**val, "verdicts": [{**v,
-        "verdict": "unresolved"} for v in val["verdicts"]]}})
+            defect_reviewer.kinds().count("challenge"), len(defect_sealed["findings"])) == (True, 1, 1, 1)
+    assert defect_sealed["findings"][0]["title"] == "Caller omits required strict argument"
+    for call in defect_reviewer.calls:
+        expected = 1 if call["kind"] == "cross_assignment" else 0
+        assert call["review_system_instructions"].count(guidance) == expected
+
+    # Truthful unresolved coverage when fresh challenge leaves the spanning claim unresolved.
+    unresolved_reviewer = Reviewer(
+        claimed=lambda _: False,
+        hooks={"cross_assignment": _run_batched_cross_hook,
+               "challenge": lambda _b, val, _i: {**val, "verdicts": [{**v, "verdict": "unresolved"}
+                                                                     for v in val["verdicts"]]}},
+    )
     install(monkeypatch, unresolved_reviewer)
     unresolved_res = await run_committed_review(request_for(defect_repo))
     unresolved_sealed = sealed_of(unresolved_res)
     assert (unresolved_res.complete, unresolved_sealed["terminal_result"]["analysis_state"],
-    [c["disposition"] for c in unresolved_sealed["claims"]], unresolved_sealed["findings"]) == (
-    False, "incomplete", ["unresolved"], [])
+            [c["disposition"] for c in unresolved_sealed["claims"]], unresolved_sealed["findings"]) == (
+        False, "incomplete", ["unresolved"], [])
+
+    # Clean twin with a sequential single-call-at-a-time backend produces zero findings and zero challenges.
     def sequential_clean_cross(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
         for idx, tid in enumerate(("a_callee.py", "z_caller.py")):
             q = _lookup_query(target_id=tid)
             binding.admit(f"seq-{idx}", "review_source", q)
-            cast("dict[str, Any]", binding.call(f"seq-{idx}", "review_source", q))
+            res = cast("dict[str, Any]", binding.call(f"seq-{idx}", "review_source", q))
+            assert res["target"]["file"] == tid
         return value
+
     clean_reviewer = Reviewer(claimed=lambda _: False, hooks={"cross_assignment": sequential_clean_cross})
     install(monkeypatch, clean_reviewer)
     clean_res = await run_committed_review(request_for(clean_repo))
     clean_sealed = sealed_of(clean_res)
     assert (clean_res.complete, clean_reviewer.kinds().count("cross_assignment"),
-    clean_reviewer.kinds().count("challenge"), clean_sealed["claims"], clean_sealed["findings"]) == (
-    True, 1, 0, [], [])
+            clean_reviewer.kinds().count("challenge"), clean_sealed["claims"], clean_sealed["findings"]) == (
+        True, 1, 0, [], [])

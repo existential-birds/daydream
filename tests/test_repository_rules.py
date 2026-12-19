@@ -2,22 +2,33 @@
 
 import hashlib
 import json
+import secrets
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
+import httpx
 import jsonschema  # type: ignore[import-untyped]
 import pytest
 
 from daydream import clock, findings, repository_rules as rr
+from daydream.backends.openai_compat import OneShotConfig
 from daydream.backends.pi import PiBackend
 from daydream.committed_review import CommittedReviewRequest, HostedReviewPolicy, run_committed_review
+from daydream.committed_review_model import ADMIT_TOOL
 from daydream.committed_review_prompts import OPERATOR_GUIDANCE_LINE
 from daydream.git.snapshot import capture_source
 from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolRejected
 from daydream.repository_rules import RepositoryRule, validate_repository_rules as validate
 from daydream.review_budget import BudgetLedger
 from daydream.review_engine import Review
+from daydream.review_prior import (
+    PriorReviewDecisions,
+    PriorTargetDecision,
+    build_import_graph,
+    compute_target_cache_keys,
+)
 from daydream.review_profile import ResolvedProfile
 from daydream.review_result import analyzed_subject
 from daydream.review_stage_inputs import StageInputs
@@ -244,6 +255,132 @@ async def test_rule_id_flows_through_confirmation_publication_export_and_rejects
     install(monkeypatch, Reviewer(hooks={"discovery": bad_without_rules}))
     no_rules_res = await run_committed_review(cr.request_for(no_rules_repo))
     assert (no_rules_res.complete,len(no_rule_rejections),"invented-rule"in no_rules_res.json_text)==(True,1,False)
+def _oneshot_rule_handler(seen_system: list[str]) -> Any:  # noqa: ANN401 -- httpx.MockTransport callback
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_system.append(body["messages"][0]["content"])
+        schema_props = body["response_format"]["json_schema"]["schema"]["properties"]
+        if "targets" in schema_props:
+            content = json.dumps({
+                "targets": [{"target_id": "api.py", "status": "reviewed", "reason": "", "evidence_refs": []}],
+                "claims": [{
+                    "uid": "", "revision": 0, "title": "Zero in api.py",
+                    "payload": {
+                        "claim": "X becomes zero.", "trigger": "Divisor is X.", "consequence": "Crash.",
+                        "grounds": "Line 1 sets X = 0.", "file": "api.py", "line": 1, "severity": "high",
+                        "rule_id": "r-api",
+                        "evidence_refs": [{"source_id": "source:1", "basis": "supplied_diff", "source_range": None}],
+                    },
+                }],
+                "need_more_context": None,
+            })
+        else:
+            line = next(line for line in body["messages"][1]["content"].split("\n")
+                        if "Committed review assignment: " in line)
+            claim = json.loads(line.split("Committed review assignment: ", 1)[1])["claims"][0]
+            content = json.dumps({
+                "verdicts": [{
+                    "uid": claim["uid"], "revision": claim["revision"], "verdict": "confirmed",
+                    "duplicate_of": None, "grounds": "Confirmed against source.", "evidence_refs": [],
+                }],
+                "claims": [], "need_more_context": None,
+            })
+        return httpx.Response(200, json={
+            "id": "msg-1", "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+        })
+    return handler
+async def test_one_shot_and_prior_decisions_with_repository_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = (tmp_path / "repo").resolve()
+    seed_feature_branch(repo, base={"api.py": "X = 1\n"}, feature={"api.py": "X = 0\n"})
+    profile = cr.profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=40)
+    rules_a = [{"id": "r-api", "statement": "Avoid zero.", "scope": ["api.py"]}]
+    rules_b = [{"id": "r-api", "statement": "Avoid zero or negative.", "scope": ["api.py"]}]
+    seen_system: list[str] = []
+    install(monkeypatch, Reviewer())
+    one_shot = OneShotConfig(
+        endpoint_url="https://api.example.test/v1", model="fast", provider="test",
+        transport=httpx.MockTransport(_oneshot_rule_handler(seen_system)),
+    )
+    res1 = await run_committed_review(
+        cr.request_for(repo, profile=profile, one_shot=one_shot, repository_rules=rules_a))
+    sealed1 = res1.sealed
+    assert (res1.complete, len(seen_system), sealed1.findings[0].rule_id) == (True, 2, "r-api")
+    assert all(_rules_from_instructions(text) == rules_a for text in seen_system)
+    rules_meta = cast("dict[str, Any]", sealed1.settings["repository_rules"])
+    digest_a = str(rules_meta["sha256"])
+    base_sha, head_sha = git(repo, "rev-parse", "main"), git(repo, "rev-parse", "HEAD")
+    captured = capture_source(repo, tmp_path / "cap", base_sha=base_sha, head_sha=head_sha, local=False, exclude=[])
+    diff_path = tmp_path / "cap.patch"
+    diff_path.write_text(captured.diff, encoding="utf-8")
+    inputs = StageInputs.capture(diff_path, list(captured.files), captured)
+    graph, complete = build_import_graph(list(captured.files), captured.root)
+    subject = analyzed_subject("committed", head_sha, base_sha, hashlib.sha256(captured.diff.encode()).hexdigest())
+    keys = compute_target_cache_keys(inputs, graph, graph_complete=complete, root=captured.root, subject=subject)
+    prior = PriorReviewDecisions(
+        prior_run_id="run-rules-a", profile_digest=profile.digest, repository_rules_sha256=digest_a,
+        targets=tuple(
+            PriorTargetDecision(
+                target_id=k.target_id, file=k.file, target_diff_sha256=k.target_diff_sha256,
+                neighborhood_sha256=k.neighborhood_sha256, status="reviewed",
+            ) for k in keys.values()
+        ),
+    )
+    reviewer_same = Reviewer()
+    install(monkeypatch, reviewer_same)
+    res_same = await run_committed_review(cr.request_for(
+        repo, profile=profile, prior_decisions=prior, repository_rules=rules_a,
+    ))
+    assert (res_same.complete, res_same.sealed.terminal_result.targets["host_cached_unchanged"],
+            reviewer_same.calls) == (True, 1, [])
+    install(monkeypatch, Reviewer())
+    res_diff = await run_committed_review(cr.request_for(
+        repo, profile=profile, prior_decisions=prior, repository_rules=rules_b,
+    ))
+    prior_meta = cast("dict[str, Any]", res_diff.sealed.settings["prior_decisions"])
+    assert (prior_meta["reason"], res_diff.sealed.terminal_result.targets["host_cached_unchanged"]) == (
+        "repository_rules_mismatch", 0,
+    )
+async def test_no_rules_is_byte_identical_for_absent_and_empty_lists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, identity, bundle, source = _bundle_fixture(tmp_path)
+    monkeypatch.setattr(PiBackend, "validate_hosted_policy", _readiness)
+    shared_policy = _hosted_policy(tmp_path, name="parity-shared")
+    snapshots: list[dict[str, Any]] = []
+    for label, rules_arg in (("none", None), ("empty_list", [])):
+        counter = iter(range(1, 100))
+        monkeypatch.setattr(uuid, "uuid4", lambda c=counter: uuid.UUID(int=next(c)))
+        monkeypatch.setattr(secrets, "token_hex", lambda n=16: "ab" * n)
+        private_base = tmp_path.resolve() / f"parity-private-{label}"
+        private_base.mkdir(parents=True)
+        policy = replace(
+            shared_policy, private_base=private_base, output_dir=tmp_path.resolve() / f"parity-out-{label}",
+        )
+        reviewer = Reviewer()
+        install(monkeypatch, reviewer)
+        result = await run_committed_review(CommittedReviewRequest(
+            source=source, base=identity.to_dict()["materialization"]["requested_base_sha"],
+            hosted_policy=policy, immutable_input=identity, immutable_bundle=bundle, repository_rules=rules_arg,
+        ))
+        export_bytes = (policy.output_dir / "findings.json").read_bytes()
+        export_doc = json.loads(export_bytes)
+        assert (export_doc["schema_version"], all("rule_id" not in e for e in export_doc["findings"]),
+                "repository_rules" in result.sealed.settings) == (
+            findings.IMMUTABLE_FINDINGS_SCHEMA_VERSION, True, False)
+        snapshots.append({
+            "calls": [
+                (c["kind"], c["review_system_instructions"], c["prompt"], c["output_schema"],
+                 c["recorded_system_prompt"] is None)
+                for c in reviewer.calls
+            ],
+            "sealed": result.json_text,
+            "report": (policy.output_dir / "review-output.md").read_bytes(),
+            "export": export_bytes,
+            "planned_work_id": result.sealed.planned_work_id,
+        })
+    assert snapshots[0] == snapshots[1]
 def _two_file_review(tmp_path: Path) -> tuple[Review, dict[str, str], dict[str, str]]:
     repo = (tmp_path / "engine-repo").resolve()
     seed_feature_branch(repo, base={"api.py": "VALUE = 1\n", "other.py": "TOTAL = 1\n"},
@@ -335,3 +472,76 @@ async def test_non_rule_challenge_revision_preserves_admitted_rule_id(tmp_path: 
                _claim_payload("api.py", source_by_file["api.py"], claim="Api claim.", severity="medium", rule_id=None))
     claim = review.claims[uid_clear]
     assert (claim.disposition, claim.revision, claim.rule_id) == ("unresolved", 2, None)
+
+
+async def test_incremental_challenge_attempt_freezes_matched_rules_across_batches(tmp_path: Path) -> None:
+    review, target_by_file, source_by_file = _two_file_review(tmp_path)
+    async with _open_attempt(review, "discovery", (target_by_file["api.py"], target_by_file["other.py"])) as (
+        _, disc_binding, disc_schema,
+    ):
+        _submit(disc_binding, "structured_output", {
+            "targets": [
+                {"target_id": target_by_file["api.py"], "status": "reviewed", "reason": "checked", "evidence_refs": []},
+                {"target_id": target_by_file["other.py"], "status": "reviewed", "reason": "checked",
+                 "evidence_refs": []},
+            ],
+            "claims": [
+                {"uid": "", "revision": 0, "title": "Api bug",
+                 "payload": _claim_payload("api.py", source_by_file["api.py"], claim="Api zero.", rule_id="rule-api")},
+                {"uid": "", "revision": 0, "title": "Other bug",
+                 "payload": _claim_payload("other.py", source_by_file["other.py"], claim="Other zero.", rule_id=None)},
+                {"uid": "", "revision": 0, "title": "Second other bug",
+                 "payload": _claim_payload("other.py", source_by_file["other.py"], claim="Other zero 2.",
+                                           rule_id=None)},
+            ],
+        }, schema=disc_schema, terminal=True)
+    uid_api, uid_other, uid_other2 = list(review.claims)
+    async with _open_attempt(review, "challenge", claims={uid_api: 1, uid_other: 1}, incremental=True) as (
+        _, ch1_binding, ch1_schema,
+    ):
+        assert "rule_id" in ch1_schema["properties"]["claims"]["items"]["properties"]["payload"]["properties"]
+        _submit(ch1_binding, ADMIT_TOOL, {
+            "verdicts": [{"uid": uid_api, "revision": 1, "verdict": "confirmed", "grounds": "moved",
+                          "duplicate_of": None, "evidence_refs": []}],
+            "claims": [{"uid": uid_api, "revision": 1, "title": "Moved to other",
+                        "payload": _claim_payload("other.py", source_by_file["other.py"], claim="Moved.",
+                                                  rule_id=None)}],
+        }, schema=ch1_schema, terminal=False)
+        _submit(ch1_binding, "structured_output", {
+            "verdicts": [{"uid": uid_other, "revision": 1, "verdict": "confirmed", "grounds": "ok",
+                          "duplicate_of": None, "evidence_refs": []}],
+            "claims": [{"uid": uid_other, "revision": 1, "title": "Other refined",
+                        "payload": _claim_payload("other.py", source_by_file["other.py"], claim="Other zero.",
+                                                  rule_id=None)}],
+        }, schema=ch1_schema, terminal=True)
+    assert (review.claims[uid_api].revision, review.claims[uid_other].disposition) == (2, "confirmed")
+    async with _open_attempt(review, "challenge", claims={uid_api: 2, uid_other2: 1}, incremental=True) as (
+        _, ch2_binding, ch2_schema,
+    ):
+        assert "rule_id" not in ch2_schema["properties"]["claims"]["items"]["properties"]["payload"]["properties"]
+        _submit(ch2_binding, ADMIT_TOOL, {
+            "verdicts": [{"uid": uid_api, "revision": 2, "verdict": "confirmed", "grounds": "back to api",
+                          "duplicate_of": None, "evidence_refs": []}],
+            "claims": [{"uid": uid_api, "revision": 2, "title": "Back on api",
+                        "payload": _claim_payload("api.py", source_by_file["api.py"], claim="Back on api.")}],
+        }, schema=ch2_schema, terminal=False)
+        bad_b2 = {
+            "verdicts": [{"uid": uid_other2, "revision": 1, "verdict": "confirmed", "grounds": "ok",
+                          "duplicate_of": None, "evidence_refs": []}],
+            "claims": [{"uid": uid_other2, "revision": 1, "title": "Bad",
+                        "payload": _claim_payload("other.py", source_by_file["other.py"], claim="Other zero 2.",
+                                                  rule_id=None)}],
+        }
+        ch2_binding.admit("c2-bad", "structured_output", bad_b2, terminal=True)
+        with pytest.raises(HostToolRejected):
+            ch2_binding.submit("c2-bad", bad_b2)
+        _submit(ch2_binding, "structured_output", {
+            "verdicts": [{"uid": uid_other2, "revision": 1, "verdict": "confirmed", "grounds": "ok",
+                          "duplicate_of": None, "evidence_refs": []}],
+            "claims": [{"uid": uid_other2, "revision": 1, "title": "Other 2 confirmed",
+                        "payload": _claim_payload("other.py", source_by_file["other.py"], claim="Other zero 2.")}],
+        }, schema=ch2_schema, terminal=True)
+    (ch3_id,) = review.plan("challenge", claims=[{uid_api: 3}])
+    ch3_rules = review.attempts[ch3_id].repository_rules
+    assert ch3_rules is not None
+    assert ch3_rules.ids == frozenset({"rule-api"})

@@ -41,6 +41,22 @@ def test_post_findings_rejects_invalid_provenance_before_github(fake_gh: FakeGit
         pr_number=True, head_sha="a" * 40, repo="o/r", base_sha="b" * 40, comparison_sha="c" * 40),
         auth=None, console=Console()) == 1
     assert fake_gh.records == []
+def test_immutable_publisher_uses_original_head_and_gates_approval_on_complete_coverage(
+    fake_gh: FakeGitHubClient, tmp_path: Path,
+) -> None:
+    path, complete_path = tmp_path / "immutable.json", tmp_path / "complete.json"
+    artifact = immutable_findings_artifact([_finding(title="Confirmed concern")], state="incomplete")
+    write_findings_artifact(path, artifact)
+    write_findings_artifact(complete_path, immutable_findings_artifact([], state="complete"))
+    for written in (path, complete_path):
+        assert cli_main([*_post_argv(written, **_IMMUTABLE), "--approve-on-clean"]) == 0
+    partial, complete = (post.payload for post in fake_gh.calls("POST", _REVIEWS))
+    assert (partial["commit_id"], partial["event"], complete["commit_id"], complete["event"]) == (
+        "a" * 40, "COMMENT", "a" * 40, "APPROVE")
+    assert "Confirmed concern" in partial["comments"][0]["body"]
+    assert "**Review incomplete.**" in partial["body"]
+    assert "discovery: backend failure" in partial["body"]
+    assert json.loads(path.read_text()) == artifact
 def test_post_findings_approves_only_on_the_flag_and_minimizes_stale_threads(
     fake_gh: FakeGitHubClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -91,6 +107,23 @@ def test_post_findings_orders_file_writes_and_folds_failed_thread_once(
             parse_finding_markers(payload["body"])) == (True, True, ["c" * 64, "b" * 64])
     assert ("1 file-level comment(s) could not be confirmed as posted; folded into the review body."
             in _console_text(capsys))
+@pytest.mark.parametrize("file_posts", [False, True], ids=["zero-writes", "partial-write"])
+def test_post_findings_final_failure_reports_writes_without_echoing_github(
+    fake_gh: FakeGitHubClient, tmp_path: Path, capsys: pytest.CaptureFixture[str], *, file_posts: bool,
+) -> None:
+    artifact = _write_artifact(tmp_path / "findings.json", [
+        _finding(path="first.py", line=None, placement="file", title="File finding")])
+    fake_gh.set_response("diff-paths", value=["first.py"] if file_posts else [])
+    secret = "opaque-private-installation-credential"
+    fake_gh.set_response("POST", "repos/o/r/pulls/7/reviews", {"__error__": f"HTTP 422: {secret}"})
+    assert cli_main(_post_argv(artifact)) == 1
+    writes = [call for call in fake_gh.calls("POST") if call.endpoint != "graphql"]
+    assert [call.endpoint for call in writes] == ["repos/o/r/pulls/7/comments", "repos/o/r/pulls/7/reviews"]
+    message = _console_text(capsys)
+    already = " 1 file-level comment(s) were already posted." if file_posts else ""
+    assert (f"PR Review Unconfirmed Could not confirm the PR review was posted.{already} "
+            "(GitHub review submission failed)") in message
+    assert secret not in message
 def _review(review_id: int, commit_id: str, body: str, *, login: str = "daydream-bot[bot]") -> dict[str, Any]:
     return {"id": review_id, "user": {"login": login}, "commit_id": commit_id, "body": body}
 @pytest.mark.parametrize("case", ["not_superseded", "already_superseded", "matched_findings", "same_head", "ancestor"])

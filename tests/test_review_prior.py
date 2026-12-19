@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Literal, cast
 import pytest
 
 from daydream import review_stage_inputs, tree_sitter_index
+from daydream.committed_review_model import MAX_REFS, HostCachedUnchangedDecision
 from daydream.git.models import CapturedFile, GitError, TooLargeSource
 from daydream.git.snapshot import IsolatedRepo, capture_source
 from daydream.review_prior import (
@@ -62,21 +63,120 @@ def _verify(prior: PriorReviewDecisions, snap: _CapturedSnapshot, *, graph_compl
         profile_digest=profile_digest, operator_sha256=operator_sha256, root=snap.captured.root, subject=snap.subject,
         **kw,  # type: ignore[arg-type]
     )
+def _multi_hunk_source(tag: str) -> str:
+    pad = "".join(f"PAD_{i} = {i}\n" for i in range(10))
+    return (f"import os\nimport helper\nA = '{tag}'\n{pad}"
+            f"B = '{tag}'\n{pad}"
+            f"C = '{tag}'\n{pad}"
+            f"D = helper.VALUE\n")
+def test_exact_match_admits_unchanged_targets_caps_refs_and_memoizes_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    head_1 = seed_feature_branch(
+        repo,
+        base={"helper.py": "VALUE = 1\n", "service.py": _multi_hunk_source("old"),
+              "caller.py": "import service\nOUT = service.D\n"},
+        feature={"service.py": _multi_hunk_source("new"), "caller.py": "import service\nOUT = service.D + 1\n",
+                 "added.py": "import helper\nADDED = helper.VALUE\n"},
+    )
+    base_sha = git(repo, "rev-parse", "main")
+    snap_1 = _capture(repo, tmp_path / "cap1", base_sha=base_sha, head_sha=head_1)
+    assert snap_1.graph_complete is True
+    keys_1 = _keys(snap_1, graph_complete=True)
+    assert set(keys_1) == {"added.py", "caller.py", "service.py"}
+    write_and_stage(repo, "unrelated.py", "EXTRA = 42\n")
+    head_2 = commit(repo, "add unrelated")
+    snap_2 = _capture(repo, tmp_path / "cap2", base_sha=base_sha, head_sha=head_2)
+    assert snap_2.graph_complete is True
+    read_calls: list[tuple[str, str]] = []
+    orig_read = SourceResolver.read_captured
+    def _spy_read(self: SourceResolver, side: str, path: str) -> CapturedFile:
+        read_calls.append((side, path))
+        return orig_read(self, side, path)
+    monkeypatch.setattr(SourceResolver, "read_captured", _spy_read)
+    prior = _prior_from_keys(keys_1, operator_sha256=_OP_A, status="host_cached_unchanged")
+    result = _verify(prior, snap_2, profile_digest=_PROFILE_A, operator_sha256=_OP_A)
+    assert result.reason is None
+    assert (result.submitted, result.rejected, set(result.admitted)) == (3, 0, {"added.py", "caller.py", "service.py"})
+    assert result.descriptor == {"prior_run_id": "run-prior-1", "submitted": 3, "admitted": 3, "rejected": 0}
+    assert len(read_calls) == len(set(read_calls))
+    assert read_calls.count(("new", "helper.py")) == 1
+    service_target = next(t for t in snap_2.inputs.targets if t.target_id == "service.py")
+    assert len(service_target.source_options) > MAX_REFS
+    service_dec = result.admitted["service.py"]
+    assert isinstance(service_dec, HostCachedUnchangedDecision)
+    assert (service_dec.status, service_dec.prior_run_id, service_dec.target_diff_sha256,
+            service_dec.neighborhood_sha256, service_dec.profile_digest, len(service_dec.evidence_refs)) == (
+        "host_cached_unchanged", "run-prior-1", keys_1["service.py"].target_diff_sha256,
+        keys_1["service.py"].neighborhood_sha256, _PROFILE_A, MAX_REFS)
+def _assert_mid_invalidated(
+    snap: _CapturedSnapshot, prior: PriorReviewDecisions, orig_mid: TargetCacheKey,
+) -> set[str]:
+    keys = _keys(snap)
+    assert keys["mid.py"].target_diff_sha256 == orig_mid.target_diff_sha256
+    assert keys["mid.py"].neighborhood_sha256 != orig_mid.neighborhood_sha256
+    res = _verify(prior, snap)
+    assert "mid.py" not in res.admitted
+    assert "isolated.py" in res.admitted
+    return set(res.admitted)
 def test_changed_one_hop_imports_and_importers_invalidate_neighborhood(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
-    head_1 = seed_feature_branch(repo, base={"dep.py": "U = 1\n", "mid.py": "import dep\nM = dep.U\n"},
-        feature={"mid.py": "import dep\nM = dep.U + 1\n"})
+    head_1 = seed_feature_branch(
+        repo,
+        base={"dep_unchanged.py": "U = 1\n", "dep_changed.py": "C = 1\n",
+              "mid.py": "import dep_unchanged\nimport dep_changed\nM = dep_unchanged.U + dep_changed.C\n",
+              "caller.py": "import mid\nR = mid.M\n", "isolated.py": "I = 1\n"},
+        feature={"dep_changed.py": "C = 2\n",
+                 "mid.py": "import dep_unchanged\nimport dep_changed\nM = dep_unchanged.U + dep_changed.C + 1\n",
+                 "caller.py": "import mid\nR = mid.M + 1\n", "isolated.py": "I = 2\n"},
+    )
     base_1 = git(repo, "rev-parse", "main")
-    keys_1 = _keys(_capture(repo, tmp_path / "cap1", base_sha=base_1, head_sha=head_1))
+    snap_1 = _capture(repo, tmp_path / "cap1", base_sha=base_1, head_sha=head_1)
+    keys_1 = _keys(snap_1)
+    prior_1 = _prior_from_keys(keys_1)
+    git(repo, "checkout", "-b", "branch-dep-changed", head_1)
+    write_and_stage(repo, "dep_changed.py", "C = 3\n")
+    snap_dep_changed = _capture(repo, tmp_path / "cap_dep_c", base_sha=base_1, head_sha=commit(repo, "edit dep"))
+    _assert_mid_invalidated(snap_dep_changed, prior_1, keys_1["mid.py"])
+    git(repo, "checkout", "-b", "branch-importer", head_1)
+    write_and_stage(repo, "caller.py", "import mid\nR = mid.M + 99\n")
+    snap_imp = _capture(repo, tmp_path / "cap_imp", base_sha=base_1, head_sha=commit(repo, "edit caller"))
+    admitted_imp = _assert_mid_invalidated(snap_imp, prior_1, keys_1["mid.py"])
+    assert {"dep_changed.py", "isolated.py"} <= admitted_imp
     git(repo, "checkout", "main")
-    write_and_stage(repo, "dep.py", "U = 999\n")
-    base_2 = commit(repo, "main updates dep")
+    write_and_stage(repo, "dep_unchanged.py", "U = 999\n")
+    base_2 = commit(repo, "main updates dep_unchanged")
     git(repo, "checkout", "-b", "branch-rebased", head_1)
     git(repo, "rebase", "main")
-    snap = _capture(repo, tmp_path / "cap2", base_sha=base_2, head_sha=git(repo, "rev-parse", "HEAD"))
-    keys = _keys(snap)
-    assert keys["mid.py"].neighborhood_sha256 != keys_1["mid.py"].neighborhood_sha256
-    assert "mid.py" not in _verify(_prior_from_keys(keys_1), snap).admitted
+    snap_rebased = _capture(repo, tmp_path / "cap_rebased", base_sha=base_2, head_sha=git(repo, "rev-parse", "HEAD"))
+    assert "dep_unchanged.py" not in snap_rebased.inputs.diffs
+    _assert_mid_invalidated(snap_rebased, prior_1, keys_1["mid.py"])
+def test_base_branch_rebase_outside_diff_and_mode_change_fail_closed(tmp_path: Path) -> None:
+    pad = "".join(f"LINE_{i} = {i}\n" for i in range(15))
+    repo = tmp_path / "repo"
+    head_1 = seed_feature_branch(
+        repo,
+        base={"app.py": f"HEADER = 1\n{pad}TAIL = 1\n", "script.py": "RUN = 1\n"},
+        feature={"app.py": f"HEADER = 1\n{pad}TAIL = 2\n", "script.py": "RUN = 2\n"},
+    )
+    base_1 = git(repo, "rev-parse", "main")
+    snap_1 = _capture(repo, tmp_path / "cap1", base_sha=base_1, head_sha=head_1)
+    keys_1 = _keys(snap_1)
+    git(repo, "checkout", "main")
+    write_and_stage(repo, "app.py", f"HEADER = 999\n{pad}TAIL = 1\n")
+    base_2 = commit(repo, "main updates header")
+    git(repo, "checkout", "feature")
+    git(repo, "rebase", "main")
+    git(repo, "update-index", "--chmod=+x", "script.py")
+    (repo / "script.py").chmod(0o755)
+    head_2 = commit(repo, "chmod script")
+    snap_2 = _capture(repo, tmp_path / "cap2", base_sha=base_2, head_sha=head_2)
+    keys_2 = _keys(snap_2)
+    assert keys_2["app.py"].neighborhood_sha256 != keys_1["app.py"].neighborhood_sha256
+    assert keys_2["script.py"].neighborhood_sha256 != keys_1["script.py"].neighborhood_sha256
+    result = _verify(_prior_from_keys(keys_1), snap_2)
+    assert (result.admitted, result.submitted, result.rejected) == ({}, 2, 2)
 def test_global_fail_closed_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = tmp_path / "repo"
     head = seed_feature_branch(repo, base={"a.py": "X = 1\n"}, feature={"a.py": "X = 2\n"})
@@ -157,6 +257,19 @@ def _decision(target_id: str, file: str, key: TargetCacheKey | None = None, stat
     return PriorTargetDecision(
         target_id=target_id, file=file, target_diff_sha256=key.target_diff_sha256 if key else "0" * 64,
         neighborhood_sha256=key.neighborhood_sha256 if key else "1" * 64, status=status, **overrides)
+def test_hard_denied_paths_fail_closed_even_with_exact_hashes(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    head = seed_feature_branch(
+        repo,
+        base={"auth/login.py": "TOKEN = 1\n", "auth.py": "KEY = 1\n", "plain.py": "VAL = 1\n"},
+        feature={"auth/login.py": "TOKEN = 2\n", "auth.py": "KEY = 2\n", "plain.py": "VAL = 2\n"},
+    )
+    base_sha = git(repo, "rev-parse", "main")
+    snap = _capture(repo, tmp_path / "cap", base_sha=base_sha, head_sha=head)
+    keys = _keys(snap)
+    assert set(keys) == {"auth.py", "auth/login.py", "plain.py"}
+    result = _verify(_prior_from_keys(keys), snap)
+    assert (result.reason, result.submitted, result.rejected, set(result.admitted)) == (None, 3, 2, {"plain.py"})
 def test_binary_already_decided_duplicate_and_mismatched_file_fail_closed(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     base: dict[str, str | bytes] = {"logo.bin": b"\x00\x01\x02\xff", "fmt.py": "A = 1\n", "dup.py": "B = 1\n",

@@ -57,8 +57,9 @@ def test_manifest_handshake_exchanges_callback_code_unchanged_or_cancels(monkeyp
     form_value = re.search(r"name='manifest' value='([^']*)'", pages[0])
     assert form_value is not None
     manifest = json.loads(html.unescape(form_value[1]))
-    assert (exchanged, manifest["default_events"], manifest["default_permissions"]["issues"], manifest["public"],
-            "App created" in pages[1]) == (["codeXYZ"], ["issue_comment", "workflow_run"], "write", False, True)
+    assert (exchanged, manifest["default_events"], manifest["default_permissions"]["issues"],
+            "App created" in pages[1]) == (["codeXYZ"], ["issue_comment", "workflow_run"], "write", True)
+    assert manifest["public"] is False
     monkeypatch.setattr("daydream.github_app.webbrowser.open", _browser(""))
     with pytest.raises(GitHubAppError, match="cancelled"):
         github_app.register_app_via_manifest(org=None)

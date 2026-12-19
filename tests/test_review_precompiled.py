@@ -5,9 +5,10 @@ import pytest
 
 from daydream import review_precompiled as rp
 from daydream.committed_review_model import LineRange, Side
-from daydream.committed_review_prompts import instruction_json
+from daydream.committed_review_prompts import DispatchPromptOptions, build_dispatch_instructions, instruction_json
 from daydream.git.snapshot import capture_source
 from daydream.json_utils import canonical_json
+from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.review_result import analyzed_subject
 from tests.harness.git_helpers import commit, git, init_repo, write_and_stage
 
@@ -169,3 +170,52 @@ def test_render_precompiled_blocks_scoping_dedup_and_strict_byte_budget() -> Non
     dup_verified = rp.VerifiedPrecompiledContext(blocks=(dup_a, dup_b), submitted=2, dropped=0, total_bytes=6,
                                                  sha256="0" * 64)
     assert len(rp.render_precompiled_blocks(dup_verified, ["a.py", "b.py"])) == 1
+
+
+def test_build_dispatch_instructions_static_prefix_for_precompiled_and_one_shot() -> None:
+    """Precompiled and one-shot flags emit static standing paragraphs before Review strategy and host token."""
+    base_opts = DispatchPromptOptions(
+        supplied=True, incremental_admission=False, focused_cross=False, advisory_hints=False,
+    )
+    base_text = build_dispatch_instructions("discovery", "Check correctness.", "a" * 32, base_opts)
+    assert "Precompiled repository context:" not in base_text
+    assert "One-shot dispatch:" not in base_text
+
+    enabled_opts = DispatchPromptOptions(
+        supplied=True,
+        incremental_admission=False,
+        focused_cross=False,
+        advisory_hints=False,
+        precompiled_context=True,
+        one_shot=True,
+    )
+    for kind in ("discovery", "challenge"):
+        first = build_dispatch_instructions(kind, "Check correctness.", "1" * 32, enabled_opts)
+        second = build_dispatch_instructions(kind, "Check correctness.", "2" * 32, enabled_opts)
+        prefix_first, sep, tail_first = first.partition(HOST_TOKEN_FRAMING_PREFIX)
+        prefix_second, _, _ = second.partition(HOST_TOKEN_FRAMING_PREFIX)
+        assert sep == HOST_TOKEN_FRAMING_PREFIX
+        assert prefix_first == prefix_second
+        assert tail_first.strip() == "1" * 32
+
+        precompiled_pos = prefix_first.index("Precompiled repository context:")
+        oneshot_pos = prefix_first.index("One-shot dispatch:")
+        strategy_pos = prefix_first.index("\nReview strategy:\n")
+        assert precompiled_pos < oneshot_pos < strategy_pos
+        assert "supporting selector" in prefix_first
+        assert "need_more_context" in prefix_first
+
+    batch_guidance = (
+        "When two or more read-only lookups are already known and independent, "
+        "request them in the same generation if your backend supports multiple "
+        "calls. For example, read a known interface and its known caller together. "
+        "Wait for a result before choosing a dependent path, range, search or "
+        "continuation cursor. Inspect every returned result before relying on it. "
+        "Submit structured_output alone."
+    )
+    cross_first = build_dispatch_instructions("cross_assignment", "Check correctness.", "1" * 32, base_opts)
+    cross_second = build_dispatch_instructions("cross_assignment", "Check correctness.", "2" * 32, base_opts)
+    assert cross_first.count(batch_guidance) == 1
+    assert cross_first.partition(HOST_TOKEN_FRAMING_PREFIX)[0] == cross_second.partition(HOST_TOKEN_FRAMING_PREFIX)[0]
+    for other_kind in ("discovery", "follow_up", "challenge"):
+        assert batch_guidance not in build_dispatch_instructions(other_kind, "Check correctness.", "1" * 32, base_opts)

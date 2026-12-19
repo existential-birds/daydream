@@ -79,8 +79,8 @@ def test_gold_requires_decisive_timely_evidence() -> None:
     with pytest.raises(GoldGateError):
         classify_tier({"fingerprint": "ab" * 32, "disposition": "accepted", "evidence": []})
     assert [classify_tier(_resolution(d, evidence_after_as_of=flag)) for d, flag in (
-        ("accepted", True), ("rejected", True), ("accepted", False), ("accepted", False))] == [
-        "silver", "silver", "gold", "gold"]
+        ("accepted", True), ("rejected", True), ("accepted", False))] == ["silver", "silver", "gold"]
+    assert classify_tier(_resolution("accepted")) == "gold"
 def test_duplicate_sibling_keys_raise() -> None:
     traj = {"trajectory_id": "s1", "session_id": "s1", "extra": {"subtrajectories": [
         {"trajectory_id": "s1:fix-0"}, {"trajectory_id": "s1:fix-0"}]}}

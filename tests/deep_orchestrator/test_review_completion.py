@@ -239,17 +239,20 @@ async def test_spent_challenge_exports_truthful_incomplete_coverage(
     report, exported = review.report(), review.load(partial)
     cause, summary = exported['terminal_result']['cause'], json.loads(
         (review.repo / '.daydream/deep/review-summary.json').read_text())
-    assert (exported['terminal_result']['analysis_state'], cause['code'], cause['owner'],
-            summary['counts']['claims']['unresolved'], summary['budget_stops'],
+    assert (exported['terminal_result']['analysis_state'], cause['code'], cause['owner'], cause['attempts'],
+            summary['counts']['claims'], summary['budget_stops'],
             [f['title'] for f in exported['findings']],
-            report.count(ALLOWANCE.format('<code>', '</code>')), '## Change summary' in report) == (
+            report.count(ALLOWANCE.format('<code>', '</code>')), '## Change summary' in report,
+            'Risk:' not in report) == (
         'incomplete', 'host_tool_budget_exhaustion', 'committed:challenge', 1,
-        {'host_tool_budget_exhaustion': 2}, [f'Route defect in {ROUTES[0]}'], 1, True)
+        {'proposed': 2, 'confirmed': 1, 'rejected': 0, 'unresolved': 1, 'duplicate': 0},
+        {'host_tool_budget_exhaustion': 2}, [f'Route defect in {ROUTES[0]}'], 1, True, True)
     assert review.post(partial) == 0
     (notice,) = (c.payload for c in fake_gh.calls('POST', REVIEWS))
     assert (notice['event'], len(notice['comments']),
             '**Review incomplete.**\n\n- challenge: host_tool_budget_exhaustion\n\n' in notice['body']) == (
         'COMMENT', 1, True)
+    assert notice['body'].count(ALLOWANCE.format('<code>', '</code>')) == 1
 @pytest.mark.parametrize('fault', ['absent-install', 'prior-install', 'staging'])
 async def test_failed_public_install_or_staging_keeps_the_prior_export(review: ReviewRun, fault: str) -> None:
     if fault == 'prior-install':
@@ -312,6 +315,8 @@ async def test_flow_failure_after_review_seals_it_unfinished(review:ReviewRun,ca
             'No confirmed findings.' in notice, 'used up its allowance' in panel + notice + rpt) == (
         ('incomplete', ['backend_failure']), 'pipeline', 'RuntimeError', True, ['Grounded defect'], True, True, False,
         False)
+    assert ('Review incomplete: 1 confirmed finding. Not finished: ' in panel,
+            'could not be read' not in notice) == (True, True)
 @pytest.mark.parametrize(('key', 'value'), [('file', '../api.py'), ('lens', 'wonder')])
 async def test_unusable_items_are_never_delivered(
     review: ReviewRun, fake_gh: FakeGitHubClient, capsys: pytest.CaptureFixture[str], key: str, value: str,
@@ -336,6 +341,7 @@ async def test_unusable_items_are_never_delivered(
         (posted,), result = fake_gh.calls('POST', REVIEWS), sealed['terminal_result']
         assert (posted.payload['event'], posted.payload['comments'], UNREADABLE in posted.payload['body']) == (
             'COMMENT', [], True)
+        assert 'Merged items are unusable; posting the review outcome without findings.' in panel
     else:
         data = review.load()
         result = data['terminal_result']
@@ -362,6 +368,28 @@ def _private_export(staging: Staging, panel: str) -> dict[str, Any]:
             'Terminal review finalization failed' in panel) == (True, ('complete', True),
                                                                  [('Grounded defect', 'inline', 2)], False)
     return result
+async def test_export_after_source_loss_reads_only_retained_bytes(
+    review: ReviewRun, capsys: pytest.CaptureFixture[str],
+) -> None:
+    lost, show = list[Path](), GitRepo.show
+
+    def retained_source_only(target: GitRepo, ref: str, path: str) -> bytes:
+        assert not (lost and target.root == review.repo), 'terminal export read live Git after source loss'
+        return show(target, ref, path)
+
+    review.patch.setattr(GitRepo, 'show', retained_source_only)
+    staging, store = _fail_after_challenge(review, lambda: lost.append(review.repo.rename(review.tmp / 'removed')))
+    assert await review.run() == 1
+    panel = collapse_panel_text(capsys)
+    result = _private_export(staging, panel)['terminal_result']
+    assert not review.output.exists()
+    assert 'is unavailable' in panel
+    (record,) = read_runs(store)
+    assert (record['outcome'], record['completeness']['terminal_review']) == ('failed', 'available')
+    findings = record['findings']['value']
+    assert [item['description'] for item in findings['items']] == ['Grounded defect']
+    assert findings['terminal_coverage'] == result
+    assert result['run_id'] == record['run_id']
 async def test_export_never_places_from_a_replacement_checkout(
     review: ReviewRun, capsys: pytest.CaptureFixture[str],
 ) -> None:

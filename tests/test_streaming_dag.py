@@ -70,6 +70,54 @@ def _make_schedule(review: Review, diff_path: Path, batches: list[tuple[str, ...
                     ReviewPlan(run_id=review.run_id, subject=review.subject,
                                change=ReviewChange(diff_path, list(review.files)), started=now), System1Hooks(None, {}),
                     Window(started=now, deadline=now + 120.0, tool_calls=calls, batches=batches))
+def _seed_batches(repo: Path, batch_sizes: list[int]) -> None:
+    base: dict[str, str | bytes] = {}
+    feature: dict[str, str | bytes] = {}
+    idx = 0
+    for b_idx, pad_lines in enumerate(batch_sizes):
+        for local in range(4):
+            name = f"b{b_idx:02d}_m{local:02d}.py"
+            base[name] = f"def helper_{idx}(x: int) -> int:\n    return x + 1\n"
+            pad = "".join(f"    v_{k} = x + {k}  # batch {b_idx} padding line {k:03d}\n" for k in range(pad_lines))
+            feature[name] = f"def helper_{idx}(x: int) -> int:\n{pad}    return x / 0\n"
+            idx += 1
+    seed_feature_branch(repo, base=base, feature=feature)
+def _tokens_by_rev(calls: list[dict[str, Any]]) -> dict[int, set[str]]:
+    tokens: dict[int, set[str]] = {}
+    for c in (x for x in calls if x["kind"] == "challenge"):
+        for cl in assignment_of(c["prompt"])["claims"]:
+            tokens.setdefault(int(cl["revision"]), set()).add(c["prompt"].split(" ", 1)[0])
+    return tokens
+async def test_streaming_micro_challenges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_batches(repo := tmp_path / "streaming_dag", [1, 1])
+    entered, pairs, sizes, revised = anyio.Event(), list[tuple[str, int]](), list[int](), [False]
+    async def disc_hook(_b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
+        if any(t["target_id"].startswith("b01_") for t in val["targets"]):
+            with anyio.fail_after(5.0):
+                await entered.wait()
+        return val
+    async def chal_hook(_b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
+        entered.set()
+        verdicts = val["verdicts"]
+        if verdicts and verdicts[0]["revision"] == 1:
+            sizes.append(len(verdicts))
+        pairs.extend((v["uid"], v["revision"]) for v in verdicts)
+        if not revised[0] and verdicts and verdicts[0]["revision"] == 1:
+            revised[0] = True
+            c0 = next(c for call in reviewer.calls if call["kind"] == "challenge"
+                      for c in call["work"]["claims"] if c["uid"] == verdicts[0]["uid"])
+            refs = [{k: r[k] for k in ("source_id", "basis", "source_range")} for r in c0["payload"]["evidence_refs"]]
+            verdicts[0] |= {"verdict": "rejected", "grounds": "Superseded."}
+            val["claims"] = [{"uid": c0["uid"], "revision": 1, "title": "Revised div0",
+                              "payload": {**c0["payload"], "claim": "Revised division.", "evidence_refs": refs}}]
+        return val
+    reviewer = Reviewer(claimed=lambda p: p.startswith("b00_"), hooks={"discovery": disc_hook, "challenge": chal_hook})
+    install(monkeypatch, reviewer)
+    value = sealed_of(await run_committed_review(request_for(repo, profile=_profile())))
+    tokens = _tokens_by_rev(reviewer.calls)
+    assert (entered.is_set(), value["terminal_result"]["analysis_state"], len(pairs), len(set(pairs)),
+            sorted(sizes), len(tokens[1]), len(tokens[2]), tokens[1] != tokens[2]) == (
+        True, "complete", 5, 5, [1, 3], 1, 1, True)
 async def test_lpt_order_and_overlapping_cross(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo, pad = tmp_path / "lpt_cross", "".join(f"    v_{k} = x + {k}  # pad {k:03d}\n" for k in range(25))
     imps = [f"from c{i - 1} import fn_{i - 1}\n" if i else "" for i in range(8)]

@@ -248,6 +248,44 @@ def test_local_capture_requires_materialized_skip_worktree_contents(
         captured.validate()
     assert (_source_state(repo), (repo / "visible/subject.py").read_bytes(), (repo / "support/helper.py").exists()) == (
         before, b"value = 2\n", False)
+
+
+def test_capture_allows_native_index_stat_refresh(
+    source: tuple[Path, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Allowed native Git inspection may refresh index stat/cache bytes without changing source."""
+    repo, base, head = source
+    before = _source_state(repo)
+    captured = capture_source(repo, tmp_path / "captured", base_sha=base, head_sha=head, local=True)
+    ls_files_calls = 0
+    real_run = GitRepo.run
+
+    def counting_run(self: GitRepo, *args: str, input: bytes | None = None, timeout: float | None = 30,
+                     retries: int = 0, check: str | None = None) -> subprocess.CompletedProcess[bytes]:
+        nonlocal ls_files_calls
+        if args and args[0] == "ls-files":
+            ls_files_calls += 1
+        return real_run(self, *args, input=input, timeout=timeout, retries=retries, check=check)
+
+    monkeypatch.setattr(GitRepo, "run", counting_run)
+    # Unchanged .git/index bytes skip spawning git ls-files on repeated validate() calls.
+    captured.validate()
+    captured.validate()
+    assert ls_files_calls == 0
+    inventory = git(captured.root, "ls-files", "-t", "-v", "--stage", "-z")
+    # Force an index stat refresh by touching mtime without altering bytes, then running git status.
+    subject = captured.root / "subject.py"
+    info = subject.stat()
+    os.utime(subject, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+    assert git(captured.root, "status", "--porcelain", env={"GIT_OPTIONAL_LOCKS": "1"}) == ""
+    assert (git(captured.root, "ls-files", "-t", "-v", "--stage", "-z"),
+            blob_bytes(captured.read("new", "subject.py"))[1]) == (inventory, b"value = 1\n")
+    captured.validate()
+    assert ls_files_calls == 1
+    captured.validate()
+    assert ls_files_calls == 1
+    captured.close()
+    assert (_source_state(repo), (repo / "subject.py").read_bytes()) == (before, b"value = 1\n")
 def _build_immutable_input(
     repo: Path, base: str, head: str, *, requested_base: str | None = None,
     bundle_sha256: str | None = None, kind: str = "exact",

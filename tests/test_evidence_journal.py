@@ -74,7 +74,9 @@ async def test_evidence_verify_reads_back_every_document(tmp_path: Path, capsys:
     code, out = _evidence(capsys, "unpack", record_path, unpacked)
     assert (code, json.loads(out)) == (0, {"run_dir": str(unpacked), "complete": True, "documents": 2})
     code, out = _evidence(capsys, "verify", unpacked)
-    assert (code, [d["trajectory_id"] for d in json.loads(out)["documents"]]) == (0, ["run", "run:reviewer"])
+    verified = json.loads(out)
+    assert (code, verified["complete"], [d["trajectory_id"] for d in verified["documents"]]) == (
+        0, True, ["run", "run:reviewer"])
     (tmp_path / "bad.jsonl").write_text("{not-json\n")
     for source, target in ((record_path, unpacked), (tmp_path / "bad.jsonl", tmp_path.resolve() / "unused-1"),
                            (tmp_path / "missing.jsonl", tmp_path.resolve() / "unused-2")):
