@@ -199,34 +199,74 @@ def _is_change(unit: _HunkUnit) -> bool:
     return unit[1] != unit[2]
 
 
+def _byte_reach(units: Sequence[_HunkUnit], max_bytes: int) -> list[int]:
+    prefix = [0]
+    for unit in units:
+        prefix.append(prefix[-1] + unit[3])
+    reach = [0] * len(units)
+    end = 0
+    for start in range(len(units)):
+        while end < len(units) and prefix[end + 1] - prefix[start] <= max_bytes:
+            end += 1
+        reach[start] = end
+    return reach
+
+
+def _first_changes(units: Sequence[_HunkUnit]) -> list[int]:
+    count = len(units)
+    changes = [count] * (count + 1)
+    for index in range(count - 1, -1, -1):
+        changes[index] = index if _is_change(units[index]) else changes[index + 1]
+    return changes
+
+
+def _suffix_feasible(units: Sequence[_HunkUnit], max_bytes: int) -> list[bool]:
+    """Whether units from each index onward can split into change-bearing groups within *max_bytes*."""
+    count = len(units)
+    reach, first_change = _byte_reach(units, max_bytes), _first_changes(units)
+    feasible, suffix = [False] * (count + 2), [0] * (count + 2)
+    feasible[count], suffix[count] = True, 1
+    for start in range(count - 1, -1, -1):
+        change = first_change[start]
+        if change < count:
+            limit = reach[start]
+            if change == start and units[start][3] > max_bytes:
+                limit = start + 1
+            feasible[start] = change + 1 <= limit and suffix[change + 1] > suffix[limit + 1]
+        suffix[start] = suffix[start + 1] + int(feasible[start])
+    return feasible
+
+
 def _group_end(
-    units: Sequence[_HunkUnit], start: int, max_bytes: int, desired: int, suffix_change: Sequence[bool],
+    units: Sequence[_HunkUnit], start: int, max_bytes: int, desired: int, feasible: Sequence[bool],
 ) -> tuple[int, int]:
     used, end, has_change = 0, start, False
+    last_valid: tuple[int, int] | None = None
     while end < len(units):
         size = units[end][3]
-        boundary = end > start and has_change and suffix_change[end]
-        if boundary and (used + size > max_bytes or used + size > desired):
-            break
+        if end > start and has_change and feasible[end]:
+            last_valid = (end, used)
+            if used + size > max_bytes or used + size > desired:
+                return end, used
+        elif last_valid is not None and used + size > max_bytes:
+            return last_valid
         used += size
         end += 1
         has_change = has_change or _is_change(units[end - 1])
-        if size > max_bytes and has_change and suffix_change[end]:
-            break
     return end, used
 
 
 def _chunk_units(units: Sequence[_HunkUnit], max_bytes: int) -> list[list[_HunkUnit]]:
     """Split into balanced contiguous groups within *max_bytes*, each holding a change when required."""
-    suffix_change = [False] * (len(units) + 1)
-    for index in range(len(units) - 1, -1, -1):
-        suffix_change[index] = suffix_change[index + 1] or _is_change(units[index])
+    feasible = _suffix_feasible(units, max_bytes)
+    if not feasible[0]:
+        return [list(units)]
     groups: list[list[_HunkUnit]] = []
     start, remaining = 0, sum(unit[3] for unit in units)
     while start < len(units):
         chunks_left = max(1, (remaining + max_bytes - 1) // max_bytes)
         desired = max(1, (remaining + chunks_left - 1) // chunks_left)
-        end, used = _group_end(units, start, max_bytes, desired, suffix_change)
+        end, used = _group_end(units, start, max_bytes, desired, feasible)
         groups.append(list(units[start:end]))
         remaining -= used
         start = end

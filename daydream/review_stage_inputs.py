@@ -123,15 +123,8 @@ class StageInputs:
         self, target_id: str, batches: list[list[str]], *, by_id: Mapping[str, ReviewTarget],
         isolated: frozenset[str],
     ) -> list[str] | None:
-        if not batches:
-            return None
-        batch: list[str] | None = batches[-1]
-        if not is_test_path(by_id[target_id].file) and not isolated.isdisjoint(batches[-1]):
-            batch = next((item for item in reversed(batches)
-                          if isolated.isdisjoint(item)), None)
-        if batch is not None and self._fits_batch([*batch, target_id], by_id=by_id, isolated=isolated):
-            return batch
-        return None
+        return next((batch for batch in reversed(batches)
+                     if self._fits_batch([*batch, target_id], by_id=by_id, isolated=isolated)), None)
 
     def _isolated_test_targets(self) -> frozenset[str]:
         sizes: dict[str, int] = {}

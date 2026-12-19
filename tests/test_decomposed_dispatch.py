@@ -23,6 +23,7 @@ from tests.test_committed_review import request_for, sealed_of
 from tests.test_deep_orchestrator import _profile_with_pipeline
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from daydream.committed_review_model import ReviewTarget
@@ -193,7 +194,7 @@ def _assert_chunk_target(target: ReviewTarget, text: str, path: str, *, limit: i
                 target.old_count, target.new_count)
 
 
-def _assert_contiguous_refs(chunks: list[tuple[ReviewTarget, str]], old_total: int, new_total: int) -> None:
+def _assert_contiguous_refs(chunks: Sequence[tuple[ReviewTarget, str]], old_total: int, new_total: int) -> None:
     for side, total in (("old", old_total), ("new", new_total)):
         ranges = sorted((ref.source_range.start, ref.source_range.end) for target, _ in chunks
                         for ref in target.source_options if ref.side == side and ref.source_range is not None)
@@ -296,6 +297,22 @@ def test_chunking_never_emits_context_only_targets(monkeypatch: pytest.MonkeyPat
             sum(target.new_count for target, _ in chunks)) == (2, 2)
 
 
+def test_chunking_keeps_trailing_context_within_byte_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(review_stage_inputs, "TARGET_MAX_BYTES", 100)
+    payload = ["-" + "a" * 38 + "\n", "+" + "b" * 8 + "\n", " " + "c" * 58 + "\n"]
+    diff = ("diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n"
+            f"@@ -1,2 +1,2 @@\n{''.join(payload)}")
+    chunks = [(target, text) for target, text in plan_targets(diff, ["f.py"]) if isinstance(target, HunkTarget)]
+    assert len(chunks) == 2
+    for target, text in chunks:
+        _assert_chunk_target(target, text, "f.py", limit=100)
+        assert any(line[:1] in {"-", "+"} for line in _chunk_payload(text))
+    assert [line for _, text in chunks for line in _chunk_payload(text)] == payload
+    assert [(target.old_start, target.old_count, target.new_start, target.new_count)
+            for target, _ in chunks] == [(1, 1, 0, 0), (2, 1, 1, 2)]
+    _assert_contiguous_refs(chunks, 2, 2)
+
+
 _LARGE_PROD = {
     f"src/m{i}.py": [f"VALUE_{j} = compute({j})  # production line {j}" for j in range(200)]
     for i in range(5)
@@ -335,6 +352,32 @@ def test_batches_cap_diff_and_isolate_oversized_test_files(tmp_path: Path) -> No
         {"tests/test_small.py": {"src/small.py"}})
     assert len(small_batches) == 1
     assert len(small_batches[0]) == len(small_inputs.targets)
+
+
+def test_batches_backfill_older_production_batch_when_newest_is_full(tmp_path: Path) -> None:
+    older = {f"a{i}.py": [f"VALUE_{j} = compute({j})  # production line {j}" for j in range(200)]
+             for i in range(3)}
+    newer = {
+        "c_big.py": [f"VALUE_{j} = compute({j})  # production line {j}" for j in range(100)],
+        "d.py": ["VALUE = 1"], "e.py": ["VALUE = 2"], "f.py": ["VALUE = 3"],
+    }
+    lines = {**older, "b_test.py": _LARGE_TEST_LINES, **newer, "z.py": ["VALUE = 4"]}
+    diff = "".join(_new_file_diff(name, body) for name, body in lines.items())
+    inputs, batches = _captured_batches(tmp_path, "backfill.patch", diff, list(lines), {})
+    target_files = {target.target_id: target.file for target in inputs.targets}
+    assert sorted(tid for batch in batches for tid in batch) == sorted(target_files)
+    assert all(len(batch) <= 4 for batch in batches)
+    assert max(sum(len(inputs.diffs[tid].encode()) for tid in batch) for batch in batches) <= BATCH_MAX_BYTES
+    test_targets = {tid for tid, path in target_files.items() if path == "b_test.py"}
+    test_batches = [batch for batch in batches if set(batch) & test_targets]
+    production = [batch for batch in batches if not set(batch) & test_targets]
+    assert len(test_batches) >= 2
+    assert all(set(batch) <= test_targets for batch in test_batches)
+    assert (len(batches), len(production)) == (4, 2)
+    assert production == [
+        ("a0.py", "a1.py", "a2.py", "z.py"),
+        ("c_big.py", "d.py", "e.py", "f.py"),
+    ]
 
 
 async def test_large_added_file_decomposes_within_batch_cap_and_local_phase_share(
