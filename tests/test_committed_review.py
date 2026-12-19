@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 import anyio
 import httpx
 import pytest
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from rich.console import Console
 
 from daydream import (
@@ -50,15 +51,26 @@ from daydream.git import github
 from daydream.git.models import GitError, SourceTooLargeError
 from daydream.git.repo import GitRepo, decode_diff
 from daydream.git.snapshot import inert_env
+from daydream.hooks import Hooks
 from daydream.host_tools import HostToolBinding, HostToolRejected
+from daydream.observability.config import ObservabilityConfig
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
 from daydream.review_dispatch_prompt import VIRTUAL_WORKSPACE_ROOT
+from daydream.review_enrichment_models import FileStat
+from daydream.review_enrichment_packets import (
+    EXCERPTS_MAX_BYTES,
+    FIELD_MAX_BYTES,
+    OTHER_FILES_SAMPLE,
+    cut,
+    diff_packet,
+)
 from daydream.review_output import render_committed_review
 from daydream.review_precompiled import PRECOMPILED_CONTEXT_LABEL, PrecompiledContextBlock
 from daydream.review_prior import PriorReviewDecisions, PriorTargetDecision, compute_target_cache_keys
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_result import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput, analyzed_subject
 from daydream.review_stage_inputs import StageInputs
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.run_record.stream import commit_run
 from daydream.run_spec import (
     EvidenceOptions,
@@ -401,6 +413,57 @@ async def test_concurrent_change_summary_orders_cancellation_priority_and_serial
         True, ["discovery", "challenge", "confidence", "risk", "summary"])
 
     await _assert_saturated_summary_priority(tmp_path, monkeypatch)
+
+
+def test_enrichment_diff_packet_waterfills_excerpts_and_samples_other_files() -> None:
+    """Packet excerpts water-fill the byte budget on UTF-8 boundaries; binaries and other-file counts stay exact."""
+    small_diff = "+x\n"
+    huge_two = "é" * 20_000
+    huge_three = "€" * 15_000
+    selected = [
+        FileStat(path="tiny.py", added_lines=1, removed_lines=0, binary=False),
+        FileStat(path="binary.bin", added_lines=0, removed_lines=0, binary=True),
+        FileStat(path="huge_two.py", added_lines=2, removed_lines=1, binary=False),
+        FileStat(path="huge_three.py", added_lines=3, removed_lines=2, binary=False),
+    ]
+    rest = [FileStat(path=f"other_{index:02d}.py", added_lines=1, removed_lines=1, binary=False)
+            for index in range(57)]
+    packet = diff_packet(
+        selected,
+        [*selected, *rest],
+        {"tiny.py": small_diff, "binary.bin": "+should-not-be-used\n",
+         "huge_two.py": huge_two, "huge_three.py": huge_three},
+    )
+    files = cast("list[dict[str, Any]]", packet["selected_files"])
+    assert [row["path"] for row in files] == ["tiny.py", "binary.bin", "huge_two.py", "huge_three.py"]
+    tiny, binary, two, three = files
+    assert (tiny["diff_excerpt"], tiny["truncated"]) == (small_diff, False)
+    assert (binary["diff_excerpt"], binary["truncated"]) == (None, False)
+    two_excerpt, three_excerpt = cast("str", two["diff_excerpt"]), cast("str", three["diff_excerpt"])
+    assert (two["truncated"], three["truncated"]) == (True, True)
+    sizes = [len(text.encode("utf-8")) for text in (small_diff, two_excerpt, three_excerpt)]
+    assert sum(sizes) <= EXCERPTS_MAX_BYTES
+    assert all(excerpt and set(excerpt) == {char}
+               for excerpt, char in ((two_excerpt, "é"), (three_excerpt, "€")))
+    assert abs(sizes[1] - sizes[2]) <= 3
+    assert packet["change"] == {
+        "total_files": 61, "more_files": 57, "total_added_lines": 63, "total_removed_lines": 60}
+    assert packet["other_files_sample"] == [f"other_{index:02d}.py" for index in range(OTHER_FILES_SAMPLE)]
+    assert packet["other_files_omitted"] == 7
+
+
+def test_enrichment_cut_keeps_utf8_boundaries_within_field_budget() -> None:
+    """Excerpt cutting respects FIELD_MAX_BYTES without splitting a multibyte character."""
+    assert cut("short") == "short"
+    text = "a" + "é" * 400
+    bounded = cut(text)
+    encoded = bounded.encode("utf-8")
+    assert text.startswith(bounded)
+    assert bounded
+    assert len(encoded) <= FIELD_MAX_BYTES
+    assert len(encoded) > FIELD_MAX_BYTES - len("é".encode())
+    assert set(bounded) == {"a", "é"}
+    assert cut("€" * 400) == "€" * (FIELD_MAX_BYTES // 3)
 
 
 async def test_spent_wall_clock_refuses_challenge_at_the_host_ledger(
@@ -1258,6 +1321,15 @@ def _assert_default_hosted_phases(value: dict[str, Any], result: CommittedReview
             {call["backend"].reasoning_effort for call in reviewer.calls}) == (expected, expected, {"high"})
 
 
+async def _assert_malformed_hosted_telemetry_refused(
+    request: CommittedReviewRequest, conflict: RunSpec, operator_policy: HostedReviewPolicy,
+) -> None:
+    malformed = replace(operator_policy, telemetry=cast("Any", {"trace_id": "not-a-telemetry-identity"}))
+    with pytest.raises(UnsupportedHostedPolicy,
+                       match="Hosted review telemetry must be a RunTelemetryIdentity or None"):
+        await run_committed_review(replace(request, spec=conflict, hosted_policy=malformed))
+
+
 @pytest.mark.parametrize("mode", ["complete", "caller-change", "interrupted"])
 async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy, mode: str,
@@ -1287,6 +1359,7 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
             telemetry=RunTelemetryIdentity(attempt_id="other-attempt")))
         with pytest.raises(ValueError, match="conflicting telemetry"):
             await run_committed_review(replace(request, spec=conflict))
+        await _assert_malformed_hosted_telemetry_refused(request, conflict, operator_policy)
     result = await run_committed_review(request)
     value = sealed_of(result)
     assert ({Path(call["cwd"]) for call in reviewer.calls}, list(operator_policy.private_base.rglob("*.py")),
@@ -1320,6 +1393,37 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     assert not commit_run(tmp_path / "store", output / "run-record.jsonl").committed
     # Teardown removes only the private Git storage.
     assert list((operator_policy.private_base / "immutable-inputs").iterdir()) == []
+
+
+async def test_committed_review_trace_root_uses_effective_hosted_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy,
+) -> None:
+    """The owned committed-review trace root seeds its trace ID from declared or planned telemetry."""
+    install(monkeypatch, Reviewer())
+    monkeypatch.setattr(PiBackend, "validate_hosted_policy", _readiness)
+    planned_trace = "fedcba9876543210fedcba9876543210"
+    for name, hosted_telemetry, planned_telemetry, expected_trace in (
+        ("hosted", TELEMETRY, None, TELEMETRY.trace_id),
+        ("planned", None, RunTelemetryIdentity(trace_id=planned_trace), planned_trace),
+    ):
+        repo = subject_repo(tmp_path / name)
+        exporter = InMemorySpanExporter()
+        hooks = Hooks(trace_exporters={"memory": lambda _config, target=exporter: target})
+        policy = replace(operator_policy, telemetry=hosted_telemetry, output_dir=tmp_path / name / "output",
+                         private_base=tmp_path / name / "private")
+        spec = RunSpec(models=ModelChoice(backend="pi"), evidence=EvidenceOptions(
+            observability=ObservabilityConfig(destinations=("memory",)), telemetry=planned_telemetry))
+        with bind_run_context(RunContext(InteractionPolicy(interactive=False), hooks=hooks)):
+            result = await run_committed_review(CommittedReviewRequest(
+                repo, git(repo, "rev-parse", "main"), spec=spec, hosted_policy=policy))
+        assert result.complete
+        spans = exporter.get_finished_spans()
+        root, = [span for span in spans if span.name == "daydream.run"]
+        assert root.context is not None
+        assert (format(root.context.trace_id, "032x"), (root.attributes or {})["daydream.flow"], root.parent) == (
+            expected_trace, "committed-review", None)
+        assert {format(context.trace_id, "032x") for span in spans
+                if (context := span.context) is not None} == {expected_trace}
 
 
 async def test_prepared_source_reuses_caller_isolated_repo_without_rebundling(
@@ -1639,6 +1743,10 @@ async def test_committed_review_one_shot_need_more_context_escalates_inline_to_m
     assert sealed["settings"]["one_shot"]["attempts"] == 2
     assert sealed["settings"]["one_shot"]["escalations"] == 2
     assert sealed["settings"]["one_shot"]["settled"] == 0
+    assert sealed["settings"]["one_shot"]["by_reason"] == {"need_more_context": 2}
+    summary = json.loads((repo / ".daydream/review-summary.json").read_text())
+    assert summary["runtime_telemetry"]["one_shot"] == {
+        "attempts": 2, "settled": 0, "escalations": 2, "by_reason": {"need_more_context": 2}}
 
     # Partial one-shot discovery + native_capacity on inline fallback re-plans only undecided targets without crashing.
     from daydream.host_tools import HostToolFatal  # noqa: PLC0415
@@ -1675,6 +1783,29 @@ async def test_committed_review_one_shot_need_more_context_escalates_inline_to_m
     assert (partial_sealed["terminal_result"]["analysis_state"], cap_hit) == ("complete", True)
     assert partial_sealed["terminal_result"]["targets"]["reviewed"] == 2
     await _assert_pooled_oneshot_continuation_and_scheduler_bounds(tmp_path, monkeypatch)
+
+
+async def test_one_shot_http_429_escalation_records_bounded_reason_and_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rate-limited one-shot attempt escalates with http_429 and breaks down counters by reason."""
+    from daydream.backends.openai_compat import OneShotConfig  # noqa: PLC0415
+
+    repo = subject_repo(tmp_path)
+    profile = _profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=40)
+    install(monkeypatch, Reviewer())
+    one_shot = OneShotConfig(
+        endpoint_url="https://api.example.test/v1", model="fast-model", provider="test-provider",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(429, json={"error": {"message": "slow down"}})),
+    )
+    res = await run_committed_review(request_for(repo, profile=profile, one_shot=one_shot))
+    sealed = sealed_of(res)
+    assert sealed["terminal_result"]["analysis_state"] == "complete"
+    assert (sealed["settings"]["one_shot"]["attempts"], sealed["settings"]["one_shot"]["escalations"],
+            sealed["settings"]["one_shot"]["by_reason"]) == (2, 2, {"http_429": 2})
+    summary = json.loads((repo / ".daydream/review-summary.json").read_text())
+    assert summary["runtime_telemetry"]["one_shot"] == {
+        "attempts": 2, "settled": 0, "escalations": 2, "by_reason": {"http_429": 2}}
 
 
 def _assert_pooled_oneshot_evidence(split: Path, sealed: dict[str, Any], sibling_denied: list[str]) -> None:

@@ -8,12 +8,13 @@ precedence: CLI global > ``[phases.<name>]`` > file global > the packaged table.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, Never
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints
+from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints, model_validator
 
 from daydream.config import PHASE_DEFAULT_EFFORT, PHASE_DEFAULT_MODELS
 from daydream.repo_config import PhaseSettings, RepoConfig
@@ -209,8 +210,24 @@ def _nonzero(value: str) -> str:
     return value
 
 
+_TRACEPARENT_PATTERN = r"^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$"
+_TRACEPARENT = re.compile(_TRACEPARENT_PATTERN)
+
+
+def _valid_traceparent(value: str) -> str:
+    if _TRACEPARENT.fullmatch(value) is None:
+        raise ValueError("traceparent must be a lowercase W3C version 00 traceparent")
+    _, trace_id, span_id, _flags = value.split("-")
+    if trace_id == "0" * 32:
+        raise ValueError("traceparent trace ID must be a non-zero 32-hex OTel trace ID")
+    if span_id == "0" * 16:
+        raise ValueError("traceparent parent span ID must be a non-zero 16-hex OTel span ID")
+    return value
+
+
 Label = Annotated[str, StringConstraints(min_length=1, max_length=256), AfterValidator(_label)]
 Sha256Hex = Annotated[str, StringConstraints(pattern=r"^[0-9a-fA-F]{64}$", to_lower=True)]
+TraceParent = Annotated[str, StringConstraints(pattern=_TRACEPARENT_PATTERN), AfterValidator(_valid_traceparent)]
 
 
 class ProducerProvenanceOverride(BaseModel):
@@ -231,7 +248,31 @@ class RunTelemetryIdentity(BaseModel):
     job_id: Label | None = None
     trace_id: Annotated[str, StringConstraints(pattern=r"^[0-9a-fA-F]{32}$", to_lower=True),
                         AfterValidator(_nonzero)] | None = None
+    traceparent: TraceParent | None = None
     producer: ProducerProvenanceOverride | None = None
+
+    @model_validator(mode="after")
+    def _trace_ids_agree(self) -> RunTelemetryIdentity:
+        if (self.trace_id is not None and self.traceparent is not None
+                and self.trace_id != self.traceparent.split("-")[1]):
+            raise ValueError("trace_id conflicts with traceparent trace ID")
+        return self
+
+    @property
+    def effective_trace_id(self) -> str | None:
+        """The explicit trace ID, else the validated traceparent trace ID."""
+        if self.trace_id is not None:
+            return self.trace_id
+        return None if self.traceparent is None else self.traceparent.split("-")[1]
+
+
+def effective_telemetry(
+    declared: RunTelemetryIdentity | None, planned: RunTelemetryIdentity | None,
+) -> RunTelemetryIdentity | None:
+    """Resolve hosted and planned telemetry identities, refusing conflicting explicit values."""
+    if declared is not None and planned is not None and declared != planned:
+        raise ValueError("conflicting telemetry identities on hosted_policy and spec.evidence")
+    return declared or planned
 
 
 @dataclass(frozen=True, kw_only=True)

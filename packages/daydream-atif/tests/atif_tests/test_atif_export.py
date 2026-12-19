@@ -123,6 +123,32 @@ async def test_export_embeds_forks_once_and_writes_flat_subagent_files(
     assert [path.name for path in earlier.iterdir()] == [next(iter(subagents))]  # nothing written beside it
 
 
+async def test_export_keeps_reasoning_and_cache_write_in_final_metrics_extra_for_harbor(
+    tmp_path: Path,
+) -> None:
+    """Harbor's strict validator accepts the seal only with reasoning/cache-write totals in extra."""
+    run_dir = tmp_path / "runs" / "run"
+    recorder = make_recorder(tmp_path, path=run_document_path(run_dir), session_id="run", artifact_run_dir=run_dir)
+    async with recorder, recorder.invocation(phase=DaydreamPhase.REVIEW) as invocation:
+        invocation.observe(UsageEvent(
+            "turn", TokenUsage(10, 2, cached_tokens=4, cache_creation_tokens=3, reasoning_tokens=1),
+            cost_usd=0.001, cost_source="reported", message_id="m1", model_name="model-a"))
+        observe_text_and_result(invocation, "reviewed")
+    root, subagents = _validated_export(run_dir, tmp_path / "export")
+    assert subagents == {}
+    metrics = root["final_metrics"]
+    assert set(metrics) <= {
+        "total_prompt_tokens", "total_completion_tokens", "total_cached_tokens",
+        "total_cost_usd", "total_steps", "extra"}
+    assert (metrics["total_prompt_tokens"], metrics["total_completion_tokens"], metrics["total_cached_tokens"]) == (
+        10, 2, 4)
+    assert metrics["extra"] == {"reasoning_tokens": 1, "cache_write_tokens": 3}
+    usage = load_model_usage_from_trajectory(tmp_path / "export" / "trajectory.json")
+    assert usage is not None
+    assert {model: (use.n_input_tokens, use.n_output_tokens, use.n_cache_tokens)
+            for model, use in usage.items()} == {"model-a": (10, 2, 4)}
+
+
 @pytest.mark.parametrize("damage", ["truncated", "resequenced", "appended", "resealed"])
 async def test_damaged_evidence_exports_as_partial_never_complete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str,

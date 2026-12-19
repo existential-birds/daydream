@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import anyio
 import httpx
@@ -29,6 +29,7 @@ from daydream.committed_review import (
 )
 from daydream.committed_review_prompts import instruction_json
 from daydream.config import DEFAULT_SYSTEM1_MODEL
+from daydream.evidence.lifecycle import TRACE_EVENT
 from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamPhase, DaydreamRunFlow, run_directory, run_document_path
 from daydream.evidence.recorder import EvidenceRecorder
 from daydream.first_message_context import claim_context, extract_claim_enclosing_source, preinlined_claim_blocks
@@ -145,6 +146,36 @@ def test_system1_config_environment_parsing_and_validation(caplog: pytest.LogCap
             invalid()
 
 
+def test_system1_config_malformed_bool_flags_warn_and_use_default(caplog: pytest.LogCaptureFixture) -> None:
+    """Malformed boolean env values log one bounded warning each and fall back to their false default."""
+    env = {"DAYDREAM_SYSTEM1_ENABLED": "maybe", "DAYDREAM_SYSTEM1_ZDR": " typo ",
+           "DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL": "2", "DAYDREAM_SYSTEM1_GATE_CROSS_ASSIGNMENT": "  ",
+           "DAYDREAM_SYSTEM1_FAST_REJECT_CLAIMS": "off"}
+    with caplog.at_level("WARNING", logger="daydream.system1_config"):
+        config = s1.System1Config.from_environment(env)
+    assert config == s1.System1Config()
+    messages = [record.getMessage() for record in caplog.records if record.name == "daydream.system1_config"]
+    assert sorted(messages) == sorted([
+        "daydream system1: invalid DAYDREAM_SYSTEM1_ENABLED='maybe' — using its default",
+        "daydream system1: invalid DAYDREAM_SYSTEM1_ZDR='typo' — using its default",
+        "daydream system1: invalid DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL='2' — using its default",
+    ])
+    caplog.clear()
+    secret = "sk-live-secret-token-0123456789"
+    with caplog.at_level("WARNING", logger="daydream.system1_config"):
+        leaky = s1.System1Config.from_environment(
+            {"DAYDREAM_SYSTEM1_IMPROVE_PREFILTER": f"{secret} " + "x" * 400})
+    assert leaky == s1.System1Config()
+    assert leaky.gates.improve_prefilter is False
+    (record,) = [entry for entry in caplog.records if entry.name == "daydream.system1_config"]
+    message = record.getMessage()
+    assert "invalid DAYDREAM_SYSTEM1_IMPROVE_PREFILTER=" in message
+    assert secret not in message
+    assert "x" * 400 not in message
+    assert "REDACTED" in message
+    assert len(message) < 256
+
+
 async def test_openrouter_decisions_wire_roundtrip_and_recorder_billing(tmp_path: Path) -> None:
     """Wire payload matches OpenRouter /api/alpha/decisions, parses every primitive and refusal, and bills."""
     captured: list[httpx.Request] = []
@@ -170,7 +201,17 @@ async def test_openrouter_decisions_wire_roundtrip_and_recorder_billing(tmp_path
     async with recorder:
         outcome = await client.evaluate({"ticket": "Double charge"}, questions, session_id="session-1234",
                                         phase=DaydreamPhase.CHALLENGE)
-    assert isinstance(outcome, s1.Decided)
+        assert isinstance(outcome, s1.Decided)
+        assert outcome.response.usage.cost_source == "reported"
+        assert recorder.usage.cost_sources == {"reported"}
+        estimated = s1.parse_decisions_response(
+            {"model": DEFAULT_SYSTEM1_MODEL, "answers": {"is_bug": _noul(0.5)},
+             "usage": {"input_tokens": 1000, "output_tokens": 0}},
+            {"is_bug": s1.NoulQuestion()}, request_model=DEFAULT_SYSTEM1_MODEL, latency_s=0.01)
+        assert estimated.usage.cost_source == "estimated"
+        assert estimated.usage.cost_usd == pytest.approx(0.000042)
+        s1.charge_usage_to_recorder(estimated.usage, phase=DaydreamPhase.REVIEW)
+    assert recorder.usage.cost_sources == {"reported", "estimated"}
     team, urgency = outcome.choice("team"), outcome.score("urgency")
     assert (outcome.noul("is_bug"), outcome.noul("refused_q"), outcome.noul("team"), outcome.choice("is_bug")) == (
         0.96, None, None, None)
@@ -185,6 +226,227 @@ async def test_openrouter_decisions_wire_roundtrip_and_recorder_billing(tmp_path
         {"type": "score", "criteria": ["Low", "Med", "High"], "instructions": "Urgency?"})
     billed = recorder.usage.phases[DaydreamPhase.CHALLENGE].usage()
     assert [billed[k] for k in ("prompt_tokens", "completion_tokens", "cost_usd")] == [476, 70, 0.000019992]
+
+
+async def test_system1_calls_emit_bounded_evidence_and_trace_events(tmp_path: Path) -> None:
+    """Every evaluated item emits one bounded system1_call phase event and matching trace event."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _s1_503() if _request(request)[1].get("mode") == "error" else _s1_response({"flag": _noul(0.2)})
+
+    q = {"flag": s1.NoulQuestion(instructions="Check")}
+    recorder = EvidenceRecorder(path=run_document_path(run_directory(tmp_path, "run-s1-events")), agent_model_name="",
+                                run_flow=DaydreamRunFlow.DEEP, target_dir=tmp_path, session_id="run-s1-events")
+    traces: list[tuple[str, dict[str, object]]] = []
+    token = TRACE_EVENT.set(lambda name, attrs: traces.append((name, dict(attrs))))
+    try:
+        async with recorder:
+            client = _s1_client(handler)
+            assert isinstance(await client.evaluate(
+                {"mode": "ok", "canary": "sk-secret-state-canary"}, q, phase=DaydreamPhase.CHALLENGE,
+                purpose="score"), s1.Decided)
+            outcomes = await client.evaluate_many(
+                [({"mode": "error"}, q), ({"mode": "ok"}, q)], phase=DaydreamPhase.REVIEW,
+                purpose="prefetch", record_usage=False)
+            assert isinstance(outcomes[0], s1.FallbackError)
+            assert outcomes[0].reason == "http_error"
+            with s1.purpose_scope("cross_gate"):
+                (cross_outcome,) = await client.evaluate_many([({"mode": "ok"}, q)])
+            assert isinstance(cross_outcome, s1.Decided)
+            tight = _s1_client(handler, max_request_tokens=10, max_question_tokens=5)
+            assert await tight.evaluate("x" * 100, q, purpose="triage") == s1.FallbackError("context_limit")
+            assert await _s1_client(handler, enabled=False).evaluate_many(
+                [("a", q), ("b", q)]) == [s1.FallbackError("disabled")] * 2
+            assert await _s1_client(handler, api_key=None).evaluate(
+                "a", q, purpose="dedup") == s1.FallbackError("missing_api_key")
+    finally:
+        TRACE_EVENT.reset(token)
+    calls = [cast("dict[str, Any]", event) for event in recorder.phase_event_summaries()
+             if event["event"] == "system1_call"]
+    assert [(e["phase"], e["metadata"]["purpose"], e["metadata"]["outcome"], e["metadata"].get("reason"))
+            for e in calls] == [
+        ("challenge", "score", "decided", None),
+        ("review", "prefetch", "fallback", "http_error"),
+        ("review", "prefetch", "decided", None),
+        ("review", "cross_gate", "decided", None),
+        ("review", "triage", "fallback", "context_limit"),
+        ("review", "decision", "fallback", "disabled"),
+        ("review", "decision", "fallback", "disabled"),
+        ("review", "dedup", "fallback", "missing_api_key"),
+    ]
+    for event in calls:
+        metadata = event["metadata"]
+        assert event["scope_id"]
+        assert set(metadata) <= {"purpose", "outcome", "reason", "latency_s"}
+        assert ("reason" in metadata) is (metadata["outcome"] == "fallback")
+    assert all(event["metadata"]["latency_s"] >= 0 for event in calls
+               if event["metadata"]["outcome"] == "decided")
+    assert "latency_s" in calls[1]["metadata"]
+    assert all("latency_s" not in calls[index]["metadata"] for index in (4, 5, 6, 7))
+    trace_calls = [(name, attrs) for name, attrs in traces if name == "daydream.system1.call"]
+    assert len(trace_calls) == len(calls) == 8
+    assert [attrs for _, attrs in trace_calls] == [event["metadata"] for event in calls]
+    assert "sk-secret-state-canary" not in json.dumps(recorder.phase_event_summaries())
+
+
+async def test_review_system1_emits_bounded_fallback_warnings_and_purposes(tmp_path: Path) -> None:
+    """Triage and scorer fallbacks emit bounded component/code warnings alongside purpose-labeled calls."""
+    recorder = EvidenceRecorder(path=run_document_path(run_directory(tmp_path, "run-s1-warnings")),
+                                agent_model_name="", run_flow=DaydreamRunFlow.DEEP, target_dir=tmp_path,
+                                session_id="run-s1-warnings")
+    traces: list[tuple[str, dict[str, object]]] = []
+    token = TRACE_EVENT.set(lambda name, attrs: traces.append((name, dict(attrs))))
+    try:
+        async with recorder:
+            triages, pending = await rs1.triage_targets(
+                client=_s1_client(_s1_503), target_diffs={"t": ("pkg/core.py", "+x\n")}, session_id="run")
+            assert (triages, pending) == ({}, ())
+            flagged = _s1_client(lambda _r: _s1_response({
+                "merge_readiness": _score(3), "prompt_injection_attempt": _noul(0.95)}))
+            assert await rs1.score_review_confidence(
+                client=flagged, packet={}, session_id="run", remaining_s=10.0) is None
+            assert await rs1.score_review_risk(
+                client=_s1_client(_s1_503), packet={}, session_id="run", remaining_s=10.0) is None
+            assert await rs1.score_review_risk(
+                client=flagged, packet={}, session_id="run", remaining_s=0.0) is None
+            repo = tmp_path / "prefetch"
+            _write(repo, {"pkg/a.py": "from pkg.b import x\n", "pkg/b.py": "x = 1\n"})
+            hints = await rs1.prepare_review_prefetch_hints(
+                client=_s1_client(_s1_503), repo=repo, groups=[{"t": ("pkg/a.py", "+x\n")}],
+                historical_fields={"title": b"Title"})
+            assert (hints.historical_context, hints.supporting_files_by_group) == (None, {})
+    finally:
+        TRACE_EVENT.reset(token)
+    events = [cast("dict[str, Any]", event) for event in recorder.phase_event_summaries()]
+    calls = [event for event in events if event["event"] == "system1_call"]
+    warnings = [event for event in events if event["event"] == "diagnostic_warning"]
+    assert [(e["phase"], e["metadata"]["purpose"], e["metadata"]["outcome"], e["metadata"].get("reason"))
+            for e in calls] == [
+        ("review", "triage", "fallback", "http_error"),
+        ("challenge", "score", "decided", None),
+        ("challenge", "score", "fallback", "http_error"),
+        ("review", "prefetch", "fallback", "http_error"),
+        ("review", "prefetch", "fallback", "http_error"),
+    ]
+    assert [(e["phase"], e["metadata"]["component"], e["metadata"]["code"]) for e in warnings] == [
+        ("review", "system1", "system1_http_error"),
+        ("challenge", "system1", "no_usable_answer"),
+        ("challenge", "system1", "system1_http_error"),
+        ("challenge", "system1", "budget_exhausted"),
+        ("review", "system1", "system1_http_error"),
+        ("review", "system1", "system1_http_error"),
+    ]
+    warning_traces = [(name, attrs) for name, attrs in traces if name == "daydream.diagnostic_warning"]
+    assert len(warning_traces) == len(warnings)
+    assert [attrs for _, attrs in warning_traces] == [event["metadata"] for event in warnings]
+
+
+async def test_review_system1_score_skips_classify_disabled_keyless_and_budget(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Disabled, keyless and budget-exhausted scorer skips warn with their actual cause and never call transport."""
+    recorder = EvidenceRecorder(path=run_document_path(run_directory(tmp_path, "run-s1-score-skips")),
+                                agent_model_name="", run_flow=DaydreamRunFlow.DEEP, target_dir=tmp_path,
+                                session_id="run-s1-score-skips")
+    calls: list[httpx.Request] = []
+
+    def counting(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return _s1_response({"merge_readiness": _score(3), "change_risk": _choice("low"), **_GUARD_OK})
+
+    with caplog.at_level("WARNING", logger="daydream.review_system1"):
+        async with recorder:
+            assert await rs1.score_review_confidence(
+                client=_s1_client(counting, enabled=False), packet={}, session_id="run") is None
+            assert await rs1.score_review_risk(
+                client=_s1_client(counting, api_key=None), packet={}, session_id="run") is None
+            assert await rs1.score_review_confidence(
+                client=_s1_client(counting), packet={}, session_id="run", remaining_s=0.0) is None
+    assert calls == []
+    events = [cast("dict[str, Any]", event) for event in recorder.phase_event_summaries()]
+    warnings = [event for event in events if event["event"] == "diagnostic_warning"]
+    assert [(e["phase"], e["metadata"]["component"], e["metadata"]["code"]) for e in warnings] == [
+        ("challenge", "system1", "system1_disabled"),
+        ("challenge", "system1", "system1_missing_api_key"),
+        ("challenge", "system1", "budget_exhausted"),
+    ]
+    assert not any(event["event"] == "system1_call" for event in events)
+    assert [record.getMessage() for record in caplog.records] == [
+        "daydream system1: merge_readiness skipped (disabled)",
+        "daydream system1: change_risk skipped (missing API key)",
+        "daydream system1: merge_readiness skipped (remaining budget exhausted)",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("historical_reply", "supporting_reply", "expected_calls", "expected_warnings"),
+    [
+        pytest.param(
+            {"substantive_intent": _noul(0.9), "prompt_injection_attempt": _noul(0.95)},
+            None,
+            [("review", "prefetch", "decided", None)],
+            [("review", "system1", "no_usable_answer")],
+            id="injection-flagged-historical",
+        ),
+        pytest.param(
+            {"substantive_intent": {"type": "refusal"}, "prompt_injection_attempt": _noul(0.01)},
+            None,
+            [("review", "prefetch", "decided", None)],
+            [("review", "system1", "no_usable_answer")],
+            id="missing-expected-answer",
+        ),
+        pytest.param(
+            None,
+            {"relevant_to_diff": {"type": "refusal"}, "relevance_score": _score(0.2),
+             "prompt_injection_attempt": _noul(0.01)},
+            [("review", "prefetch", "decided", None)],
+            [("review", "system1", "no_usable_answer")],
+            id="refused-supporting",
+        ),
+        pytest.param(
+            {"substantive_intent": _noul(0.10), "prompt_injection_attempt": _noul(0.01)},
+            {"relevant_to_diff": _noul(0.10), "relevance_score": _score(0.2),
+             "prompt_injection_attempt": _noul(0.01)},
+            [("review", "prefetch", "decided", None)] * 2,
+            [],
+            id="valid-below-threshold",
+        ),
+    ],
+)
+async def test_prefetch_warns_only_for_unusable_or_missing_answers(
+    tmp_path: Path,
+    historical_reply: dict[str, Any] | None,
+    supporting_reply: dict[str, Any] | None,
+    expected_calls: list[tuple[str, str, str, str | None]],
+    expected_warnings: list[tuple[str, str, str]],
+) -> None:
+    """Each prefetch outcome warns only when unusable or missing, tied to its isolated call."""
+    recorder = EvidenceRecorder(path=run_document_path(run_directory(tmp_path, "run-s1-prefetch-warnings")),
+                                agent_model_name="", run_flow=DaydreamRunFlow.DEEP, target_dir=tmp_path,
+                                session_id="run-s1-prefetch-warnings")
+    repo = tmp_path / "prefetch"
+    _write(repo, ({"pkg/a.py": "from pkg.b import one\n", "pkg/b.py": "one = 1\n"}
+                  if supporting_reply is not None else {"pkg/a.py": "value = 1\n"}))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        qkeys, _state = _request(request)
+        if qkeys == set(rs1.HISTORICAL_CONTEXT_QUESTIONS):
+            assert historical_reply is not None
+            return _s1_response(historical_reply)
+        assert qkeys == set(rs1.SUPPORTING_FILE_QUESTIONS)
+        assert supporting_reply is not None
+        return _s1_response(supporting_reply)
+
+    async with recorder:
+        hints = await rs1.prepare_review_prefetch_hints(
+            client=_s1_client(handler), repo=repo, groups=[{"t": ("pkg/a.py", "+x\n")}],
+            historical_fields={"title": b"Title"} if historical_reply is not None else {})
+    assert hints.supporting_files_by_group == {}
+    events = [cast("dict[str, Any]", event) for event in recorder.phase_event_summaries()]
+    calls = [event for event in events if event["event"] == "system1_call"]
+    assert [(e["phase"], e["metadata"]["purpose"], e["metadata"]["outcome"], e["metadata"].get("reason"))
+            for e in calls] == expected_calls
+    warnings = [event for event in events if event["event"] == "diagnostic_warning"]
+    assert [(e["phase"], e["metadata"]["component"], e["metadata"]["code"]) for e in warnings] == expected_warnings
 
 
 def _raise(exc: type[httpx.TransportError]) -> Handler:
@@ -370,6 +632,30 @@ async def test_target_triage_and_prefetch_hints_ranking_and_fail_open(tmp_path: 
     assert hints.work_advisory_hints(("t_core", "t_docs")) == advisory
     non_denied = {t: target_diffs[t] for t in ("t_docs", "t_core")}
     assert await rs1.triage_targets(client=_s1_client(_s1_503), target_diffs=non_denied) == ({}, ())
+
+
+@pytest.mark.parametrize("guard", [_noul(0.95), {"type": "refusal"}], ids=["injection-flagged", "refused"])
+async def test_target_triage_injection_or_refusal_warns_no_usable_answer(
+    tmp_path: Path, guard: dict[str, Any],
+) -> None:
+    """An injection-flagged or refused triage reply stays a high-priority triage and warns no_usable_answer."""
+    answers = _target_ans(non_behavioral=0.99, cross_file=0.0, tier="mechanical", risk=0.1)
+    answers["prompt_injection_attempt"] = guard
+    recorder = EvidenceRecorder(path=run_document_path(run_directory(tmp_path, "run-triage-warning")),
+                                agent_model_name="", run_flow=DaydreamRunFlow.DEEP, target_dir=tmp_path,
+                                session_id="run-triage-warning")
+    async with recorder:
+        triages, pending = await rs1.triage_targets(
+            client=_s1_client(lambda _r: _s1_response(answers)),
+            target_diffs={"t": ("pkg/core.py", "+x\n")}, session_id="run")
+    assert pending == ()
+    triage = triages["t"]
+    assert (triage.risk_score, triage.risk_tier, triage.injection_flagged, triage.fallback) == (
+        rs1.PRIORITY_MAX_RISK, "high_critical", True, False)
+    warnings = [cast("dict[str, Any]", event) for event in recorder.phase_event_summaries()
+                if event["event"] == "diagnostic_warning"]
+    assert [(e["phase"], e["metadata"]["component"], e["metadata"]["code"]) for e in warnings] == [
+        ("review", "system1", "no_usable_answer")]
 
 
 def test_fast_phase_spec_precedence_and_hosted_isolation() -> None:
@@ -816,10 +1102,53 @@ async def test_committed_review_system1_prefetch_claim_triage_and_routing(
     assert trajectory["final_metrics"]["total_prompt_tokens"] == 100 * len(s1_requests) == 1100
     assert {"system1-prefetch", "system1-challenge-triage"} <= {
         (ev.get("metadata") or {}).get("stage") for ev in trajectory["extra"].get("phase_events", [])}
+    summary = json.loads((repo / ".daydream/review-summary.json").read_text())
+    system1_summary = summary["runtime_telemetry"]["system1"]
+    scoped_calls = [ev for ev in trajectory["extra"]["phase_events"] if ev["event"] == "system1_call"]
+    assert scoped_calls
+    assert system1_summary["calls"] == len(scoped_calls) == len(s1_requests)
+    assert (system1_summary["prefetch"] > 0, system1_summary["challenge_triage"] > 0) == (True, True)
     # Every claim fast-rejected: no System 2 challenge, and the challenge phase still completes.
     reviewer = _review_agent(monkeypatch, claims_fn=lambda refs: _single_claims(refs)[:1])
     complete, sealed = await _sealed(CommittedReviewRequest(repo, base_sha, spec=spec))
     assert (complete, sealed["findings"], reviewer.kinds()) == (True, [], ["discovery"])
+
+
+async def test_committed_review_records_target_triage_fallback_evidence_and_summary(
+    single_repo: tuple[Path, str, str], monkeypatch: pytest.MonkeyPatch, workspaces_root: Path,
+) -> None:
+    """A target-triage fallback during staging is recorded in evidence and runtime telemetry, never dropped."""
+    repo, base_sha, _ = single_repo
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        qkeys, state = _request(request)
+        if qkeys == set(rs1.TARGET_TRIAGE_QUESTIONS) and state["path"] == "pkg/service.py":
+            return _s1_503()
+        return _s1_response(_single_answers(qkeys, state), tokens=100)
+
+    _setenv(monkeypatch, ENABLED="1", OPENROUTER_API_KEY="sk-or-test")
+    _patch_s1(monkeypatch, handler)
+    _review_agent(monkeypatch)
+    result = await run_committed_review(CommittedReviewRequest(repo, base_sha))
+    sealed = cast("dict[str, Any]", result.to_dict())
+    assert result.complete
+    events = _trajectory(workspaces_root, sealed["run_id"])["extra"]["phase_events"]
+    scoped_calls = [event for event in events if event["event"] == "system1_call"]
+    triage_calls = [event["metadata"] for event in scoped_calls
+                    if event["metadata"].get("purpose") == "triage"]
+    assert sorted((metadata["outcome"], metadata.get("reason") or "") for metadata in triage_calls) == [
+        ("decided", ""), ("fallback", "http_error")]
+    assert [(event["phase"], event["metadata"]) for event in events
+            if event["event"] == "diagnostic_warning"] == [
+        ("review", {"component": "system1", "code": "system1_http_error"})]
+    summary = cast("dict[str, Any]", result.summary)
+    telemetry = summary["runtime_telemetry"]
+    system1_summary = telemetry["system1"]
+    assert system1_summary["calls"] == len(scoped_calls) == len(requests)
+    assert (system1_summary["errors"], telemetry["warnings"]) == (
+        {"http_error": 1}, {"system1": {"system1_http_error": 1}})
 
 
 async def test_committed_review_system1_standalone_scorers_and_reviewer_fallback(
@@ -871,6 +1200,33 @@ async def test_committed_review_system1_standalone_scorers_and_reviewer_fallback
             sealed["risk"]["level"], sealed["risk"]["scorer"]) == (
         ["confidence", "risk"], 2, 1, model_scorer, "critical", model_scorer)
     assert not {"system1_confidence", "system1_risk"} & sealed["settings"].keys()
+    # Enabled standalone scorers without a key warn once per scorer and still fall back to the reviewer model.
+    monkeypatch.delenv("OPENROUTER_API_KEY")
+    sealed, judged = await review(0.02, confidence={"score": 1}, risk={"level": "high"})
+    assert (judged, requests, sealed["confidence"]["score"], sealed["confidence"]["scorer"],
+            sealed["risk"]["level"], sealed["risk"]["scorer"]) == (
+        ["confidence", "risk"], [], 1, model_scorer, "high", model_scorer)
+    events = _trajectory(workspaces_root, sealed["run_id"])["extra"]["phase_events"]
+    assert [(event["phase"], event["metadata"]) for event in events
+            if event["event"] == "diagnostic_warning"
+            and event["metadata"].get("code") == "system1_missing_api_key"] == [
+        ("challenge", {"component": "confidence", "code": "system1_missing_api_key"}),
+        ("challenge", {"component": "risk", "code": "system1_missing_api_key"})]
+    # A clean no-findings review still warns once when the enabled standalone confidence scorer has no key.
+    requests.clear()
+    _review_agent(monkeypatch)
+    clean = await run_committed_review(CommittedReviewRequest(
+        repo, base_sha, spec=RunSpec(models=ModelChoice(backend="pi", model="pi-full"))))
+    clean_sealed = cast("dict[str, Any]", clean.to_dict())
+    assert (clean.complete, clean_sealed["findings"], clean_sealed["confidence"]["score"],
+            clean_sealed["confidence"]["scorer"], requests) == (True, [], 5, model_scorer, [])
+    clean_events = _trajectory(workspaces_root, clean_sealed["run_id"])["extra"]["phase_events"]
+    assert [(event["phase"], event["metadata"]) for event in clean_events
+            if event["event"] == "diagnostic_warning"
+            and event["metadata"].get("component") == "confidence"] == [
+        ("challenge", {"component": "confidence", "code": "system1_missing_api_key"})]
+    assert cast("dict[str, Any]", clean.summary)["runtime_telemetry"]["warnings"] == {
+        "confidence": {"system1_missing_api_key": 1}}
 
 
 _DECOMPOSED_TARGETS = {
@@ -979,6 +1335,9 @@ async def test_committed_review_system1_decomposed_risk_order_fast_tier_and_cros
     cross_profile = assignment_of(cross["prompt"])["profile"]
     assert not any(key.startswith("system1_") for key in cross_profile)
     assert {"strategies", "native_contexts"}.isdisjoint(cross_profile)
+    summary = json.loads((repo / ".daydream/review-summary.json").read_text())
+    system1_summary = summary["runtime_telemetry"]["system1"]
+    assert (system1_summary["cross_gate"] >= 1, system1_summary["prefetch"] >= 1) == (True, True)
 
 
 async def test_committed_review_system1_all_skipped_pr_needs_no_review_work(
@@ -1004,6 +1363,10 @@ async def test_committed_review_system1_all_skipped_pr_needs_no_review_work(
         6, "system1_skipped", target["source_options"][:4])
     assert (decision["p_non_behavioral"], sealed["settings"]["assignment_policy"]["planned_assignments"]) == (
         pytest.approx(0.98004), 0)
+    assert result.summary is not None
+    summary = cast("dict[str, Any]", result.summary)
+    assert summary["counts"]["targets"]["system1_skipped"] == 1
+    assert summary["runtime_telemetry"]["system1"]["triage_skips"] == 1
 
 
 async def test_hosted_policy_fast_phase_overrides_and_env_fallback(

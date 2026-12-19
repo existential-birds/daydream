@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `ReviewSummary` schema version `2` (`review-summary.json`): phase `reasoning_tokens` and `cache_write_tokens`, target skip counts (`host_binary`, `host_non_behavioral`, `host_cached_unchanged`, `system1_skipped`) and `duplicate` claim counts, and a bounded, sanitized `runtime_telemetry` section with whole-review token totals and `cost_source` (`reported`/`estimated`/`mixed`/`none`), total and per-phase timing, cumulative retry backoff, observed streaming `ttft_ns` median/max, compaction count, one-shot escalation counts by bounded reason, a System 1 call/error/latency/triage summary, and redacted enrichment/System 1 warning codes. `System1Client` emits bounded `system1_call` evidence and `daydream.system1.call` span events; enrichment and System 1 failures emit `diagnostic_warning` events and redact logged exception text ([#2181](https://github.com/existential-birds/daydream/issues/2181)).
+- `StopRecord` optional lifecycle fields (`expired_stage`, `returncode`, `stdout_eof`, `lines`, `elapsed_s`) and `retry_suppressed` (`possibly_accepted`/`fatal_error`/`outage_circuit`), omitted from serialized JSON when unset so `SealedReview` version `3` output stays backward-compatible. `OutageCircuit` transitions emit identified `outage_circuit` phase/span events and retry waits emit `retry_backoff` evidence without raw monotonic timestamps ([#2181](https://github.com/existential-birds/daydream/issues/2181)).
+- `OneShotHttpBackend` honors finite non-negative provider-reported `usage.cost` (`cost_source: "reported"`) before falling back to static estimates, emits per-turn `generation` metadata (`response_status`, allowlisted redacted `response_headers`, `upstream_provider`, `sampling`) on 200 and non-200 responses without fabricating `ttft_ns`, classifies bounded escalation reasons, and adds `z-ai/glm-5.3-flash` fallback pricing ([#2181](https://github.com/existential-birds/daydream/issues/2181)).
+- OTLP run tracing honors `RunTelemetryIdentity.trace_id` through the owned provider's ID generator (root `parent` remains `None` and ambient context stays blocked) and optional explicit W3C `traceparent` remote parenting on a fresh context; committed reviews resolve the effective hosted telemetry before opening the trace, and attempt spans carry last-observed `daydream.ttft_ns`, `daydream.upstream_provider` and `daydream.response_status` ([#2181](https://github.com/existential-birds/daydream/issues/2181)).
+
+### Changed
+
+- `UsageLedger.usage()` and `FinalizedReview.usage`/headless `ReviewResult.usage` now include observed `reasoning_tokens` and `cache_write_tokens` (absent stays omitted, observed zero stays zero); evidence `final_metrics` keeps Harbor ATIF top-level totals and emits those totals in `final_metrics.extra` alongside folded-fork scope labels, preserving ATIF v1.7 validation ([#2181](https://github.com/existential-birds/daydream/issues/2181)).
+
 ## [0.57.0] - 2026-12-18
 
 ### Added

@@ -87,7 +87,7 @@ diff from an earlier run's `diff.patch`.
 | `analyzed` | `{base_sha, head_sha, merge_base_sha, diff_key, source_id}` for the captured comparison, or `null` before capture. `base_sha` is the requested base commit, `diff_key` the SHA-256 of the analysed diff and `source_id` `null` for a committed head. |
 | `reason_codes` | The sealed review's reason codes (why it is incomplete or failed). |
 | `findings` | The retained findings, each with its stable `item_uid` ([finding identity](extensions.md#finding-identity)), redacted as evidence is ([local evidence](observability.md#local-evidence)): credentials and the values of secret-named environment variables become markers. |
-| `usage` | The sealed review's `prompt_tokens`, `completion_tokens`, `cached_tokens`, `total_tokens` and `cost_usd`, each present when known and equal to the root evidence seal's totals; `{}` when no review was sealed. |
+| `usage` | The sealed review's `prompt_tokens`, `completion_tokens`, `cached_tokens`, `reasoning_tokens`, `cache_write_tokens`, `total_tokens` and `cost_usd`, each present when known and equal to the root evidence seal's totals (reasoning and cache-write totals live in `final_metrics.extra`); `total_tokens` is prompt plus completion when both are known; `{}` when no review was sealed. |
 
 ## Exit codes
 
@@ -137,7 +137,11 @@ same tag. `OUT_DIR` receives `ATIF-v1.7` files:
 
 An export writes nothing if any of its files is already in `OUT_DIR`. It exits 0 and prints
 the root path, 1 when the input is not readable evidence or an output file exists, and 2 on
-a usage error. An unfinished run's trajectories carry `extra.partial`. Daydream's CI exports
+a usage error. Root `final_metrics` keeps Harbor's ATIF top-level totals
+(`total_prompt_tokens`, `total_completion_tokens`, `total_cached_tokens`, `total_cost_usd`,
+`total_steps`); observed `reasoning_tokens` and `cache_write_tokens` totals stay in
+`final_metrics.extra` so Harbor's strict validator accepts them. An unfinished run's
+trajectories carry `extra.partial`. Daydream's CI exports
 complete, incomplete and cancelled offline reviews and checks every file with Harbor's
 trajectory validator and Harbor's usage reader, so an evidence change that breaks the
 export fails in its own pull request.

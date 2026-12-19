@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING, Annotated, Literal
 from pydantic import ConfigDict, Field
 
 import daydream
+from daydream import clock
 from daydream.backends.pi_hosted import HostedPhase
-from daydream.clock import parse_iso_timestamp
 from daydream.evidence.models import DaydreamPhase, LifecycleStatus
 from daydream.json_utils import atomic_write_bytes, atomic_write_json
 from daydream.redaction import redact_structured_text
@@ -34,6 +34,12 @@ from daydream.review_enrichment_models import (
     UnscoredConfidence,
 )
 from daydream.review_result import JsonObject, TerminalResult, validate_terminal_result
+from daydream.review_telemetry import (
+    USAGE_KEYS as _USAGE,
+    RuntimeTelemetry,
+    build_runtime_telemetry,
+    usage_values,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -50,7 +56,6 @@ SUMMARY_PHASES = {"review": DaydreamPhase.REVIEW, "arbiter": DaydreamPhase.CHALL
 # The [pipeline] profile keys that raise the allowance behind each exhaustion reason; the wall caps the time.
 _ALLOWANCE_KEYS = {"host_wall_budget_exhaustion": ("reviewer_investigation_budget_s", "review_wall_budget_s"),
                    "host_tool_budget_exhaustion": ("reviewer_tool_call_budget",)}
-_USAGE = ("prompt_tokens", "cached_tokens", "completion_tokens", "cost_usd")
 _STATUSES = frozenset(LifecycleStatus)
 type _Count = Annotated[int, Field(ge=0)] | None
 UNREADABLE_FINDINGS_LINE = "The findings could not be read after the review; the sealed result keeps them."
@@ -171,6 +176,8 @@ class _PhaseSummary(StrictModel):
     prompt_tokens: _Count
     cached_tokens: _Count
     completion_tokens: _Count
+    reasoning_tokens: _Count
+    cache_write_tokens: _Count
     cost_usd: Annotated[float, Field(ge=0)] | None
     wall_seconds: Annotated[float, Field(ge=0)] | None
 
@@ -207,7 +214,7 @@ class ReviewContext(StrictModel):
 class ReviewSummary(StrictModel):
     """One small summary of a sealed review; only this ``schema_version`` validates."""
 
-    schema_version: Literal[1] = 1
+    schema_version: Literal[2] = 2
     run_id: Annotated[str, Field(min_length=1)]
     result_schema_version: Literal[3] = 3
     daydream_version: Annotated[str, Field(min_length=1)]
@@ -218,6 +225,7 @@ class ReviewSummary(StrictModel):
     retries: JsonObject
     phases: dict[Literal["review", "arbiter"], _PhaseSummary]
     hosted_phases: dict[HostedPhase, _HostedPhaseSummary] | None = None
+    runtime_telemetry: RuntimeTelemetry
 
 
 class _PhaseEvent(StrictModel):
@@ -236,7 +244,7 @@ def _phase_intervals(events: Iterable[object], phase: str) -> list[tuple[datetim
     for raw in events:
         try:
             event = _PhaseEvent.model_validate(raw)
-            stamp = parse_iso_timestamp(event.timestamp)
+            stamp = clock.parse_iso_timestamp(event.timestamp)
         except ValueError:  # Malformed events, timestamps included, leave their scope unpaired.
             continue
         if event.phase == phase and (event.event == "phase_start" or event.status in _STATUSES):
@@ -265,16 +273,20 @@ def _hosted_phases(sealed: SealedReview) -> dict[str, object] | None:
 
 
 def _phases(models: ModelPolicy, recorder: EvidenceRecorder | None,
-            hosted: Mapping[str, object] | None) -> dict[str, object]:
-    events = [] if recorder is None else recorder.phase_event_summaries()
+            hosted: Mapping[str, object] | None, walls: Mapping[str, float | None]) -> dict[str, object]:
     resolved, phases = models.phase_settings(SUMMARY_PHASES), dict[str, object]()
     hosted_keys = {"review": "discovery", "arbiter": "challenge"}
+    root = recorder
+    while root is not None and root.parent is not None:
+        root = root.parent
+    root_ledger = None if root is None else root.usage
     for name, phase in SUMMARY_PHASES.items():
-        usage = {} if recorder is None or phase not in recorder.usage.phases else recorder.usage.phases[phase].usage()
+        ledger = None if root_ledger is None or phase not in root_ledger.phases else root_ledger.phases[phase]
+        usage = usage_values(ledger)
         spec = None if hosted is None else hosted.get(hosted_keys[name])
         provider = spec.get("provider") if isinstance(spec, dict) else None
-        phases[name] = {**resolved[name], "provider": provider, **{key: usage.get(key) for key in _USAGE},
-                        "wall_seconds": phase_wall_seconds(events, phase)}
+        phases[name] = {**resolved[name], "provider": provider, **{key: usage[key] for key in _USAGE},
+                        "wall_seconds": walls[name]}
     return phases
 
 
@@ -287,6 +299,8 @@ def build_review_summary(sealed: SealedReview, *, models: ModelPolicy, recorder:
     entries: list[AttemptRecord | HostStop] = [*sealed.attempts, *sealed.host_stops]
     stops = Counter(entry.stop.code for entry in entries
                     if entry.stop is not None and entry.stop.code in BUDGET_REASON_CODES)
+    events = [] if recorder is None else recorder.phase_event_summaries()
+    walls = {name: phase_wall_seconds(events, phase) for name, phase in SUMMARY_PHASES.items()}
     retried = None if recorder is None else Counter(
         str(FailureClass(str(summary["retry_failure_class"]))) for summary in recorder.invocation_summaries()
         if summary.get("phase") in SUMMARY_PHASES.values() and "retry_failure_class" in summary)
@@ -294,19 +308,24 @@ def build_review_summary(sealed: SealedReview, *, models: ModelPolicy, recorder:
     hosted = _hosted_phases(sealed)
     return ReviewSummary.model_validate({
         "run_id": sealed.run_id, "daydream_version": daydream.__version__,
-        "phases": _phases(models, recorder, hosted), "hosted_phases": hosted,
+        "phases": _phases(models, recorder, hosted, walls), "hosted_phases": hosted,
         "profile": {"name": settings.get("profile_name"), "source_kind": settings.get("profile_source"),
                     "digest": settings.get("profile_digest")},
         "terminal": terminal.model_dump(mode="json", include={"analysis_state", "pipeline_state", "reason_codes"}),
         "counts": {"assignments": policy.get("planned_assignments") if isinstance(policy, dict) else None,
                    "targets": {"planned": len(sealed.targets), "reviewed": statuses["reviewed"],
-                               "not_reviewed": statuses["not_reviewed"]},
+                               "not_reviewed": statuses["not_reviewed"],
+                               **{status: statuses[status] for status in (
+                                   "host_binary", "host_non_behavioral", "host_cached_unchanged", "system1_skipped")}},
                    "claims": {"proposed": len(sealed.claims),
-                              **{key: dispositions[key] for key in ("confirmed", "rejected", "unresolved")}},
+                              **{key: dispositions[key] for key in (
+                                  "confirmed", "rejected", "unresolved", "duplicate")}},
                    "findings": {"confirmed": len(sealed.findings), "delivered": delivered}},
         "budget_stops": {str(code): count for code, count in stops.items()},
         "retries": {"total": None if retried is None else retried.total(),
-                    "by_reason": None if retried is None else dict(retried)}}, strict=False)
+                    "by_reason": None if retried is None else dict(retried)},
+        "runtime_telemetry": build_runtime_telemetry(sealed, recorder, events, walls, statuses["system1_skipped"]),
+    }, strict=False)
 
 
 def write_committed_review_output(session: ArtifactSession | None, sealed: SealedReview, *, report_path: Path,

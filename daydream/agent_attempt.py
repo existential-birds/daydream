@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
@@ -44,12 +45,13 @@ from daydream.backends.driver import LifecycleCollector
 from daydream.backends.policy import display_shell_command
 from daydream.config import BUDGET_CLEANUP_GRACE_S
 from daydream.evidence.accumulator import accumulate
+from daydream.evidence.lifecycle import TRACE_EVENT
 from daydream.evidence.recorder import get_current_recorder
 from daydream.observability.spans import attempt_scope
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.retry import Closed, HalfOpen, classify_failure, plan_retry_delay, retry_hint
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
-from daydream.run_context import resolve_run_context
+from daydream.run_context import bind_attempt_phase, resolve_run_context
 from daydream.ui.stream import AgentDisplay
 
 if TYPE_CHECKING:
@@ -62,6 +64,7 @@ if TYPE_CHECKING:
     from daydream.evidence.models import DaydreamPhase
     from daydream.host_tools import HostToolBinding
     from daydream.prompt_budget import PreparedSanctionedInputs
+    from daydream.retry import RetrySuppression
 
 _logger = logging.getLogger(__name__)
 _WALL = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
@@ -79,6 +82,14 @@ def host_token(instructions: str | None) -> str | None:
     _, sep, tail = instructions.rpartition(f"\n{HOST_TOKEN_FRAMING_PREFIX}")
     token = tail.strip()
     return token if sep and token and "\n" not in tail.rstrip("\n") else None
+
+
+def _host_retry_suppression(host: HostToolBinding | None) -> RetrySuppression | None:
+    if host is None:
+        return None
+    if host.possibly_accepted:
+        return "possibly_accepted"
+    return "fatal_error" if host.fatal_error is not None else None
 
 
 def _retry_suffix(call: Call, remaining: int | None) -> str:
@@ -149,6 +160,7 @@ class AttemptLadder:
         self.last_error: BaseException | None = None
         self.lifecycle = LifecycleCollector(attempt=0, started_at=0.0)  # inactive until the first dispatch
         self.retry_class: str | None = None
+        self.retry_suppressed: RetrySuppression | None = None
         self.stop: StopRecord | None = None
         self.output = self._fresh()
 
@@ -156,16 +168,19 @@ class AttemptLadder:
         return AttemptOutput(self.call.committed, not isinstance(self.call.request.output, TextOutput))
 
     def _record_stop(self, code: ReasonCode) -> StopRecord:
-        return self.call.budget.stop(code, error=self.last_error, progress=self.lifecycle.snapshot())
+        return self.call.budget.stop(code, error=self.last_error, progress=self.lifecycle.snapshot(),
+                                     retry_suppressed=self.retry_suppressed)
 
     async def run(self) -> AgentOutcome:
         budget, code = self.call.budget, None
         for attempt in range(self.policy.attempts + 1):
             self.output, self.stop, budget.stopped = self._fresh(), None, None
+            self.retry_suppressed = None
             remaining = budget.remaining_after_refund(self.pending_refund)
             if (code := self._refusal(remaining)) is not None:
                 break
-            retry, code = await self._run_attempt(attempt)
+            with bind_attempt_phase(self.call.phase):
+                retry, code = await self._run_attempt(attempt)
             if not retry:
                 break
         if code is not None and self.stop is None:  # a stop before any attempt dispatched
@@ -208,7 +223,8 @@ class AttemptLadder:
         if isinstance(primary, asyncio.CancelledError) and budget.stopped is None:
             self._record_stop(ReasonCode.INTERRUPTION)
         elif isinstance(primary, Exception) and budget.stopped is None:
-            budget.fail(observed_failure(primary, self.call.host_tools), progress=self.lifecycle.snapshot())
+            budget.fail(observed_failure(primary, self.call.host_tools), progress=self.lifecycle.snapshot(),
+                        retry_suppressed=self.retry_suppressed)
         try:
             display.finish()
         except Exception as exc:
@@ -309,7 +325,6 @@ class AttemptLadder:
     async def _abort(self, code: ReasonCode, scope: EventStreamScope, observers: Observers,
                      display: AgentDisplay) -> None:
         """Describe the stop when observed, then close within a shielded grace that keeps the partial result."""
-        self.stop = self._record_stop(code)
         self.call.close_authority()
         # Stamp the turn before aclose(): a hung subprocess can block the close until the grace fires.
         observers.attempt.abort(code)
@@ -319,6 +334,9 @@ class AttemptLadder:
         if cleanup.cancel_called:
             _logger.warning("post-expiry cleanup exceeded its %ss grace; continuing with the captured partial result",
                             BUDGET_CLEANUP_GRACE_S)
+        # Cleanup may record expiry and final observations; freeze them before describing the stop.
+        self.lifecycle.finalize()
+        self.stop = self._record_stop(code)
         await display.aborted(code)
 
     async def _recover(self, exc: Exception, attempt: int,
@@ -329,8 +347,11 @@ class AttemptLadder:
         self.last_error = observed_failure(exc, host)
         decision = classify_failure(exc)
         # A terminal host failure, or a callback that may have installed state, is never replayed.
-        cap = 0 if host is not None and (host.possibly_accepted or host.fatal_error is not None) else min(
-            self.policy.attempts, getattr(exc, "max_retries", self.policy.attempts))
+        normal_cap = min(self.policy.attempts, getattr(exc, "max_retries", self.policy.attempts))
+        host_suppression = _host_retry_suppression(host)
+        cap = 0 if host_suppression is not None else normal_cap
+        if host_suppression is not None and decision.retries_allowed and attempt < normal_cap:
+            self.retry_suppressed = host_suppression
         # A completed turn that only lacks its output is the provider answering, not an outage.
         completed = getattr(exc, "reason_code", None) == "missing_output"
         if completed:
@@ -344,6 +365,19 @@ class AttemptLadder:
         self.retry_class = decision.failure_class.value
         return "retry"
 
+    def _record_retry_backoff(self, attempt: int, delay: float, exc: Exception) -> None:
+        """Record the planned retry wait as bounded local evidence and an active-span event."""
+        delay_s = round(delay, 3)
+        metadata = {"delay_s": delay_s, "attempt": attempt + 1,
+                    "failure_class": classify_failure(exc).failure_class.value}
+        if (recorder := get_current_recorder()) is not None:
+            with suppress(Exception):  # recording never interrupts retry recovery
+                recorder.emit_phase_event(self.call.phase, "retry_backoff", scope_id=recorder.next_id("event"),
+                                          metadata=metadata)
+        if (record := TRACE_EVENT.get()) is not None:
+            with suppress(Exception):  # recording never interrupts retry recovery
+                record("daydream.retry.backoff", {f"daydream.retry.{key}": value for key, value in metadata.items()})
+
     async def _backoff(self, exc: Exception, attempt: int, cap: int, display: AgentDisplay, *, completed: bool) -> bool:
         """Pass the outage circuit, wait the planned delay, and pass it again; False re-raises."""
         budget, circuit = self.call.budget, self.context.outage_circuit
@@ -351,6 +385,7 @@ class AttemptLadder:
         opened_here = not (completed or (allowed and isinstance(state, HalfOpen))) and (
             circuit.record_failure(clock.monotonic()))
         if not allowed:
+            self.retry_suppressed = "outage_circuit"
             return False
         hint = retry_hint(exc)
         delay = plan_retry_delay(self.policy, attempt=attempt, deadline_remaining_s=budget.remaining_s(), hint=hint)
@@ -361,9 +396,13 @@ class AttemptLadder:
         await display.retry(f"Backend error ({type(exc).__name__}), retrying attempt {attempt + 2}/{cap + 1} "
                             f"after {delay:.1f}s{note}...")
         display.discard()
+        self._record_retry_backoff(attempt, delay, exc)
         await anyio.sleep(delay)
         # A sibling may have opened the circuit during backoff; a granted half-open probe is not consumed twice.
-        return opened_here or not isinstance(state, Closed) or circuit.admit_retry(clock.monotonic())[0]
+        if opened_here or not isinstance(state, Closed) or circuit.admit_retry(clock.monotonic())[0]:
+            return True
+        self.retry_suppressed = "outage_circuit"
+        return False
 
     def _outcome(self) -> AgentOutcome:
         output, request = self.output, self.call.request

@@ -38,6 +38,7 @@ from daydream.system1 import (
     System1Client,
     System1Config,
     TargetDiffs,
+    emit_diagnostic_warning,
     usable,
     with_injection_guard,
 )
@@ -292,8 +293,13 @@ async def triage_targets(
     scored = {tid: ({"path": path, "diff": diff}, TARGET_TRIAGE_QUESTIONS)
               for tid, (path, diff) in target_diffs.items() if tid not in triages}
     has_recorder = get_current_recorder() is not None
-    outcomes = await client.evaluate_many(list(scored.values()), session_id=session_id, record_usage=has_recorder)
+    outcomes = await client.evaluate_many(list(scored.values()), session_id=session_id, purpose="triage",
+                                          record_usage=has_recorder)
     triages |= {tid: _target_triage(outcome) for tid, outcome in zip(scored, outcomes, strict=True)}
+    for tid, outcome in zip(scored, outcomes, strict=True):
+        if triages[tid].fallback or triages[tid].injection_flagged:
+            code = f"system1_{outcome.reason}" if isinstance(outcome, FallbackError) else "no_usable_answer"
+            emit_diagnostic_warning(DaydreamPhase.REVIEW, "system1", code)
     pending = () if has_recorder else tuple(o.response.usage for o in outcomes if not isinstance(o, FallbackError))
     return (triages if any(not t.fallback for t in triages.values()) else {}), pending
 
@@ -307,6 +313,16 @@ def _historical_hint(outcomes: Mapping[str, DecisionOutcome]) -> dict[str, JsonV
     return {"advisory": advisory, "fields": {
         name: {"substantive": p >= HISTORICAL_SUBSTANTIVE_THRESHOLD, "probability": round(p, 4)}
         for name, p in scores.items()}}
+
+
+def _emit_prefetch_warning(outcome: DecisionOutcome, answer_key: str) -> None:
+    if isinstance(outcome, FallbackError):
+        code = f"system1_{outcome.reason}"
+    elif (decided := usable(outcome)) is None or decided.noul(answer_key) is None:
+        code = "no_usable_answer"
+    else:
+        return
+    emit_diagnostic_warning(DaydreamPhase.REVIEW, "system1", code)
 
 
 async def prepare_review_prefetch_hints(
@@ -329,10 +345,14 @@ async def prepare_review_prefetch_hints(
     items += [({"changed_files": excerpts[idx][0], "diff_excerpt": excerpts[idx][1], "supporting_file": candidate.path,
                 "relation": candidate.relation, "supporting_preview": candidate.preview}, SUPPORTING_FILE_QUESTIONS)
               for idx, candidate in slots]
-    outcomes = iter(await client.evaluate_many(items, session_id=session_id))
-    historical_hint = _historical_hint({name: next(outcomes) for name in historical})
+    outcomes = iter(await client.evaluate_many(items, session_id=session_id, purpose="prefetch"))
+    historical_outcomes = {name: next(outcomes) for name in historical}
+    for outcome in historical_outcomes.values():
+        _emit_prefetch_warning(outcome, "substantive_intent")
+    historical_hint = _historical_hint(historical_outcomes)
     ranked: dict[int, list[tuple[float, float, SupportingCandidate]]] = {}
     for (idx, candidate), outcome in zip(slots, outcomes, strict=True):
+        _emit_prefetch_warning(outcome, "relevant_to_diff")
         decided = usable(outcome)
         if decided and (p := decided.noul("relevant_to_diff")) is not None and p >= SUPPORTING_RELEVANCE_THRESHOLD:
             score = decided.score("relevance_score")
@@ -344,20 +364,39 @@ async def prepare_review_prefetch_hints(
     return ReviewPrefetchHints(historical_hint, supporting, target_triages or {})
 
 
+def _score_skip_warning(client: System1Client) -> tuple[str, str]:
+    """The diagnostic warning code and log reason when a scorer client is unavailable."""
+    config = client.config.client
+    if not config.enabled:
+        return "system1_disabled", "disabled"
+    if not config.api_key:
+        return "system1_missing_api_key", "missing API key"
+    return "budget_exhausted", "remaining budget exhausted"
+
+
 async def _score_review(client: System1Client, packet: Mapping[str, object], questions: Mapping[str, DecisionQuestion],
                         *, session_id: str | None, remaining_s: float | None) -> tuple[
                             ScoreAnswer | ChoiceAnswer, dict[str, JsonValue]] | None:
     """One standalone review-level scorer: ``(answer, sealed_meta)`` or ``None`` when skipped or unusable."""
     label = next(iter(questions))
     if (ready := client.with_remaining_budget(remaining_s)) is None:
-        logger.warning("daydream system1: %s skipped (remaining budget exhausted)", label)
+        code, reason = _score_skip_warning(client)
+        logger.warning("daydream system1: %s skipped (%s)", label, reason)
+        emit_diagnostic_warning(DaydreamPhase.CHALLENGE, "system1", code)
         return None
-    outcome = await ready.evaluate(packet, questions, phase=DaydreamPhase.CHALLENGE, session_id=session_id)
+    outcome = await ready.evaluate(packet, questions, phase=DaydreamPhase.CHALLENGE, session_id=session_id,
+                                   purpose="score")
     decided = usable(outcome)
     answer = None if decided is None else decided.choice(label) or decided.score(label)
     if decided is None or answer is None:
-        reason = outcome.reason if isinstance(outcome, FallbackError) else "refused, injection-flagged or missing"
-        logger.warning("daydream system1: %s unusable (%s)", label, reason)
+        log_reason: str
+        if isinstance(outcome, FallbackError):
+            log_reason = outcome.reason
+            code = f"system1_{outcome.reason}"
+        else:
+            log_reason, code = "refused, injection-flagged or missing", "no_usable_answer"
+        logger.warning("daydream system1: %s unusable (%s)", label, log_reason)
+        emit_diagnostic_warning(DaydreamPhase.CHALLENGE, "system1", code)
         return None
     meta: dict[str, JsonValue] = {"model": decided.response.model,
                                   "injection_probability": decided.noul(INJECTION_QUESTION_KEY),

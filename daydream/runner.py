@@ -217,7 +217,7 @@ async def _traced(resolved: _Resolved, private_base: Path | None) -> int:
     spec = resolved.spec
     observability = spec.evidence.observability or resolve_observability_config()
     async with trace_run(observability, resolve_run_context().hooks.trace_exporters,
-                         flow=flow_label(spec.mode)) as observed:
+                         flow=flow_label(spec.mode), telemetry=spec.evidence.telemetry) as observed:
         observed.attrs({"daydream.run_mode": type(spec.mode).__name__})
         result = await _reported(_owned(resolved, private_base))
         observed.finish(result)

@@ -166,6 +166,18 @@ def valid_duration_ms(value: object) -> float | None:
     return ms if math.isfinite(ms) and 0 <= ms <= (2**63 - 1) / 1_000_000 else None
 
 
+def valid_ttft_ns(value: object) -> int | None:
+    """*value* as bounded, finite, non-negative integer nanoseconds, else ``None``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if value < 0:
+        return None
+    ns = round(value) if isinstance(value, float) else value
+    return ns if ns <= (2**63) - 1 else None
+
+
 def step_generation(event: TurnEndEvent) -> JsonObject | None:
     """The turn's redacted ``extra.generation``: native metadata, finite sampling and host defaults."""
     data = json_safe(dict(event.generation or {}))
@@ -218,6 +230,17 @@ class Turn:
             "observation": {"results": list(self.results)} if self.results else None,
             "metrics": self.metrics, "llm_call_count": int(active), "extra": {**extra, **copy.deepcopy(self.extra)}}
         return redact_step({key: value for key, value in step.items() if value is not None})
+
+
+@dataclass
+class InFlight:
+    """A started tool: its open turn, or the index of the step that turn closed into."""
+
+    turn: Turn | None
+    span: object
+    started_at: str
+    started_ns: int  # monotonic clock at start: the fallback duration
+    closed_index: int = -1
 
 
 def diagnostic_record(event: DiagnosticEvent) -> JsonObject:

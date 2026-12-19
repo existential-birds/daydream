@@ -16,7 +16,9 @@ from opentelemetry.trace import Link, SpanContext, TraceFlags, TraceState
 
 from daydream.observability.config import ObservabilityConfig
 from daydream.observability.exporters import honeyhive_exporter, langsmith_exporter, otlp_exporter
-from tests.harness.otlp import attributes, otlp_collector
+from daydream.observability.spans import step_scope, trace_run
+from daydream.run_spec import RunTelemetryIdentity
+from tests.harness.otlp import attributes, kind_of, otlp_collector
 
 if TYPE_CHECKING:
     from opentelemetry.util.types import Attributes
@@ -161,3 +163,44 @@ def test_wire_preserves_identity_order_and_fields(monkeypatch: pytest.MonkeyPatc
     assert wires[-1]["droppedAttributesCount"] == 2
     assert [dict(span.attributes or {}) for span in originals] == before
     assert attrs.dropped == events.dropped == links.dropped == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("telemetry", "expected_parent", "expected_flags"),
+    [
+        pytest.param(RunTelemetryIdentity(trace_id="0123456789abcdef0123456789abcdef"), None, (257, 257),
+                     id="trace-id"),
+        pytest.param(RunTelemetryIdentity(traceparent="00-0123456789abcdef0123456789abcdef-0011223344556677-01"),
+                     "0011223344556677", (769, 257), id="sampled"),
+        pytest.param(RunTelemetryIdentity(traceparent="00-0123456789abcdef0123456789abcdef-0011223344556677-ff"),
+                     "0011223344556677", (771, 259), id="sampled-random-flags"),
+        pytest.param(RunTelemetryIdentity(traceparent="00-0123456789abcdef0123456789abcdef-0011223344556677-00"),
+                     None, None, id="unsampled"),
+    ],
+)
+async def test_owned_run_wire_identity_preserves_caller_trace_and_remote_parent(
+    monkeypatch: pytest.MonkeyPatch, telemetry: RunTelemetryIdentity, expected_parent: str | None,
+    expected_flags: tuple[int, int] | None,
+) -> None:
+    trace_hex = "0123456789abcdef0123456789abcdef"
+    with otlp_collector() as receiver:
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", receiver.base_url + "/v1/traces")
+        async with trace_run(ObservabilityConfig(destinations=("otlp",)), flow="review",
+                             telemetry=telemetry) as root:
+            with step_scope("wire-child") as child:
+                child.finish()
+            root.finish()
+    if expected_flags is None:
+        assert receiver.requests == []
+        assert receiver.spans == []
+        return
+    [root_wire] = kind_of(receiver.spans, "run")
+    [child_wire] = [span for span in receiver.spans if span["name"] == "daydream.step.wire-child"]
+    assert _hex(root_wire["traceId"]) == _hex(child_wire["traceId"]) == trace_hex
+    assert _hex(child_wire["parentSpanId"]) == _hex(root_wire["spanId"])
+    if expected_parent is None:
+        assert "parentSpanId" not in root_wire
+    else:
+        assert _hex(root_wire["parentSpanId"]) == expected_parent
+    assert (root_wire["flags"], child_wire["flags"]) == expected_flags

@@ -296,10 +296,11 @@ hosted `output_dir`. The `deep` flow hands the same value to an embedder's resul
 failed. A build or write failure is handled as a failed sealed-result write. The summary
 calls no model and never changes the sealed payload.
 
-[`review_output.py`](../daydream/review_output.py) owns the strict `ReviewSummary`
-schema; only `schema_version` `1` validates. Every value comes from evidence the run
-retained. A value that was not recorded is `null`, never `0`; without a recorder every
-evidence-derived value is `null`.
+[`review_output.py`](../daydream/review_output.py) and
+[`review_telemetry.py`](../daydream/review_telemetry.py) own the strict `ReviewSummary`
+schema; only `schema_version` `2` validates (against a sealed `result_schema_version` `3`
+result). Every value comes from evidence the run retained. A value that was not recorded is
+`null`, never `0`; without a recorder every evidence-derived value is `null`.
 
 | Field | Source |
 |---|---|
@@ -307,21 +308,53 @@ evidence-derived value is `null`.
 | `profile` | `name`, `source_kind` and `digest` from the sealed `settings` |
 | `terminal` | The sealed `analysis_state`, `pipeline_state` and `reason_codes` |
 | `counts.assignments` | Planned assignments of the [assignment policy](#assignment-policy-and-work), `0` for a change with no diff |
-| `counts.targets` | `planned` targets, and `reviewed` / `not_reviewed` target decisions |
-| `counts.claims` | Claims `proposed`, then by disposition: `confirmed`, `rejected` and `unresolved` |
+| `counts.targets` | `planned` targets, `reviewed` / `not_reviewed` target decisions, and sealed decision counts for `host_binary`, `host_non_behavioral`, `host_cached_unchanged` and `system1_skipped` |
+| `counts.claims` | Claims `proposed`, then by disposition: `confirmed`, `rejected`, `unresolved` and `duplicate` |
 | `counts.findings` | Sealed `confirmed` findings and the items `delivered`; a [`Hooks.filter_findings`](extensions.md#hooks) that rewrites the `deep` flow's items can make them differ, and a run that is cancelled or raises (such as an unsupported hosted policy) delivers none |
 | `budget_stops` | Count by host exhaustion code of the sealed attempt and host stops, refused dispatches included |
 | `retries` | `total` retried attempts and their count `by_reason`, the recorded [`FailureClass`](../daydream/retry.py) that admitted each |
-| `phases.review`, `phases.arbiter` | The `[phases.review]` (discovery, follow-up, cross-assignment) and `[phases.arbiter]` (challenge) work: config-resolved `backend`, `provider` (for hosted runs, else `null`), `model` and `reasoning_effort`; `prompt_tokens`, `cached_tokens`, `completion_tokens` and `cost_usd`; and `wall_seconds`, the union of the phase's intervals |
+| `phases.review`, `phases.arbiter` | The `[phases.review]` (discovery, follow-up, cross-assignment) and `[phases.arbiter]` (challenge) work: config-resolved `backend`, `provider` (for hosted runs, else `null`), `model` and `reasoning_effort`; `prompt_tokens`, `cached_tokens`, `completion_tokens`, `reasoning_tokens`, `cache_write_tokens` and `cost_usd`; and `wall_seconds`, the union of the phase's intervals |
 | `hosted_phases` | For hosted runs (`HostedReviewPolicy`), each resolved Pi phase (`discovery`, `challenge`, plus any configured `discovery_fast`, `cross_assignment`, `challenge_fast`, `change_summary`, or `diagram` overrides and env-configured hosted fast tiers) with its exact `provider`, `model`, and `reasoning_effort`; `null` for non-hosted runs |
+| `runtime_telemetry` | Bounded, sanitized runtime measurements and diagnostic counts described below; required object with stable keys |
 
-Phase usage comes from each evidence document's per-phase [usage share](observability.md#committed-review-evidence)
-and inherits billing's semantics: it sums the dimensions observed, so a cost can be partial when
+Phase usage comes from the root evidence document's folded per-phase
+[usage share](observability.md#committed-review-evidence), matching `runtime_telemetry`, and
+inherits billing's semantics: it sums the dimensions observed, so a cost can be partial when
 some invocations were unpriced, and a fork whose evidence failed to seal drops out as it does
 from the run total. It covers only review work; `FinalizedReview.usage` covers the whole run.
 Resolved settings are what Daydream hands the backend, not the model a provider served; `null`
 leaves the adapter's native default, as Pi's does. `daydream.run_spec.ModelPolicy` names them publicly:
 `backend(phase)`, `model(phase)`, `reasoning_effort(phase)` and `phase_settings(phases)`.
+
+`runtime_telemetry` carries no prompts, source text, exception messages or finding prose; every
+string in it is a bound code. Its fields are:
+
+| Field | Meaning |
+|---|---|
+| `tokens` | Root-ledger `prompt_tokens`, `completion_tokens`, `cached_tokens`, `cache_write_tokens` and `reasoning_tokens`; each is `null` when unobserved (`0` stays `0`), and all are `null` without a recorder |
+| `cost_usd`, `cost_source` | Root-ledger cost (`null` when unobserved) and its provenance: `reported`, `estimated`, `mixed` when both sources contributed, or `none` when no priced charge or no known source was observed (also `none` without a recorder) |
+| `timing.total_seconds` | Review wall time from the recorder's `run_started_at` to `run_ended_at` (or now while the recorder is still open), rounded to milliseconds; `null` without a recorder or with unparseable timestamps |
+| `timing.phases` | `review` and `arbiter` wall times equal to `phases.<name>.wall_seconds` |
+| `timing.retry_backoff_seconds` | Sum of `delay_s` from identified `retry_backoff` phase events; `0.0` with a recorder that observed none, `null` without a recorder or when the summed finite delays overflow |
+| `timing.ttft_ns` | `median` and `max` streaming `ttft_ns` observations in nanoseconds across flattened invocation summaries; each is `null` when no turn reported a valid finite non-negative value |
+| `timing.compactions` | Count of completed compaction cycles from identified `compaction` phase events (Pi emits paired `phase: "start"` and `phase: "end"` events per cycle; `start` markers are not counted); `0` with a recorder that observed none, `null` without a recorder |
+| `one_shot` | Sealed `settings["one_shot"]` counters: `attempts`, `settled`, `escalations` (`null` when one-shot never recorded) and `by_reason` counts over bounded causes `need_more_context`, `http_429`, `http_5xx`, `timeout`, `invalid_json`, `host_tool_rejected`, `partial_submission`, `other` (unknown causes count as `other`; `{}` when none) |
+| `system1.calls` | Count of identified `system1_call` phase events (including disabled/missing-key/context-limit shortcuts); `0` with a recorder that ran no System 1 calls, `null` without a recorder |
+| `system1.errors` | Counts by `FallbackReason` code (`disabled`, `missing_api_key`, `context_limit`, `timeout`, `http_error`, `transport_error`, `malformed_response`) of fallback calls; `{}` with a recorder when none, `null` without a recorder |
+| `system1.latency_s` | `median` and `max` observed call latency in seconds, rounded to milliseconds, over decided calls and attempted fallbacks (unattempted shortcuts omit `latency_s`); each is `null` when no latency was observed |
+| `system1.triage_skips` | Count of sealed `system1_skipped` decisions (always available from the sealed result) |
+| `system1.prefetch`, `system1.cross_gate`, `system1.challenge_triage` | Counts of `system1_call` events by purpose; `0` with a recorder that made none, `null` without a recorder |
+| `warnings` | Bounded `diagnostic_warning` phase-event counts keyed by component (`change_summary`, `diagram`, `risk`, `confidence`, `system1`) and code (`stage_error`, `judge_failed`, `no_usable_answer`, `budget_exhausted`, `system1_<fallback_reason>`); `{}` with a recorder when none, `null` without a recorder |
+
+`System1Client.evaluate*` emits one `system1_call` event per evaluated item (with `scope_id`, so
+the summary retains it) and the matching `daydream.system1.call` trace event, carrying bounded
+`purpose`, `outcome`, fallback `reason` and observed `latency_s`; enrichment and System 1
+fallbacks emit `diagnostic_warning` events and `daydream.diagnostic_warning` trace events with
+bounded `component` and `code`. One-shot escalation causes are bounded; escalation outcomes
+report `partial_submission` when accepted work remained, otherwise the backend-classified cause
+or `other`, while hard stops keep their host stop code and settled outcomes use `null`. The
+summary also reads `retry_backoff` events for cumulative backoff and `compaction` events for
+the completed compaction cycle count (ignoring `phase: "start"` markers).
 
 ### Review confidence
 
@@ -1228,6 +1261,22 @@ exception-to-code mapping, build one. Its facts are content-free and observed:
   status outside its bounded form is not recorded.
 - `progress`: the last attempt's seconds since native progress, active tool count and
   whether a generation was open, where the backend observes them (Pi).
+- Optional lifecycle facts from the stopped attempt's finalized observation after abort
+  cleanup, each omitted from serialized JSON when unset: `expired_stage` (the first expired
+  `AttemptLifecycle` stage: `preterminal_stream`, `terminal_drain`, `process_reap` or
+  `cleanup`), `returncode`, `stdout_eof`, `lines` and `elapsed_s`. They are populated only from a real attempt
+  lifecycle snapshot and never carry raw monotonic timestamps.
+- Optional `retry_suppressed`, omitted when unset: the bounded cause that prevented an
+  otherwise retryable failure from retrying — `possibly_accepted` (host state may have been
+  installed), `fatal_error` (a terminal host condition) or `outage_circuit` (the run-scoped
+  outage circuit denied admission or its post-backoff recheck). Ordinary stops and
+  `SealedReview` schema version 3 remain unchanged when it is absent.
+
+Outage-circuit transitions (`opened`, `probe`, `closed`, `suppressed`) emit identified
+`outage_circuit` phase events and `daydream.outage_circuit` span events with bounded
+metadata (never the raw `Open.opened_at` monotonic value), and each planned retry wait
+emits an identified `retry_backoff` phase event with its bounded `delay_s` and
+`daydream.retry.backoff` span event ([observability](observability.md#local-evidence)).
 
 `run_agent` returns the record, or `None` for a turn that ended on its own; an invocation
 that raises leaves it on the ledger's `stopped`. A read cut short by the ledger deadline and

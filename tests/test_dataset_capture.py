@@ -8,9 +8,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from opentelemetry import trace
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 
 import daydream
+from daydream.artifacts.session import artifact_dir_for
 from daydream.committed_review_model import SealedReview
 from daydream.config import DISTRIBUTION_NAME
 from daydream.deep import review_terminal
@@ -19,6 +22,7 @@ from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
 from daydream.hooks import Hooks
 from daydream.observability.config import ObservabilityConfig
+from daydream.observability.spans import step_scope
 from daydream.redaction import contains_blocking_secret
 from daydream.run_record import capture
 from daydream.run_record.capture import HostedRun, hosted_run_record_envelope
@@ -28,7 +32,7 @@ from daydream.run_spec import EvidenceOptions, ProducerProvenanceOverride, RunTe
 from daydream.runner import run
 from tests.harness.dataset import read_runs
 from tests.harness.git_helpers import git, work_context
-from tests.harness.specs import make_session, make_spec
+from tests.harness.specs import install_review_probe, make_session, make_spec
 from tests.harness.stub_backend import install_stub_backend, silence
 
 if TYPE_CHECKING:
@@ -76,11 +80,13 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
     root, = [span for span in exporter.get_finished_spans() if span.name == "daydream.run"]
     assert root.context is not None
     assert (root.parent, (root.attributes or {})["daydream.session.id"]) == (None, raw["run_id"])
-    assert raw["trace_id"] == format(root.context.trace_id, "032x") != "0" * 32
+    assert raw["trace_id"] == format(root.context.trace_id, "032x") == "f" * 32
+    assert {span.context.trace_id for span in exporter.get_finished_spans()} == {root.context.trace_id}
     provenance = raw["provenance"]
     assert (provenance["attempt_id"], provenance["job_id"], provenance["external_trace_id"],
+            provenance["external_trace_id"] == raw["trace_id"],
             provenance["producer"]["commit"], provenance["producer"]["wheel_sha256"]) == (
-        "cap-att-1", "cap-job-1", "f" * 32, "capcommit123", "b" * 64)
+        "cap-att-1", "cap-job-1", "f" * 32, True, "capcommit123", "b" * 64)
     diagnostics = provenance["collection_diagnostics"]
     assert {name: diagnostics[name] for name in ("test-verdict.json", "fix-outcomes.json", "merged-items.json")} == {
         "test-verdict.json": {"status": "failed", "reason": "malformed_json", "raw_text": too_deep},
@@ -148,3 +154,53 @@ def test_producer_provenance_reports_unknowns_validates_labels_and_redacts(monke
     for model, fields in invalid:
         with pytest.raises(ValueError):  # noqa: PT011 - each row names its own field
             model.model_validate(fields)
+
+
+@pytest.mark.usefixtures("fake_gh")
+@pytest.mark.parametrize(
+    ("destinations", "exports_spans"), [(("memory",), True), ((), False)], ids=["memory", "zero-export"])
+@pytest.mark.parametrize("explicit_trace_id", [True, False], ids=["trace-id-and-traceparent", "traceparent-only"])
+async def test_runner_traceparent_attaches_remote_parent_and_correlates_capture(
+    feature_branch_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, explicit_trace_id: bool,
+    destinations: tuple[str, ...], exports_spans: bool,
+) -> None:
+    trace_hex, parent_hex = "0123456789abcdef0123456789abcdef", "0011223344556677"
+
+    async def probe(run_state: DeepRun) -> int:
+        with step_scope("capture-trace-child") as child:
+            child.finish()
+        artifact_dir = artifact_dir_for(run_state.session.work.repo, session=run_state.session.artifacts,
+                                        allow_standalone=False)
+        (artifact_dir / "result.json").write_text(json.dumps({"output": "ok", "aborted": None}))
+        return 0
+
+    install_review_probe(monkeypatch, "capture-trace-probe", probe)
+    exporter = InMemorySpanExporter()
+    hooks = Hooks(trace_exporters={"memory": lambda _config: exporter})
+    store = tmp_path / "records"
+    traceparent = f"00-{trace_hex}-{parent_hex}-01"
+    telemetry = (RunTelemetryIdentity(trace_id=trace_hex, traceparent=traceparent) if explicit_trace_id
+                 else RunTelemetryIdentity(traceparent=traceparent))
+    spec = make_spec(feature_branch_repo, evidence=EvidenceOptions(
+        capture=True, store_path=store, observability=ObservabilityConfig(destinations=destinations),
+        telemetry=telemetry))
+    ambient = NonRecordingSpan(SpanContext(trace_id=int("a" * 32, 16), span_id=int("b" * 16, 16), is_remote=False,
+                                          trace_flags=TraceFlags(TraceFlags.SAMPLED)))
+    with trace.use_span(ambient):
+        assert await run(spec, hooks=hooks) == 0
+    (raw,) = read_runs(store)
+    if exports_spans:
+        root, = [span for span in exporter.get_finished_spans() if span.name == "daydream.run"]
+        assert root.context is not None
+        assert root.context.trace_id == int(trace_hex, 16)
+        assert root.parent == SpanContext(trace_id=int(trace_hex, 16), span_id=int(parent_hex, 16), is_remote=True,
+                                          trace_flags=TraceFlags(1))
+        assert {span.context.trace_id for span in exporter.get_finished_spans()} == {int(trace_hex, 16)}
+    else:
+        assert exporter.get_finished_spans() == ()
+    assert raw["trace_id"] == trace_hex
+    assert raw["provenance"].get("external_trace_id") == (trace_hex if explicit_trace_id else None)
+    records = [json.loads(line) for document in raw["trajectories"]["value"]["documents"]
+               for line in document["evidence_jsonl"].splitlines()]
+    assert records
+    assert {record["trace_id"] for record in records} == {trace_hex}

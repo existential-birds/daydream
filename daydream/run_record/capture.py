@@ -100,8 +100,8 @@ def open_telemetry_fields(
         return {}, {}
     labels = _labels(telemetry)
     extra: dict[str, JsonValue] = {**labels}
-    if telemetry.trace_id is not None:
-        extra["trace_id"] = telemetry.trace_id
+    if telemetry.effective_trace_id is not None:
+        extra["trace_id"] = telemetry.effective_trace_id
     if is_root:
         extra["producer"] = capture_producer_provenance(telemetry.producer)
     return {f"daydream.{key.removesuffix('_id')}.id": value for key, value in labels.items()}, extra
@@ -196,7 +196,7 @@ def record(session: RunSession, *, run_id: str, selected: RunWriteSnapshot | Non
     return {
         "schema_version": RUN_SCHEMA_VERSION, "run_id": run_id,
         "captured_at": selected.cutoff_at if selected is not None else now_iso_utc(),
-        "trace_id": current_run_trace_id() or (None if telemetry is None else telemetry.trace_id),
+        "trace_id": current_run_trace_id() or (None if telemetry is None else telemetry.effective_trace_id),
         "outcome": outcome, **sections,
     }
 

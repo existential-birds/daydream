@@ -233,7 +233,8 @@ async def test_filter_findings_rewrites_items_before_the_review_is_sealed(
     summary = json.loads((multi_stack_target / ".daydream/deep/review-summary.json").read_text())
     assert review.summary == summary
     assert summary["run_id"] == sealed["run_id"]
-    assert summary["counts"]["claims"] == {"proposed": 3, "confirmed": 2, "rejected": 1, "unresolved": 0}
+    assert summary["counts"]["claims"] == {"proposed": 3, "confirmed": 2, "rejected": 1, "unresolved": 0,
+                                           "duplicate": 0}
     assert summary["counts"]["findings"] == {"confirmed": 2, "delivered": 1}
     printed = " ".join(capsys.readouterr().out.replace("║", " ").split())
     assert "Review complete: 1 confirmed finding delivered (the reviewer confirmed 2)." in printed

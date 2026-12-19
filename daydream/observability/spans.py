@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, cast
 
 import anyio
 from opentelemetry import trace
-from opentelemetry.context import Context
+from opentelemetry.context import Context, attach, detach
 from opentelemetry.trace import SpanKind, Status, StatusCode
 
 import daydream
@@ -23,8 +23,9 @@ from daydream.diagnostics import exception_text, has_unicode_controls
 from daydream.evidence.lifecycle import TRACE_EVENT
 from daydream.evidence.models import JsonObject, TraceSink
 from daydream.evidence.recorder import get_current_recorder
+from daydream.evidence.steps import valid_ttft_ns
 from daydream.observability.config import ObservabilityConfig, ObservabilityError, TraceExporterFactory
-from daydream.observability.runtime import Contained, TraceSession, bind_session, current_session
+from daydream.observability.runtime import Contained, TraceSession, bind_session, current_session, last_generation
 from daydream.redaction import redact_structured_text
 from daydream.review_budget import ReasonCode
 
@@ -43,6 +44,10 @@ _scope_attributes: ContextVar[Mapping[str, object]] = ContextVar("daydream_trace
 # Only nested agent scopes create subagent attribution; retries and siblings do not.
 _agent_depth: ContextVar[int] = ContextVar("daydream_agent_depth", default=0)
 _PRIVATE_PATH = re.compile(r"^(?:/|\\\\|~|[A-Za-z]:[\\/]|home/|Users/)")
+# Redaction markers represent withheld values, never observed identities; exporting one would fake a label.
+_REDACTION_MARKER = re.compile(
+    r"\[REDACTED(?:_[A-Z0-9]+)*\]|\[REDACTION_FAILED\]|\[DIAGNOSTIC_REDACTION_FAILED\]|\[withheld:|<redacted>",
+    re.IGNORECASE)
 _INHERITED = frozenset({
     "daydream.run.id", "daydream.session.id", "daydream.trajectory.id", "daydream.trajectory.descriptor",
     "daydream.flow", "daydream.step", "daydream.phase", "daydream.iteration", "daydream.backend", "daydream.attempt",
@@ -63,7 +68,8 @@ def admit_observed_identity_list(values: object, *, max_chars: int) -> tuple[tup
         return None, None
     if not isinstance(values, (list, tuple)) or not all(
             isinstance(value, str) and 0 < len(value) <= max_chars and not has_unicode_controls(value)
-            and redact_structured_text(value) == value and _PRIVATE_PATH.match(value) is None for value in values):
+            and redact_structured_text(value) == value and _PRIVATE_PATH.match(value) is None
+            and _REDACTION_MARKER.search(value) is None for value in values):
         return None, "config_list_member_unsafe"
     distinct = tuple(dict.fromkeys(values))
     return (None, "config_list_overflow") if len(distinct) > 16 else (distinct, None)
@@ -136,7 +142,7 @@ class SpanScope:
         self._inherited = _inherit(common)
         name = session.policy.text(self.name)
         self.span = session.tracer.start_span(name, kind=SpanKind.INTERNAL,
-                                              context=Context() if self.kind == "run" else None)
+                                              context=session.root_context() if self.kind == "run" else None)
         self._context = trace.use_span(self.span, end_on_exit=False, record_exception=False,
                                        set_status_on_exception=False)
         self._context.__enter__()
@@ -302,6 +308,7 @@ class OtelTraceSink(TraceSink):
         with _fail_open("attempt finalization"):
             self._usage(attempt)
             self._identity(attempt)
+            self._generation(attempt)
             if self.policy.capture_content:
                 self._content(attempt)
             if error is None and self.reason is None:
@@ -342,6 +349,21 @@ class OtelTraceSink(TraceSink):
             "gen_ai.response.finish_reasons": None if attempt.finish_reason is None else [attempt.finish_reason],
             "daydream.duration_ms": result and result.duration_ms,
             "daydream.duration_api_ms": result and result.duration_api_ms})
+
+    def _generation(self, attempt: AttemptAccumulator) -> None:
+        """Last observed per-turn generation metadata, bounded and sanitized onto the attempt span."""
+        generation = last_generation(attempt)
+        status = generation.get("response_status")
+        attributes: dict[str, object] = {
+            "daydream.ttft_ns": valid_ttft_ns(generation.get("ttft_ns")),
+            "daydream.response_status": status if type(status) is int and 100 <= status <= 599 else None}
+        if isinstance(upstream := generation.get("upstream_provider"), str):
+            admitted, diagnostic = admit_observed_identity_list([upstream], max_chars=128)
+            if diagnostic is not None:
+                self._diagnostic(diagnostic)
+            elif admitted:
+                attributes["daydream.upstream_provider"] = admitted[0]
+        self.scope.attrs(attributes)
 
     def _content(self, attempt: AttemptAccumulator) -> None:
         request, result = attempt.request, attempt.result
@@ -384,16 +406,23 @@ def associate_run_trajectory(session_id: str, *, pr_repo: str | None = None, pr_
 
 @asynccontextmanager
 async def trace_run(config: ObservabilityConfig, exporters: Mapping[str, TraceExporterFactory] | None = None, *,
-                    flow: str, cleanup_timeout_s: float = 10) -> AsyncIterator[SpanScope]:
+                    flow: str, cleanup_timeout_s: float = 10,
+                    telemetry: object | None = None) -> AsyncIterator[SpanScope]:
     """Own a run workflow and its export resources, or a zero-export off path.
 
     ``exporters`` adds or replaces named destinations over the built-in factories. Evidence
-    lifecycle scopes add their span events through :data:`TRACE_EVENT` while the session is active."""
+    lifecycle scopes add their span events through :data:`TRACE_EVENT` while the session is active.
+    ``telemetry`` supplies the owned root's trace ID or an explicit remote W3C traceparent."""
     if not config.destinations:
-        with bind_session(None):  # explicit off also isolates nested runs from an enclosing session
-            yield SpanScope(None, "daydream.run", "run")
+        # Explicit off also isolates nested runs from an enclosing session and ambient span context.
+        isolated = attach(Context())
+        try:
+            with bind_session(None):
+                yield SpanScope(None, "daydream.run", "run")
+        finally:
+            detach(isolated)
         return
-    session = TraceSession(config, cleanup_timeout_s=cleanup_timeout_s)
+    session = TraceSession(config, cleanup_timeout_s=cleanup_timeout_s, telemetry=telemetry)
     try:
         try:
             await anyio.to_thread.run_sync(session.configure, config, exporters or {})

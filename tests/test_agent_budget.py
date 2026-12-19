@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import anyio
 import httpx
 import pytest
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from daydream import clock
 from daydream.agent import InvalidStructuredOutput, run_agent, stop_of
@@ -28,6 +29,7 @@ from daydream.backends import (
     ToolStartEvent,
 )
 from daydream.backends.codex import CodexBackend
+from daydream.backends.driver import current_lifecycle
 from daydream.backends.host_endpoint import McpHostEndpoint
 from daydream.backends.pi import PiBackend
 from daydream.config import BUDGET_CLEANUP_GRACE_S, RETRY_CIRCUIT_FAILURE_THRESHOLD
@@ -35,9 +37,11 @@ from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import flush_active_signal_recorders
 from daydream.hooks import RuleBasedToolSupervisor
 from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal, UnsubmittedTurn
+from daydream.observability.config import ObservabilityConfig
+from daydream.observability.spans import trace_run
 from daydream.prompt_budget import prepare_sanctioned_inputs
 from daydream.retry import Closed, HalfOpen, Open, RetryPolicy
-from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
+from daydream.review_budget import AttemptLifecycle, BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_cli_process import (
@@ -135,6 +139,47 @@ def fake_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
     return FakeClock(monotonic_value=1_000.0).install(monkeypatch)
 
 
+def test_stop_record_optional_lifecycle_and_suppression_fields_serialize_only_when_observed() -> None:
+    """Unset lifecycle and suppression fields are omitted, keeping ordinary stop JSON unchanged."""
+    plain = StopRecord(code=ReasonCode.BACKEND_FAILURE, owner="fix")
+    assert plain.to_dict() == {
+        "code": "backend_failure", "owner": "fix", "bound": None, "limit": None, "spent": None,
+        "attempts": 0, "error": None, "progress": None}
+    assert plain.model_dump_json() == (
+        '{"code":"backend_failure","owner":"fix","bound":null,"limit":null,"spent":null,'
+        '"attempts":0,"error":null,"progress":null}')
+    assert StopRecord.model_json_schema(mode="serialization")["required"] == [
+        "code", "owner", "bound", "limit", "spent", "attempts", "error", "progress"]
+    assert plain.attributes() == {
+        "daydream.stop.code": "backend_failure", "daydream.stop.owner": "fix", "daydream.stop.attempts": 0}
+    lifecycle = AttemptLifecycle(attempt=1, elapsed_s=0.25, lines=7, stdout_eof=True, returncode=-9,
+                                 expired="terminal_drain")
+    stop = BudgetLedger("fix").stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, progress=lifecycle,
+                                    retry_suppressed="outage_circuit")
+    assert (stop.expired_stage, stop.returncode, stop.stdout_eof, stop.lines, stop.elapsed_s,
+            stop.retry_suppressed) == ("terminal_drain", -9, True, 7, 0.25, "outage_circuit")
+    assert stop.to_dict() == {
+        "code": "host_wall_budget_exhaustion", "owner": "fix", "bound": None, "limit": None, "spent": None,
+        "attempts": 0, "error": None, "progress": {"idle_s": None, "active_tools": 0},
+        "expired_stage": "terminal_drain", "returncode": -9, "stdout_eof": True, "lines": 7,
+        "elapsed_s": 0.25, "retry_suppressed": "outage_circuit"}
+    assert stop.attributes() == {
+        "daydream.stop.code": "host_wall_budget_exhaustion", "daydream.stop.owner": "fix",
+        "daydream.stop.attempts": 0, "daydream.stop.progress.active_tools": 0,
+        "daydream.stop.expired_stage": "terminal_drain", "daydream.stop.returncode": -9,
+        "daydream.stop.stdout_eof": True, "daydream.stop.lines": 7, "daydream.stop.elapsed_s": 0.25,
+        "daydream.stop.retry_suppressed": "outage_circuit"}
+    with pytest.raises(ValueError, match="retry_suppressed"):
+        StopRecord.model_validate(
+            {"code": ReasonCode.BACKEND_FAILURE, "owner": "fix", "retry_suppressed": "bogus"})
+    crash = AttemptLifecycle(attempt=1, returncode=0xC0000005)
+    windows_stop = BudgetLedger("fix").stop(ReasonCode.BACKEND_FAILURE, progress=crash)
+    assert windows_stop.returncode == 3_221_225_477
+    assert windows_stop.to_dict()["returncode"] == 3_221_225_477
+    assert windows_stop.attributes()["daydream.stop.returncode"] == 3_221_225_477
+    assert StopRecord.model_validate_json(windows_stop.model_dump_json()) == windows_stop
+
+
 @pytest.mark.parametrize("backstop", [False, True], ids=["deadline-read", "wall-backstop"])
 async def test_expiry_cleanup_is_shielded_and_bounded_by_the_grace(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_clock: FakeClock,
@@ -173,6 +218,62 @@ async def test_expiry_cleanup_is_shielded_and_bounded_by_the_grace(
     assert len(controlled.scopes) >= 2
     assert all(d == BUDGET_CLEANUP_GRACE_S for d in controlled.delays[1:])
     assert all(s.shield for s in controlled.scopes[1:])
+
+
+async def test_stop_record_and_span_use_finalized_lifecycle_after_abort_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock,
+) -> None:
+    """Cleanup grace expiry and post-stop lifecycle observations reach both the StopRecord and its span attrs."""
+    exporter = InMemorySpanExporter()
+    controlled = ControlledCancelScopes()
+
+    async def stream(*_args: object, **_kwargs: object) -> AsyncGenerator[AgentEvent]:
+        lifecycle = current_lifecycle()
+        assert lifecycle is not None
+        lifecycle.activate("pi")
+        lifecycle.line()
+        try:
+            yield ToolStartEvent(id="t", name="Bash", input={"command": "ls"})
+        finally:
+            fake_clock.advance(0.75)
+            lifecycle.line()
+            lifecycle.eof()
+            lifecycle.exited(-9)
+            controlled.scopes[-1].cancel()  # EventStreamScope.aclose's shielded cleanup grace times out
+            await anyio.sleep_forever()
+
+    backend = ScriptedBackend(model="mock-model")
+    monkeypatch.setattr(backend, "execute", stream)
+    for module in ("daydream.agent_attempt", "daydream.agent_stream"):
+        monkeypatch.setattr(f"{module}.anyio",
+                            SimpleNamespace(move_on_after=controlled.move_on_after, sleep=anyio.sleep))
+    ledger = BudgetLedger("fix", deadline=fake_clock.monotonic_value + 60.0, limit=0)
+    with anyio.fail_after(5):
+        async with trace_run(ObservabilityConfig(destinations=("memory",)), {"memory": lambda _: exporter},
+                             flow="review") as run:
+            outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=ledger)
+            run.finish(1)
+    assert controlled.delays[:1] == [60.0]
+    assert controlled.delays[1:] == [BUDGET_CLEANUP_GRACE_S, BUDGET_CLEANUP_GRACE_S]
+    assert all(scope.shield for scope in controlled.scopes[1:])
+    assert controlled.scopes[-1].cancel_called
+    stop = stop_of(outcome)
+    assert stop == ledger.stopped == StopRecord(
+        code=TOOL, owner="fix", bound="fix", limit=0, spent=0, attempts=1,
+        progress={"idle_s": 0.0, "active_tools": 0}, expired_stage="cleanup",
+        returncode=-9, stdout_eof=True, lines=2, elapsed_s=0.75)
+    spans = exporter.get_finished_spans()
+    agent_span = next(span for span in spans if (span.attributes or {}).get("daydream.span.kind") == "agent")
+    agent_attrs = dict(agent_span.attributes or {})
+    assert {key: value for key, value in agent_attrs.items() if key.startswith("daydream.stop.")} == stop.attributes()
+    assert agent_attrs["daydream.stop.expired_stage"] == "cleanup"
+    attempt_span = next(span for span in spans if (span.attributes or {}).get("daydream.span.kind") == "attempt")
+    attempt_attrs = dict(attempt_span.attributes or {})
+    assert (attempt_attrs["daydream.backend_lifecycle.expired"],
+            attempt_attrs["daydream.backend_lifecycle.returncode"],
+            attempt_attrs["daydream.backend_lifecycle.stdout_eof"],
+            attempt_attrs["daydream.backend_lifecycle.lines"],
+            attempt_attrs["daydream.backend_lifecycle.elapsed_s"]) == ("cleanup", -9, True, 2, 0.75)
 
 
 @pytest.mark.parametrize("consumer", ["ordinary", "host-tools"])
@@ -546,6 +647,38 @@ async def test_staged_assistant_text_is_bounded_per_turn(tmp_path: Path) -> None
     assert reason is None
     assert isinstance(output, str)
     assert (len(output), output[0], "overflow-tail" in output) == (limit - 2, "\ud800", False)
+
+
+@pytest.mark.parametrize("cause", ["possibly_accepted", "fatal_error"])
+async def test_host_conditions_suppress_retries_with_a_bounded_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock, cause: str,
+) -> None:
+    """A host terminal condition prevents replay of a retryable failure and names why on the stop."""
+    ledger = BudgetLedger("stage", deadline=fake_clock.monotonic_value + 60.0, limit=10, start_floor=1)
+    binding = HostToolBinding(budget=ledger, accept=lambda payload: payload)
+    schema: dict[str, JsonValue] = {"type": "object"}
+
+    async def stream(_cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent]:
+        host = request.host_tools
+        assert host is not None
+        host.configure_schema(schema)
+        async with host.attempt(HostToolEndpoint):
+            yield RequestEvent(prompt="review", controls=RequestControls("pi"), output_schema=schema)
+            if cause == "possibly_accepted":
+                host.admit("sub", "structured_output", {"ok": True}, terminal=True)
+                host.submit("sub", {"ok": True})
+            else:
+                host.fail(HostToolFatal("host failed", code="callback_failed"))
+            raise _RetryableBackendError("transient")
+
+    backend = _host_backend(monkeypatch, stream, attempts=2)
+    with pytest.raises(_RetryableBackendError):
+        await run_agent(backend, tmp_path, "review", phase=DaydreamPhase.REVIEW, budget=ledger,
+                        output_schema=schema, host_tools=binding, review_system_instructions="Assignment")
+    stop = ledger.stopped
+    assert stop is not None
+    assert (stop.attempts, stop.code, stop.retry_suppressed) == (1, ReasonCode.BACKEND_FAILURE, cause)
+    assert stop.to_dict()["retry_suppressed"] == cause
 
 
 async def test_cancelling_one_codex_invocation_leaves_its_shared_backend_sibling_running(
