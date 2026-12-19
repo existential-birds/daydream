@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 import anyio
 import httpx
 import pytest
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from rich.console import Console
 
 from daydream import (
@@ -42,13 +43,16 @@ from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.git import github
 from daydream.git.models import GitError, SourceTooLargeError
 from daydream.git.repo import GitRepo
+from daydream.hooks import Hooks
 from daydream.host_tools import HostToolBinding, HostToolRejected
+from daydream.observability.config import ObservabilityConfig
 from daydream.review_dispatch_prompt import VIRTUAL_WORKSPACE_ROOT
 from daydream.review_precompiled import PrecompiledContextBlock
 from daydream.review_prior import PriorReviewDecisions, PriorTargetDecision, compute_target_cache_keys
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_result import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput, analyzed_subject
 from daydream.review_stage_inputs import StageInputs
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.run_record.stream import commit_run
 from daydream.run_spec import (
     EvidenceOptions,
@@ -60,7 +64,6 @@ from daydream.run_spec import (
 from daydream.tree_sitter_index import build_import_graph_with_status
 from tests.harness.codex_lifecycle_cli import install_codex_lifecycle_cli
 from tests.harness.diagram import GROUNDED, INVENTED, LAYERED, UNGROUNDED, seed_diagram_repo
-from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import commit, git, seed_feature_branch, write_and_stage
 from tests.harness.review_agent import Reviewer, assignment_of, install
 from tests.harness.review_helpers import (
@@ -92,9 +95,7 @@ producer=ProducerProvenanceOverride(commit="abc123def456", wheel_sha256="a" * 64
 install_source="cloud-wheel"))
 
 
-@pytest.fixture(autouse=True)
-def fake_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
-    return FakeClock(monotonic_value=100.0).install(monkeypatch)
+pytestmark = pytest.mark.usefixtures('fake_clock')
 
 
 def _reject_once(binding: HostToolBinding, call_id: str, bad: dict[str, Any]) -> str:
@@ -361,6 +362,12 @@ repaired: dict[str, Any], ) -> None:
     if repaired is UNGROUNDED:
         assert value["diagram"] == {"kind": "unavailable", "reason": "ungrounded"}
         return
+    assert (value["diagram"]["kind"], value["diagram"]["generator"]["id"]) == ("sequence", "model")
+    assert value["diagram"]["mermaid"] == "\n".join([
+        "sequenceDiagram", "    participant P1 as Client", "    participant P2 as API", "    participant P3 as Orders",
+        "    participant P4 as Store", "    P1->>P2: POST /orders", "    opt valid request",
+        "        P2->>P3: place_order", "        P3->>P4: save #lt;rows#gt; then commit", "        P4-->>P3: record",
+        "    end"])
     report = (operator_policy.output_dir / "review-output.md" if hosted else repo / ".review-output.md").read_text()
     assert f"## Sequence diagram\n\n```mermaid\n{value['diagram']['mermaid']}\n```" in report
 
@@ -454,12 +461,23 @@ tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ) -> None:
     assert sorted(assignment_of(h["prompt"])["kind"] for h in rows) == ["challenge", "discovery", "discovery"]
     (_searched,) = [h for h in rows if "search" in h]
     (_retried,) = [h for h in rows if "Retry dispatch-time snapshot" in h["prompt"]]
+    assert '"matches": [{"path": "api.py", "line": 1, "text": "VALUE = 0"}]' in _searched["search"]
+    assert [(name, failed) for name, failed, _ in _retried["calls"]][:3] == [
+        ("review_source", False), ("structured_output", True), ("structured_output", False)]
+    assert len({host["token"] for host in rows}) == 3
     for host in rows:
         assert not evidence_holds(repo, host["token"])
     value = sealed_of(result)
-    assert (result.output_installed, value["terminal_result"]["analysis_state"],
-    value["settings"]["native_contexts"]["discovery"]["backend"],
-    value["settings"]["native_contexts"]["challenge"]["backend"]) == (True, "complete", "codex", "codex")
+    assert (result.output_installed, value["terminal_result"]["analysis_state"]) == (True, "complete")
+    assert [finding["title"] for finding in value["findings"]] == ["Zero divides the caller"]
+    assert [outcome(attempt) for attempt in value["attempts"]] == [
+        ("discovery", True, None), ("challenge", True, None)]
+    assert result.summary is not None
+    assert result.summary["retries"] == {"total": 1, "by_reason": {"TRANSPORT": 1}}
+    assert {kind: (context["backend"], context["phase"])
+            for kind, context in value["settings"]["native_contexts"].items()} == {
+        "discovery": ("codex", "review"), "challenge": ("codex", "arbiter")}
+    assert root_trajectory(repo)["session_id"] == value["run_id"]
     assert not evidence_holds(repo, SENTINEL)
     assert len({h["prompt"] for h in rows if "Admitted by earlier attempts of this work: " in h["prompt"]}) == 1
 
@@ -612,8 +630,10 @@ async def test_immutable_invalid_evidence_fails_before_native_work( tmp_path: Pa
                 repo, value["materialization"]["requested_base_sha"], hosted_policy=policy,
                 immutable_input=ImmutableReviewInput(value), immutable_bundle=bundle))
         finally:
+            peak = tracemalloc.get_traced_memory()[1]
             tracemalloc.stop()
         assert error is not GitError or type(raised.value) is GitError, fault
+        assert (peak < 16 * 1024 * 1024, policy.output_dir.exists()) == (True, False), fault
         assert fault != "authority" or not policy.private_base.exists()
 
 
@@ -696,6 +716,8 @@ def _assert_inert_discovery(
             "-VALUE = 1\n+VALUE = 0\n" in discovery["prompt"],
             not any(t in discovery["prompt"] for t in ("TEXTCONV-OUTPUT", "EXTERNAL-OUTPUT", "\x1b["))) == (
         True, True, True)
+    assert set(discovery["work"]["profile"]["historical_context"]["fields"]) == {"title", "body", "context"}
+    assert "captured/repository" not in discovery["prompt"] + discovery["review_system_instructions"]
     frozen, = (policy.private_base / "workspaces").glob("*/runs/*")
     retained, = frozen.glob(".explicit/*/committed-review.json")
     assert json.loads(retained.read_text()) == value
@@ -706,7 +728,9 @@ fake_gh: FakeGitHubClient) -> None:
     exported = json.loads((output / "findings.json").read_text())
     assert (exported["findings"], exported["head_sha"], exported["terminal_result"]) == (
     [], envelope["provenance"]["head_sha"], sealed_of(result)["terminal_result"])
-    read_trajectory(output / RUN_DOCUMENT_NAME)
+    assert json.loads((output / "review-summary.json").read_text()) == result.summary
+    trajectory = read_trajectory(output / RUN_DOCUMENT_NAME)
+    assert (trajectory["extra"]["pr_repo"], trajectory["extra"]["pr_number"]) == ("captured/repository", 1421)
     provenance = envelope["provenance"]
     assert publish_findings_artifact(output / "findings.json", ArtifactEvent(
     pr_number=1421, repo="captured/repository", head_sha=provenance["head_sha"],
@@ -735,6 +759,7 @@ tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPo
         hosted_policy=operator_policy))
     assert (attempts, fake_gh.records, marker.exists(), (repo / ".daydream").exists()) == ([], [], False, False)
     value = sealed_of(result)
+    assert (value["immutable_input"], value["subject"]["kind"]) == (envelope, "immutable")
     if changed:
         assert (result.output_installed, (operator_policy.output_dir / "findings.json").exists(),
         value["terminal_result"]["analysis_state"]) == (False, False, "complete")
@@ -758,9 +783,11 @@ output: Path, store: Path) -> None:
     running.append(asyncio.ensure_future(run_committed_review(request)))
     with pytest.raises(asyncio.CancelledError, match="caller interrupted"):
         await running[0]
+    assert not (output / "run-record.jsonl").exists()
     partial = output / "run-record.jsonl.partial"
     lines = partial.read_bytes().splitlines()
     envelope = json.loads(lines[0])
+    assert (envelope["schema_version"], envelope["outcome"], len(lines)) == ("daydream.run.v6", "interrupted", 1)
     assert (envelope["trajectories"], envelope["completeness"]["trajectory"]) == (
     {"status": "failed", "value": None, "reason": "partial_evidence_unavailable"}, "failed")
     assert commit_run(store, partial).committed
@@ -782,8 +809,9 @@ def _assert_run_record(lines: list[bytes], value: dict[str, Any], identity: Immu
             envelope["findings"]["value"]["terminal_coverage"]) == ("success", 2, value["terminal_result"])
     assert prov["immutable_input"]["envelope_sha256"] == hashlib.sha256(identity.json_text.encode()).hexdigest()
     assert (prov["producer"]["commit"], prov["producer"]["install_source"], prov["attempt_id"], prov["job_id"],
-            prov["external_trace_id"]) == (
-        "abc123def456", "cloud-wheel", "hosted-att-42", "hosted-job-99", telemetry.trace_id)
+            prov["external_trace_id"], envelope["trace_id"]) == (
+        "abc123def456", "cloud-wheel", "hosted-att-42", "hosted-job-99", telemetry.trace_id, telemetry.trace_id)
+    assert [json.loads(line)["trajectory_id"] for line in lines[1:2]] == [envelope["run_id"]]
 
 
 def _assert_root_evidence(line: bytes, reviewer: Reviewer, telemetry: RunTelemetryIdentity) -> None:
@@ -857,7 +885,9 @@ def _assert_decomposed_prompt_hygiene(reviewer: Reviewer, source: Path, *, compl
     _assert_canonical_captured_root(reviewer.calls, source)
     discoveries = [call for call in reviewer.calls if call["kind"] == "discovery"]
     discovery_token = _assert_shared_round(discoveries)
-    assert {"strategies", "native_contexts", "hosted_policy"}.isdisjoint(discoveries[0]["work"]["profile"])
+    profile = discoveries[0]["work"]["profile"]
+    assert {"strategies", "native_contexts", "hosted_policy"}.isdisjoint(profile)
+    assert {"navigation", "limits", "assignment_policy", "historical_context", "operator_instructions"} <= set(profile)
     (cross,) = [call for call in reviewer.calls if call["kind"] == "cross_assignment"]
     cross_token = cross["prompt"].split(" ", 1)[0]
     assert cross_token != discovery_token
@@ -867,6 +897,7 @@ def _assert_decomposed_prompt_hygiene(reviewer: Reviewer, source: Path, *, compl
     challenges = [call for call in reviewer.calls if call["kind"] == "challenge"]
     round_1 = [call for call in challenges if {c["revision"] for c in call["work"]["claims"]} == {1}]
     round_2 = [call for call in challenges if {c["revision"] for c in call["work"]["claims"]} == {2}]
+    assert len(round_1) + len(round_2) == len(challenges)
     tokens = [discovery_token, cross_token, _assert_shared_round(round_1), _assert_shared_round(round_2),
               *follow_up_tokens]
     assert (len(follow_up_tokens) >= 2, len(set(tokens))) == (True, len(tokens))
@@ -936,6 +967,37 @@ tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPo
     assert commit_run(tmp_path / "store", output / "run-record.jsonl").committed
     assert not commit_run(tmp_path / "store", output / "run-record.jsonl").committed
     assert list((operator_policy.private_base / "immutable-inputs").iterdir()) == []
+
+
+async def test_committed_review_trace_root_uses_effective_hosted_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy,
+) -> None:
+    """The owned committed-review trace root seeds its trace ID from declared or planned telemetry."""
+    install(monkeypatch, Reviewer())
+    monkeypatch.setattr(PiBackend, "validate_hosted_policy", _readiness)
+    planned_trace = "fedcba9876543210fedcba9876543210"
+    for name, hosted_telemetry, planned_telemetry, expected_trace in (
+        ("hosted", TELEMETRY, None, TELEMETRY.trace_id),
+        ("planned", None, RunTelemetryIdentity(trace_id=planned_trace), planned_trace),
+    ):
+        repo = subject_repo(tmp_path / name)
+        exporter = InMemorySpanExporter()
+        hooks = Hooks(trace_exporters={"memory": lambda _config, target=exporter: target})
+        policy = replace(operator_policy, telemetry=hosted_telemetry, output_dir=tmp_path / name / "output",
+                         private_base=tmp_path / name / "private")
+        spec = RunSpec(models=ModelChoice(backend="pi"), evidence=EvidenceOptions(
+            observability=ObservabilityConfig(destinations=("memory",)), telemetry=planned_telemetry))
+        with bind_run_context(RunContext(InteractionPolicy(interactive=False), hooks=hooks)):
+            result = await run_committed_review(CommittedReviewRequest(
+                repo, git(repo, "rev-parse", "main"), spec=spec, hosted_policy=policy))
+        assert result.complete
+        spans = exporter.get_finished_spans()
+        root, = [span for span in spans if span.name == "daydream.run"]
+        assert root.context is not None
+        assert (format(root.context.trace_id, "032x"), (root.attributes or {})["daydream.flow"], root.parent) == (
+            expected_trace, "committed-review", None)
+        assert {format(context.trace_id, "032x") for span in spans
+                if (context := span.context) is not None} == {expected_trace}
 
 
 async def test_prepared_source_reuses_caller_isolated_repo_without_rebundling(

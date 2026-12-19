@@ -1,5 +1,8 @@
 """Tracing through the production runner, real git/files and real OTLP HTTP: redaction, failures and usage."""
+from __future__ import annotations
+
 import json
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
 import anyio
@@ -10,6 +13,7 @@ from daydream import runner
 from daydream.agent import Stopped, run_agent
 from daydream.artifacts.session import artifact_dir_for
 from daydream.backends import (
+    AgentEvent,
     DiagnosticEvent,
     RequestControls,
     RequestEvent,
@@ -23,6 +27,8 @@ from daydream.backends import (
 )
 from daydream.evidence.models import DaydreamPhase
 from daydream.hooks import Hooks
+from daydream.observability.config import ObservabilityConfig
+from daydream.review_budget import BudgetLedger
 from daydream.run_spec import EvidenceOptions, FixLoopMode, PinnedPRTarget, PinnedRepo, RunSpec
 from tests.harness.backend import ScriptedBackend
 from tests.harness.dataset import read_runs
@@ -32,18 +38,19 @@ from tests.harness.specs import install_review_probe
 from tests.harness.trajectory import read_trajectory
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncGenerator, Callable
     from pathlib import Path
 
     from pydantic import JsonValue
 
     from daydream.deep.review_state import DeepRun
 _SCHEMA: dict[str, JsonValue] = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
-def _probe(monkeypatch: pytest.MonkeyPatch, *, schema: bool = False) -> None:
+def _probe(monkeypatch: pytest.MonkeyPatch, *, budget: BudgetLedger | None = None,
+           schema: bool = False) -> None:
     async def probe(run: DeepRun) -> int:
         session = run.session
         outcome = await run_agent(session.backend_for("review"), session.work.repo, "inspect sample",
-                                  phase=DaydreamPhase.REVIEW, output_schema=_SCHEMA if schema else None)
+                                  phase=DaydreamPhase.REVIEW, budget=budget, output_schema=_SCHEMA if schema else None)
         stop = outcome.stop.code if isinstance(outcome, Stopped) else None
         artifact_dir = artifact_dir_for(session.work.repo, session=session.artifacts, allow_standalone=False)
         (artifact_dir / "result.json").write_text(json.dumps({"output": outcome.output, "aborted": stop}))
@@ -132,3 +139,48 @@ async def test_runner_setup_failure_stops_before_agent_work_and_cleanup_outage_p
     (record,) = read_runs(spec.evidence.store_path)
     assert (record["outcome"], record["trace_id"]) == ("success", f"{root.context.trace_id:032x}")
     assert "review completed during outage" in json.dumps(record["trajectories"]["value"])
+
+
+@pytest.mark.usefixtures("fake_gh")
+async def test_runner_partial_outcome_preserves_the_budget_stop_record(
+    feature_branch_repo: Path, make_spec: Callable[..., RunSpec],
+    install_backend: Callable[[object], object], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tool-call stop keeps its partial output and records one stop on the agent span."""
+    reason = "host_tool_budget_exhaustion"
+    _probe(monkeypatch, budget=BudgetLedger("review:sample", limit=0))
+    finished = anyio.Event()
+
+    async def hang_on_open_tool(*_request: object) -> AsyncGenerator[AgentEvent]:
+        try:
+            yield TextEvent("partial response before interruption")
+            yield UsageEvent("total", TokenUsage(5, 1), cost_usd=0.005)
+            yield ToolStartEvent("open-tool", "Write", {"path": "protected.py"})
+            await anyio.sleep_forever()
+        finally:
+            finished.set()
+
+    install_backend(ScriptedBackend(responder=hang_on_open_tool))
+    with otlp_collector() as collector, anyio.fail_after(15):
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", collector.base_url + "/v1/traces")
+        spec = make_spec(feature_branch_repo, FixLoopMode(), git=PinnedPRTarget(number=7),
+                         evidence=EvidenceOptions(observability=ObservabilityConfig(destinations=("otlp",))))
+        assert await runner.run(spec) == 1
+    assert finished.is_set()
+    assert _result(feature_branch_repo) == {"output": "partial response before interruption", "aborted": reason}
+    spans = collector.spans
+    (root,), (tool,), (attempt,), (agent,) = (kind_of(spans, kind) for kind in ("run", "tool", "attempt", "agent"))
+    review, = [span for span in kind_of(spans, "step") if attributes(span)["daydream.step"] == "trace-probe"]
+    chain = (root, review, agent, attempt, tool)
+    assert all(span["status"]["code"] == "STATUS_CODE_ERROR" for span in chain)
+    assert all(child["parentSpanId"] == parent["spanId"] for parent, child in pairwise(chain))
+    finalization, = [span for span in spans if attributes(span).get("daydream.step") == "artifact-finalization"]
+    assert (finalization["parentSpanId"], finalization["status"]["code"]) == (root["spanId"], "STATUS_CODE_OK")
+    assert (attributes(tool)["daydream.outcome"], tool["status"]["message"]) == (reason, reason)
+    assert {key: value for key, value in attributes(agent).items() if key.startswith("daydream.stop.")} == {
+        "daydream.stop.code": reason, "daydream.stop.owner": "review:sample", "daydream.stop.bound": "review:sample",
+        "daydream.stop.limit": 0, "daydream.stop.spent": 0, "daydream.stop.attempts": 1,
+    }
+    assert tool["events"][-1]["name"] == "exception"
+    assert (attributes(attempt)["gen_ai.usage.input_tokens"], attributes(attempt)["gen_ai.usage.cost"]) == (5, 0.005)
+    assert attributes(root)["daydream.exit_code"] == 1

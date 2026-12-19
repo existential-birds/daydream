@@ -12,7 +12,7 @@ from daydream.review_result import HISTORICAL_CONTEXT_MAX_BYTES
 from daydream.run_spec import PinnedPRTarget
 from daydream.runner import run
 from tests.harness.specs import make_spec
-from tests.test_deep_orchestrator import PR_SENTINEL, _install_stub_backend, _silence
+from tests.harness.stub_backend import install_stub_backend as _install_stub_backend, silence as _silence
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     import pytest
 
     from tests.harness.fake_gh import FakeGitHubClient
+PR_SENTINEL = "DELIBERATE_RATIO_PASS_THROUGH_IS_INTENTIONAL"
 def _described(text: str) -> dict[str, object]:
     encoded = text.encode()
     return {"delivery": "review_source", "fields": {"context": {"bytes": len(encoded),

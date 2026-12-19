@@ -5,7 +5,6 @@ import os
 import re
 import shutil
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, TypedDict, Unpack
@@ -150,14 +149,19 @@ def test_cli_harvest_retains_every_scoped_reply_and_explicit_content_availabilit
     assert harvest_cli(store, tmp_path / "fresh-cache") == 0
     assert (store.read_records(), store.read_records()["runs"]) == (frozen, before)
 def test_cli_invalid_reply_binding_is_row_isolated_without_fabricating_content(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],) -> None:
-    run_ids = ["missing-id", "string-id", "zero-id", "bool-id", "404", "422", "401", "500",
-        "open", "closed", "merged", "reviewer"]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """One acquired population retains valid siblings without masking each row's rejection reason."""
+    run_ids = [
+        "missing-id", "string-id", "zero-id", "bool-id", "404", "422", "401", "500",
+        "open", "closed", "merged", "reviewer",
+    ]
     responses: dict[str, Any] = {}
     store: LocalRecordStore | None = None
     for number, run_id in enumerate(run_ids, 1):
         store = store_run(tmp_path / "records", run_id, number=number)
-        base, responder = f"repos/owner/repo/pulls/{number}", github(store, run_id=run_id)
+        base = f"repos/owner/repo/pulls/{number}"
+        responder = github(store, run_id=run_id)
         for suffix in ("", "/comments", "/reviews"):
             responses[base + suffix] = responder("owner/repo", base + suffix)
     assert store is not None
@@ -166,41 +170,56 @@ def test_cli_invalid_reply_binding_is_row_isolated_without_fabricating_content(
         responses[endpoint] = github(store, ("applied",), run_id=run_ids[number - 1])("owner/repo", endpoint)
         responses[endpoint][1]["id"] = reply_id
     responses.update({f"repos/owner/repo/pulls/{n}": GitError(f"HTTP {code}") for n, code in
-        ((5, 404), (6, 422), (7, 401), (8, 500))})
+                      ((5, 404), (6, 422), (7, 401), (8, 500))})
     for number, state in ((9, "open"), (10, "closed")):
         responses[f"repos/owner/repo/pulls/{number}"].update(merged=False, state=state)
     reviewer = "repos/owner/repo/pulls/12"
     responses[reviewer + "/comments"] = github(store, ("applied",), run_id="reviewer")(
-        "owner/repo", reviewer + "/comments")
+        "owner/repo", reviewer + "/comments",
+    )
     responses[reviewer + "/reviews"] = GitError("HTTP 503")
     def request(_repo: str, endpoint: str, **_kwargs: object) -> object:
         result = responses[endpoint]
         if isinstance(result, Exception):
             raise result
         return result
-    original, cache = store.read_records()["runs"], tmp_path / "cache"
+    original = store.read_records()["runs"]
+    cache = tmp_path / "cache"
     monkeypatch.setenv("COLUMNS", "240")
     serve_github(monkeypatch, request)
     assert harvest_cli(store, cache) == 1
     output = " ".join(capsys.readouterr().out.split())
-    assert str({"considered": 12, "annotated": 6, "would_annotate": 0, "skipped": 0, "errors": 6,
-        "aborted": 0}) in output
+    assert str({
+        "considered": 12, "annotated": 6, "would_annotate": 0, "skipped": 0, "errors": 6, "aborted": 0,
+    }) in output
     invalid = "ValueError: acquired reply has missing or invalid source reply ID"
     assert {run_id: reason.strip() for run_id, reason in re.findall(
-        r"harvest: session (\S+) failed: ([^│]+)", output)} == {
+        r"harvest: session (\S+) failed: ([^│]+)", output,
+    )} == {
         "missing-id": invalid, "string-id": invalid, "zero-id": invalid, "bool-id": invalid,
         "401": "GitHubHTTPError: GitHub GET repos/owner/repo/pulls/7 failed: HTTP 401: HTTP 401",
-        "500": "GitHubHTTPError: GitHub GET repos/owner/repo/pulls/8 failed: HTTP 500: HTTP 500"}
+        "500": "GitHubHTTPError: GitHub GET repos/owner/repo/pulls/8 failed: HTTP 500: HTTP 500",
+    }
     history = store.read_records()["observations"]
     annotations = {o["run_id"]: o["payload"]["annotation"] for o in history
-        if o["payload"]["type"] == "harvest-annotation"}
+                   if o["payload"]["type"] == "harvest-annotation"}
     merge_time, reply_time = "2026-10-04T13:00:00Z", "2026-10-04T11:00:00Z"
-    assert {run_id: (a["labels"], a["pr_state"], a["valid_at"]) for run_id, a in annotations.items()} == {
-        "404": ([], None, None), "422": ([], None, None), "open": ([], "open", None), "closed": ([], "closed", None),
-        "merged": ([], "merged", merge_time), "reviewer": (["accepted"], "merged", reply_time)}
+    assert {run_id: (a["labels"], a["pr_state"], a["valid_at"])
+            for run_id, a in annotations.items()} == {
+        "404": ([], None, None), "422": ([], None, None),
+        "open": ([], "open", None), "closed": ([], "closed", None),
+        "merged": ([], "merged", merge_time), "reviewer": (["accepted"], "merged", reply_time),
+    }
+    judgments = {o["run_id"]: o for o in history if o["payload"]["type"] == "finding-judgment"}
+    assert (len(history), set(judgments)) == (12, {"404", "422", "open", "closed", "merged", "reviewer"})
+    assert [(c["source_reply_id"], c["text"]) for c in judgments["reviewer"]["reply_captures"]] == [("101", "applied")]
+    assert {o["valid_at"] for o in history if o["run_id"] == "merged"} == {merge_time}
     assert sorted(json.loads(line)["session_id"] for line in (cache / "progress.jsonl").read_text().splitlines()) == [
-        "404", "422", "closed", "merged", "open", "reviewer"]
+        "404", "422", "closed", "merged", "open", "reviewer",
+    ]
     assert store.read_records()["runs"] == original
+
+
 def test_cli_interruption_keeps_captured_replies_and_resumes_remaining_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,) -> None:
     store = store_run(tmp_path / "records", "one")
@@ -218,6 +237,7 @@ def test_cli_interruption_keeps_captured_replies_and_resumes_remaining_rows(
     assert (len(completed), completed[0]["reply_captures"][0]["text"]) == (1, "applied\nFirst reply π")
     progress = [json.loads(line) for line in (cache / "progress.jsonl").read_text().splitlines()]
     assert [entry["session_id"] for entry in progress] == ["one"]
+    assert all(set(entry) == {"session_id", "labeler_policy_version", "completed_at"} for entry in progress)
     serve_github(monkeypatch, second)
     assert harvest_cli(store, cache) == 0
     judgments = [o for o in store.read_records()["observations"] if o["payload"]["type"] == "finding-judgment"]
@@ -472,7 +492,6 @@ def test_run_label_and_rubric_json_follow_the_posterior_source() -> None:
         '"evidence_digest": "x", "reply_captures": []}], "per_finding_outcomes": ["unknown"]}')
     assert json.loads(_pr().to_json()).keys() == {"posterior_source", "pr_merge", "fix_applied", "comment_resolution"}
 _FROZEN_EPOCH = 1_760_000_000.0
-_FROZEN_ISO = datetime.fromtimestamp(_FROZEN_EPOCH, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 def test_cache_refetches_stale_response(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(backfill_cache, "time", SimpleNamespace(time=lambda: _FROZEN_EPOCH))
     calls: list[tuple[str, str]] = []

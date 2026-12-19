@@ -126,8 +126,11 @@ def test_unsafe_storage_is_refused(tmp_path: Path, store: LocalRecordStore) -> N
             identity=None, outcome="success", session=cast("Any", session))
     assert (real / "operator.tmp").read_text() == "preserve me"
 def test_failed_commit_is_not_visible_and_abandoned_staging_recovers_privately(
-    store: LocalRecordStore, monkeypatch: pytest.MonkeyPatch,) -> None:
+    store: LocalRecordStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     original_fsync, record_synced = os.fsync, False
+
     def fail_directory_fsync(descriptor: int) -> None:
         nonlocal record_synced
         metadata = os.fstat(descriptor)
@@ -147,7 +150,11 @@ def test_failed_commit_is_not_visible_and_abandoned_staging_recovers_privately(
     abandoned.write_bytes(b'{"partial":')
     os.utime(abandoned, (0, 0))
     assert store.commit_run(run_record("retry")).diagnostics == ("recovered_interrupted_write",)
+    assert {run["run_id"] for run in read_records(store).runs} == {"run-1", "retry"}
+
     def documents() -> Iterator[dict[str, Any]]:
+        """Stream while the store lock is free; another committer's recovery keeps this live stage,
+        even where a held lock is granted to another descriptor, as on Docker Desktop bind mounts (#1883)."""
         with (store.root / ".lock").open("rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         live, = (store.root / "runs").glob("*.tmp")
@@ -156,12 +163,17 @@ def test_failed_commit_is_not_visible_and_abandoned_staging_recovers_privately(
             shared.setattr(fcntl, "flock", lambda _descriptor, _operation: None)
             assert store.commit_run(run_record("concurrent")).diagnostics == ()
             assert live.exists()
+        assert {run["run_id"] for run in read_records(store).runs} == {"run-1", "retry", "concurrent"}
         yield _document("streamed", "streamed")
     streamed = run_record("streamed", trajectories={"status": "available", "value": {
         "root_trajectory_id": "streamed", "status": "complete", "cutoff_at": "2026-10-04T12:01:00Z"}})
     assert store.commit_run(streamed, documents()).committed
-    assert (stat.S_IMODE(store.root.stat().st_mode), not abandoned.exists()) == (0o700, True)
+    assert {run["run_id"] for run in read_records(store).runs} == {"run-1", "retry", "concurrent", "streamed"}
+    assert not abandoned.exists()
+    assert stat.S_IMODE(store.root.stat().st_mode) == 0o700
     assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in (store.root / "runs").iterdir())
+
+
 def test_snapshot_reads_validate_only_pinned_shards(tmp_path: Path) -> None:
     for fault, diagnostic in (("changed", "snapshot_record_digest_mismatch"), ("duplicate", "malformed_snapshot"),
         ("null", "malformed_snapshot")):

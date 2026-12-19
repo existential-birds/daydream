@@ -136,6 +136,33 @@ async def test_fits_inline_batch_and_cross_assignment_preinlined_targets(tmp_pat
             review.close(aid)
 
 
+async def test_prior_claim_duplicate_pairs_round_robin(tmp_path: Path) -> None:
+    """Cross-wave duplicate-pair triage round-robins across all prior claims so none is starved."""
+    repo = tmp_path / "prior_rr"
+    seen: list[tuple[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        if "is_duplicate" in body.get("questions", {}):
+            seen.append((body["state"]["claim_a"]["title"], body["state"]["claim_b"]["title"]))
+            answer: dict[str, Any] = {"is_duplicate": {"type": "noul", "noul": 0.05}, **_GUARD_OK}
+        else:
+            answer = {"obviously_invalid": {"type": "noul", "noul": 0.05},
+                      "needs_repo_search": {"type": "noul", "noul": 0.5},
+                      "severity": {"type": "choice", "choice": "medium"}, **_GUARD_OK}
+        return httpx.Response(200, json={"model": "s1-test", "answers": answer,
+                                         "usage": {"input_tokens": 5, "output_tokens": 2}})
+
+    with _open_review(tmp_path, "prior_rr", {"a.py": "x = 1\n"}, {"a.py": "x = 2\n"}) as review:
+        cur = [{"uid": f"n{i}", "revision": 1, "title": f"N{i}",
+                "payload": {"file": "a.py", "line": i, "claim": f"c{i}", "trigger": "t"}} for i in range(8)]
+        prior = [{"uid": f"p{i}", "revision": 1, "title": f"P{i}",
+                  "payload": {"file": "a.py", "line": 10 + i, "claim": f"p{i}", "trigger": "t"}} for i in range(3)]
+        await tri.prepare_challenge_triage(client=_s1_client(handler), repo=repo, pending_claims=cur,
+                                           diff_by_file=review.inputs.diffs, prior_claims=prior)
+        assert {a for a, _ in seen if a.startswith("P")} == {"P0", "P1", "P2"}
+
+
 async def test_system1_confirmed_dedup_skips_without_same_file_pairs(tmp_path: Path) -> None:
     base: dict[str, str | bytes] = {"a.py": "x = 1\n", "b.py": "y = 1\n"}
     with _open_review(tmp_path, "nopair", base, {**base, "a.py": "x = 2\n", "b.py": "y = 2\n"}) as review:

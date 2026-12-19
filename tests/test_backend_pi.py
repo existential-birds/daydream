@@ -130,11 +130,18 @@ async def test_observations_scrub_native_credentials_and_resume_the_session(tmp_
         "description":"read"},{"name":"broken"}]),_end(content=[{"type":"text","text":"the key is sk-native-secret"}]),*
         _tool("r","read",isError=True,result={"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}],
         "details":{"truncation":{"truncated":True,"content":"copied"}}}),*_turn()]
-    token=_db.ContinuationToken("pi",{"session_id":"pi_ses_old"})
-    events,_=await _run(PiBackend(model="m"),lines,_db.AgentRequest("p",continuation=token,persist_session=True),cwd=
-        tmp_path)
-    result=_first(events,_db.ToolResultEvent)
-    assert(result.id,result.output,result.is_error,result.details)==("r","a\nb",True,{"truncation":{"truncated":True}})
+    token = _db.ContinuationToken("pi", {"session_id": "pi_ses_old"})
+    events, spawn = await _run(PiBackend(model="m"), lines,
+                               _db.AgentRequest("p", continuation=token, persist_session=True), cwd=tmp_path)
+    result = _first(events, _db.ToolResultEvent)
+    assert (result.id, result.output, result.is_error, result.details) == (
+        "r", "a\nb", True, {"truncation": {"truncated": True}})
+    assert [(e.system_prompt, e.tools) for e in events if isinstance(e, _db.RequestEvent)][1:] == [
+        ("assembled prompt", None)]  # One malformed declaration withholds the whole list.
+    assert "sk-native-secret" not in repr(events)
+    argv = list(spawn.call_args.args)
+    assert argv[argv.index("--session-id") + 1] == "pi_ses_old"
+    assert _first(events, _db.ResultEvent).continuation == token
 @pytest.mark.parametrize(("active_tool","deadline_s","expected"),[(False,None,600.0),(True,None,2700.0),(False,5.0,5.0)]
     )
 async def test_idle_window_follows_active_tools_and_the_deadline_is_a_budget_stop(monkeypatch:pytest.MonkeyPatch,

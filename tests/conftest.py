@@ -15,6 +15,7 @@ from daydream.evidence.recorder import ACTIVE_SIGNAL_RUNS, CURRENT_RECORDER
 from daydream.fix.models import ExecutionKey, ResolvedCommand, TestPassed
 from daydream.fix.testing import head_sha
 from daydream.workspace import WorkContext
+from tests.harness.fake_clock import FakeClock
 from tests.harness.fake_gh import FakeGitHubClient, install_fake_gh, install_gh_guard
 from tests.harness.git_helpers import bare_remote, commit, git, repo_with_main, seed_feature_branch, write_and_stage
 from tests.harness.remote_ci import NoCIRemote
@@ -143,6 +144,9 @@ def workspaces_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return base / "workspaces"
 @pytest.fixture
 def recorder(tmp_path: Path) -> EvidenceRecorder: return make_recorder(tmp_path)
+@pytest.fixture
+def fake_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    return FakeClock(monotonic_value=100.0).install(monkeypatch)
 @pytest.fixture
 def fake_gh(monkeypatch: pytest.MonkeyPatch) -> FakeGitHubClient: return install_fake_gh(monkeypatch)
 @pytest.fixture

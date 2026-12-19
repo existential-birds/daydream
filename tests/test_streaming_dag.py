@@ -22,12 +22,11 @@ from daydream.review_budget import BudgetLedger, ReasonCode
 from daydream.review_scheduler import ReviewChange, ReviewPlan, Schedule, Window
 from daydream.review_stage_inputs import BATCH_MAX_FILES
 from daydream.review_system1_hooks import System1Hooks
-from tests.harness.fake_clock import FakeClock
+from tests.harness import review_helpers as cr
 from tests.harness.git_helpers import seed_feature_branch
 from tests.harness.review_agent import Reviewer, assignment_of, install
 from tests.harness.review_helpers import request_for, sealed_of, submit_payload as _submit, temp_review as _temp_review
 from tests.harness.trajectory import make_recorder
-from tests.test_deep_orchestrator import _profile_with_pipeline
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -44,11 +43,9 @@ _DISTINCT = (("Division crashes", "Zero denominator causes crash.", "Call with z
     ("Unbounded alloc", "Malformed payload allocates gigabytes.", "Pass huge header.", "OOM kill."),
     ("Silent wrap", "Overflow wraps signed integer.", "Pass max int value.", "Wrong balance."),
 )
-@pytest.fixture(autouse=True)
-def fake_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
-    return FakeClock(monotonic_value=100.0).install(monkeypatch)
+pytestmark = pytest.mark.usefixtures('fake_clock')
 def _profile(calls: int = 80) -> ResolvedProfile:
-    return _profile_with_pipeline(reviewer_investigation_budget_s=120, reviewer_tool_call_budget=calls)
+    return cr.profile_with_pipeline(reviewer_investigation_budget_s=120, reviewer_tool_call_budget=calls)
 def _ref(review: Review, tid: str) -> dict[str, Any]:
     opt = review.targets[tid].source_options[0]
     return {"source_id": opt.source_id, "basis": "supplied_diff",

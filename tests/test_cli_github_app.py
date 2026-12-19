@@ -8,6 +8,7 @@ import jwt as pyjwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 
+from daydream import cli
 from daydream.committed_review import CommittedReviewRequest, run_committed_review
 from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.review_profile import build_default_profile
@@ -17,7 +18,6 @@ from tests.harness.dataset import read_runs
 from tests.harness.git_helpers import bare_remote, generate_rsa_pem, git
 from tests.harness.stub_backend import StubBackend
 from tests.harness.trajectory import read_trajectory
-from tests.test_cli_main_integration import cli_main_run as _run
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -43,6 +43,11 @@ def gh(fake_gh: FakeGitHubClient, feature_branch_repo: Path, monkeypatch: pytest
     monkeypatch.setenv("DAYDREAM_APP_PRIVATE_KEY", generate_rsa_pem())
     monkeypatch.setattr("daydream.run_session.create_backend", lambda *_a, **_kw: StubBackend(feature_branch_repo))
     return fake_gh
+def _run(repo: Path, trajectory: Path, *flags: str) -> int | str | None:
+    capture = () if "--capture-data" in flags else ("--no-capture-data",)
+    with pytest.raises(SystemExit) as result:
+        cli.main([str(repo), "--non-interactive", "--trajectory", str(trajectory), *capture, *flags])
+    return result.value.code
 def _assert_app_requests(gh: FakeGitHubClient) -> None:
     listing, exchange = gh.records[:2]
     public = cast("rsa.RSAPublicKey", serialization.load_pem_private_key(
@@ -66,7 +71,7 @@ def test_cli_app_failure_aborts_redacted_without_ambient_fallback(
         monkeypatch.setenv("DAYDREAM_APP_PRIVATE_KEY", secret)
     else:
         gh.set_response("POST", "app/installations/71/access_tokens", {"__error__": secret})
-    assert _run(monkeypatch, feature_branch_repo, tmp_path / RUN_DOCUMENT_NAME, "--comment", "--verbose") == 1
+    assert _run(feature_branch_repo, tmp_path / RUN_DOCUMENT_NAME, "--comment", "--verbose") == 1
     output = "".join(capsys.readouterr())
     assert ("App token resolution failed" in output, secret in output,
             not (feature_branch_repo / ".review-output.md").exists()) == (True, False, True)
@@ -82,7 +87,7 @@ def test_cli_without_app_records_the_selected_repository_using_the_ambient_token
     git(feature_branch_repo, "remote", "add", "origin", "https://github.com/contributor/widgets.git")
     git(feature_branch_repo, "remote", "add", "upstream", "https://github.com/acme/widgets.git")
     output = tmp_path / RUN_DOCUMENT_NAME
-    assert _run(monkeypatch, feature_branch_repo, output, "--review", "--base", "main") == 0
+    assert _run(feature_branch_repo, output, "--review", "--base", "main") == 0
     assert read_trajectory(output)["extra"]["pr_repo"] == "acme/widgets"
     assert (feature_branch_repo / ".review-output.md").is_file()
     assert not gh.calls("POST", "app/installations/71/access_tokens")
@@ -115,7 +120,7 @@ def test_cli_requested_branch_ignores_current_checkout_pr(
         {"title": "Removed return", "file": "main.py", "line": 2, "side": "old", "severity": "low"}]
     monkeypatch.setattr("daydream.run_session.create_backend", lambda *_a, **_kw: stub)
     output, store = tmp_path / RUN_DOCUMENT_NAME, tmp_path / "records"
-    assert _run(monkeypatch, repo, output, "--comment", "--branch", "requested", "--base", "main", "--approve-on-clean",
+    assert _run(repo, output, "--comment", "--branch", "requested", "--base", "main", "--approve-on-clean",
                 "--capture-data", "--dataset-store", str(store)) == 0
     assert read_trajectory(output)["extra"]["pr_number"] == 73
     sealed = json.loads((repo / ".daydream/deep/committed-review.json").read_text())

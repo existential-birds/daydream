@@ -13,6 +13,7 @@ import pytest
 from daydream import clock
 from daydream.agent import run_agent
 from daydream.backends import (
+    AgentEvent,
     AgentRequest,
     DiagnosticEvent,
     HostToolOutput,
@@ -54,7 +55,7 @@ from daydream.review_oneshot import (
     validate_one_shot_config,
 )
 from daydream.review_stage_inputs import FrozenSourceCache, SourceResolver
-from tests.harness.fake_clock import FakeClock
+from tests.harness.events import of as _events
 from tests.harness.git_helpers import commit, git, init_repo, seed_feature_branch, write_and_stage
 from tests.harness.review_helpers import review_claim, review_from_repo as _review_from_repo, subject_review
 from tests.harness.system1 import chat_response as _chat_response, mock_one_shot as _mock
@@ -66,11 +67,10 @@ if TYPE_CHECKING:
     from daydream.host_tool_state import JsonObject
     from daydream.review_admission import Attempt
     from daydream.review_engine import Review
+    from tests.harness.fake_clock import FakeClock
 
 
-@pytest.fixture(autouse=True)
-def fake_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
-    return FakeClock(monotonic_value=100.0).install(monkeypatch)
+pytestmark = pytest.mark.usefixtures('fake_clock')
 
 
 BASE: dict[str, str | bytes] = {"api.py": "VALUE = 1\nOTHER = 1\n", "caller.py": "TOTAL = 10 / 1\n"}
@@ -160,10 +160,6 @@ backend: OneShotHttpBackend | None = None, ) -> tuple[list[Any], HostToolBinding
         if owned:
             await active.cancel()
     return events, binding, active
-
-
-def _events(events: Sequence[object], kind: type[Any]) -> list[Any]:
-    return [ev for ev in events if isinstance(ev, kind)]
 
 
 def _assert_escalated_log(review: Review, *, accepted: bool) -> None:
@@ -406,6 +402,7 @@ async def test_operational_and_domain_failures_fail_open_to_escalation(tmp_path:
         review.decisions, review.claims, review.owners) == (
         False, True, None, ("api.py", "caller.py"), {}, {}, {}), case
         _assert_escalated_log(review, accepted=False)
+    assert (unread.started, 1 <= oversized.yielded < 20) == (False, True)
     with pytest.raises(ValueError, match="headers"):
         OneShotConfig(endpoint_url=_URL, model="m", headers={"X-Bad": "a\r\nb"})
     opaque_key, opaque_hdr = "OPAQUE-KEY-98765", "OPAQUE-HDR-43210"
@@ -441,14 +438,16 @@ async def test_hard_stops_cancellation_and_backend_guards_fail_closed( tmp_path:
     def cancel(_req: httpx.Request) -> httpx.Response: raise asyncio.CancelledError
     with pytest.raises(asyncio.CancelledError):
         await _attempt(_mock(cancel), review, cancel_id)
+    assert (isinstance(r := review.log[-1], AttemptRecord), r.stop and r.stop.code) == (True, ReasonCode.INTERRUPTION)
     def _tamper(_req: httpx.Request) -> httpx.Response:
         diff_path.write_text("tampered\n", encoding="utf-8")
         return _chat_response({"targets": _reviewed("api.py"), "claims": [], "need_more_context": None})
     for tamper_cfg in (_mock(_tamper), cfg):
         (drift_id,) = review.plan("discovery", [("api.py",)])
-        await _attempt(tamper_cfg, review, drift_id)
-        binding = review.attempts[drift_id].binding
-        fatal = binding.fatal_error if binding is not None else None
+        drift_out = await _attempt(tamper_cfg, review, drift_id)
+        fatal = binding.fatal_error if (binding := review.attempts[drift_id].binding) else None
+        assert (drift_out.settled, drift_out.escalate, "api.py" in review.decisions, fatal is not None,
+                fatal.code if fatal else None) == (False, False, False, True, "input_unavailable")
     review_post, _ = _make_review(tmp_path / "post_accept")
     (post_id,) = review_post.plan("discovery", [("api.py",)])
     orig_open = review_post.open
@@ -497,7 +496,7 @@ async def test_backend_guards_unknown_model_pricing_and_active_cancel(tmp_path: 
     1, None, None, True)
 
 
-async def _consume(stream: AsyncIterator[object]) -> list[object]: return [ev async for ev in stream]
+async def _consume(stream: AsyncIterator[AgentEvent]) -> list[AgentEvent]: return [ev async for ev in stream]
 
 
 def _make_twoshot_review(tmp_path: Path) -> Review:
@@ -557,7 +556,7 @@ tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ) -> None:
                         f"{HOST_TOKEN_FRAMING_PREFIX}{token}\n")
         backend = create_one_shot_backend(cfg, review)
         try:
-            await run_one_shot_attempt( cfg, review, review.attempts[attempt_id], instructions=instructions,
+            outcome = await run_one_shot_attempt( cfg, review, review.attempts[attempt_id], instructions=instructions,
             prompt=f"{token} Check api.py.", budget=_budget(), reserves={}, backend=backend)
             (attempt_id_2,) = review.plan("discovery", [()])
             assert (len(created), closed) == (1, [])
@@ -565,10 +564,14 @@ tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ) -> None:
             prompt=f"{token} Empty.", budget=_budget(), reserves={}, backend=backend)
         finally:
             await backend.cancel()
-        _turn1, turn2 = seen_bodies[0], seen_bodies[1]
+        assert (len(created), closed, created[0].is_closed) == (1, created, True)
+        turn1, turn2 = seen_bodies[0], seen_bodies[1]
+        assert (outcome.settled, outcome.escalate, outcome.stop, type(review.decisions["api.py"]),
+                turn2["messages"][:2] == turn1["messages"]) == (True, False, None, ReviewedDecision, True)
         turn2_user = turn2["messages"][3]["content"]
-        assert all(bad not in turn2_user for bad in
-        ("SPOOFED-NONCE", "never-expose-me", "auth/secrets.py", "outside.py"))
+        assert (all(needle in turn2_user for needle in (token, "def compute_fee", "def lookup_rate",
+                "def legacy_rule", '"side":"old"')), all(bad not in turn2_user for bad in
+                ("SPOOFED-NONCE", "never-expose-me", "auth/secrets.py", "outside.py"))) == (True, True)
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
@@ -772,7 +775,7 @@ async def test_plain_and_custom_schemas_rewrite_guidance_and_bypass_coercion(tmp
             tmp_path, AgentRequest("go", instructions=f"Build diagram.\n{ONE_SHOT_SEARCH_GUIDANCE}",
                                    output=HostToolOutput(custom_schema, custom_binding)))]
         assert (custom_binding.accepted_result,
-            "need_more_context" in seen_bodies[1]["messages"][0]["content"]) == (custom_payload, False)
+            "need_more_context" in seen_bodies[2]["messages"][0]["content"]) == (custom_payload, False)
     finally:
         await backend.cancel()
 
@@ -791,39 +794,132 @@ async def test_slow_stream_hits_total_wall_deadline(tmp_path: Path) -> None:
     assert exc_info.value.code == "deadline_expired"
 
 
+@pytest.mark.parametrize(("cost", "tokens", "expected_cost", "expected_source"), [
+    (0, True, 0.0, "reported"),
+    (0.0042, True, 0.0042, "reported"),
+    (2, True, 2.0, "reported"),
+    (0.25, False, 0.25, "reported"),
+    (None, True, 3e-6, "estimated"),
+    (-0.01, True, 3e-6, "estimated"),
+    (True, True, 3e-6, "estimated"),
+    ("0.01", True, 3e-6, "estimated"),
+    ({}, True, 3e-6, "estimated"),
+    pytest.param(10**400, True, 3e-6, "estimated", id="overflowing-int"),
+    pytest.param(float("inf"), True, 3e-6, "estimated", id="infinite"),
+    pytest.param(float("-inf"), True, 3e-6, "estimated", id="negative-infinite"),
+    pytest.param(float("nan"), True, 3e-6, "estimated", id="nan"),
+])
+async def test_one_shot_reported_cost_and_estimate_fallback(
+    tmp_path: Path, cost: object, *, tokens: bool, expected_cost: float, expected_source: str,
+) -> None:
+    """Finite non-negative provider cost wins; invalid or absent cost falls back to static pricing."""
+    usage: dict[str, object] = {"cost": cost}
+    if tokens:
+        usage |= {"prompt_tokens": 10, "completion_tokens": 5}
+    payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
+    events, _, _ = await _run_backend(
+        tmp_path, _mock(lambda _req: _chat_response(payload, usage=usage)))
+    usage_event = next(ev for ev in events if isinstance(ev, UsageEvent))
+    # 10 input * $0.10/1M + 5 output * $0.40/1M for deepseek/deepseek-v4.1-flash-1214.
+    assert usage_event.cost_usd == pytest.approx(expected_cost)
+    assert usage_event.cost_source == expected_source
+    if not tokens:
+        assert (usage_event.usage.input_tokens, usage_event.usage.output_tokens) == (None, None)
+
+
+async def test_one_shot_estimate_prefers_priced_response_model_then_falls_back_to_request_model(
+    tmp_path: Path,
+) -> None:
+    payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
+    usage: dict[str, object] = {"prompt_tokens": 10, "completion_tokens": 5}
+    response_model = "deepseek/deepseek-v4.1-flash-1017"
+    events, _, _ = await _run_backend(
+        tmp_path, _mock(lambda _req: _chat_response(payload, model=response_model, usage=usage)))
+    usage_event = next(ev for ev in events if isinstance(ev, UsageEvent))
+    # 10 input * $0.30/1M + 5 output * $1.20/1M at the response model rate, not the requested 1214 rate.
+    assert usage_event.cost_usd == pytest.approx(9e-6)
+    assert usage_event.cost_source == "estimated"
+
+    unpriced_response = "unpriced-custom-model"
+    events, _, _ = await _run_backend(
+        tmp_path, _mock(lambda _req: _chat_response(payload, model=unpriced_response, usage=usage)))
+    usage_event = next(ev for ev in events if isinstance(ev, UsageEvent))
+    assert usage_event.cost_usd == pytest.approx(3e-6)
+    assert usage_event.cost_source == "estimated"
+
+    unpriced_cfg = OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model=unpriced_response,
+        transport=httpx.MockTransport(lambda _req: _chat_response(payload, model=unpriced_response, usage=usage)),
+    )
+    events, _, _ = await _run_backend(tmp_path, unpriced_cfg)
+    usage_event = next(ev for ev in events if isinstance(ev, UsageEvent))
+    assert (usage_event.cost_usd, usage_event.cost_source) == (None, None)
+
+
+@pytest.mark.parametrize("cost", [
+    "bad", pytest.param(10**400, id="overflowing-int"), pytest.param(float("inf"), id="infinite"),
+    pytest.param(float("-inf"), id="negative-infinite"), pytest.param(float("nan"), id="nan")])
+async def test_one_shot_unpriced_invalid_cost_has_no_cost(tmp_path: Path, cost: object) -> None:
+    payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
+    config = OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model="unpriced-custom",
+        transport=httpx.MockTransport(lambda _req: _chat_response(payload, model="unpriced-custom", usage={
+            "prompt_tokens": 10, "completion_tokens": 5, "cost": cost})))
+    events, _, _ = await _run_backend(tmp_path, config)
+    usage_event = next(ev for ev in events if isinstance(ev, UsageEvent))
+    assert (usage_event.cost_usd, usage_event.cost_source) == (None, None)
+
+
 async def test_one_shot_generation_metadata_success_and_routing(tmp_path: Path) -> None:
-    secret = "sk-generation-secret-123456"
+    secret = _KEY
     response = _chat_response( _PAYLOAD, headers={
     "X-Request-Id": f"OPENAI_API_KEY={secret} {'r' * 600}", "X-OpenRouter-Provider": "HeaderProvider",
-    "X-Upstream-Provider": "LowerPriorityProvider", "Set-Cookie": "session=secret",
+    "X-Upstream-Provider": "LowerPriority-leak", "Set-Cookie": "session=secret",
     "Authorization": "Bearer header-secret", "X-Not-Allowed": "ignored"},
     usage={"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.0042},
-    extra={"upstream_provider": "ReportedProvider"})
-    events, binding, backend = await _run_backend(tmp_path, _mock(lambda _req: response))
+    extra={"upstream_provider": f"Reported-{secret}-leak"})
+    events, binding, backend = await _run_backend(tmp_path, _mock(lambda _req: response, headers={"Cookie": "leak"}))
     assert (binding.accepted, binding.native_settled, backend.take_escalation_reason(binding)) == (True, True, None)
     usage = next(ev for ev in events if isinstance(ev, UsageEvent))
     turn_end = next(ev for ev in events if isinstance(ev, TurnEndEvent))
     generation = turn_end.generation
     assert generation is not None
     assert (usage.cost_usd, usage.cost_source, generation["response_status"], generation["upstream_provider"],
-            generation["sampling"], generation["headers_truncated"], "ttft_ns" in generation) == (
-        0.0042, "reported", 200, "ReportedProvider", {"temperature": 0}, True, False)
+            generation["sampling"], generation["headers_truncated"], "ttft_ns" in generation) == (0.0042, "reported",
+            200, "Reported-[REDACTED_CREDENTIAL]-[REDACTED_CREDENTIAL]", {"temperature": 0}, True, False)
     headers = cast("dict[str, str]", generation["response_headers"])
     assert (set(headers), len(headers["x-request-id"])) == (
         {"x-request-id", "x-openrouter-provider", "x-upstream-provider"}, 512)
-    assert all(leak not in json.dumps(generation) for leak in (secret, "header-secret", "session=secret"))
     step = step_generation(turn_end)
+    gen_json, step_json = json.dumps(generation), json.dumps(step)
+    assert ("[REDACTED_CREDENTIAL]" in gen_json and "[REDACTED_CREDENTIAL]" in step_json, all(leak not in
+            gen_json + step_json for leak in (secret, "header-secret", "session=secret", "leak"))) == (True, True)
     assert (step is not None, step["sampling"] if step else None, "ttft_ns" in (step or {})) == (
         True, {"temperature": 0}, False)
     events, _, _ = await _run_backend(tmp_path, _mock(lambda _req: _chat_response(
     _PAYLOAD, headers={"X-Provider": "Lowest", "X-Upstream-Provider": "Routed"})))
+    routed_generation = next(ev for ev in events if isinstance(ev, TurnEndEvent)).generation
+    assert routed_generation is not None
+    assert (routed_generation["upstream_provider"], routed_generation["response_headers"],
+            "headers_truncated" in routed_generation) == (
+        "Routed", {"x-provider": "Lowest", "x-upstream-provider": "Routed"}, False)
     events, binding, backend = await _run_backend(tmp_path, _mock(lambda _req: httpx.Response(
     503, json={"error": "unavailable"},
     headers={"X-Request-Id": "req-503", "X-Upstream-Provider": "Routed503", "Set-Cookie": "secret=1"})))
+    non_200_generation = next(ev for ev in events if isinstance(ev, TurnEndEvent)).generation
+    assert non_200_generation == {
+        "sampling": {"temperature": 0},
+        "response_status": 503,
+        "response_headers": {"x-request-id": "req-503", "x-upstream-provider": "Routed503"},
+        "upstream_provider": "Routed503",
+    }
+    assert "ttft_ns" not in (non_200_generation or {})
     assert (backend.take_escalation_reason(binding), backend.take_escalation_reason(binding)) == ("http_5xx", None)
     events, binding, backend = await _run_backend(tmp_path, _mock(lambda _req: _chat_response(
     _PAYLOAD, usage={"prompt_tokens": 1, "completion_tokens": 1, "cost": 10**400})))
-    assert next(ev for ev in events if isinstance(ev, UsageEvent)).cost_source != "reported"
+    overflow_usage = next(ev for ev in events if isinstance(ev, UsageEvent))
+    assert overflow_usage.cost_usd == pytest.approx(5e-7)
+    assert overflow_usage.cost_source == "estimated"
     _, binding, backend = await _run_backend(
     tmp_path, _mock(lambda _req: httpx.Response(429, json={"error": "rate"})))
     assert backend.take_escalation_reason(binding) == "http_429"

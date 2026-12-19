@@ -46,7 +46,6 @@ from daydream.review_scheduler import ReviewChange, ReviewPlan
 from daydream.review_stage_inputs import StageInputs
 from daydream.run_spec import ModelChoice, ModelPolicy
 from daydream.workspace import WorkContext
-from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import commit, git, init_repo, seed_feature_branch, write_and_stage
 from tests.harness.review_helpers import (
     open_attempt as _attempt,
@@ -60,6 +59,7 @@ from tests.harness.review_result import terminal_result
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
     from daydream.committed_review_model import Side
@@ -70,9 +70,7 @@ BASE: dict[str, str | bytes] = {'api.py': 'VALUE = 1\nOTHER = 1\n', 'caller.py':
  b'\x00\xff\x02'}
 FEATURE: dict[str, str | bytes] = {'api.py': 'VALUE = 0\nOTHER = 1\n', 'caller.py': 'TOTAL = 10 / 0\n', 'logo.bin': \
  b'\x00\xfe\x02'}
-@pytest.fixture(autouse=True)
-def _clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
-    return FakeClock(monotonic_value=100.0).install(monkeypatch)
+pytestmark = pytest.mark.usefixtures('fake_clock')
 def _make_review(tmp_path: Path, base: dict[str, str | bytes] | None=None, feature: dict[str, str | bytes] | \
  None=None, *, historical: dict[str, str] | None=None, files: list[str] | None=None) -> Review:
     repo = tmp_path / 'subject'
@@ -100,10 +98,6 @@ async def _challenge(review: Review, verdicts: list[dict[str, Any]], claims: lis
     held = {verdict['uid']: verdict['revision'] for verdict in verdicts}
     async with _attempt(review, 'challenge', claims=held) as binding:
         return _submit(binding, {'verdicts': verdicts, 'claims': claims or []})
-async def _discover_more(review: Review, *claims: dict[str, Any]) -> list[str]:
-    async with _attempt(review, 'cross_assignment') as binding:
-        accepted = _submit(binding, {'targets': [], 'claims': list(claims)})
-    return [claim['uid'] for claim in accepted['admitted']['claims']]
 async def test_one_invalid_item_refuses_the_whole_batch_and_decisions_are_final(review: Review) -> None:
     assert (review.decisions['logo.bin'].status, review.undecided()) == ('host_binary', ['api.py', 'caller.py'])
     async with _attempt(review, 'discovery', ('api.py', 'caller.py')) as binding:
@@ -117,14 +111,25 @@ async def test_one_invalid_item_refuses_the_whole_batch_and_decisions_are_final(
         bad = {'targets': [*_reviewed('api.py'), *_reviewed('logo.bin'), *_reviewed('caller.py', \
          evidence_refs=[foreign, wide]), {'target_id': 'caller.py', 'status': 'not_reviewed', 'reason': '   ', \
          'evidence_refs': []}], 'claims': bad_claims}
-        with pytest.raises(HostToolRejected):
+        with pytest.raises(HostToolRejected) as refused:
             _submit(binding, bad)
-        assert (review.undecided(), review.claims, (review.root / 'pwned').exists()) == (['api.py', 'caller.py'], {}, \
-         False)
-        _submit(binding, {'targets': [{'target_id': 'api.py', 'status': 'reviewed', 'reason': '', \
-         'evidence_refs': []}, {'target_id': 'caller.py', 'status': 'not_reviewed', 'reason': 'Out of time.', \
-         'evidence_refs': []}], 'claims': [_claim(review)]})
-    claim = review.claims['run:claim:1']
+        message = str(refused.value)
+        for expected in ("decide only this assignment's targets", "outside this target's assigned sources",
+                         "choose a file from the changed-target inventory", "inside a cited source_range",
+                         'a new claim uses uid="" and revision=0', "path must stay inside the repository",
+                         "source_range allowed 1..2", "explain unfinished work",
+                         "retain concrete supporting grounds"):
+            assert expected in message
+        assert (review.undecided(), review.claims, (review.root / "pwned").exists()) == (
+            ["api.py", "caller.py"], {}, False)
+        accepted = _submit(binding, {"targets": [
+            {"target_id": "api.py", "status": "reviewed", "reason": "", "evidence_refs": []},
+            {"target_id": "caller.py", "status": "not_reviewed", "reason": "Out of time.", "evidence_refs": []}],
+            "claims": [_claim(review)]})
+    assert (accepted["admitted"], accepted["progress"]) == (
+        {"decisions": 2, "claims": [{"uid": "run:claim:1", "revision": 1}]},
+        {"decided": 2, "total": 2, "next_undecided": [], "pending_challenge": 1})
+    claim = review.claims["run:claim:1"]
     assert (claim.item_uid, claim.id, claim.disposition, claim.attempt_id, review.decisions['caller.py'].status, \
      review.decisions['api.py'].model_dump()['reason']) == ('run:item:1', 1, 'unresolved', 'attempt:1', \
      'not_reviewed', '')
@@ -140,7 +145,8 @@ async def test_one_invalid_item_refuses_the_whole_batch_and_decisions_are_final(
             _submit(binding, {'verdicts': [], 'claims': [_claim(review, claim='Twin.'), _claim(review, claim='Twin.')]})
 async def test_incremental_admission_survives_a_later_refused_batch(review: Review) -> None:
     async with _attempt(review, 'discovery', ('api.py', 'caller.py'), incremental=True) as binding:
-        _tool(binding, 'review_admit', {'targets': _reviewed('api.py'), 'claims': [_claim(review)]})
+        first = _tool(binding, 'review_admit', {'targets': _reviewed('api.py'), 'claims': [_claim(review)]})
+        assert (first['final'], first['progress']['next_undecided']) == (False, ['caller.py'])
         with pytest.raises(HostToolRejected, match='already decided'):
             _tool(binding, 'review_admit', {'targets': _reviewed('api.py', 'caller.py'), 'claims': []})
         assert (review.undecided(), list(review.claims), review.admitted('attempt:1')['undecided_targets']) == \
@@ -151,7 +157,7 @@ async def test_duplicate_verdicts_name_another_retained_claim_without_cycles(rev
     first, second = await _discover(review, _claim(review), _claim(review, file='caller.py', title='Same defect'))
     one, two = (review.claims[first], review.claims[second])
     async with _attempt(review, 'challenge', claims={first: 1, second: 1}) as binding:
-        with pytest.raises(HostToolRejected):
+        with pytest.raises(HostToolRejected, match='name the retained claim a duplicate restates'):
             _submit(binding, {'claims': [], 'verdicts': [_verdict(one, 'duplicate'), _verdict(two, 'confirmed', \
              duplicate_of=first)]})
         for target in (second, 'run:claim:404'):
@@ -219,7 +225,7 @@ async def test_capacity_authority_and_input_integrity_end_admission(review: Revi
     assert (review.owners, review.undecided()) == ({}, ['api.py', 'caller.py'])
     with pytest.raises(ValueError, match='already opened'):
         review.open('attempt:1', budget=BudgetLedger('test', deadline=200.0), reserves=None, incremental=False)
-    _loop_thread, threads, real = (threading.get_ident(), list[int](), StageInputs.revalidate)
+    loop_thread, threads, real = (threading.get_ident(), list[int](), StageInputs.revalidate)
     def spy_revalidate(self: StageInputs) -> None:
         threads.append(threading.get_ident())
         real(self)
@@ -228,23 +234,92 @@ async def test_capacity_authority_and_input_integrity_end_admission(review: Revi
     binding, _ = review.open(follow_up, budget=BudgetLedger('test', deadline=200.0, limit=10), reserves=None, \
      incremental=False)
     async with binding.attempt(lambda b: McpHostEndpoint(b, native_owner='Pi')) as endpoint:
-        _failed_lookup, _ = await endpoint.admitted('review_source', lambda: endpoint.call('c0', 'review_source', \
+        failed_lookup, _ = await endpoint.admitted('review_source', lambda: endpoint.call('c0', 'review_source', \
          _query(target_id='api.py'), terminal=False))
+        assert (failed_lookup, threads) == (False, [])
         (review.root / 'api.py').write_text('VALUE = 2\n')
-        _failed, _blocks = await endpoint.admitted(NATIVE_SUBMIT, lambda: endpoint.call('c1', NATIVE_SUBMIT, \
+        failed, blocks = await endpoint.admitted(NATIVE_SUBMIT, lambda: endpoint.call('c1', NATIVE_SUBMIT, \
          {'targets': _reviewed('api.py'), 'claims': []}, terminal=True))
     review.close(follow_up)
-    assert (binding.authority_open, binding.validated, binding.validation_error, review.undecided()) == (False, False \
-    , None, ['api.py', 'caller.py'])
+    assert (binding.authority_open, binding.validated, binding.validation_error, review.undecided(), failed,
+            len(threads), threads[0] != loop_thread) == (False, False, None, ['api.py', 'caller.py'], True, 1, True)
+    assert ((err := binding.fatal_error) is not None, err.code if err else None) == (True, 'input_unavailable')
+    assert (isinstance(err.__cause__ if err else None, SanctionedInputUnavailable),
+            'Captured review input is unavailable' in blocks[0]) == (True, True)
     await _assert_plain_binding_validation_error_fails_closed()
     _assert_diff_integrity_failure_modes(tmp_path)
-def test_review_check_waiter_propagates_sanctioned_error(review: Review) -> None:
-    error = SanctionedInputUnavailable('tampered')
-    flight: tuple[threading.Event, list[BaseException]] = (threading.Event(), [error])
-    flight[0].set()
-    review._inflight = flight  # noqa: SLF001
-    with pytest.raises(SanctionedInputUnavailable, match='tampered'):
+def _tracking_event_cls(expected_waiters: int, all_waiters: threading.Event) -> type[threading.Event]:
+    wait_lock = threading.Lock()
+    waiters = 0
+
+    class _TrackingEvent(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            nonlocal waiters
+            with wait_lock:
+                waiters += 1
+                if waiters == expected_waiters:
+                    all_waiters.set()
+            return super().wait(timeout=timeout)
+
+    return _TrackingEvent
+
+
+def _run_coalesced_wave(
+    review: Review, monkeypatch: pytest.MonkeyPatch, *, fail_message: str | None,
+) -> tuple[int, list[BaseException | None]]:
+    """Run 10 concurrent ``Review.check()`` threads synchronized on the exact same in-flight check."""
+    workers = 10
+    all_waiters = threading.Event()
+    start_barrier = threading.Barrier(workers + 1)
+    outcomes: list[BaseException | None] = [None] * workers
+    revalidate_calls = 0
+    tracking_event = _tracking_event_cls(workers - 1, all_waiters)
+
+    def gated_revalidate(self: StageInputs) -> None:
+        del self
+        nonlocal revalidate_calls
+        revalidate_calls += 1
+        assert all_waiters.wait(timeout=5.0)
+        if fail_message is not None:
+            raise SanctionedInputUnavailable(fail_message)
+
+    def invoke(index: int) -> None:
+        start_barrier.wait(timeout=5.0)
+        try:
+            review.check()
+        except BaseException as exc:  # noqa: BLE001 -- verifying propagated exception identity per thread
+            outcomes[index] = exc
+
+    threads = [threading.Thread(target=invoke, args=(index,)) for index in range(workers)]
+    for thread in threads:
+        thread.start()
+    with monkeypatch.context() as patch:
+        patch.setattr(threading, "Event", tracking_event)
+        patch.setattr(StageInputs, "revalidate", gated_revalidate)
+        start_barrier.wait(timeout=5.0)
+        for thread in threads:
+            thread.join(timeout=5.0)
+            assert not thread.is_alive()
+    return revalidate_calls, outcomes
+
+
+def test_review_check_coalesces_concurrent_flights_and_rechecks_after_tampering(
+    review: Review, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ten concurrent check() calls share one revalidate() flight; post-flight tampering fails closed."""
+    calls, outcomes = _run_coalesced_wave(review, monkeypatch, fail_message=None)
+    assert (calls, outcomes) == (1, [None] * 10)
+
+    fail_calls, fail_outcomes = _run_coalesced_wave(review, monkeypatch, fail_message="tampered diff")
+    assert fail_calls == 1
+    assert all(isinstance(err, SanctionedInputUnavailable) and "tampered diff" in str(err) for err in fail_outcomes)
+    assert len({id(err) for err in fail_outcomes}) == 10
+
+    (review.root / "api.py").write_text("VALUE = 999\n")
+    with pytest.raises(SanctionedInputUnavailable, match="captured source changed"):
         review.check()
+
+
 def _lookup(nav: Navigator, **selector: str | None) -> dict[str, Any]:
     return cast('dict[str, Any]', nav.lookup(_query(**selector)))
 def _pages(nav: Navigator, first: dict[str, Any], **selector: str) -> list[dict[str, Any]]:
@@ -332,8 +407,10 @@ async def test_rendered_report_and_summary_present_every_disposition(review: Rev
      '<li>Zero &amp; one.</li>', '<em>And 3 more files changed.</em>', '### 1. Zero divides', \
      '## Unresolved concerns', '### 3. Unjudged', '## Rejected concerns', '### 2. <b>X</b>'):
         assert expected in report
-    build_review_summary(sealed, models=ModelPolicy(ModelChoice(backend='pi'), RepoConfig()), recorder=None \
-    , delivered=1)
+    summary = build_review_summary(sealed, models=ModelPolicy(ModelChoice(backend="pi"), RepoConfig()),
+                                   recorder=None, delivered=1)
+    assert summary.counts["claims"] == {"proposed": 3, "confirmed": 1, "rejected": 1, "unresolved": 1,
+                                       "duplicate": 0}
     terminal = sealed.terminal_result.model_dump(mode='json')
     assert '- challenge: host wall budget exhaustion' in render_github_review_context(terminal)
     assert review_warnings(terminal) == ('challenge: host_wall_budget_exhaustion',)
@@ -356,6 +433,7 @@ def test_terminal_result_is_strict_and_bound_to_the_outer_head() -> None:
 def test_item_identities_and_deep_ast() -> None:
     items: list[dict[str, Any]] = [{'id': 1}, {'id': 2, 'item_uid': 'item:1'}, {'id': 3}]
     stamp_item_uids(items)
+    assert [item['item_uid'] for item in items] == ['item:2', 'item:1', 'item:3']
     assert item_source_uids({'uid': 'own', 'source_uids': ['python:1', '', None, 'python:1']}) == ['python:1']
     assert (item_source_uids({'uid': 'own', 'source_uids': []}), item_source_uids({})) == (['own'], [])
     deep: bytes = b'x = ' + b'(' * 1250 + b'1' + b')' * 1250 + b'\n'
@@ -522,9 +600,121 @@ async def test_detect_non_behavioral_and_plan_review_fail_closed(tmp_path: Path,
     assert TextSource(oid='0' * 40, content=b'x = 1\n').mode is None
     _assert_doc_allowlist_and_source_cache(tmp_path, monkeypatch)
 class _CapBackend:
+    """Minimal backend stub with configurable fanout concurrency for ``CapacityGate`` tests."""
+
     def __init__(self, fanout_concurrency: int) -> None:
         self.capabilities = BackendCapabilities(fanout_concurrency=fanout_concurrency)
-def _backend(concurrency: int) -> Backend: return cast('Backend', _CapBackend(concurrency))
+
+
+def _backend(concurrency: int) -> Backend:
+    return cast("Backend", _CapBackend(concurrency))
+
+
+async def _advance_fanout_barriers(
+    order: int, total: int, wave_cap: int, hold: int,
+    barriers: tuple[anyio.Event, anyio.Event, anyio.Event],
+) -> None:
+    first_wave, last_wave, summary_entered = barriers
+    if order == wave_cap:
+        first_wave.set()
+    elif order < wave_cap:
+        await first_wave.wait()
+    if order == total:
+        last_wave.set()
+    if order > total - hold:
+        await summary_entered.wait()
+    elif order > total - wave_cap:
+        await last_wave.wait()
+        await anyio.lowlevel.checkpoint()
+
+
+async def _run_distinct_gate_fanout(
+    ceiling: int, discovery_fanout: int, summary_fanout: int, discovery_count: int,
+) -> tuple[int, int, int, int]:
+    gate = CapacityGate(ceiling)
+    discovery, summary = cast("Backend", _CapBackend(discovery_fanout)), cast("Backend", _CapBackend(summary_fanout))
+    wave_cap, hold = gate.limit(discovery), min(gate.limit(discovery), gate.limit(summary)) - 1
+    ready, first_wave, last_wave, summary_entered = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event()
+    barriers = (first_wave, last_wave, summary_entered)
+    active = peak = started = finished = summary_started_at = summary_finished_at = active_with_summary = 0
+
+    async def run_discovery(batch_slot: Callable[[], AbstractAsyncContextManager[None]]) -> None:
+        nonlocal active, peak, started, finished
+        async with batch_slot():
+            active += 1
+            peak = max(peak, active)
+            started += 1
+            await _advance_fanout_barriers(started, discovery_count, wave_cap, hold, barriers)
+            finished += 1
+            active -= 1
+
+    async def run_summary() -> None:
+        nonlocal active, peak, summary_started_at, summary_finished_at, active_with_summary
+        await gate.acquire_spare(summary, ready)
+        try:
+            active += 1
+            peak = max(peak, active)
+            summary_started_at, summary_finished_at, active_with_summary = started, finished, active
+            summary_entered.set()
+        finally:
+            active -= 1
+            gate.release_spare(summary)
+
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as outer:
+            outer.start_soon(run_summary)
+            with gate.priority_batch(discovery, discovery_count) as batch:
+                ready.set()
+                async with anyio.create_task_group() as group:
+                    for _ in range(discovery_count):
+                        group.start_soon(run_discovery, batch.slot)
+    return peak, active_with_summary, summary_started_at, summary_finished_at
+
+
+async def _assert_gate_challenge_overlap() -> None:
+    gate = CapacityGate(10)
+    summary, challenge = cast("Backend", _CapBackend(2)), cast("Backend", _CapBackend(2))
+    ready = anyio.Event()
+    ready.set()
+
+    # A distinct challenge backend starting while summary holds a spare slot stays within aggregate cap 2.
+    await gate.acquire_spare(summary, ready)
+    active = peak = 1
+    first_entered, release_summary = anyio.Event(), anyio.Event()
+
+    async def run_challenge(batch_slot: Callable[[], AbstractAsyncContextManager[None]]) -> None:
+        nonlocal active, peak
+        async with batch_slot():
+            active += 1
+            peak = max(peak, active)
+            if not first_entered.is_set():
+                first_entered.set()
+                await release_summary.wait()
+            active -= 1
+
+    async def release_after_first() -> None:
+        nonlocal active
+        await first_entered.wait()
+        await anyio.lowlevel.checkpoint()
+        active -= 1
+        gate.release_spare(summary)
+        release_summary.set()
+
+    with anyio.fail_after(2), gate.priority_batch(challenge, 2) as batch:
+        async with anyio.create_task_group() as group:
+            group.start_soon(run_challenge, batch.slot)
+            group.start_soon(run_challenge, batch.slot)
+            group.start_soon(release_after_first)
+    assert peak == 2
+
+
+async def test_capacity_gate_distinct_backend_fanout_and_overlap() -> None:
+    """Distinct backends share review-wide cap, per-backend fanout, and spare-slot distribution."""
+    assert await _run_distinct_gate_fanout(10, 2, 2, 5) == (2, 2, 5, 4)
+    assert await _run_distinct_gate_fanout(10, 10, 10, 16) == (10, 10, 16, 7)
+    assert await _run_distinct_gate_fanout(10, 2, 10, 5) == (2, 2, 5, 4)
+    assert await _run_distinct_gate_fanout(10, 10, 2, 12) == (10, 2, 12, 11)
+    await _assert_gate_challenge_overlap()
 async def _assert_gate_saturated_waiter_cancellation(gate: CapacityGate, primary: Backend, challenge: Backend, \
  summary: Backend, ready: anyio.Event) -> None:
     held, both_held, release_hold, waiter_started = (0, anyio.Event(), anyio.Event(), anyio.Event())

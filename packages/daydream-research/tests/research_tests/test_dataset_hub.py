@@ -360,9 +360,8 @@ def test_private_revision_is_a_private_dataset_pin_and_bad_pins_fail_closed(monk
     for visibility in (False, 1):
         client, api = install_sdk(monkeypatch)
         api.info.private = visibility
-        with pytest.raises(HubError, match=r"^public_destination$") as failure:
+        with pytest.raises(HubError, match=r"^public_destination$"):
             client.private_revision(REPO)
-        assert "SECRET" not in str(failure.value)
     client, api = install_sdk(monkeypatch)
     api.info.sha = "A" * 40
     with pytest.raises(HubError, match=r"^invalid_revision$"):

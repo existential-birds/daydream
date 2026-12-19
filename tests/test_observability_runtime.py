@@ -9,13 +9,14 @@ import anyio
 import pytest
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
-from opentelemetry.sdk.trace.export import SpanExportResult
+from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import NonRecordingSpan, SpanContext, StatusCode, TraceFlags
 
 from daydream import backends as B
 from daydream.agent import run_agent
 from daydream.evidence.accumulator import accumulate
+from daydream.evidence.journal import read_journal
 from daydream.evidence.models import DaydreamPhase
 from daydream.observability.config import ObservabilityConfig, TraceExporterFactory, resolve_observability_config
 from daydream.observability.runtime import (
@@ -37,6 +38,7 @@ from daydream.run_spec import RunTelemetryIdentity
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_clock import ControlledCancelScopes
 from tests.harness.observability_helpers import MEMORY as _MEMORY, memory as _memory, memory_kind as _kind
+from tests.harness.trajectory import make_recorder
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -190,8 +192,12 @@ async def test_invalid_operator_resource_rejects_entire_variable(
     async with trace_run(_MEMORY, registry, flow="review") as run:
         run.finish(0)
     resource = dict(exporter.get_finished_spans()[0].resource.attributes)
-    assert (resource["service.name"], "valid.sibling" in resource, raw in str(resource),
-            "ignored" in caplog.text.lower()) == ("daydream", False, False, True)
+    assert (resource["service.name"], resource["telemetry.sdk.name"]) == ("daydream", "opentelemetry")
+    assert "service.instance.id" in resource
+    assert not {"valid.sibling", "dup.key"} & set(resource)
+    assert raw not in str(resource)
+    assert "OTEL_RESOURCE_ATTRIBUTES" in caplog.text
+    assert "ignored" in caplog.text.lower()
 @pytest.mark.anyio
 async def test_run_trace_identity_and_delivery_failures_never_block_the_run(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
@@ -225,11 +231,94 @@ async def test_run_trace_identity_and_delivery_failures_never_block_the_run(
                     assert current_run_trace_id() is None
             monkeypatch.setattr(TracerProvider, "force_flush", fail_flush)
             run.finish(0)
-    assert ("Trace export failed" in caplog.text, "is incomplete:" in caplog.text,
-            "Trace processor flush failed" in caplog.text) == (True, True, True)
+    assert (current_run_trace_id() is None, "Trace export failed" in caplog.text, "is incomplete:" in caplog.text,
+            "Trace processor flush failed" in caplog.text) == (True, True, True, True)
     assert session.delivery == [{"destination": "rejecting", "ended": 2, "dropped": 0, "failed": 2}]
     assert dict(rejected[0].resource.attributes).items() >= {
-        "service.name": "operator-service", "deployment.api_key": "[REDACTED_CREDENTIAL]"}.items()
+        "service.name": "operator-service", "telemetry.sdk.name": "opentelemetry",
+        "service.instance.id": "operator-instance", "deployment.api_key": "[REDACTED_CREDENTIAL]"}.items()
+@pytest.mark.anyio
+async def test_caller_trace_id_seeds_owned_root_and_isolates_nested_runs() -> None:
+    """A caller trace ID seeds only the owned root; ambient context and nested runs stay isolated."""
+    outer_trace = "0123456789abcdef0123456789abcdef"
+    inner_trace = "fedcba9876543210fedcba9876543210"
+    outer_exporter, outer_registry = _memory()
+    inner_exporter, inner_registry = _memory()
+    ambient = NonRecordingSpan(SpanContext(123, 456, is_remote=False, trace_flags=TraceFlags(TraceFlags.SAMPLED)))
+    with trace.use_span(ambient):
+        async with trace_run(ObservabilityConfig(destinations=("memory",)), outer_registry, flow="review",
+                             telemetry=RunTelemetryIdentity(trace_id=outer_trace)) as outer:
+            assert current_run_trace_id() == outer_trace
+            assert outer.span is not None
+            assert outer.span.get_span_context().trace_id == int(outer_trace, 16)
+            with step_scope("outer-child") as child:
+                child.finish()
+                assert child.span is not None
+                assert child.span.get_span_context().trace_id == int(outer_trace, 16)
+            async with trace_run(ObservabilityConfig(destinations=("memory",)), inner_registry, flow="review",
+                                 telemetry=RunTelemetryIdentity(trace_id=inner_trace)):
+                assert current_run_trace_id() == inner_trace
+                with step_scope("inner-child") as inner_child:
+                    inner_child.finish()
+                    assert inner_child.span is not None
+                    assert inner_child.span.get_span_context().trace_id == int(inner_trace, 16)
+            assert current_run_trace_id() == outer_trace
+    [outer_root] = [span for span in outer_exporter.get_finished_spans() if span.name == "daydream.run"]
+    [inner_root] = [span for span in inner_exporter.get_finished_spans() if span.name == "daydream.run"]
+    assert outer_root.parent is None
+    assert inner_root.parent is None
+    assert outer_root.context is not None
+    assert outer_root.context.trace_id == int(outer_trace, 16)
+    assert inner_root.context is not None
+    assert inner_root.context.trace_id == int(inner_trace, 16)
+    assert outer_root.context.trace_id != inner_root.context.trace_id
+    assert {span.context.trace_id for span in outer_exporter.get_finished_spans()} == {int(outer_trace, 16)}
+    assert {span.context.trace_id for span in inner_exporter.get_finished_spans()} == {int(inner_trace, 16)}
+
+
+@pytest.mark.anyio
+async def test_zero_export_run_isolates_ambient_span_from_evidence_trace_identity(tmp_path: Path) -> None:
+    """Explicit off isolates OTel context so evidence stamps use supplied identity, never ambient or outer spans."""
+    supplied = "0123456789abcdef0123456789abcdef"
+    ambient = NonRecordingSpan(SpanContext(123, 456, is_remote=False, trace_flags=TraceFlags(TraceFlags.SAMPLED)))
+    exporters: list[str] = []
+
+    def factory(config: ObservabilityConfig) -> SpanExporter:
+        del config
+        exporters.append("built")
+        return InMemorySpanExporter()
+
+    registry: dict[str, TraceExporterFactory] = {"memory": factory}
+    with trace.use_span(ambient):
+        async with trace_run(ObservabilityConfig(destinations=()), registry, flow="review",
+                             telemetry=RunTelemetryIdentity(trace_id=supplied)):
+            assert current_session() is None
+            assert not trace.get_current_span().get_span_context().is_valid
+            supplied_recorder = make_recorder(tmp_path / "supplied", identity={"trace_id": supplied})
+            async with supplied_recorder:
+                pass
+        async with trace_run(ObservabilityConfig(destinations=()), registry, flow="review"):
+            absent_recorder = make_recorder(tmp_path / "absent")
+            async with absent_recorder:
+                pass
+        assert trace.get_current_span().get_span_context().trace_id == 123
+        outer_exporter = InMemorySpanExporter()
+        async with trace_run(ObservabilityConfig(destinations=("memory",)),
+                             {"memory": lambda _config: outer_exporter}, flow="review",
+                             telemetry=RunTelemetryIdentity(trace_id="f" * 32)):
+            async with trace_run(ObservabilityConfig(destinations=()), registry, flow="review",
+                                 telemetry=RunTelemetryIdentity(trace_id=supplied)):
+                nested_recorder = make_recorder(tmp_path / "nested", identity={"trace_id": supplied})
+                async with nested_recorder:
+                    pass
+            assert current_run_trace_id() == "f" * 32
+            assert trace.get_current_span().get_span_context().trace_id == int("f" * 32, 16)
+    assert exporters == []
+    assert {record.trace_id for record in read_journal(supplied_recorder.path.read_bytes()).records} == {supplied}
+    assert {record.trace_id for record in read_journal(absent_recorder.path.read_bytes()).records} == {None}
+    assert {record.trace_id for record in read_journal(nested_recorder.path.read_bytes()).records} == {supplied}
+
+
 def test_traceparent_validation_rejects_invalid_and_conflicting_identities() -> None:
     parent_hex = "0011223344556677"
     assert RunTelemetryIdentity(trace_id=_TRACE.upper(),traceparent=f"00-{_TRACE}-{parent_hex}-ff").trace_id==_TRACE

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from daydream import retry, run_context as rc
+from daydream import config, retry
 from daydream.agent import run_agent
 from daydream.backends import AgentEvent, Backend, BackendExecutionInput, ResultEvent, TextEvent
 from daydream.backends.pi import PiBackend, PiError
@@ -17,6 +17,7 @@ from daydream.evidence.models import DaydreamPhase
 from daydream.observability.spans import trace_run
 from daydream.retry import RetryPolicy
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
+from daydream.run_context import InteractionPolicy, RunContext
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_cli_process import make_mock_process
 from tests.harness.fake_clock import FakeClock, patch_retry_sleep
@@ -24,6 +25,7 @@ from tests.harness.observability_helpers import MEMORY, memory, memory_kind
 from tests.harness.trajectory import make_recorder
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
     from unittest.mock import MagicMock
 _ERROR_MESSAGE = ('429: {"message":"Temporary admission failure","code":429,'
@@ -131,16 +133,40 @@ def test_outage_circuit_probe_and_unobserved_success() -> None:
     assert circuit.state() == retry.Closed()
 
 
-async def test_run_context_observes_circuit_to_recorder_and_trace(tmp_path: Path) -> None:
-    recorder, seen = make_recorder(tmp_path), list[tuple[str, dict[str, object]]]()
-    token = TRACE_EVENT.set(lambda name, attrs: seen.append((name, dict(attrs))))
+@pytest.mark.parametrize("broken", ["recorder", "trace"])
+async def test_outage_circuit_observation_isolates_recorder_and_trace_failures(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, broken: str,
+) -> None:
+    """A failing recorder or trace callback never suppresses the other circuit observer."""
+    recorder = make_recorder(tmp_path)
+    run_context = RunContext(InteractionPolicy(interactive=False))
+    trace_events: list[tuple[str, dict[str, object]]] = []
+
+    def broken_record(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("observation sink failed")
+
+    def healthy_trace(name: str, attrs: Mapping[str, object]) -> None:
+        trace_events.append((name, dict(attrs)))
+
+    token = TRACE_EVENT.set(healthy_trace if broken == "recorder" else broken_record)
+    if broken == "recorder":
+        monkeypatch.setattr(recorder, "emit_phase_event", broken_record)
     try:
         async with recorder:
-            with rc.bind_attempt_phase(DaydreamPhase.FIX):
-                rc.RunContext(rc.InteractionPolicy())._observe_circuit(  # noqa: SLF001
-                    retry.CircuitEvent("opened", failures=2))
+            threshold = config.RETRY_CIRCUIT_FAILURE_THRESHOLD
+            assert not any(run_context.outage_circuit.record_failure(float(now))
+                           for now in range(threshold - 1))
+            assert run_context.outage_circuit.record_failure(float(threshold)) is True
     finally:
         TRACE_EVENT.reset(token)
-    assert ([e["event"] for e in recorder.phase_event_summaries()][-1],
-            seen[-1][0], seen[-1][1]["daydream.outage_circuit.transition"]) == (
-        "outage_circuit", "daydream.outage_circuit", "opened")
+    expected = {"transition": "opened", "failures": config.RETRY_CIRCUIT_FAILURE_THRESHOLD}
+    circuit_events = [event for event in recorder.phase_event_summaries()
+                      if event.get("event") == "outage_circuit"]
+    if broken == "recorder":
+        assert trace_events == [("daydream.outage_circuit", {
+            f"daydream.outage_circuit.{key}": value for key, value in expected.items()})]
+        assert circuit_events == []
+    else:
+        assert trace_events == []
+        assert [event["metadata"] for event in circuit_events] == [expected]
+        assert [event["phase"] for event in circuit_events] == [DaydreamPhase.REVIEW.value]

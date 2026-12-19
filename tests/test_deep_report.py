@@ -27,7 +27,24 @@ def test_report_sections_replace_idempotently_and_remove_exactly(tmp_path: Path)
                             "body": "CI and make check pass.", "truncated": False}})
     report = rep.render_report([], review_context=context, terminal_result=terminal_result())
     assert all(text in report for text in (
-        "No confirmed findings", "Recorded analysis: <code>complete</code>", "reported-head"))
+        "No confirmed findings", "Recorded analysis: <code>complete</code>", "Executable verification unavailable",
+        "Author-supplied assertions", "reported-head", "does not independently prove semantic coverage"))
+    # Recorded execution identity comes only from host evidence, never from artifact prose.
+    recorded = ReviewContext.model_validate({
+        "author_reported": None,
+        "verification": {"status": "available", "value": {
+            "test-verdict.json": {"runs": [
+                {"kind": "failed", "outcome": {"unexpected": "failed"},
+                 "key": {"argv": ["pytest"], "session_id": "executed-session", "head_sha": "executed-head"}},
+                {"kind": "agent", "command": ["claimed-check"], "passed": True}]},
+            "remote-ci-verdict.json": {"status": "failed", "head_sha": "remote-head"}}}})
+    checked = rep.render_report([], review_context=recorded, terminal_result=terminal_result("incomplete"))
+    assert all(text in checked for text in (
+        "Phase <code>discovery</code>: <code>incomplete</code>", "executed-head", "executed-session", "remote-head",
+        "Checks actually executed by the recorded host runner", "Author-reported check context unavailable",
+        "Other test assertions or no-execution records do not establish host execution"))
+    assert "claimed-check" not in checked.split("Other test assertions or no-execution records")[0]
+    assert "Terminal completion is not yet available" in rep.render_report([], review_context=recorded)
     names = ("test-verdict.json", "remote-ci-verdict.json", "fix-outcomes.json", "fix-footprint.json",
              "push-verdict.json")
     for name in names:

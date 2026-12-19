@@ -22,10 +22,8 @@ from daydream.review_profile import ResolvedProfile
 from daydream.review_result import analyzed_subject
 from daydream.review_stage_inputs import StageInputs
 from tests.harness import review_helpers as cr
-from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import git, seed_feature_branch
 from tests.harness.review_agent import Reviewer, install
-from tests.test_deep_orchestrator import _profile_with_pipeline
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -37,9 +35,7 @@ RULES_LINE = rr.REPOSITORY_RULES_LINE
 ID_MAX, STMT_MAX = rr.REPOSITORY_RULE_ID_MAX_CHARS, rr.REPOSITORY_RULE_STATEMENT_MAX_CHARS
 GLOB_MAX, MAX_GLOBS = rr.REPOSITORY_RULE_SCOPE_GLOB_MAX_CHARS, rr.REPOSITORY_RULE_MAX_SCOPE_GLOBS
 MAX_COUNT, MAX_BYTES = rr.REPOSITORY_RULES_MAX_COUNT, rr.REPOSITORY_RULES_MAX_TOTAL_BYTES
-@pytest.fixture(autouse=True)
-def fake_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
-    return FakeClock(monotonic_value=100.0).install(monkeypatch)
+pytestmark = pytest.mark.usefixtures('fake_clock')
 def _rule(**fields: object) -> dict[str, Any]:
     return {"id": "r1", "statement": "x", "scope": [], **fields}
 def _rules_from_instructions(instructions: str) -> list[dict[str, Any]] | None:
@@ -55,7 +51,7 @@ def _hosted_policy(tmp_path: Path, name: str = "out") -> HostedReviewPolicy:
     agent_dir, private_base = base / "agent", base / "private"
     agent_dir.mkdir(parents=True)
     private_base.mkdir(parents=True)
-    profile = ResolvedProfile(_profile_with_pipeline(
+    profile = ResolvedProfile(cr.profile_with_pipeline(
         reviewer_investigation_budget_s=90, reviewer_tool_call_budget=40).profile, "operator")
     return HostedReviewPolicy(
         agent_dir=agent_dir, environment={"PATH": "/usr/bin:/bin"}, output_dir=base / "output",

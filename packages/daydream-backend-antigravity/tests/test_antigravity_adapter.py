@@ -19,7 +19,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from pydantic import JsonValue
-_FORMAT=("--input-format","stream-json","--output-format","stream-json")
 _SCHEMA:dict[str,JsonValue]={"type":"object","properties":{"bug_found":{"type":"boolean"},"line":{"type":"integer"},
     "summary":{"type":"string"}},"required":["bug_found","line","summary"],"additionalProperties":False,}
 _CONVERSATION="00000000-0000-4000-8000-000000000001"
@@ -122,7 +121,7 @@ async def test_unsupported_requests_start_no_process(monkeypatch:pytest.MonkeyPa
     for arguments in unsupported:
         with pytest.raises(ValueError,match=r"fresh read-only invocation|only with host tools"):
             await _events(backend,tmp_path,"Review",**arguments)
-    assert replay.spawner.argvs==[]
+    assert (replay.spawner.argvs, binding.schema) == ([], None)
 async def _host_turn(monkeypatch:pytest.MonkeyPatch,tmp_path:Path,binding:HostToolBinding,lines:list[str],*,list_tools:
     bool,submission:dict[str,Any]|None,)->tuple[AgyReplay,list[_db.AgentEvent],asyncio.Task[None]]:
     replay=install_agy(monkeypatch,[],hang=True)

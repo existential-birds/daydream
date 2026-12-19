@@ -50,6 +50,23 @@ def source(tmp_path: Path) -> tuple[Path, str, str]:
     base = commit(repo, "base")
     write_and_stage(repo, "subject.py", "value = 1\n")
     return repo, base, commit(repo, "feature")
+def test_capture_uses_working_bytes_of_a_staged_addition(source: tuple[Path, str, str], tmp_path: Path) -> None:
+    """A staged added file is captured from its working bytes and has no old side."""
+    repo, base, head = source
+    write_and_stage(repo, "added.py", b"value = 2\n")
+    write_and_stage(repo, "oversized.bin", bytes(8 * 1024 * 1024 + 1))
+    captured = capture_source(repo, tmp_path / "captured", base_sha=base, head_sha=head, local=True)
+    # A changed file over the retrieval limit is classified by size, never read back whole.
+    oversized = captured.read("new", "oversized.bin")
+    assert (isinstance(oversized, TooLargeSource) and oversized.size) == 8 * 1024 * 1024 + 1
+    with pytest.raises(FrozenSourceRejected, match="bounded retrieval limit"):
+        blob_bytes(oversized)
+    with pytest.raises(PathAbsentError):
+        blob_bytes(captured.read("old", "added.py"))
+    assert ("added.py" in captured.files, "+value = 2\n" in captured.diff, (captured.root / "added.py").read_bytes(),
+            blob_bytes(captured.read("new", "added.py"))[1]) == (True, True, b"value = 2\n", b"value = 2\n")
+
+
 def test_capture_of_a_shallow_clone_stays_copyable(source: tuple[Path, str, str], tmp_path: Path) -> None:
     origin, _, head = source
     write_and_stage(origin, "subject.py", "value = 2\n")

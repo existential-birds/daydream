@@ -106,10 +106,12 @@ async def open_attempt(review: Review, kind: str, targets: tuple[str, ...] = (),
     attempt_id, = review.plan(kind, [targets], [claims or {}])  # type: ignore[arg-type]
     binding, _ = review.open(attempt_id, budget=BudgetLedger("test", deadline=clock.monotonic() + 60, limit=limit),
                              reserves=None, incremental=incremental)
-    async with binding.attempt(HostToolEndpoint):
-        yield binding
-    review.close(attempt_id)
-    review.finish(attempt_id, None, settled=True, allocation=limit)
+    try:
+        async with binding.attempt(HostToolEndpoint):
+            yield binding
+    finally:
+        review.close(attempt_id)
+        review.finish(attempt_id, None, settled=True, allocation=limit)
 async def submit_payload(review: Review, aid: str, payload: dict[str, Any], *, limit: int = 10,
                          deadline: float = 220.0, incremental: bool = False) -> None:
     binding, _ = review.open(aid, budget=BudgetLedger("t", limit=limit, deadline=deadline), reserves={},

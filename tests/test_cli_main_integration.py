@@ -11,9 +11,6 @@ from tests.harness.stub_backend import force_interactive, install_stub_backend, 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
-def cli_main_run(monkeypatch: pytest.MonkeyPatch, repo: Path, trajectory: Path, *flags: str) -> int | str | None:
-    cap = () if "--capture-data" in flags else ("--no-capture-data",)
-    return _cli_main_exit(monkeypatch, str(repo), "--non-interactive", "--trajectory", str(trajectory), *cap, *flags)
 def _silence_all(monkeypatch: pytest.MonkeyPatch) -> None:
     silence(monkeypatch)
     monkeypatch.setattr("daydream.github_app.resolve_user_identity", lambda *_a, **_k: "unknown")

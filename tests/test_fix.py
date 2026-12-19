@@ -113,9 +113,11 @@ def test_footprint_authorizes_git_spelled_reviewed_primary_and_related_paths_onl
     footprint.widen(git_repo, event)
     footprint.widen(git_repo, event)
     audit = json.loads(json.dumps(footprint.audit_payload("run", {})))
-    assert (allowed_before, footprint.group_paths(items[:1]), retargets, footprint.policy_revision,
-            audit["run_allowed_paths"][-1]) == ({reviewed_path, "a.py", "b.py", "c.py"},
-                                               frozenset({"a.py", "b.py"}), ["b.py", None, None], 2, reviewed_path)
+    assert (allowed_before, footprint.group_paths(items[:1]), retargets, footprint.policy_revision) == (
+        {reviewed_path, "a.py", "b.py", "c.py"}, frozenset({"a.py", "b.py"}), ["b.py", None, None], 2)
+    assert [event.path for event in footprint.events if event.action == "rejected_retarget"] == ["c.py", "a.py"]
+    assert [event.sequence for event in footprint.events] == list(range(1, len(footprint.events) + 1))
+    assert (audit["run_allowed_paths"][-1], audit["events"][0]["path_kind"]) == (reviewed_path, "git")
     for reviewed, bad in (({"/outside"}, []), (set(), [_item("x", "../a.py")]), (set(), items + items[:1])):
         with pytest.raises(InvalidRepositoryFilePath):
             _cycle(git_repo, reviewed, bad)
@@ -140,6 +142,8 @@ def test_enforce_footprint_restores_outside_edits_and_protected_untracked_state_
             confine(cycle, phase="fix", round_number=2)) == (
         b"authorized\n", b"\x00user-bytes\xff", 0o640, Path("original-target"), b"outside base\n", False,
         frozenset({"allowed.txt"}), False)
+    assert {("restore", "scratch.bin"), ("restore", "scratch-link"), ("restore", "outside.txt"),
+            ("remove", "odd\n$(ignored).txt")} <= {(event.action, event.path) for event in cycle.footprint.events}
     git(git_repo, "add", "scratch.bin")
     _raises(lambda: confine(cycle, phase="fix", round_number=3), "outside the authorized run footprint")
     assert scratch.read_bytes() == b"\x00user-bytes\xff"
@@ -155,9 +159,9 @@ def test_restore_generated_restores_existing_output_and_manifests_but_approves_n
     (git_repo / ".daydream/scratch.sql").write_bytes(b"-- private\n")
     assert confine(cycle, phase="test_heal", round_number=None)
     assert ([e.path for e in cycle.footprint.events if e.action == "restore"],
-            {n: (git_repo / n).read_bytes() for n in originals}["src/app.py"],
+            {n: (git_repo / n).read_bytes() for n in originals} == {**originals, "src/app.py": b"REPAIR = True\n"},
             "migrations/0002_new.sql" in cycle.footprint.run_allowed_paths, cycle.footprint.policy_revision) == (
-        ["Cargo.lock", "Cargo.toml", "migrations/0001_init.sql", "src/client.py"], b"REPAIR = True\n", True, 2)
+        ["Cargo.lock", "Cargo.toml", "migrations/0001_init.sql", "src/client.py"], True, True, 2)
 def test_symlink_substitution_after_authorization_is_never_read_restored_or_staged(
     git_repo: Path, tmp_path: Path,
 ) -> None:

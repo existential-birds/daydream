@@ -53,9 +53,7 @@ _SCHEMA: Json = strict_model_schema(_Result)
 _LOOKUP: Json = strict_model_schema(_Lookup)
 _RESULT: Json = {"verdict": "complete", "findings": []}
 _INVALID: Json = {**_RESULT, "verdict": "invalid"}
-@pytest.fixture(autouse=True)
-def _freeze_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
-    return FakeClock(monotonic_value=100.0).install(monkeypatch)
+pytestmark = pytest.mark.usefixtures("fake_clock")
 def _acceptor(installed:list[Json],*,reject:Callable[[Json],str|None]=lambda _:None,)->Callable[[Json],Json]:
     def accept(value: Json) -> Json:
         _Result.model_validate(value)

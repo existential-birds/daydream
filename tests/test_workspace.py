@@ -103,10 +103,14 @@ async def test_ephemeral_copy_configuration_overrides_then_falls_back_to_default
     configured = WorkspaceRequest(base="main", ephemeral=True, copy=True,
                                   copy_paths=["custom.cfg", "local/secrets.toml"])
     async with open_workspace(repo, configured, private_owner=owner) as work:
-        assert ((work.repo / "custom.cfg").read_text(), (work.repo / ".env").exists()) == ("k=v\n", False)
+        assert ((work.repo / "custom.cfg").read_text(), (work.repo / "local/secrets.toml").read_text(),
+                (work.repo / ".env").exists()) == ("k=v\n", "token = 'x'\n", False)
     async with open_workspace(repo, WorkspaceRequest(base="main", ephemeral=True, copy=True),
                               private_owner=owner) as fallback:
         assert (fallback.repo / ".env").read_text() == "DEFAULT=1\n"
+        assert not any((fallback.repo / name).exists() for name in ("custom.cfg", ".env.local"))
+    assert not any(path.exists() for path in (work.repo, fallback.repo))
+    assert ((repo / "custom.cfg").read_text(), (repo / ".env").read_text()) == ("k=v\n", "DEFAULT=1\n")
     (tmp_path / "outside-source.txt").write_text("secret\n")
     traversing = WorkspaceRequest(base="main", ephemeral=True, copy=True,
                                   copy_paths=["custom.cfg", "../outside-source.txt"])

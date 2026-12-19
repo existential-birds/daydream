@@ -1,16 +1,18 @@
 
+import hashlib
 import json
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from daydream_research.observation import reply_evidence_digest
 from daydream_research.store import LocalRecordStore, SnapshotRecords
 from daydream_research.training import models
 from daydream_research.training.adjudication import queue as queue_module
 from daydream_research.training.adjudication.judgments import append_observation
 from daydream_research.training.adjudication.ledger import AnnotationDriftError, SnapshotLedger, canonical_record
 from daydream_research.training.adjudication.queue import build_queue, build_report
-from daydream_research.training.models import record_finding_id
+from daydream_research.training.models import record_evidence_digest, record_finding_id
 from daydream_research.training.projection import project_findings
 from daydream_research.training.record_evidence import latest_annotation, sessions_from_snapshot
 
@@ -291,6 +293,23 @@ def test_missing_required_field_raises_value_error() -> None:
 def _resolution(fp: str = "fp-1", digest: str = "d" * 32) -> dict[str, Any]:
     return {"fingerprint": fp, "comment_id": 7, "disposition": "unanswered",
         "evidence": [{"reply_id": 1, "body_sha256": "abc"}], "evidence_digest": digest}
+
+
+def _nested_resolution() -> dict[str, Any]:
+    source_evidence = [{"reply_id": 1, "body_sha256": "abc", "context": {"labels": ["accepted", "reviewed"]}}]
+    return {**_resolution(), "disposition": "accepted", "evidence": source_evidence,
+            "evidence_digest": reply_evidence_digest(source_evidence)}
+
+
+def test_record_evidence_digest_matches_shared_digest_with_nested_json() -> None:
+    mutable = _nested_resolution()
+
+    canonical = (b'[{"body": "", "body_sha256": "abc", "context": {"labels": ["accepted", "reviewed"]}, '
+                 b'"reply_id": 1}]')
+    expected = hashlib.sha256(canonical).hexdigest()
+    assert record_evidence_digest([mutable["evidence"]]) == expected
+
+
 def _snapshot_session(resolutions: list[dict[str, object]] | None = None) -> dict[str, object]:
     return {"session_id": "s1", "trajectory_id": "s1-t", "segment_id": "s1-seg",
         "resolutions": resolutions if resolutions is not None else [

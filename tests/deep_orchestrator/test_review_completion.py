@@ -18,6 +18,7 @@ from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.findings import load_findings_artifact
 from daydream.git.repo import GitRepo
 from daydream.host_tools import HostToolRejected
+from daydream.review_publish.models import PRInfo
 from daydream.review_result import review_warnings
 from daydream.run_spec import EvidenceOptions, FindingsExportMode, FixLoopMode, PinnedPRTarget, PRCommentMode, RunMode
 from tests.harness.dataset import read_runs
@@ -26,7 +27,6 @@ from tests.harness.review_agent import assignment_of, lookup
 from tests.harness.specs import collapse_panel_text, make_spec
 from tests.harness.stub_backend import StubBackend, judge_packet
 from tests.harness.trajectory import read_trajectory
-from tests.test_deep_orchestrator import _pin_findings_pr
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -34,7 +34,6 @@ if TYPE_CHECKING:
     from daydream.backends import AgentEvent, AgentRequest
     from daydream.deep.review_state import DeepRun
     from daydream.host_tools import HostToolBinding
-    from daydream.review_publish.models import PRInfo
     from tests.harness.fake_gh import FakeGitHubClient
     ReviewAnswer = Callable[[str, HostToolBinding], dict[str, Any]]
     ReviewScript = Callable[[ReviewAnswer, str, HostToolBinding], dict[str, Any]]
@@ -45,6 +44,12 @@ ALLOWANCE = ('The review used up its allowance before it finished; raise {0}revi
 UNREADABLE = 'The findings could not be read after the review; the sealed result keeps them.'
 REVIEWS, ROUTES = 'repos/o/r/pulls/7/reviews', ('src/routes/[slug]/+page.ts', 'app/routes/users.$userId.tsx')
 pytestmark = pytest.mark.usefixtures('fake_gh')
+def _pin_findings_pr(monkeypatch: pytest.MonkeyPatch, target: Path) -> PRInfo:
+    base = git(target, "rev-parse", "main")
+    pr = PRInfo(number=7, head_sha=git(target, "rev-parse", "HEAD"), base_sha=base, base_ref="main",
+                head_ref="feature", owner="o", repo="r", url="https://example.invalid/pr/7", pr_base_sha=base)
+    monkeypatch.setattr("daydream.review_publish.placement.find_pr_by_number", lambda _target_dir, _n, **_kwargs: pr)
+    return pr
 class EmptyReviewBackend(StubBackend):
     def __init__(self, target: Path, *, responder: Callable[[str], None] | None = None) -> None:
         super().__init__(target)
