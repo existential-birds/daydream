@@ -370,11 +370,12 @@ class AttemptLadder:
         delay_s = round(delay, 3)
         metadata = {"delay_s": delay_s, "attempt": attempt + 1,
                     "failure_class": classify_failure(exc).failure_class.value}
-        with suppress(Exception):  # recording never interrupts retry recovery
-            if (recorder := get_current_recorder()) is not None:
+        if (recorder := get_current_recorder()) is not None:
+            with suppress(Exception):  # recording never interrupts retry recovery
                 recorder.emit_phase_event(self.call.phase, "retry_backoff", scope_id=recorder.next_id("event"),
                                           metadata=metadata)
-            if (record := TRACE_EVENT.get()) is not None:
+        if (record := TRACE_EVENT.get()) is not None:
+            with suppress(Exception):  # recording never interrupts retry recovery
                 record("daydream.retry.backoff", {f"daydream.retry.{key}": value for key, value in metadata.items()})
 
     async def _backoff(self, exc: Exception, attempt: int, cap: int, display: AgentDisplay, *, completed: bool) -> bool:

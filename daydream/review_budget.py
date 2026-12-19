@@ -69,7 +69,7 @@ _CATEGORY = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 _Name = Annotated[str, WithJsonSchema({"type": "string", "pattern": f"^{_NAME.pattern}$"})]
 _Count = Annotated[int, Field(ge=0)]
 _Seconds = Annotated[float, Field(ge=0)]
-_ReturnCode = Annotated[int, Field(ge=-2_147_483_648, le=2_147_483_647)]
+_ReturnCode = Annotated[int, Field(ge=-2_147_483_648, le=4_294_967_295)]
 LifecycleStage = Literal["preterminal_stream", "terminal_drain", "process_reap", "cleanup"]
 _is_none = partial(is_, None)
 

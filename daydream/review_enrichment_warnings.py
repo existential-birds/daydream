@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from daydream.evidence.lifecycle import TRACE_EVENT
@@ -21,9 +22,12 @@ def emit_warning(phase: DaydreamPhase, component: str, code: str) -> None:
     """Record one bounded component warning in local evidence and on the active trace span."""
     metadata = {"component": component, "code": code}
     if (recorder := get_current_recorder()) is not None:
-        recorder.emit_phase_event(phase, "diagnostic_warning", scope_id=recorder.next_id("event"), metadata=metadata)
+        with suppress(Exception):
+            recorder.emit_phase_event(phase, "diagnostic_warning", scope_id=recorder.next_id("event"),
+                                      metadata=metadata)
     if (trace := TRACE_EVENT.get()) is not None:
-        trace("daydream.diagnostic_warning", metadata)
+        with suppress(Exception):
+            trace("daydream.diagnostic_warning", metadata)
 
 
 def warn_judge(label: str, phase: DaydreamPhase, code: str) -> None:

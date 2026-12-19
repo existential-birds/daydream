@@ -221,9 +221,9 @@ class OutageCircuit:
 
     def record_failure(self, now: float) -> bool:
         """Count a retryable failure; True when it opens or reopens the circuit (that caller's retry proceeds)."""
-        event: CircuitEvent | None = None
-        opened = False
         with self._lock:
+            event: CircuitEvent | None = None
+            opened = False
             match self._state:
                 case Closed(failures) if failures + 1 < self._failure_threshold:
                     self._state = Closed(failures + 1)
@@ -233,21 +233,21 @@ class OutageCircuit:
                     self._state = Open(now)
                     event = CircuitEvent("opened", failures=self._failure_threshold)
                     opened = True
-        self._notify(event)
-        return opened
+            self._notify(event)
+            return opened
 
     def record_success(self) -> None:
-        event: CircuitEvent | None = None
         with self._lock:
+            event: CircuitEvent | None = None
             if not isinstance(self._state, Closed):
                 event = CircuitEvent("closed")
             self._state = Closed()
-        self._notify(event)
+            self._notify(event)
 
     def admit_retry(self, now: float) -> tuple[bool, CircuitState]:
         """Whether a retry may dispatch, and the state the decision was made in."""
-        event: CircuitEvent | None = None
         with self._lock:
+            event: CircuitEvent | None = None
             state = self._state
             if isinstance(state, Open) and now >= state.opened_at + self._probe_interval_s:
                 self._state = state = HalfOpen()
@@ -257,8 +257,8 @@ class OutageCircuit:
             else:
                 event = CircuitEvent("suppressed", state="open" if isinstance(state, Open) else "half_open")
                 allowed = False
-        self._notify(event)
-        return allowed, state
+            self._notify(event)
+            return allowed, state
 
     def state(self) -> CircuitState:
         with self._lock:

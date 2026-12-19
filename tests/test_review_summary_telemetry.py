@@ -7,20 +7,23 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from pydantic import ValidationError
 
 import daydream.agent as review_agent
-from daydream import clock, review_enrichments
+from daydream import clock, review_enrichments, system1 as s1
 from daydream.backends import DiagnosticEvent, TextEvent, TokenUsage, TurnEndEvent, UsageEvent
 from daydream.backends.openai_compat import OneShotConfig
 from daydream.committed_review_model import SealedReview
 from daydream.evidence.lifecycle import TRACE_EVENT
 from daydream.evidence.models import DaydreamPhase, DaydreamRunFlow, LifecycleStatus
 from daydream.repo_config import RepoConfig
-from daydream.review_budget import BudgetLedger
+from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_enrichment_models import SummaryAnswer
+from daydream.review_enrichment_warnings import emit_warning
 from daydream.review_oneshot import OneShotOutcome, record_one_shot_settings
 from daydream.review_output import ReviewSummary, build_review_summary
 from daydream.review_result import analyzed_subject
+from daydream.review_telemetry import RuntimeTelemetry
 from daydream.run_spec import ModelChoice, ModelPolicy
 from tests.harness.review_result import terminal_result
 from tests.harness.trajectory import make_recorder
@@ -29,6 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from pathlib import Path
 
+    from daydream.backends import Backend
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.review_engine import Review
 
@@ -90,9 +94,8 @@ def _assert_v2_telemetry(summary: ReviewSummary) -> None:
         "reasoning_tokens": 7}
     assert (telemetry.cost_usd, telemetry.cost_source) == (0.75, "mixed")
     assert telemetry.timing.total_seconds == 10.5
-    assert telemetry.timing.phases.review == review.wall_seconds
-    assert telemetry.timing.phases.arbiter == arbiter.wall_seconds
-    assert (telemetry.timing.phases.review is not None, telemetry.timing.phases.arbiter is not None) == (True, True)
+    assert (review.wall_seconds, arbiter.wall_seconds) == (2.5, 4.0)
+    assert (telemetry.timing.phases.review, telemetry.timing.phases.arbiter) == (2.5, 4.0)
     assert telemetry.timing.retry_backoff_seconds == 1.75
     assert telemetry.timing.ttft_ns.model_dump() == {"median": 250.0, "max": 500.0}
     assert telemetry.timing.compactions == 1
@@ -111,7 +114,9 @@ def _assert_v2_telemetry(summary: ReviewSummary) -> None:
     assert ReviewSummary.model_validate(dumped, strict=False).model_dump(mode="json") == dumped
 
 
-async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(tmp_path: Path) -> None:
+async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Schema v2 retains bounded usage, cost provenance, timing, one-shot, System 1 and warning telemetry."""
     decisions: dict[str, dict[str, Any]] = {
         "t1": {"status": "reviewed", "reason": "", "evidence_refs": [], "attempt_id": "attempt:1"},
@@ -140,10 +145,14 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(tmp_pat
                               cache_creation=5, cost=0.25, cost_source="reported")
         recorder.usage.charge(DaydreamPhase.CHALLENGE.value, prompt=5, completion=0, cached=0, reasoning=0,
                               cache_creation=0, cost=0.5, cost_source="estimated")
-        for phase in (DaydreamPhase.REVIEW, DaydreamPhase.CHALLENGE):
-            scope = recorder.next_id("phase")
-            recorder.emit_phase_event(phase, "phase_start", scope_id=scope)
-            recorder.emit_phase_event(phase, "phase_end", scope_id=scope, status=LifecycleStatus.SUCCEEDED)
+        with monkeypatch.context() as mp:
+            stamps = iter(("2026-01-01T00:00:01Z", "2026-01-01T00:00:03.500Z",
+                           "2026-01-01T00:00:04Z", "2026-01-01T00:00:08Z"))
+            mp.setattr(clock, "now_iso", lambda: next(stamps))
+            for phase in (DaydreamPhase.REVIEW, DaydreamPhase.CHALLENGE):
+                scope = recorder.next_id("phase")
+                recorder.emit_phase_event(phase, "phase_start", scope_id=scope)
+                recorder.emit_phase_event(phase, "phase_end", scope_id=scope, status=LifecycleStatus.SUCCEEDED)
         _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": 0.5})
         _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": 1.25})
         _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": "not-a-number"})
@@ -161,6 +170,8 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(tmp_pat
             {"component": "diagram", "code": "stage_error"},
             {"component": "system1", "code": "system1_timeout"},
             {"component": "sk-secret-canary", "code": "raw sk-secret-canary"},
+            {"component": "sk-secret-canary", "code": "stage_error"},
+            {"component": "diagram", "code": "raw sk-secret-canary"},
         ):
             _event(recorder, DaydreamPhase.CHALLENGE, "diagnostic_warning", metadata)
         recorder.append_summary({"invocation_id": "inv-1", "phase": "review", "ttft_ns": [100, 300, 200]})
@@ -170,6 +181,98 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(tmp_pat
 
     assert sealed.schema_version == 3
     _assert_v2_telemetry(summary)
+
+
+def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads() -> None:
+    """Only schema v2 and bounded RuntimeTelemetry shapes validate."""
+    summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=None, delivered=0)
+    dumped = summary.model_dump(mode="json")
+    with pytest.raises(ValidationError):
+        ReviewSummary.model_validate({**dumped, "schema_version": 1}, strict=False)
+    telemetry = cast("dict[str, Any]", dumped["runtime_telemetry"])
+    for invalid in (
+        {**telemetry, "cost_source": "free"},
+        {**telemetry, "tokens": {**cast("dict[str, Any]", telemetry["tokens"]), "prompt_tokens": -1}},
+        {**telemetry, "warnings": {"raw sk-secret-canary": {"judge_failed": 1}}},
+        {**telemetry, "warnings": {"diagram": {"raw sk-secret-canary": 1}}},
+    ):
+        with pytest.raises(ValidationError):
+            RuntimeTelemetry.model_validate(invalid, strict=False)
+        with pytest.raises(ValidationError):
+            ReviewSummary.model_validate({**dumped, "runtime_telemetry": invalid}, strict=False)
+
+
+async def test_review_summary_reads_root_ledger_with_folded_fork_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A child/fork recorder summary reads the root ledger's folded fork usage and phase shares."""
+    root = make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW, path=tmp_path / "root.jsonl")
+    fork = make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW, path=tmp_path / "fork.jsonl")
+    fork.parent = root
+    async with root, fork:
+        root.usage.charge(DaydreamPhase.REVIEW.value, prompt=100, completion=40, cached=10, reasoning=7,
+                          cache_creation=5, cost=0.25, cost_source="reported")
+        root.usage.charge(DaydreamPhase.CHALLENGE.value, prompt=5, completion=0, cached=0, reasoning=0,
+                          cache_creation=0, cost=0.5, cost_source="estimated")
+        fork.usage.charge(DaydreamPhase.REVIEW.value, prompt=20, completion=5, cached=0, reasoning=0,
+                          cache_creation=0, cost=0.1, cost_source="estimated")
+        root.usage.fold(fork.usage)
+        with monkeypatch.context() as mp:
+            stamps = iter(("2026-01-01T00:00:01Z", "2026-01-01T00:00:02.500Z",
+                           "2026-01-01T00:00:03Z", "2026-01-01T00:00:05.250Z"))
+            mp.setattr(clock, "now_iso", lambda: next(stamps))
+            for phase in (DaydreamPhase.REVIEW, DaydreamPhase.CHALLENGE):
+                scope = fork.next_id("phase")
+                fork.emit_phase_event(phase, "phase_start", scope_id=scope)
+                fork.emit_phase_event(phase, "phase_end", scope_id=scope, status=LifecycleStatus.SUCCEEDED)
+        child_summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=fork, delivered=0)
+        root_summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=root, delivered=0)
+    telemetry = child_summary.runtime_telemetry
+    assert telemetry.tokens.model_dump() == {
+        "prompt_tokens": 125, "completion_tokens": 45, "cached_tokens": 10, "cache_write_tokens": 5,
+        "reasoning_tokens": 7}
+    assert (telemetry.cost_usd, telemetry.cost_source) == (0.85, "mixed")
+    assert (telemetry.timing.phases.review, telemetry.timing.phases.arbiter) == (1.5, 2.25)
+    review, arbiter = root_summary.phases["review"], root_summary.phases["arbiter"]
+    assert (review.prompt_tokens, review.completion_tokens, review.cached_tokens, review.reasoning_tokens,
+            review.cache_write_tokens, review.cost_usd) == (120, 45, 10, 7, 5, 0.35)
+    assert (arbiter.prompt_tokens, arbiter.cost_usd) == (5, 0.5)
+
+
+@pytest.mark.parametrize("broken", ["recorder", "trace"])
+async def test_warning_and_system1_emission_are_fail_open_when_callbacks_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broken: str,
+) -> None:
+    """A raising recorder or trace sink never escapes warning or System 1 call emission."""
+    recorder = make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW)
+    trace_calls: list[str] = []
+
+    def broken_record(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("recording failed")
+
+    def healthy_trace(name: str, _attrs: Mapping[str, object]) -> None:
+        trace_calls.append(name)
+
+    token = TRACE_EVENT.set(healthy_trace if broken == "recorder" else broken_record)
+    if broken == "recorder":
+        monkeypatch.setattr(recorder, "emit_phase_event", broken_record)
+    try:
+        async with recorder:
+            emit_warning(DaydreamPhase.REVIEW, "diagram", "stage_error")
+            outcomes = await s1.System1Client(
+                s1.System1Config(client=s1.ClientConfig(enabled=False))
+            ).evaluate_many([({"state": "x"}, {"question": s1.NoulQuestion()})])
+    finally:
+        TRACE_EVENT.reset(token)
+    assert outcomes == [s1.FallbackError("disabled")]
+    if broken == "recorder":
+        assert trace_calls == ["daydream.diagnostic_warning", "daydream.system1.call"]
+    else:
+        events = [cast("dict[str, Any]", event) for event in recorder.phase_event_summaries()]
+        assert [(event["event"], event["metadata"]) for event in events] == [
+            ("diagnostic_warning", {"component": "diagram", "code": "stage_error"}),
+            ("system1_call", {"purpose": "decision", "outcome": "fallback", "reason": "disabled"}),
+        ]
 
 
 def test_review_summary_without_recorder_nulls_evidence_values_and_sanitizes_one_shot() -> None:
@@ -228,6 +331,19 @@ async def test_runtime_telemetry_sanitizes_overflowing_retry_backoff_total(tmp_p
         _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": 1e308})
         summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=recorder, delivered=0)
     assert summary.runtime_telemetry.timing.retry_backoff_seconds is None
+
+
+async def test_runtime_telemetry_keeps_finite_medians_for_large_finite_observations(tmp_path: Path) -> None:
+    recorder = make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW)
+    async with recorder:
+        for _ in range(2):
+            _event(recorder, DaydreamPhase.REVIEW, "system1_call",
+                   {"purpose": "prefetch", "outcome": "decided", "latency_s": 1e308})
+        recorder.append_summary({"invocation_id": "inv-large", "phase": "review", "ttft_ns": [1e308, 1e308]})
+        summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=recorder, delivered=0)
+    telemetry = summary.runtime_telemetry
+    assert telemetry.system1.latency_s.model_dump() == {"median": 1e308, "max": 1e308}
+    assert telemetry.timing.ttft_ns.model_dump() == {"median": 1e308, "max": 1e308}
 
 
 def test_runtime_telemetry_timing_open_recorder_defaults_and_unparseable(
@@ -305,9 +421,11 @@ _ENRICHMENT_LABELS = (
     ("diagram-oneshot", "diagram", DaydreamPhase.REVIEW), ("diagram-repair", "diagram", DaydreamPhase.REVIEW))
 
 
-def _judge(label: str, phase: DaydreamPhase) -> review_enrichments._Judge[SummaryAnswer, object]:
+def _judge(
+    label: str, phase: DaydreamPhase, backend: Backend | None = None,
+) -> review_enrichments._Judge[SummaryAnswer, object]:
     return review_enrichments._Judge(  # noqa: SLF001
-        label, SummaryAnswer, "rules", {}, lambda _answer, _scorer: object(), None, phase=phase)
+        label, SummaryAnswer, "rules", {}, lambda _answer, _scorer: object(), backend, phase=phase)
 
 
 def _assert_enrichment_warnings(
@@ -323,6 +441,8 @@ def _assert_enrichment_warnings(
         (DaydreamPhase.REVIEW.value, "diagram", "stage_error"),
         *[(phase.value, component, "judge_failed") for _, component, phase in _ENRICHMENT_LABELS],
         (DaydreamPhase.REVIEW.value, "change_summary", "no_usable_answer"),
+        (DaydreamPhase.REVIEW.value, "change_summary", "budget_exhausted"),
+        (DaydreamPhase.REVIEW.value, "change_summary", "budget_exhausted"),
     ]
     assert [(e["phase"], e["metadata"]["component"], e["metadata"]["code"]) for e in events] == expected
     assert all(set(e["metadata"]) == {"component", "code"} for e in events)
@@ -353,7 +473,9 @@ async def test_enrichment_warnings_are_bounded_redacted_and_emitted(
         return object()
 
     raise_agent = [True]
+    stop_record: list[StopRecord | None] = [None]
     deadline = clock.monotonic() + 60.0
+    judge_method = review_enrichments.Enrichments._judge  # noqa: SLF001
     monkeypatch.setattr(review_enrichments.Enrichments, "_judge", fail)
     monkeypatch.setattr(review_enrichments.Enrichments, "_resolve_summary", fail)
     monkeypatch.setattr(review_enrichments.Enrichments, "_diagram", fail)
@@ -362,7 +484,7 @@ async def test_enrichment_warnings_are_bounded_redacted_and_emitted(
         lambda _self: review_enrichments._Judge(  # noqa: SLF001
             "risk", SummaryAnswer, "rules", {}, lambda _answer, _scorer: None, None))
     monkeypatch.setattr(review_agent, "run_agent", run_agent)
-    monkeypatch.setattr(review_agent, "stop_of", lambda _outcome: None)
+    monkeypatch.setattr(review_agent, "stop_of", lambda _outcome: stop_record[0])
     try:
         async with recorder:
             with caplog.at_level("WARNING", logger="daydream.review_enrichments"):
@@ -376,6 +498,18 @@ async def test_enrichment_warnings_are_bounded_redacted_and_emitted(
                 assert await enrichments._ask(  # noqa: SLF001
                     _judge("summary", DaydreamPhase.REVIEW), SimpleNamespace(model="m"),
                     budget=BudgetLedger("judge2", deadline=deadline, limit=5)) is None
+                stop_record[0] = StopRecord(code=ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="judge")
+                assert await enrichments._ask(  # noqa: SLF001
+                    _judge("summary", DaydreamPhase.REVIEW), SimpleNamespace(model="m"),
+                    budget=BudgetLedger("judge3", deadline=deadline, limit=5)) is None
+                stop_record[0] = None
+                exhausted = review_enrichments.Enrichments(
+                    review, {}, {}, BudgetLedger("exhausted", deadline=deadline, limit=0), {}, frozenset(), {}, {})
+                failed = object()
+                assert await judge_method(
+                    exhausted,
+                    _judge("summary", DaydreamPhase.REVIEW, cast("Backend", SimpleNamespace(model="m"))),
+                    failed) is failed
     finally:
         TRACE_EVENT.reset(token)
     _assert_enrichment_warnings(recorder, traces, caplog.text, secret)

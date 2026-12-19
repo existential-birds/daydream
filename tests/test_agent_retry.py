@@ -182,6 +182,16 @@ def test_outage_circuit_observer_reports_bounded_transitions() -> None:
     assert resilient.record_failure(0.0) is True
     assert isinstance(resilient.state(), retry.Open)
 
+    observed_states: list[tuple[str, retry.CircuitState]] = []
+    reentrant = retry.OutageCircuit(
+        failure_threshold=1, probe_interval_s=0.0,
+        observer=lambda event: observed_states.append((event.transition, reentrant.state())))
+    assert reentrant.record_failure(0.0) is True
+    assert reentrant.admit_retry(0.0)[0] is True
+    reentrant.record_success()
+    assert observed_states == [
+        ("opened", retry.Open(0.0)), ("probe", retry.HalfOpen()), ("closed", retry.Closed())]
+
 
 async def test_retry_backoff_and_outage_circuit_evidence_and_span_events(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -237,12 +247,16 @@ async def test_retry_backoff_recording_failure_never_interrupts_recovery(
     recorder = make_recorder(tmp_path)
 
     calls: list[str] = []
+    healthy_calls: list[str] = []
 
     def broken_record(*args: object, **_kwargs: object) -> None:
         calls.append(str(args[1 if broken == "recorder" else 0]))
         raise RuntimeError("journal I/O failed")
 
-    token = TRACE_EVENT.set(broken_record) if broken == "trace" else None
+    def healthy_record(*args: object, **_kwargs: object) -> None:
+        healthy_calls.append(str(args[0]))
+
+    token = TRACE_EVENT.set(healthy_record if broken == "recorder" else broken_record)
     if broken == "recorder":
         monkeypatch.setattr(recorder, "emit_phase_event", broken_record)
     script: list[list[AgentEvent | BaseException]] = (
@@ -259,6 +273,10 @@ async def test_retry_backoff_recording_failure_never_interrupts_recovery(
                     await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX)
                 assert backend.call_count == 2
     finally:
-        if token is not None:
-            TRACE_EVENT.reset(token)
+        TRACE_EVENT.reset(token)
     assert calls.count("retry_backoff" if broken == "recorder" else "daydream.retry.backoff") == 1
+    if broken == "recorder":
+        assert healthy_calls.count("daydream.retry.backoff") == 1
+    else:
+        assert len([event for event in recorder.phase_event_summaries()
+                    if event.get("event") == "retry_backoff"]) == 1

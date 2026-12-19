@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal
@@ -222,9 +222,11 @@ def _emit_system1_call(phase: DaydreamPhase, purpose: Purpose, outcome: Decision
     if (latency := _bounded_latency_s(latency_s)) is not None:
         metadata["latency_s"] = latency
     if (recorder := get_current_recorder()) is not None:
-        recorder.emit_phase_event(phase, "system1_call", scope_id=recorder.next_id("event"), metadata=metadata)
+        with suppress(Exception):
+            recorder.emit_phase_event(phase, "system1_call", scope_id=recorder.next_id("event"), metadata=metadata)
     if (trace := TRACE_EVENT.get()) is not None:
-        trace("daydream.system1.call", dict(metadata))
+        with suppress(Exception):
+            trace("daydream.system1.call", dict(metadata))
 
 
 @dataclass(frozen=True)

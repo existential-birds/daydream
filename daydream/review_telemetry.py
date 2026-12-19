@@ -6,7 +6,6 @@ run retained; prompts, source text, exception messages and finding prose never e
 from __future__ import annotations
 
 import math
-import statistics
 from collections import Counter
 from typing import TYPE_CHECKING, Annotated, Literal
 
@@ -150,10 +149,13 @@ def _total_seconds(recorder: EvidenceRecorder | None) -> float | None:
 
 
 def _latency_summary(values: Iterable[float]) -> dict[str, float | None]:
-    observed = list(values)
+    observed = sorted(values)
     if not observed:
         return {"median": None, "max": None}
-    return {"median": round(float(statistics.median(observed)), 3), "max": round(float(max(observed)), 3)}
+    middle = len(observed) // 2
+    median = (observed[middle] if len(observed) % 2 else
+              observed[middle - 1] + (observed[middle] - observed[middle - 1]) / 2.0)
+    return {"median": _finite_nonneg(round(median, 3)), "max": _finite_nonneg(round(observed[-1], 3))}
 
 
 def _retry_backoff_seconds(events: Iterable[object]) -> float | None:

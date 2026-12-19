@@ -156,8 +156,9 @@ def test_producer_provenance_reports_unknowns_validates_labels_and_redacts(monke
 
 
 @pytest.mark.usefixtures("fake_gh")
+@pytest.mark.parametrize("explicit_trace_id", [True, False], ids=["trace-id-and-traceparent", "traceparent-only"])
 async def test_runner_traceparent_attaches_remote_parent_and_correlates_capture(
-    feature_branch_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    feature_branch_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, explicit_trace_id: bool,
 ) -> None:
     trace_hex, parent_hex = "0123456789abcdef0123456789abcdef", "0011223344556677"
 
@@ -173,7 +174,9 @@ async def test_runner_traceparent_attaches_remote_parent_and_correlates_capture(
     exporter = InMemorySpanExporter()
     hooks = Hooks(trace_exporters={"memory": lambda _config: exporter})
     store = tmp_path / "records"
-    telemetry = RunTelemetryIdentity(trace_id=trace_hex, traceparent=f"00-{trace_hex}-{parent_hex}-01")
+    traceparent = f"00-{trace_hex}-{parent_hex}-01"
+    telemetry = (RunTelemetryIdentity(trace_id=trace_hex, traceparent=traceparent) if explicit_trace_id
+                 else RunTelemetryIdentity(traceparent=traceparent))
     spec = make_spec(feature_branch_repo, evidence=EvidenceOptions(
         capture=True, store_path=store, observability=ObservabilityConfig(destinations=("memory",)),
         telemetry=telemetry))
@@ -184,5 +187,10 @@ async def test_runner_traceparent_attaches_remote_parent_and_correlates_capture(
     assert root.context.trace_id == int(trace_hex, 16)
     assert root.parent == SpanContext(trace_id=int(trace_hex, 16), span_id=int(parent_hex, 16), is_remote=True,
                                       trace_flags=TraceFlags(1))
-    assert raw["trace_id"] == raw["provenance"]["external_trace_id"] == trace_hex
+    assert raw["trace_id"] == trace_hex
+    assert raw["provenance"].get("external_trace_id") == (trace_hex if explicit_trace_id else None)
+    records = [json.loads(line) for document in raw["trajectories"]["value"]["documents"]
+               for line in document["evidence_jsonl"].splitlines()]
+    assert records
+    assert {record["trace_id"] for record in records} == {trace_hex}
     assert {span.context.trace_id for span in exporter.get_finished_spans()} == {int(trace_hex, 16)}

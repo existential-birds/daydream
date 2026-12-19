@@ -171,7 +171,17 @@ async def test_openrouter_decisions_wire_roundtrip_and_recorder_billing(tmp_path
     async with recorder:
         outcome = await client.evaluate({"ticket": "Double charge"}, questions, session_id="session-1234",
                                         phase=DaydreamPhase.CHALLENGE)
-    assert isinstance(outcome, s1.Decided)
+        assert isinstance(outcome, s1.Decided)
+        assert outcome.response.usage.cost_source == "reported"
+        assert recorder.usage.cost_sources == {"reported"}
+        estimated = s1.parse_decisions_response(
+            {"model": DEFAULT_SYSTEM1_MODEL, "answers": {"is_bug": _noul(0.5)},
+             "usage": {"input_tokens": 1000, "output_tokens": 0}},
+            {"is_bug": s1.NoulQuestion()}, request_model=DEFAULT_SYSTEM1_MODEL, latency_s=0.01)
+        assert estimated.usage.cost_source == "estimated"
+        assert estimated.usage.cost_usd == pytest.approx(0.000042)
+        s1.charge_usage_to_recorder(estimated.usage, phase=DaydreamPhase.REVIEW)
+    assert recorder.usage.cost_sources == {"reported", "estimated"}
     team, urgency = outcome.choice("team"), outcome.score("urgency")
     assert (outcome.noul("is_bug"), outcome.noul("refused_q"), outcome.noul("team"), outcome.choice("is_bug")) == (
         0.96, None, None, None)
@@ -268,6 +278,12 @@ async def test_review_system1_emits_bounded_fallback_warnings_and_purposes(tmp_p
                 client=_s1_client(_s1_503), packet={}, session_id="run", remaining_s=10.0) is None
             assert await rs1.score_review_risk(
                 client=flagged, packet={}, session_id="run", remaining_s=0.0) is None
+            repo = tmp_path / "prefetch"
+            _write(repo, {"pkg/a.py": "from pkg.b import x\n", "pkg/b.py": "x = 1\n"})
+            hints = await rs1.prepare_review_prefetch_hints(
+                client=_s1_client(_s1_503), repo=repo, groups=[{"t": ("pkg/a.py", "+x\n")}],
+                historical_fields={"title": b"Title"})
+            assert (hints.historical_context, hints.supporting_files_by_group) == (None, {})
     finally:
         TRACE_EVENT.reset(token)
     events = [cast("dict[str, Any]", event) for event in recorder.phase_event_summaries()]
@@ -278,12 +294,16 @@ async def test_review_system1_emits_bounded_fallback_warnings_and_purposes(tmp_p
         ("review", "triage", "fallback", "http_error"),
         ("challenge", "score", "decided", None),
         ("challenge", "score", "fallback", "http_error"),
+        ("review", "prefetch", "fallback", "http_error"),
+        ("review", "prefetch", "fallback", "http_error"),
     ]
     assert [(e["phase"], e["metadata"]["component"], e["metadata"]["code"]) for e in warnings] == [
         ("review", "system1", "system1_http_error"),
         ("challenge", "system1", "no_usable_answer"),
         ("challenge", "system1", "system1_http_error"),
         ("challenge", "system1", "budget_exhausted"),
+        ("review", "system1", "system1_http_error"),
+        ("review", "system1", "system1_http_error"),
     ]
     warning_traces = [(name, attrs) for name, attrs in traces if name == "daydream.diagnostic_warning"]
     assert len(warning_traces) == len(warnings)

@@ -172,6 +172,12 @@ def test_stop_record_optional_lifecycle_and_suppression_fields_serialize_only_wh
     with pytest.raises(ValueError, match="retry_suppressed"):
         StopRecord.model_validate(
             {"code": ReasonCode.BACKEND_FAILURE, "owner": "fix", "retry_suppressed": "bogus"})
+    crash = AttemptLifecycle(attempt=1, returncode=0xC0000005)
+    windows_stop = BudgetLedger("fix").stop(ReasonCode.BACKEND_FAILURE, progress=crash)
+    assert windows_stop.returncode == 3_221_225_477
+    assert windows_stop.to_dict()["returncode"] == 3_221_225_477
+    assert windows_stop.attributes()["daydream.stop.returncode"] == 3_221_225_477
+    assert StopRecord.model_validate_json(windows_stop.model_dump_json()) == windows_stop
 
 
 @pytest.mark.parametrize("backstop", [False, True], ids=["deadline-read", "wall-backstop"])
@@ -217,8 +223,9 @@ async def test_expiry_cleanup_is_shielded_and_bounded_by_the_grace(
 async def test_stop_record_and_span_use_finalized_lifecycle_after_abort_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock,
 ) -> None:
-    """Cleanup expiry and post-stop lifecycle observations reach both the StopRecord and its span attrs."""
+    """Cleanup grace expiry and post-stop lifecycle observations reach both the StopRecord and its span attrs."""
     exporter = InMemorySpanExporter()
+    controlled = ControlledCancelScopes()
 
     async def stream(*_args: object, **_kwargs: object) -> AsyncGenerator[AgentEvent]:
         lifecycle = current_lifecycle()
@@ -232,15 +239,24 @@ async def test_stop_record_and_span_use_finalized_lifecycle_after_abort_cleanup(
             lifecycle.line()
             lifecycle.eof()
             lifecycle.exited(-9)
-            lifecycle.expiry("cleanup")
+            controlled.scopes[-1].cancel()  # EventStreamScope.aclose's shielded cleanup grace times out
+            await anyio.sleep_forever()
 
     backend = ScriptedBackend(model="mock-model")
     monkeypatch.setattr(backend, "execute", stream)
+    for module in ("daydream.agent_attempt", "daydream.agent_stream"):
+        monkeypatch.setattr(f"{module}.anyio",
+                            SimpleNamespace(move_on_after=controlled.move_on_after, sleep=anyio.sleep))
     ledger = BudgetLedger("fix", deadline=fake_clock.monotonic_value + 60.0, limit=0)
-    async with trace_run(ObservabilityConfig(destinations=("memory",)), {"memory": lambda _: exporter},
-                         flow="review") as run:
-        outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=ledger)
-        run.finish(1)
+    with anyio.fail_after(5):
+        async with trace_run(ObservabilityConfig(destinations=("memory",)), {"memory": lambda _: exporter},
+                             flow="review") as run:
+            outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=ledger)
+            run.finish(1)
+    assert controlled.delays[:1] == [60.0]
+    assert controlled.delays[1:] == [BUDGET_CLEANUP_GRACE_S, BUDGET_CLEANUP_GRACE_S]
+    assert all(scope.shield for scope in controlled.scopes[1:])
+    assert controlled.scopes[-1].cancel_called
     stop = stop_of(outcome)
     assert stop == ledger.stopped == StopRecord(
         code=TOOL, owner="fix", bound="fix", limit=0, spent=0, attempts=1,

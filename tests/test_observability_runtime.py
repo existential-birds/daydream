@@ -395,6 +395,37 @@ async def test_explicit_traceparent_attaches_remote_parent_on_fresh_context() ->
     assert {span.context.trace_id for span in inner_exporter.get_finished_spans()} == {int(inner_trace, 16)}
 
 
+@pytest.mark.anyio
+async def test_unsampled_traceparent_keeps_trace_identity_without_recording_spans() -> None:
+    """An accepted flags=00 remote parent is dropped by the default ParentBased sampler without losing its trace ID."""
+    trace_hex = "0123456789abcdef0123456789abcdef"
+    parent_hex = "0011223344556677"
+    exporter, registry = _memory()
+    async with trace_run(
+            ObservabilityConfig(destinations=("memory",)), registry, flow="review",
+            telemetry=RunTelemetryIdentity(traceparent=f"00-{trace_hex}-{parent_hex}-00")) as root:
+        session = current_session()
+        assert session is not None
+        remote_parent = SpanContext(trace_id=int(trace_hex, 16), span_id=int(parent_hex, 16), is_remote=True,
+                                    trace_flags=TraceFlags(0))
+        assert session.root_parent == remote_parent
+        assert trace.get_current_span(session.root_context()).get_span_context() == remote_parent
+        assert current_run_trace_id() == trace_hex
+        assert root.span is not None
+        root_context = root.span.get_span_context()
+        assert (root_context.trace_id, root_context.trace_flags) == (int(trace_hex, 16), TraceFlags(0))
+        assert not root.span.is_recording()
+        with step_scope("unsampled-child") as child:
+            child.finish()
+            assert child.span is not None
+            child_context = child.span.get_span_context()
+            assert (child_context.trace_id, child_context.trace_flags) == (int(trace_hex, 16), TraceFlags(0))
+            assert not child.span.is_recording()
+        root.finish()
+    assert exporter.get_finished_spans() == ()
+    assert session.delivery == [{"destination": "memory", "ended": 0, "dropped": 0, "failed": 0}]
+
+
 def test_traceparent_validation_rejects_invalid_and_conflicting_identities() -> None:
     trace_hex = "0123456789abcdef0123456789abcdef"
     parent_hex = "0011223344556677"
