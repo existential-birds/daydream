@@ -16,6 +16,7 @@ from daydream.backends.openai_compat import (
     ONE_SHOT_MAX_RESPONSE_BYTES,
     ONE_SHOT_SCHEMAS,
     ONE_SHOT_SEARCH_GUIDANCE,
+    ContextNeed,
     OneShotConfig,
     OneShotHttpBackend,
 )
@@ -1289,13 +1290,63 @@ async def test_reasoning_effort_identity_and_resolver_deadline_cap(tmp_path: Pat
         assert 0.0 < seen_budgets[0] <= 0.5
 
         expired = HostToolBinding(accept=lambda v: v, deadline=clock.monotonic() - 1.0)
-        assert await backend._resolve_followup(  # noqa: SLF001
-            1, ContextNeed(reason="x", paths=["a.py"]), "{}",
-            SimpleNamespace(binding=expired, request=AgentRequest("go")),  # type: ignore[arg-type]
-        ) is None
+        with pytest.raises(HostToolFatal) as expired_failure:
+            await backend._resolve_followup(  # noqa: SLF001
+                1, ContextNeed(reason="x", paths=["a.py"]), "{}",
+                SimpleNamespace(binding=expired, request=AgentRequest("go")),  # type: ignore[arg-type]
+            )
+        assert expired_failure.value.code == "deadline_expired"
+        assert expired.fatal_error is expired_failure.value
         assert len(seen_budgets) == 1
     finally:
         await backend.cancel()
+
+
+async def test_followup_deadline_expiry_between_turns_fails_closed(
+    tmp_path: Path, fake_clock: FakeClock,
+) -> None:
+    """Expiring the binding deadline before follow-up resolution hard-stops without need_more_context."""
+    review, _ = _make_review(tmp_path)
+    (attempt_id,) = review.plan("discovery", [("api.py", "caller.py")])
+    resolver_calls: list[tuple[ContextNeed, str, float | None]] = []
+
+    def resolver(need: ContextNeed, token: str, budget_s: float | None) -> str:
+        resolver_calls.append((need, token, budget_s))
+        return "resolved context"
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        fake_clock.advance(61.0)
+        return _chat_response({
+            "targets": [], "claims": [],
+            "need_more_context": {"reason": "Need caller context.", "paths": ["caller.py"], "symbols": []},
+        })
+
+    cfg = _config(httpx.MockTransport(handler))
+    backend = OneShotHttpBackend(cfg, context_resolver=resolver)
+    try:
+        outcome = await run_one_shot_attempt(
+            cfg, review, review.attempts[attempt_id], instructions="Discover.", prompt="Check.",
+            budget=_budget(wall_s=60.0), reserves={}, backend=backend,
+        )
+    finally:
+        await backend.cancel()
+    assert resolver_calls == []
+    assert (outcome.settled, outcome.escalate, outcome.reason) == (
+        False, False, "host_wall_budget_exhaustion")
+    assert outcome.stop is not None
+    assert outcome.stop.code == ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
+    assert isinstance(review.log[-1], AttemptRecord)
+    assert review.log[-1].stop is not None
+    assert review.log[-1].stop.code == ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
+    binding = review.attempts[attempt_id].binding
+    assert binding is not None
+    assert binding.fatal_error is not None
+    assert binding.fatal_error.code == "deadline_expired"
+    settings: Settings = {}
+    record_one_shot_settings(settings, cfg, outcome, "discovery")
+    one_shot = cast("dict[str, Any]", settings["one_shot"])
+    assert (one_shot["attempts"], one_shot["settled"], one_shot["escalations"]) == (1, 0, 0)
+    assert "by_reason" not in one_shot
 
 
 async def test_plain_schema_without_instructions_rewrites_prompt_guidance(tmp_path: Path) -> None:

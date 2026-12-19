@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
@@ -28,7 +29,7 @@ from tests.harness.fake_clock import FakeClock, patch_retry_sleep
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
     from unittest.mock import MagicMock
 
@@ -52,6 +53,14 @@ class _RetryableError(RuntimeError):
 
 _CIRCUIT_SHAPES = {"opened": {"transition", "failures"}, "probe": {"transition"},
                    "closed": {"transition"}, "suppressed": {"transition", "state"}}
+
+
+def _record_with_marker(marker: ContextVar[str], value: str, action: Callable[[], object]) -> None:
+    token = marker.set(value)
+    try:
+        action()
+    finally:
+        marker.reset(token)
 
 
 def _assert_bounded_retry_telemetry(
@@ -282,6 +291,41 @@ def test_outage_circuit_concurrent_transitions_preserve_event_order() -> None:
     assert (first.is_alive(), second.is_alive()) == (False, False)
     assert trace == ["opened:enter", "opened:exit", "closed:enter", "closed:exit"]
     assert max_active == 1
+
+
+def test_outage_circuit_queued_events_observe_their_recording_context() -> None:
+    """Queued transitions run in the recording caller's ContextVars, not the draining thread's."""
+    marker: ContextVar[str] = ContextVar("outage_circuit_test_marker", default="unset")
+    observed: list[tuple[str, str]] = []
+    first_entered, release_first, second_queued = threading.Event(), threading.Event(), threading.Event()
+    circuit: retry.OutageCircuit
+
+    def observer(event: retry.CircuitEvent) -> None:
+        first_entered.set()
+        release_first.wait(timeout=5.0)
+        observed.append((event.transition, marker.get()))
+
+    def close_circuit() -> None:
+        if not first_entered.wait(timeout=5.0):
+            return
+        _record_with_marker(marker, "second", circuit.record_success)
+        second_queued.set()
+
+    circuit = retry.OutageCircuit(failure_threshold=1, probe_interval_s=5.0, observer=observer)
+    first = threading.Thread(
+        target=_record_with_marker, args=(marker, "first", lambda: circuit.record_failure(10.0)), daemon=True)
+    second = threading.Thread(target=close_circuit, daemon=True)
+    first.start()
+    second.start()
+    try:
+        assert first_entered.wait(timeout=5.0)
+        assert second_queued.wait(timeout=5.0)
+    finally:
+        release_first.set()
+        first.join(timeout=5.0)
+        second.join(timeout=5.0)
+    assert (first.is_alive(), second.is_alive()) == (False, False)
+    assert observed == [("opened", "first"), ("closed", "second")]
 
 
 async def test_retry_backoff_and_outage_circuit_evidence_and_span_events(

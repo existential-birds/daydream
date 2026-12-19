@@ -13,6 +13,7 @@ import random
 import re
 from collections import deque
 from contextlib import suppress
+from contextvars import copy_context
 from dataclasses import dataclass
 from enum import StrEnum
 from threading import RLock
@@ -23,6 +24,7 @@ from daydream.json_utils import extract_json
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+    from contextvars import Context
 
 type RetrySuppression = Literal["possibly_accepted", "fatal_error", "outage_circuit"]
 
@@ -218,7 +220,7 @@ class OutageCircuit:
                  observer: Callable[[CircuitEvent], None] | None = None) -> None:
         self._failure_threshold, self._probe_interval_s, self._observer = failure_threshold, probe_interval_s, observer
         self._lock = RLock()
-        self._pending: deque[CircuitEvent] = deque()
+        self._pending: deque[tuple[CircuitEvent, Context]] = deque()
         self._draining = False
         self._state: CircuitState = Closed()
 
@@ -272,16 +274,16 @@ class OutageCircuit:
             return self._state
 
     def _queue(self, event: CircuitEvent | None) -> bool:
-        """Queue a transition under the state lock and report whether this caller drains it."""
+        """Queue a transition with its caller's context under the lock; report whether this caller drains it."""
         if event is not None and self._observer is not None:
-            self._pending.append(event)
+            self._pending.append((event, copy_context()))
         if self._observer is None or self._draining:
             return False
         self._draining = True
         return True
 
     def _drain(self) -> None:
-        """Deliver queued transitions in order outside the state lock; observation never changes decisions."""
+        """Deliver queued transitions in their recording context and order outside the state lock."""
         observer = self._observer
         if observer is None:
             return
@@ -291,9 +293,9 @@ class OutageCircuit:
                     if not self._pending:
                         self._draining = False
                         return
-                    event = self._pending.popleft()
+                    event, context = self._pending.popleft()
                 with suppress(Exception):  # observation never changes retry decisions
-                    observer(event)
+                    context.run(observer, event)
         except BaseException:
             with self._lock:
                 self._draining = False

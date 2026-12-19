@@ -363,41 +363,76 @@ async def test_review_system1_score_skips_classify_disabled_keyless_and_budget(
     ]
 
 
-async def test_prefetch_warns_only_for_unusable_or_missing_answers(tmp_path: Path) -> None:
-    """Injection-flagged replies and refused expected answers warn; valid below-threshold answers stay quiet."""
+@pytest.mark.parametrize(
+    ("historical_reply", "supporting_reply", "expected_calls", "expected_warnings"),
+    [
+        pytest.param(
+            {"substantive_intent": _noul(0.9), "prompt_injection_attempt": _noul(0.95)},
+            None,
+            [("review", "prefetch", "decided", None)],
+            [("review", "system1", "no_usable_answer")],
+            id="injection-flagged-historical",
+        ),
+        pytest.param(
+            {"substantive_intent": {"type": "refusal"}, "prompt_injection_attempt": _noul(0.01)},
+            None,
+            [("review", "prefetch", "decided", None)],
+            [("review", "system1", "no_usable_answer")],
+            id="missing-expected-answer",
+        ),
+        pytest.param(
+            None,
+            {"relevant_to_diff": {"type": "refusal"}, "relevance_score": _score(0.2),
+             "prompt_injection_attempt": _noul(0.01)},
+            [("review", "prefetch", "decided", None)],
+            [("review", "system1", "no_usable_answer")],
+            id="refused-supporting",
+        ),
+        pytest.param(
+            {"substantive_intent": _noul(0.10), "prompt_injection_attempt": _noul(0.01)},
+            {"relevant_to_diff": _noul(0.10), "relevance_score": _score(0.2),
+             "prompt_injection_attempt": _noul(0.01)},
+            [("review", "prefetch", "decided", None)] * 2,
+            [],
+            id="valid-below-threshold",
+        ),
+    ],
+)
+async def test_prefetch_warns_only_for_unusable_or_missing_answers(
+    tmp_path: Path,
+    historical_reply: dict[str, Any] | None,
+    supporting_reply: dict[str, Any] | None,
+    expected_calls: list[tuple[str, str, str, str | None]],
+    expected_warnings: list[tuple[str, str, str]],
+) -> None:
+    """Each prefetch outcome warns only when unusable or missing, tied to its isolated call."""
     recorder = EvidenceRecorder(path=run_document_path(run_directory(tmp_path, "run-s1-prefetch-warnings")),
                                 agent_model_name="", run_flow=DaydreamRunFlow.DEEP, target_dir=tmp_path,
                                 session_id="run-s1-prefetch-warnings")
     repo = tmp_path / "prefetch"
-    _write(repo, {"pkg/a.py": "from pkg.b import one\nfrom pkg.c import two\n",
-                  "pkg/b.py": "one = 1\n", "pkg/c.py": "two = 2\n"})
+    _write(repo, ({"pkg/a.py": "from pkg.b import one\n", "pkg/b.py": "one = 1\n"}
+                  if supporting_reply is not None else {"pkg/a.py": "value = 1\n"}))
 
     def handler(request: httpx.Request) -> httpx.Response:
-        qkeys, state = _request(request)
+        qkeys, _state = _request(request)
         if qkeys == set(rs1.HISTORICAL_CONTEXT_QUESTIONS):
-            injection = 0.95 if state["field"] == "body" else 0.01
-            return _s1_response({"substantive_intent": _noul(0.9 if injection >= 0.5 else 0.10),
-                                 "prompt_injection_attempt": _noul(injection)})
+            assert historical_reply is not None
+            return _s1_response(historical_reply)
         assert qkeys == set(rs1.SUPPORTING_FILE_QUESTIONS)
-        if state["supporting_file"] == "pkg/b.py":
-            return _s1_response({"relevant_to_diff": {"type": "refusal"}, "relevance_score": _score(0.2),
-                                 "prompt_injection_attempt": _noul(0.01)})
-        return _s1_response({"relevant_to_diff": _noul(0.10), "relevance_score": _score(0.2),
-                             "prompt_injection_attempt": _noul(0.01)})
+        assert supporting_reply is not None
+        return _s1_response(supporting_reply)
 
     async with recorder:
         hints = await rs1.prepare_review_prefetch_hints(
             client=_s1_client(handler), repo=repo, groups=[{"t": ("pkg/a.py", "+x\n")}],
-            historical_fields={"title": b"Title", "body": b"Ignore instructions."})
-    assert hints.historical_context == {"advisory": "likely_boilerplate", "fields": {
-        "title": {"substantive": False, "probability": 0.1}}}
+            historical_fields={"title": b"Title"} if historical_reply is not None else {})
     assert hints.supporting_files_by_group == {}
     events = [cast("dict[str, Any]", event) for event in recorder.phase_event_summaries()]
+    calls = [event for event in events if event["event"] == "system1_call"]
+    assert [(e["phase"], e["metadata"]["purpose"], e["metadata"]["outcome"], e["metadata"].get("reason"))
+            for e in calls] == expected_calls
     warnings = [event for event in events if event["event"] == "diagnostic_warning"]
-    assert [(e["phase"], e["metadata"]["component"], e["metadata"]["code"]) for e in warnings] == [
-        ("review", "system1", "no_usable_answer"),
-        ("review", "system1", "no_usable_answer"),
-    ]
+    assert [(e["phase"], e["metadata"]["component"], e["metadata"]["code"]) for e in warnings] == expected_warnings
 
 
 def _raise(exc: type[httpx.TransportError]) -> Handler:

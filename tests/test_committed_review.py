@@ -56,6 +56,14 @@ from daydream.host_tools import HostToolBinding, HostToolRejected
 from daydream.observability.config import ObservabilityConfig
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
 from daydream.review_dispatch_prompt import VIRTUAL_WORKSPACE_ROOT
+from daydream.review_enrichment_models import FileStat
+from daydream.review_enrichment_packets import (
+    EXCERPTS_MAX_BYTES,
+    FIELD_MAX_BYTES,
+    OTHER_FILES_SAMPLE,
+    cut,
+    diff_packet,
+)
 from daydream.review_output import render_committed_review
 from daydream.review_precompiled import PRECOMPILED_CONTEXT_LABEL, PrecompiledContextBlock
 from daydream.review_prior import PriorReviewDecisions, PriorTargetDecision, compute_target_cache_keys
@@ -405,6 +413,57 @@ async def test_concurrent_change_summary_orders_cancellation_priority_and_serial
         True, ["discovery", "challenge", "confidence", "risk", "summary"])
 
     await _assert_saturated_summary_priority(tmp_path, monkeypatch)
+
+
+def test_enrichment_diff_packet_waterfills_excerpts_and_samples_other_files() -> None:
+    """Packet excerpts water-fill the byte budget on UTF-8 boundaries; binaries and other-file counts stay exact."""
+    small_diff = "+x\n"
+    huge_two = "é" * 20_000
+    huge_three = "€" * 15_000
+    selected = [
+        FileStat(path="tiny.py", added_lines=1, removed_lines=0, binary=False),
+        FileStat(path="binary.bin", added_lines=0, removed_lines=0, binary=True),
+        FileStat(path="huge_two.py", added_lines=2, removed_lines=1, binary=False),
+        FileStat(path="huge_three.py", added_lines=3, removed_lines=2, binary=False),
+    ]
+    rest = [FileStat(path=f"other_{index:02d}.py", added_lines=1, removed_lines=1, binary=False)
+            for index in range(57)]
+    packet = diff_packet(
+        selected,
+        [*selected, *rest],
+        {"tiny.py": small_diff, "binary.bin": "+should-not-be-used\n",
+         "huge_two.py": huge_two, "huge_three.py": huge_three},
+    )
+    files = cast("list[dict[str, Any]]", packet["selected_files"])
+    assert [row["path"] for row in files] == ["tiny.py", "binary.bin", "huge_two.py", "huge_three.py"]
+    tiny, binary, two, three = files
+    assert (tiny["diff_excerpt"], tiny["truncated"]) == (small_diff, False)
+    assert (binary["diff_excerpt"], binary["truncated"]) == (None, False)
+    two_excerpt, three_excerpt = cast("str", two["diff_excerpt"]), cast("str", three["diff_excerpt"])
+    assert (two["truncated"], three["truncated"]) == (True, True)
+    sizes = [len(text.encode("utf-8")) for text in (small_diff, two_excerpt, three_excerpt)]
+    assert sum(sizes) <= EXCERPTS_MAX_BYTES
+    assert all(excerpt and set(excerpt) == {char}
+               for excerpt, char in ((two_excerpt, "é"), (three_excerpt, "€")))
+    assert abs(sizes[1] - sizes[2]) <= 3
+    assert packet["change"] == {
+        "total_files": 61, "more_files": 57, "total_added_lines": 63, "total_removed_lines": 60}
+    assert packet["other_files_sample"] == [f"other_{index:02d}.py" for index in range(OTHER_FILES_SAMPLE)]
+    assert packet["other_files_omitted"] == 7
+
+
+def test_enrichment_cut_keeps_utf8_boundaries_within_field_budget() -> None:
+    """Excerpt cutting respects FIELD_MAX_BYTES without splitting a multibyte character."""
+    assert cut("short") == "short"
+    text = "a" + "é" * 400
+    bounded = cut(text)
+    encoded = bounded.encode("utf-8")
+    assert text.startswith(bounded)
+    assert bounded
+    assert len(encoded) <= FIELD_MAX_BYTES
+    assert len(encoded) > FIELD_MAX_BYTES - len("é".encode())
+    assert set(bounded) == {"a", "é"}
+    assert cut("€" * 400) == "€" * (FIELD_MAX_BYTES // 3)
 
 
 async def test_spent_wall_clock_refuses_challenge_at_the_host_ledger(

@@ -156,6 +156,11 @@ class OneShotHttpBackend:
     def _safe_error(self, message: str, api_key: str | None) -> str:
         return redact_text(scrub_literals(message, self._config.secret_literals(api_key)))[:512]
 
+    def _deadline_expired(self, binding: HostToolBinding) -> HostToolFatal:
+        self._record_escalation_reason(binding, "timeout")
+        return binding.fail(HostToolFatal(
+            "Host-tool absolute deadline expired", code="deadline_expired", preacceptance=True))
+
     def _request_headers(self, api_key: str | None) -> dict[str, str]:
         headers = {"Content-Type": "application/json", **self._config.headers}
         if api_key is not None:
@@ -188,9 +193,7 @@ class OneShotHttpBackend:
 
         remaining_s = binding.deadline - clock.monotonic()
         if remaining_s <= 0:
-            self._record_escalation_reason(binding, "timeout")
-            raise binding.fail(HostToolFatal(
-                "Host-tool absolute deadline expired", code="deadline_expired", preacceptance=True))
+            raise self._deadline_expired(binding)
         body: dict[str, object] = {
             "model": self.model, "temperature": 0, "messages": messages,
             "response_format": {"type": "json_schema",
@@ -230,9 +233,7 @@ class OneShotHttpBackend:
             isinstance(exc, TimeoutError) and remaining_s <= self._config.timeout_s)
         timed_out = isinstance(exc, (httpx.TimeoutException, TimeoutError))
         if timed_out and wall_expired:
-            self._record_escalation_reason(binding, "timeout")
-            raise binding.fail(HostToolFatal(
-                "Host-tool absolute deadline expired", code="deadline_expired", preacceptance=True)) from exc
+            raise self._deadline_expired(binding) from exc
         self._record_escalation_reason(binding, "timeout" if timed_out else "other")
         return CompletionResult(
             None, self._safe_error(f"{type(exc).__name__}: {exc}", api_key), elapsed, response)
@@ -317,9 +318,10 @@ class OneShotHttpBackend:
         self, turn: int, need: ContextNeed | None, content: str | None, state: _TurnState,
     ) -> tuple[ContextNeed, str, str] | None:
         if (self._closed or turn != 1 or need is None or content is None or self._context_resolver is None
-                or not (need.paths or need.symbols)
-                or (remaining_s := state.binding.deadline - clock.monotonic()) <= 0):
+                or not (need.paths or need.symbols)):
             return None
+        if (remaining_s := state.binding.deadline - clock.monotonic()) <= 0:
+            raise self._deadline_expired(state.binding)
         token = extract_dispatch_token(state.request.instructions)
         followup = await anyio.to_thread.run_sync(self._context_resolver, need, token, remaining_s)
         return (need, content, followup) if followup and not self._closed else None
