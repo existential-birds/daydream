@@ -13,6 +13,7 @@ import pytest
 from daydream import agent as real_agent, clock, review_diagram, review_diagram_skeleton, review_enrichments
 from daydream.backends.openai_compat import OneShotConfig, OneShotHttpBackend
 from daydream.committed_review import run_committed_review
+from daydream.evidence.models import DaydreamPhase, DaydreamRunFlow
 from daydream.git.models import GitError
 from daydream.review_budget import BudgetLedger
 from daydream.review_diagram import CapturedHead, Grounder, SequenceSpec, UnavailableDiagram, eligible, render_sequence
@@ -21,6 +22,7 @@ from daydream.review_enrichments import Enrichments
 from daydream.tree_sitter_index import call_sites, index_for_path as real_index_for_path
 from tests.harness.git_helpers import seed_feature_branch
 from tests.harness.review_agent import Reviewer, install
+from tests.harness.trajectory import make_recorder
 from tests.test_committed_review import GROUNDED, LAYERED, _message, request_for, sealed_of
 
 if TYPE_CHECKING:
@@ -457,14 +459,23 @@ async def test_diagram_uses_one_shot_http_with_coordinate_skeleton_and_falls_bac
     monkeypatch.setattr(review_diagram_skeleton, "extract_coordinate_skeleton", lambda *_a, **_kw: None)
     await _run_fallback(expect_skeleton=False, one_shot=cfg)
 
-    # Exhausted budget exits before running tree-sitter coordinate-skeleton extraction.
-    skeleton_called = False
+
+async def test_exhausted_diagram_budget_emits_warning_without_skeleton_or_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    skeleton_called = agent_called = False
 
     def _fail_extract(*_a: object, **_kw: object) -> None:
         nonlocal skeleton_called
         skeleton_called = True
 
+    async def _fail_agent(*_args: object, **_kwargs: object) -> object:
+        nonlocal agent_called
+        agent_called = True
+        return object()
+
     monkeypatch.setattr(review_diagram_skeleton, "extract_coordinate_skeleton", _fail_extract)
+    monkeypatch.setattr(real_agent, "run_agent", _fail_agent)
     diff = "\n".join(f"--- a/{p}\n+++ b/{p}\n@@ -1,1 +1,1 @@\n+x = 1" for p in LAYERED)
     fake_review: Any = SimpleNamespace(
         inputs=SimpleNamespace(text=diff, captured=object()), unfinished=lambda: True, diagram=None)
@@ -472,5 +483,11 @@ async def test_diagram_uses_one_shot_http_with_coordinate_skeleton_and_falls_bac
         fake_review, {}, {}, BudgetLedger("test", deadline=clock.monotonic(), limit=0),
         {}, frozenset({"diagram"}), {}, {"api/handlers.py": {"service/orders.py"}},
     )
-    await exhausted.run()
-    assert (fake_review.diagram, skeleton_called) == (UnavailableDiagram(reason="generation_failed"), False)
+    recorder = make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW)
+    async with recorder:
+        await exhausted.run()
+    events = [cast("dict[str, Any]", event) for event in recorder.phase_event_summaries()]
+    assert [(event["phase"], event["event"], event["metadata"]) for event in events] == [
+        (DaydreamPhase.REVIEW.value, "diagnostic_warning", {"component": "diagram", "code": "budget_exhausted"})]
+    assert (fake_review.diagram, skeleton_called, agent_called) == (
+        UnavailableDiagram(reason="generation_failed"), False, False)

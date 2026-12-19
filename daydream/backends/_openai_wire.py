@@ -284,7 +284,7 @@ def estimate_cost(model: str, response_model: object, usage: core.TokenUsage,
     if usage.input_tokens is None or usage.output_tokens is None:
         return None
     prices = effective_prices(env)
-    candidates = (model, response_model) if isinstance(response_model, str) else (model,)
+    candidates = (response_model, model) if isinstance(response_model, str) else (model,)
     return next((c for name in candidates if (c := compute_cost_from_totals(
         name, total_input_tokens=usage.input_tokens, cached_input_tokens=usage.cached_tokens or 0,
         output_tokens=usage.output_tokens, prices=prices)) is not None), None)

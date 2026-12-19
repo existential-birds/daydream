@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import time
 import uuid
+import weakref
 from contextlib import suppress
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -107,7 +108,7 @@ class OneShotHttpBackend:
         )
         self._client: httpx.AsyncClient | None = None
         self._closed = False
-        self._escalation_reasons: dict[int, str] = {}
+        self._escalation_reasons: weakref.WeakKeyDictionary[HostToolBinding, str] = weakref.WeakKeyDictionary()
 
     def bind_review_context(self, original_source: Path) -> dict[str, object]:
         del original_source  # stateless HTTP adapter reads only supplied prompts and verified context
@@ -115,10 +116,10 @@ class OneShotHttpBackend:
 
     def take_escalation_reason(self, binding: HostToolBinding) -> str | None:
         """Return and clear the last escalation cause classified for *binding*."""
-        return self._escalation_reasons.pop(id(binding), None)
+        return self._escalation_reasons.pop(binding, None)
 
     def _record_escalation_reason(self, binding: HostToolBinding, reason: str) -> None:
-        self._escalation_reasons[id(binding)] = reason
+        self._escalation_reasons[binding] = reason
 
     def _ensure_client(self) -> httpx.AsyncClient:
         import httpx  # noqa: PLC0415 -- keep httpx lazy until one-shot execution
@@ -409,7 +410,7 @@ class OneShotHttpBackend:
 
     async def _execute(self, request: core.AgentRequest, binding: HostToolBinding, schema: JsonObject
                        ) -> AsyncGenerator[core.AgentEvent]:
-        self._escalation_reasons.pop(id(binding), None)
+        self._escalation_reasons.pop(binding, None)
         if (lifecycle := current_lifecycle()) is not None:
             lifecycle.activate("one_shot_http")
         prompts = prompts_for_schema(request.instructions, request.prompt, schema, ONE_SHOT_SEARCH_GUIDANCE)

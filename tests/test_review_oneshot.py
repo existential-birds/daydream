@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import json
+import weakref
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
@@ -1592,6 +1594,39 @@ async def test_one_shot_reported_cost_and_estimate_fallback(
         assert (usage_event.usage.input_tokens, usage_event.usage.output_tokens) == (None, None)
 
 
+async def test_one_shot_estimate_prefers_priced_response_model_then_falls_back_to_request_model(
+    tmp_path: Path,
+) -> None:
+    payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
+    usage: dict[str, object] = {"prompt_tokens": 10, "completion_tokens": 5}
+    response_model = "deepseek/deepseek-v4.1-flash-1017"
+    events, _, _ = await _run_backend(
+        tmp_path,
+        _config(httpx.MockTransport(lambda _req: _chat_response(payload, model=response_model, usage=usage))),
+    )
+    usage_event = next(ev for ev in events if isinstance(ev, UsageEvent))
+    # 10 input * $0.30/1M + 5 output * $1.20/1M at the response model rate, not the requested 1214 rate.
+    assert usage_event.cost_usd == pytest.approx(9e-6)
+    assert usage_event.cost_source == "estimated"
+
+    unpriced_response = "unpriced-custom-model"
+    events, _, _ = await _run_backend(
+        tmp_path,
+        _config(httpx.MockTransport(lambda _req: _chat_response(payload, model=unpriced_response, usage=usage))),
+    )
+    usage_event = next(ev for ev in events if isinstance(ev, UsageEvent))
+    assert usage_event.cost_usd == pytest.approx(3e-6)
+    assert usage_event.cost_source == "estimated"
+
+    unpriced_cfg = OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model=unpriced_response,
+        transport=httpx.MockTransport(lambda _req: _chat_response(payload, model=unpriced_response, usage=usage)),
+    )
+    events, _, _ = await _run_backend(tmp_path, unpriced_cfg)
+    usage_event = next(ev for ev in events if isinstance(ev, UsageEvent))
+    assert (usage_event.cost_usd, usage_event.cost_source) == (None, None)
+
+
 @pytest.mark.parametrize("cost", [
     "bad", pytest.param(10**400, id="overflowing-int"), pytest.param(float("inf"), id="infinite"),
     pytest.param(float("-inf"), id="negative-infinite"), pytest.param(float("nan"), id="nan")])
@@ -1884,3 +1919,20 @@ async def test_one_shot_escalation_reason_is_per_binding(tmp_path: Path) -> None
     assert backend.take_escalation_reason(second) is None
     assert backend.take_escalation_reason(first) == "http_5xx"
     assert events
+
+
+async def test_one_shot_escalation_reason_is_released_when_untaken_binding_is_collected(tmp_path: Path) -> None:
+    cfg = _config(httpx.MockTransport(lambda _req: httpx.Response(500, text="err")))
+    backend = OneShotHttpBackend(cfg)
+    binding = HostToolBinding(accept=lambda value: value, deadline=clock.monotonic() + 30.0)
+    try:
+        await _run_backend(tmp_path, cfg, binding=binding, backend=backend)
+        ref = weakref.ref(binding)
+        del binding
+        gc.collect()
+        assert ref() is None
+        assert not backend._escalation_reasons  # noqa: SLF001 -- weak entries must vanish with the binding
+        new_binding = HostToolBinding(accept=lambda value: value, deadline=clock.monotonic() + 30.0)
+        assert backend.take_escalation_reason(new_binding) is None
+    finally:
+        await backend.cancel()
