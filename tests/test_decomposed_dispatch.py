@@ -313,6 +313,27 @@ def test_chunking_keeps_trailing_context_within_byte_cap(monkeypatch: pytest.Mon
     _assert_contiguous_refs(chunks, 2, 2)
 
 
+def test_oversized_lines_with_adjacent_context_do_not_block_chunking(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(review_stage_inputs, "TARGET_MAX_BYTES", 100)
+    payload = [
+        " ctx lead\n", "-" + "x" * 198 + "\n", "-old = 1\n",
+        "+new = 1\n", "+" + "y" * 198 + "\n", " ctx trail\n",
+    ]
+    diff = ("diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n"
+            f"@@ -1,4 +1,4 @@\n{''.join(payload)}")
+    chunks = [(target, text) for target, text in plan_targets(diff, ["f.py"]) if isinstance(target, HunkTarget)]
+    assert len(chunks) == 3
+    for target, text in chunks:
+        _assert_chunk_target(target, text, "f.py", limit=300)
+        assert any(line[:1] in {"-", "+"} for line in _chunk_payload(text))
+    assert [line for _, text in chunks for line in _chunk_payload(text)] == payload
+    assert [(target.old_start, target.old_count, target.new_start, target.new_count)
+            for target, _ in chunks] == [(1, 2, 1, 1), (3, 1, 2, 1), (4, 1, 3, 2)]
+    sizes = [sum(len(line.encode()) for line in _chunk_payload(text)) for _, text in chunks]
+    assert sizes[1] <= 100 < min(sizes[0], sizes[2])
+    _assert_contiguous_refs(chunks, 4, 4)
+
+
 _LARGE_PROD = {
     f"src/m{i}.py": [f"VALUE_{j} = compute({j})  # production line {j}" for j in range(200)]
     for i in range(5)

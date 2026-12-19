@@ -212,27 +212,29 @@ def _byte_reach(units: Sequence[_HunkUnit], max_bytes: int) -> list[int]:
     return reach
 
 
-def _first_changes(units: Sequence[_HunkUnit]) -> list[int]:
+def _first_indices(units: Sequence[_HunkUnit], max_bytes: int) -> tuple[list[int], list[int]]:
     count = len(units)
-    changes = [count] * (count + 1)
+    changes, oversize = [count] * (count + 1), [count] * (count + 1)
     for index in range(count - 1, -1, -1):
         changes[index] = index if _is_change(units[index]) else changes[index + 1]
-    return changes
+        oversize[index] = index if units[index][3] > max_bytes else oversize[index + 1]
+    return changes, oversize
 
 
 def _suffix_feasible(units: Sequence[_HunkUnit], max_bytes: int) -> list[bool]:
     """Whether units from each index onward can split into change-bearing groups within *max_bytes*."""
     count = len(units)
-    reach, first_change = _byte_reach(units, max_bytes), _first_changes(units)
+    reach = _byte_reach(units, max_bytes)
+    first_change, first_oversize = _first_indices(units, max_bytes)
     feasible, suffix = [False] * (count + 2), [0] * (count + 2)
     feasible[count], suffix[count] = True, 1
     for start in range(count - 1, -1, -1):
         change = first_change[start]
         if change < count:
-            limit = reach[start]
-            if change == start and units[start][3] > max_bytes:
-                limit = start + 1
-            feasible[start] = change + 1 <= limit and suffix[change + 1] > suffix[limit + 1]
+            bounded = change + 1 <= reach[start] and suffix[change + 1] > suffix[reach[start] + 1]
+            oversize = first_oversize[start]
+            unbounded = oversize < count and suffix[max(change + 1, oversize + 1)] > 0
+            feasible[start] = bounded or unbounded
         suffix[start] = suffix[start + 1] + int(feasible[start])
     return feasible
 
