@@ -156,7 +156,7 @@ def _latency_summary(values: Iterable[float]) -> dict[str, float | None]:
     return {"median": round(float(statistics.median(observed)), 3), "max": round(float(max(observed)), 3)}
 
 
-def _retry_backoff_seconds(events: Iterable[object]) -> float:
+def _retry_backoff_seconds(events: Iterable[object]) -> float | None:
     total = 0.0
     for raw in events:
         if not isinstance(raw, dict) or raw.get("event") != "retry_backoff":
@@ -164,6 +164,8 @@ def _retry_backoff_seconds(events: Iterable[object]) -> float:
         metadata = raw.get("metadata")
         if isinstance(metadata, dict) and (delay := _finite_nonneg(metadata.get("delay_s"))) is not None:
             total += delay
+            if not math.isfinite(total):
+                return None
     return round(total, 3)
 
 

@@ -244,6 +244,11 @@ def test_one_shot_config_rejects_invalid_inputs(kwargs: dict[str, Any]) -> None:
         OneShotConfig(**kwargs)
 
 
+def test_one_shot_config_rejects_overflowing_timeout_s() -> None:
+    with pytest.raises(ValueError, match="timeout_s"):
+        OneShotConfig(endpoint_url="https://api.example.com/v1", model=_MODEL, timeout_s=10**400)
+
+
 def test_one_shot_config_allows_https_and_loopback_and_hides_secrets() -> None:
     for url in ("https://api.example.com/v1", "http://127.0.0.1:8080/v1", "http://localhost:9000", "http://[::1]:8000"):
         cfg = OneShotConfig(
@@ -1586,6 +1591,40 @@ async def test_one_shot_generation_metadata_uses_routing_headers_without_reporte
     assert turn_end.generation["upstream_provider"] == "Routed"
     assert turn_end.generation["response_headers"] == {"x-upstream-provider": "Routed", "x-provider": "Lowest"}
     assert "headers_truncated" not in turn_end.generation
+
+
+async def test_one_shot_generation_metadata_redacts_configured_secrets_from_payload_and_headers(
+    tmp_path: Path,
+) -> None:
+    opaque_key, opaque_hdr = "OPAQUE-KEY-98765", "OPAQUE-HDR-43210"
+    payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
+
+    async def _run_case(response: httpx.Response) -> TurnEndEvent:
+        events, _, _ = await _run_backend(tmp_path, _config(
+            httpx.MockTransport(lambda _req: response), api_key=opaque_key,
+            headers={"Authorization": f"Bearer {opaque_hdr}"}))
+        return next(ev for ev in events if isinstance(ev, TurnEndEvent))
+
+    headers = {"X-Request-Id": f"req-{opaque_hdr}", "X-Upstream-Provider": f"Routed-{opaque_key}"}
+    cases = [
+        (await _run_case(_chat_response(payload, headers=headers, extra={key: f"Reported-{opaque_key}-{opaque_hdr}"})),
+         "Reported-[REDACTED_CREDENTIAL]-[REDACTED_CREDENTIAL]")
+        for key in ("upstream_provider", "upstreamProvider")
+    ]
+    cases.append((await _run_case(_chat_response(payload, headers=headers)), "Routed-[REDACTED_CREDENTIAL]"))
+    for turn_end, expected_provider in cases:
+        generation = turn_end.generation
+        assert generation is not None
+        assert generation["upstream_provider"] == expected_provider
+        assert generation["response_headers"] == {
+            "x-request-id": "req-[REDACTED_CREDENTIAL]",
+            "x-upstream-provider": "Routed-[REDACTED_CREDENTIAL]",
+        }
+        step = step_generation(turn_end)
+        assert step is not None
+        serialized = json.dumps({"generation": generation, "step": step})
+        assert opaque_key not in serialized
+        assert opaque_hdr not in serialized
 
 
 async def test_one_shot_generation_metadata_on_non_200_response(tmp_path: Path) -> None:

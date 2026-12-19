@@ -131,9 +131,10 @@ completion when both are known. Daydream records no provider request spans: a
 `TurnEndEvent`'s host-observed `duration_ms` is kept on its step as
 `extra.generation_duration_ms` and on the attempt span as `daydream.turn_duration_ms`. The
 one-shot HTTP backend emits the same per-turn `extra.generation` response metadata:
-`response_status`, allowlisted case-insensitive safe `response_headers` (redacted and bounded
-to 512 characters, with `headers_truncated` when a value was clipped), `upstream_provider`
-(reported response metadata before routing headers), and scalar `sampling` parameters
+`response_status`, allowlisted case-insensitive safe `response_headers` (redacted including
+configured credentials and bounded to 512 characters, with `headers_truncated` when a value was
+clipped), `upstream_provider` (redacted reported response metadata before routing headers), and
+scalar `sampling` parameters
 (`temperature: 0`); it omits `ttft_ns` because it reads complete non-streaming responses.
 Each `RequestEvent` records its `RequestControls` (read-only, session persistence, resume,
 tool count, native schema, host tools, isolation) as `daydream.request.config.*`; absent

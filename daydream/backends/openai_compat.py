@@ -47,7 +47,7 @@ from daydream.backends._openai_wire import (
 from daydream.backends.driver import current_lifecycle
 from daydream.host_tools import NATIVE_SUBMIT, HostToolBinding, HostToolEndpoint, HostToolFatal, HostToolRejected
 from daydream.json_utils import canonical_json
-from daydream.redaction import is_sensitive_key, redact_text, scrub_literals
+from daydream.redaction import redact_text, scrub_literals
 from daydream.retry import RetryPolicy
 
 if TYPE_CHECKING:
@@ -154,12 +154,7 @@ class OneShotHttpBackend:
         return base if base.endswith("/chat/completions") else f"{base}/chat/completions"
 
     def _safe_error(self, message: str, api_key: str | None) -> str:
-        literals = [*([] if not api_key else [api_key])]
-        for key, value in self._config.headers.items():
-            if value and is_sensitive_key(key):
-                _, sep, token = value.strip().partition(" ")
-                literals.extend([value, *([token.strip()] if sep and token.strip() else [])])
-        return redact_text(scrub_literals(message, literals))[:512]
+        return redact_text(scrub_literals(message, self._config.secret_literals(api_key)))[:512]
 
     def _request_headers(self, api_key: str | None) -> dict[str, str]:
         headers = {"Content-Type": "application/json", **self._config.headers}
@@ -213,7 +208,8 @@ class OneShotHttpBackend:
         try:
             with anyio.fail_after(wait_s):
                 async with client.stream("POST", self._endpoint_url(), json=body, headers=hdrs, timeout=wait_s) as resp:
-                    headers, truncated = safe_response_headers(resp.headers)
+                    literals = self._config.secret_literals(api_key)
+                    headers, truncated = safe_response_headers(resp.headers, literals=literals)
                     response = ResponseMeta(resp.status_code, headers, truncated)
                     raw = await read_bounded_body(resp, ONE_SHOT_MAX_RESPONSE_BYTES)
         except (httpx.HTTPError, TimeoutError) as exc:
@@ -353,7 +349,8 @@ class OneShotHttpBackend:
     ) -> AsyncGenerator[core.AgentEvent]:
         payload = completion.payload
         assert payload is not None
-        generation = response_generation(completion.response, payload)
+        generation = response_generation(completion.response, payload,
+                                         literals=self._config.secret_literals(state.api_key))
         msg_id = self._next_msg_id(payload, turn, state)
         if (usage := self._usage_event(payload, msg_id)) is not None:
             yield usage
@@ -394,7 +391,8 @@ class OneShotHttpBackend:
             duration_ms = completion.duration_ms
             state.total_ms += duration_ms
             if completion.error is not None:
-                generation = response_generation(completion.response)
+                generation = response_generation(
+                    completion.response, literals=self._config.secret_literals(api_key))
                 for ev in self._terminal_events(
                     binding, msg_id="", finish_reason="error", turn_ms=duration_ms, total_ms=state.total_ms,
                     diagnostic=core.DiagnosticEvent(code="one_shot_http_error", message=completion.error),

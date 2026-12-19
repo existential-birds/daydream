@@ -88,6 +88,7 @@ class AttemptAccumulator:
         self.message_usage: list[UsageEvent] = []
         self.turn_durations_ms: list[float] = []
         self.ttft_ns: list[int] = []
+        self.generation: JsonObject = {}
         self.models: list[str] = []
         self.providers: list[str] = []
         self.finish_reason: str | None = None
@@ -205,8 +206,11 @@ class AttemptAccumulator:
         if isinstance(event.generation, dict) and (ttft_ns := valid_ttft_ns(
                 event.generation.get("ttft_ns"))) is not None:
             self.ttft_ns.append(ttft_ns)
+        generation = step_generation(event)
+        if generation is not None:
+            self.generation.update({key: value for key, value in generation.items() if value is not None})
         if self._turn is not None:
-            self._turn.extra.update({"generation_duration_ms": duration_ms, "generation": step_generation(event)})
+            self._turn.extra.update({"generation_duration_ms": duration_ms, "generation": generation})
             self._turn.extra = {key: value for key, value in self._turn.extra.items() if value is not None}
         self._close("turn_end")
 

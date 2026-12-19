@@ -236,7 +236,10 @@ async def test_retry_backoff_recording_failure_never_interrupts_recovery(
     patch_retry_sleep(monkeypatch, fake_clock)
     recorder = make_recorder(tmp_path)
 
-    def broken_record(*_args: object, **_kwargs: object) -> None:
+    calls: list[str] = []
+
+    def broken_record(*args: object, **_kwargs: object) -> None:
+        calls.append(str(args[1 if broken == "recorder" else 0]))
         raise RuntimeError("journal I/O failed")
 
     token = TRACE_EVENT.set(broken_record) if broken == "trace" else None
@@ -258,3 +261,4 @@ async def test_retry_backoff_recording_failure_never_interrupts_recovery(
     finally:
         if token is not None:
             TRACE_EVENT.reset(token)
+    assert calls.count("retry_backoff" if broken == "recorder" else "daydream.retry.backoff") == 1

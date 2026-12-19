@@ -424,11 +424,16 @@ async def test_attempt_span_propagates_generation_metadata() -> None:
                 attempt.observe(ResultEvent("answer", None))
             async with attempt_scope(2) as sink, accumulate(None, DaydreamPhase.REVIEW, sink) as attempt:
                 attempt.observe(TurnEndEvent("msg-2", generation={"ttft_ns": 7}))
-    first, second = [dict(span.attributes or {}) for span in _kind(exporter, "attempt")]
+            async with attempt_scope(3) as sink, accumulate(None, DaydreamPhase.REVIEW, sink) as attempt:
+                attempt.observe(TurnEndEvent("msg-3", generation={
+                    "ttft_ns": 9, "upstream_provider": "ProviderX", "response_status": 503}))
+    first, second, turn_less = [dict(span.attributes or {}) for span in _kind(exporter, "attempt")]
     assert (first["daydream.ttft_ns"], first["daydream.upstream_provider"], first["daydream.response_status"]) == (
         125, "Fireworks", 200)
     assert second["daydream.ttft_ns"] == 7
     assert not {"daydream.upstream_provider", "daydream.response_status"} & set(second)
+    assert (turn_less["daydream.ttft_ns"], turn_less["daydream.upstream_provider"],
+            turn_less["daydream.response_status"]) == (9, "ProviderX", 503)
 
 
 @pytest.mark.anyio

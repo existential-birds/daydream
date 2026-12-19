@@ -170,13 +170,12 @@ def valid_ttft_ns(value: object) -> int | None:
     """*value* as bounded, finite, non-negative integer nanoseconds, else ``None``."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            return None
-        ns = round(value)
-    else:
-        ns = value
-    return ns if 0 <= ns <= (2**63) - 1 else None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if value < 0:
+        return None
+    ns = round(value) if isinstance(value, float) else value
+    return ns if ns <= (2**63) - 1 else None
 
 
 def step_generation(event: TurnEndEvent) -> JsonObject | None:

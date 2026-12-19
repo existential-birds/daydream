@@ -334,7 +334,7 @@ string in it is a bound code. Its fields are:
 | `cost_usd`, `cost_source` | Root-ledger cost (`null` when unobserved) and its provenance: `reported`, `estimated`, `mixed` when both sources contributed, or `none` when no priced charge or no known source was observed (also `none` without a recorder) |
 | `timing.total_seconds` | Review wall time from the recorder's `run_started_at` to `run_ended_at` (or now while the recorder is still open), rounded to milliseconds; `null` without a recorder or with unparseable timestamps |
 | `timing.phases` | `review` and `arbiter` wall times equal to `phases.<name>.wall_seconds` |
-| `timing.retry_backoff_seconds` | Sum of `delay_s` from identified `retry_backoff` phase events; `0.0` with a recorder that observed none, `null` without a recorder |
+| `timing.retry_backoff_seconds` | Sum of `delay_s` from identified `retry_backoff` phase events; `0.0` with a recorder that observed none, `null` without a recorder or when the summed finite delays overflow |
 | `timing.ttft_ns` | `median` and `max` streaming `ttft_ns` observations in nanoseconds across flattened invocation summaries; each is `null` when no turn reported a valid finite non-negative value |
 | `timing.compactions` | Count of identified `compaction` phase events; `0` with a recorder that observed none, `null` without a recorder |
 | `one_shot` | Sealed `settings["one_shot"]` counters: `attempts`, `settled`, `escalations` (`null` when one-shot never recorded) and `by_reason` counts over bounded causes `need_more_context`, `http_429`, `http_5xx`, `timeout`, `invalid_json`, `host_tool_rejected`, `partial_submission`, `other` (unknown causes count as `other`; `{}` when none) |

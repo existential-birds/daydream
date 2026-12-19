@@ -221,6 +221,15 @@ async def test_runtime_telemetry_sanitizes_overflowing_evidence_numbers(tmp_path
     assert telemetry.system1.latency_s.model_dump() == {"median": None, "max": None}
 
 
+async def test_runtime_telemetry_sanitizes_overflowing_retry_backoff_total(tmp_path: Path) -> None:
+    recorder = make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW)
+    async with recorder:
+        _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": 1e308})
+        _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": 1e308})
+        summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=recorder, delivered=0)
+    assert summary.runtime_telemetry.timing.retry_backoff_seconds is None
+
+
 def test_runtime_telemetry_timing_open_recorder_defaults_and_unparseable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -268,7 +277,7 @@ async def test_accumulator_retains_ttft_compaction_and_cost_source(tmp_path: Pat
                                                       cache_creation_tokens=3), cost_usd=0.1, cost_source="reported",
                                    message_id="m1"))
             inv.observe(TextEvent("first"))
-            for value in (1500, 2500, 500.0, -1, True, "bad", float("nan"), float("inf")):
+            for value in (1500, 2500, 500.0, -1, -0.4, -0.5, True, "bad", float("nan"), float("inf")):
                 inv.observe(TurnEndEvent(generation={"ttft_ns": value}))
         async with recorder.invocation(phase=DaydreamPhase.CHALLENGE) as inv:
             inv.observe(TextEvent("no generation"))

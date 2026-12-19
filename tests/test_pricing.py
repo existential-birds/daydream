@@ -29,11 +29,12 @@ def test_dated_and_long_context_rates_apply_to_the_usage() -> None:
 
 
 def test_z_ai_glm_5_3_flash_fallback_pricing_is_effective() -> None:
-    price = MODEL_PRICES["z-ai/glm-5.3-flash"]
-    assert effective_prices({})["z-ai/glm-5.3-flash"] == price
+    expected = ModelPrice(input=0.30, cached_input=0.03, output=1.20)
+    assert MODEL_PRICES["z-ai/glm-5.3-flash"] == expected
+    assert effective_prices({})["z-ai/glm-5.3-flash"] == expected
     assert compute_cost_from_totals(
         "z-ai/glm-5.3-flash", total_input_tokens=2_000_000, cached_input_tokens=1_000_000, output_tokens=1_000_000,
-    ) == pytest.approx(price.input + price.cached_input + price.output)
+    ) == pytest.approx(1.53)
 
 
 def test_effective_prices_merge_valid_overrides_and_skip_invalid_entries(

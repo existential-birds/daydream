@@ -6,7 +6,7 @@ import importlib.util
 import json
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -26,7 +26,7 @@ from daydream.committed_review_model import (
 )
 from daydream.output_schema import strict_model_schema
 from daydream.pricing import compute_cost_from_totals, effective_prices
-from daydream.redaction import redact_structured_text
+from daydream.redaction import is_sensitive_key, redact
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.repo_config import StrictModel
 from daydream.repository_paths import RepoPath
@@ -54,6 +54,13 @@ def require_positive_int(value: object, name: str) -> None:
 def require_bool(value: object, name: str) -> None:
     if type(value) is not bool:
         raise ValueError(f"one-shot {name} must be a boolean")
+
+
+def _finite_number(value: int | float) -> bool:
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def validate_endpoint_url(endpoint_url: object) -> None:
@@ -187,7 +194,7 @@ class OneShotConfig(_OneShotTransport):
         validate_endpoint_url(self.endpoint_url)
         require_nonblank(self.model, "model")
         require_nonblank(self.provider, "provider")
-        if type(self.timeout_s) not in {int, float} or not math.isfinite(self.timeout_s) or self.timeout_s <= 0:
+        if type(self.timeout_s) not in {int, float} or self.timeout_s <= 0 or not _finite_number(self.timeout_s):
             raise ValueError("one-shot timeout_s must be a finite positive number")
         require_positive_int(self.max_discovery_targets, "max_discovery_targets")
         require_positive_int(self.max_discovery_bytes, "max_discovery_bytes")
@@ -203,6 +210,15 @@ class OneShotConfig(_OneShotTransport):
         if self.api_key:
             return self.api_key
         return ((os.environ if env is None else env).get(self.api_key_env) or None) if self.api_key_env else None
+
+    def secret_literals(self, api_key: str | None = None) -> tuple[str, ...]:
+        """Known credentials and sensitive request-header values/tokens to scrub from untrusted text."""
+        literals = [key for key in (api_key, self.api_key) if key]
+        for key, value in self.headers.items():
+            if value and is_sensitive_key(key):
+                _, sep, token = value.strip().partition(" ")
+                literals.extend([value, *([token.strip()] if sep and token.strip() else [])])
+        return tuple(dict.fromkeys(literals))
 
     def bind_identity(self) -> dict[str, object]:
         """Sanitized endpoint identity (scheme, host, port, path only), model and provider — never credentials."""
@@ -234,9 +250,10 @@ def http_status_reason(status: int | None) -> str:
     return "http_5xx" if status is not None and status >= 500 else "other"
 
 
-def safe_response_headers(headers: Mapping[str, object]) -> tuple[dict[str, str], bool]:
+def safe_response_headers(headers: Mapping[str, object],
+                          *, literals: Iterable[str] = ()) -> tuple[dict[str, str], bool]:
     """Lowercased allowlisted, redacted headers, each bounded to 512 characters; reports truncation."""
-    safe = {name.lower(): redact_structured_text(value) for name, value in headers.items()
+    safe = {name.lower(): redact(value, literals=literals).value for name, value in headers.items()
             if isinstance(value, str) and name.lower() in HEADERS}
     truncated = any(len(value) > _MAX_RESPONSE_HEADER_CHARS for value in safe.values())
     return {name: value[:_MAX_RESPONSE_HEADER_CHARS] for name, value in safe.items()}, truncated
@@ -294,13 +311,18 @@ def usage_event_from_payload(payload: dict[str, object], *, model: str, provider
                            model_name=model, provider_name=provider, message_id=msg_id)
 
 
-def response_generation(response: ResponseMeta | None,
-                        payload: Mapping[str, object] | None = None) -> JsonObject:
+def _safe_provider(value: object, literals: Iterable[str]) -> str | None:
+    label = LABEL.validate_python(value)
+    return None if label is None else LABEL.validate_python(redact(label, literals=literals).value)
+
+
+def response_generation(response: ResponseMeta | None, payload: Mapping[str, object] | None = None,
+                        *, literals: Iterable[str] = ()) -> JsonObject:
     """Per-turn response metadata: safe headers/status, upstream provider and requested sampling."""
-    reported = next(filter(None, (LABEL.validate_python(payload.get(key))
+    reported = next(filter(None, (_safe_provider(payload.get(key), literals)
                                   for key in ("upstream_provider", "upstreamProvider"))), None) if payload else None
     headers = {} if response is None else response.headers
-    routed = next(filter(None, (LABEL.validate_python(headers.get(name)) for name in ROUTING_HEADERS)), None)
+    routed = next(filter(None, (_safe_provider(headers.get(name), literals) for name in ROUTING_HEADERS)), None)
     upstream = reported or routed
     generation: JsonObject = {"sampling": {"temperature": 0}}
     if response is not None and response.status is not None:

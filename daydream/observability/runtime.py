@@ -95,21 +95,25 @@ def _generation_value(key: str, value: JsonValue) -> JsonValue:
     return valid_ttft_ns(value) if key == "ttft_ns" else value
 
 
+def _add_generation(generation: JsonObject, entry: JsonObject, *, overwrite: bool) -> None:
+    for key in _GENERATION_KEYS:
+        value = _generation_value(key, entry.get(key))
+        if value is not None and (overwrite or key not in generation):
+            generation[key] = value
+
+
 def _generation_from_steps(steps: Iterable[JsonObject]) -> JsonObject:
     generation: JsonObject = {}
     for step in steps:
-        entry = _generation_entry(step)
-        if entry is None:
-            continue
-        for key in _GENERATION_KEYS:
-            if key not in generation and (value := _generation_value(key, entry.get(key))) is not None:
-                generation[key] = value
+        if (entry := _generation_entry(step)) is not None:
+            _add_generation(generation, entry, overwrite=False)
     return generation
 
 
 def last_generation(attempt: AttemptAccumulator) -> JsonObject:
     """The last observed non-null value of each exported generation field across agent turns."""
     generation = _generation_from_steps(reversed(attempt.steps))
+    _add_generation(generation, attempt.generation, overwrite=True)
     if (fallback := _ttft_fallback(attempt)) is not None:
         generation["ttft_ns"] = fallback
     return generation
