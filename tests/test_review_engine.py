@@ -582,14 +582,16 @@ async def test_capacity_gate_enforces_aggregate_cap_priority_and_cancellation() 
         async with batch.slot():
             pass
     await _assert_gate_saturated_waiter_cancellation(gate, primary, challenge, summary, ready)
-    for kind in ('priority', 'spare'):
+    for kind, message in (('priority', 'pre-cancelled priority_slot must not enter'),
+                          ('spare', 'pre-cancelled acquire_spare must not acquire')):
         with anyio.CancelScope() as cancelled:
             cancelled.cancel()
             if kind == 'priority':
                 async with gate.priority_slot(primary):
-                    pass
+                    raise AssertionError(message)
             else:
                 await gate.acquire_spare(summary, ready)
+                raise AssertionError(message)
     spare_entered = anyio.Event()
     with anyio.fail_after(2):
         async with anyio.create_task_group() as group, gate.priority_slot(primary):

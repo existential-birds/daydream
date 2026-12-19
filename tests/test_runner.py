@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import os
 import shutil
@@ -17,7 +19,7 @@ from daydream.git.repo import GitRepo
 from daydream.github_app import GitHubExecutionInput
 from daydream.hooks import Hooks, ToolDecision
 from daydream.review_planning import capture_review_workspace
-from daydream.run_artifacts import RunWriteCapture
+from daydream.run_artifacts import RunSnapshotCaptureError, RunWriteCapture
 from daydream.run_session import BackendInputs, GitHubTarget
 from daydream.run_spec import (
     BranchTarget,
@@ -86,21 +88,28 @@ def test_run_write_capture_retains_valid_final_without_io_and_records_invalid(
     for invalid in (replace(prepared, status="partial", root_trajectory_id="other"),
                     replace(final, documents=(*prepared.documents, replace(child, sha256="unchecked")))):
         capture.retain(recorder, invalid)
+        assert (capture.final is final, isinstance(capture.validation_error, RunSnapshotCaptureError)) == (True, True)
     capture = RunWriteCapture(session_id="session")
     def interrupt(*_args: object) -> None:
         raise KeyboardInterrupt
     monkeypatch.setattr(RunWriteSnapshot, "validate", interrupt)
     with pytest.raises(KeyboardInterrupt):
         capture.retain(recorder, prepared)
-def _assert_partial_run_sealed(reviewed: Path, _private: Path) -> None:
+    assert (capture.partial, capture.final, capture.validation_error) == (None, None, None)
+def _assert_partial_run_sealed(reviewed: Path, private: Path) -> None:
     public = reviewed / ".daydream"
     run_dir, = (path for path in (public / "runs").iterdir() if path.name != "earlier")
     sealed = json.loads((public / "deep/committed-review.json").read_text())
     summary = json.loads((public / "deep/review-summary.json").read_text())
-    assert (read_trajectory(run_dir / RUN_DOCUMENT_NAME)["extra"]["partial"],
-            [claim["title"] for claim in sealed["claims"]], sealed["terminal_result"]["analysis_state"],
-            (summary["run_id"], summary["terminal"]["pipeline_state"])) == (
-        True, ["Admitted before cancellation"], "incomplete", (sealed["run_id"], "cancelled"))
+    assert read_trajectory(run_dir / RUN_DOCUMENT_NAME)["extra"]["partial"] is True
+    assert [claim["title"] for claim in sealed["claims"]] == ["Admitted before cancellation"]
+    assert (sealed["findings"], sealed["terminal_result"]["analysis_state"]) == ([], "incomplete")
+    assert json.loads((public / "deep/review-coverage.json").read_text())["run_id"] == sealed["run_id"]
+    assert (summary["run_id"], summary["terminal"]["pipeline_state"]) == (sealed["run_id"], "cancelled")
+    assert "Admitted before cancellation" in (reviewed / ".review-output.md").read_text()
+    assert not list(private.rglob("review-capture-*"))
+    assert (public / "runs/earlier/evidence").read_bytes() == b"edited during the run"
+    assert not (public / "runs/deleted").exists()
 @pytest.mark.usefixtures("fake_gh")
 async def test_artifact_session_runner_cancellation_finalizes_then_propagates(
     tmp_path: Path, feature_branch_repo: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec],
@@ -178,13 +187,16 @@ async def test_filter_findings_rewrites_items_before_the_review_is_sealed(
     kept = [("KEEP_ME", sealed["findings"][0]["item_uid"])]
     summary = json.loads((multi_stack_target / ".daydream/deep/review-summary.json").read_text())
     printed = " ".join(capsys.readouterr().out.replace("║", " ").split())
-    assert ([f["title"] for f in sealed["findings"]], review.terminal_result == sealed["terminal_result"],
-            [(i["description"], i["item_uid"]) for i in review.items],
-            [(i["description"], i["item_uid"]) for i in captured["findings"]["value"]["items"]],
-            review.summary == summary, summary["counts"]["findings"],
-            "Review complete: 1 confirmed finding delivered (the reviewer confirmed 2)." in printed,
-            "Confirmed findings: 1." in (multi_stack_target / ".daydream/deep/review-output.md").read_text()) == (
-        ["Greeting drift", "DROP_ME"], True, kept, kept, True, {"confirmed": 2, "delivered": 1}, True, True)
+    assert [finding["title"] for finding in sealed["findings"]] == ["Greeting drift", "DROP_ME"]
+    assert (review.terminal_result, review.terminal_result["projection_valid"]) == (sealed["terminal_result"], True)
+    assert [(item["description"], item["item_uid"]) for item in review.items] == kept
+    assert [(item["description"], item["item_uid"]) for item in captured["findings"]["value"]["items"]] == kept
+    assert (review.summary, summary["run_id"]) == (summary, sealed["run_id"])
+    assert summary["counts"]["claims"] == {"proposed": 3, "confirmed": 2, "rejected": 1, "unresolved": 0,
+                                           "duplicate": 0}
+    assert summary["counts"]["findings"] == {"confirmed": 2, "delivered": 1}
+    assert "Review complete: 1 confirmed finding delivered (the reviewer confirmed 2)." in printed
+    assert "Confirmed findings: 1." in (multi_stack_target / ".daydream/deep/review-output.md").read_text()
 async def test_configured_and_hook_tool_supervisors_conflict_before_any_work(
     multi_stack_target: Path, make_spec: Callable[..., RunSpec], capsys: pytest.CaptureFixture[str],
 ) -> None:

@@ -113,7 +113,6 @@ class FakeCliSpawner:
         stdout = self.procs[index].stdout
         assert isinstance(stdout, _ObservedStdout)
         await stdout.blocked.wait()
-@dataclass
 class FakeCliScript:
     def __init__(self, lines: list[str] | None = None, *, hang: bool = False, exit_code: int = 0) -> None:
         self.lines, self.hang, self.exit_code = lines or [], hang, exit_code

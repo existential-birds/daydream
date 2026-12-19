@@ -29,7 +29,7 @@ from daydream.backends.openai_compat import (
     OneShotConfig,
     OneShotHttpBackend,
 )
-from daydream.committed_review_model import AttemptRecord, Settings
+from daydream.committed_review_model import AttemptRecord, ReviewedDecision, Settings
 from daydream.committed_review_prompts import (
     DispatchPromptOptions,
     build_dispatch_instructions,
@@ -51,6 +51,7 @@ from daydream.review_oneshot import (
     plan_one_shot_fallback,
     record_one_shot_settings,
     run_one_shot_attempt,
+    validate_one_shot_config,
 )
 from daydream.review_stage_inputs import FrozenSourceCache, SourceResolver
 from tests.harness.fake_clock import FakeClock
@@ -178,6 +179,24 @@ def test_one_shot_config_rejects_invalid_inputs(overrides: dict[str, object]) ->
         OneShotConfig(**{**_BASE_CFG, **overrides})
 
 
+def test_one_shot_config_allows_https_and_loopback_and_hides_secrets() -> None:
+    for url in ("https://api.example.com/v1", "http://127.0.0.1:8080/v1", "http://localhost:9000", "http://[::1]:8000"):
+        cfg = OneShotConfig(endpoint_url=url, model=_MODEL, provider="openai-compatible",
+                            api_key="sk-super-secret-value", api_key_env="FALLBACK_KEY",
+                            headers={"X-Secret-Header": "hdr-secret-value"})
+        assert not any(secret in repr(cfg) for secret in ("sk-super-secret-value", "hdr-secret-value",
+                                                           "X-Secret-Header"))
+        assert cfg.bind_identity() == {"endpoint_url": url, "model": _MODEL, "provider": "openai-compatible"}
+        assert cfg.resolve_api_key({"FALLBACK_KEY": "env-key"}) == "sk-super-secret-value"
+    env_cfg = OneShotConfig(endpoint_url=_URL, model=_MODEL, api_key="", api_key_env="MY_KEY")
+    assert (env_cfg.resolve_api_key({"MY_KEY": "from-env"}), env_cfg.resolve_api_key({}),
+            OneShotConfig(endpoint_url=_URL, model=_MODEL).resolve_api_key({}),
+            validate_one_shot_config(None), validate_one_shot_config(env_cfg) is env_cfg) == (
+        "from-env", None, None, None, True)
+    with pytest.raises(ValueError, match="OneShotConfig"):
+        validate_one_shot_config("not-a-config")
+
+
 async def test_eligibility_gates_for_discovery_challenge_and_other_kinds(tmp_path: Path) -> None:
     review, _ = _make_review(tmp_path)
     (disc_id,) = review.plan("discovery", [("api.py", "caller.py")])
@@ -272,6 +291,9 @@ async def test_discovery_one_shot_direct_admission_records_evidence_and_provenan
             req_body["model"], req_body["temperature"], "tools" in req_body) == (
         1, f"{_URL}/chat/completions", f"Bearer {_KEY}", "ok", _MODEL, 0, False)
     assert req_body["response_format"]["json_schema"]["schema"] == ONE_SHOT_SCHEMAS["discovery"]
+    assert ONE_SHOT_SEARCH_GUIDANCE in req_body["messages"][0]["content"]
+    assert "SECRET_OPERATOR_CANARY_RULE_99" in req_body["messages"][0]["content"]
+    assert all(isinstance(review.decisions[target], ReviewedDecision) for target in ("api.py", "caller.py"))
     claim, record = next(iter(review.claims.values())), review.log[0]
     assert isinstance(record, AttemptRecord)
     assert (claim.attempt_id, record.route, record.accepted, record.settled, record.cleanup_complete,

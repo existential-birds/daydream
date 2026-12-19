@@ -16,6 +16,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+def _identity(repo: Path) -> tuple[str, str, bytes, str]:
+    """Observe HEAD, worktree/index status, exact staged bytes, and all refs."""
+    return (git(repo, "rev-parse", "HEAD"), git(repo, "status", "--short"), GitRepo(repo).staged_patch(),
+            git(repo, "for-each-ref", "--format=%(refname) %(objectname)"))
+
+
 def test_run_and_clone_redact_credentials_and_retry_only_read_timeouts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -43,8 +49,6 @@ def test_run_and_clone_redact_credentials_and_retry_only_read_timeouts(
         with pytest.raises(GitError, match="timed out"):
             operation("slow")
         assert len(calls) == attempts
-
-
 def test_ref_remote_and_base_queries_fail_closed(git_repo: Path) -> None:
     repo = GitRepo(git_repo)
     assert (repo.ref_exists("-not-a-ref"), repo.is_ancestor("-not-a-ref"), repo.merge_base("absent") is None) == (
@@ -75,26 +79,42 @@ def test_ref_remote_and_base_queries_fail_closed(git_repo: Path) -> None:
     (git_repo / ".git" / "HEAD").write_text("invalid head contents\n")
     with pytest.raises(GitError):
         repo.is_unborn_head()
-
-
-def test_update_refs_feature_history_and_writable_copy(tmp_path: Path, git_repo: Path) -> None:
+def test_update_refs_and_feature_history_window(tmp_path: Path) -> None:
     repo = GitRepo(repo_with_main(tmp_path, name="update_refs_inject"))
     oid = repo.head_sha()
     for bad, value in (("refs/heads/bad\nname", oid), ("-dash-start", oid), ("refs/heads/ok", "not-a-sha")):
         with pytest.raises(GitError, match="invalid ref update"):
             repo.update_refs({bad: value})
-    assert repo.branch_diff("main", exclude=["a.txt", "b.txt"]) == ""
-    for name in ("staged/a.txt", "to-directory"):
-        write_and_stage(git_repo, name, "old\n")
+    repo = GitRepo(path := repo_with_main(tmp_path, name="feature_window"))
+    repo.create_branch("feat/slash-name")
+    write_and_stage(path, "shared.txt", "line 15 FEAT\n")
+    commit(path, "feature")
+    assert "+line 15 FEAT" in repo.branch_diff("main")
+def test_writable_copy_preserves_mixed_index_and_refuses_symlinked_parents(
+    tmp_path: Path, git_repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_and_stage(git_repo, {"staged/a.txt": "old\n", "staged/b.txt": "old\n", "to-directory": "old\n"})
+    for name in (" leading and trailing ", "line\nbreak"):
+        write_and_stage(git_repo, name, b"tracked\x00\xff")
     commit(git_repo, "mixed source tree")
     shutil.rmtree(git_repo / "staged")
-    (git_repo / "staged").write_bytes(b"staged replacement")
+    (git_repo / "staged").write_bytes(b"staged replacement\x00\xff")
     (git_repo / "to-directory").unlink()
     (git_repo / "to-directory").mkdir()
-    (git_repo / "to-directory/child.txt").write_bytes(b"child")
+    (git_repo / "to-directory/child.txt").write_bytes(b"child\x00\xff")
     git(git_repo, "add", "-A")
-    copy = writable_copy(git_repo, tmp_path / "copy", include_untracked=False).repo
-    assert (copy / "staged").read_bytes() == b"staged replacement"
+    before = _identity(git_repo)
+    (hostile := tmp_path / "hostile-config").write_text("[include]\n\tpath = /x\n[core]\n\thooksPath = /x\n")
+    with monkeypatch.context() as inherited:
+        inherited.setenv("GIT_DIR", str(tmp_path / "elsewhere"))
+        inherited.setenv("GIT_CONFIG_GLOBAL", str(hostile))
+        inherited.setenv("GIT_INDEX_FILE", str(tmp_path / "index"))
+        copy = writable_copy(git_repo, tmp_path / "copy", include_untracked=False).repo
+    assert ((copy / "staged").read_bytes(), (copy / "to-directory/child.txt").read_bytes(),
+            (copy / "line\nbreak").read_bytes()) == (
+        b"staged replacement\x00\xff", b"child\x00\xff", b"tracked\x00\xff")
+    copied = GitRepo(copy)
+    assert (copied.staged_patch(), copied.remote_urls(), _identity(git_repo)) == (before[2], {}, before)
     init_repo(linked := tmp_path / "linked")
     write_and_stage(linked, "parent/child.txt", "tracked\n")
     commit(linked, "tracked parent")

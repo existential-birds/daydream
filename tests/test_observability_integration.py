@@ -38,13 +38,12 @@ if TYPE_CHECKING:
     from pydantic import JsonValue
 
     from daydream.deep.review_state import DeepRun
-    from daydream.review_budget import BudgetLedger
 _SCHEMA: dict[str, JsonValue] = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
-def _probe(monkeypatch: pytest.MonkeyPatch, *, budget: BudgetLedger | None = None, schema: bool = False) -> None:
+def _probe(monkeypatch: pytest.MonkeyPatch, *, schema: bool = False) -> None:
     async def probe(run: DeepRun) -> int:
         session = run.session
         outcome = await run_agent(session.backend_for("review"), session.work.repo, "inspect sample",
-                                  phase=DaydreamPhase.REVIEW, budget=budget, output_schema=_SCHEMA if schema else None)
+                                  phase=DaydreamPhase.REVIEW, output_schema=_SCHEMA if schema else None)
         stop = outcome.stop.code if isinstance(outcome, Stopped) else None
         artifact_dir = artifact_dir_for(session.work.repo, session=session.artifacts, allow_standalone=False)
         (artifact_dir / "result.json").write_text(json.dumps({"output": outcome.output, "aborted": stop}))

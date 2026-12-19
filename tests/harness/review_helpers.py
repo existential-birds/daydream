@@ -43,7 +43,7 @@ def subject_review(tmp_path: Path, base: dict[str, str | bytes], feature: dict[s
                    name: str = "subject", run_id: str = "run-oneshot") -> tuple[Review, Path]:
     repo = tmp_path / name
     seed_feature_branch(repo, base=base, feature=feature)
-    return review_from_repo(repo, tmp_path, run_id=run_id)
+    return review_from_repo(repo, tmp_path / f"{name}_state", run_id=run_id)
 @contextmanager
 def temp_review(tmp_path: Path, name: str, base: dict[str, str | bytes] | list[str],
                 feature: dict[str, str | bytes] | None = None, *, run_id: str = "run-oneshot") -> Iterator[

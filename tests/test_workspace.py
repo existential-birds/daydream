@@ -48,16 +48,28 @@ async def test_worktree_base_prefers_the_open_pr_base_and_warns_on_the_checked_o
 async def test_unsafe_unborn_and_copy_requests_fail_closed(
     tmp_path: Path, repo_with_origin: Path,
 ) -> None:
-    repo, owner = repo_with_origin, _owner(repo_with_origin, tmp_path)
+    repo = repo_with_origin
+    owner = _owner(repo, tmp_path)
+    sidecar = tmp_path / "sidecar"
+    git(tmp_path, "clone", git(repo, "remote", "get-url", "origin"), str(sidecar))
+    git(sidecar, "config", "user.email", "test@example.com")
+    git(sidecar, "config", "user.name", "Tester")
+    git(sidecar, "commit", "--allow-empty", "-m", "advance origin")
+    git(sidecar, "push", "origin", "main")
+    before_fetch = git(repo, "rev-parse", "origin/main")
     (tmp_path / "outside").mkdir()
     owner.worktrees.symlink_to(tmp_path / "outside", target_is_directory=True)
     with pytest.raises(ArtifactVisibilityError, match="symlinked component"):
         async with open_workspace(repo, WorkspaceRequest(base="main", ephemeral=True), private_owner=owner):
             pass
+    assert git(repo, "rev-parse", "origin/main") == before_fetch != git(sidecar, "rev-parse", "HEAD")
     (repo / ".daydream").write_bytes(b"operator namespace bytes\x00")
+    worktrees = git(repo, "worktree", "list", "--porcelain")
     with pytest.raises(ArtifactVisibilityError, match="public operational storage"):
         async with open_workspace(repo, WorkspaceRequest(base="main"), private_owner=_owner(repo, tmp_path / "b")):
             pass
+    assert (repo / ".daydream").read_bytes() == b"operator namespace bytes\x00"
+    assert git(repo, "worktree", "list", "--porcelain") == worktrees
     unborn = tmp_path / "unborn"
     init_repo(unborn)
     async with open_workspace(unborn, WorkspaceRequest(allow_unborn=True)) as work:
@@ -76,6 +88,7 @@ async def test_unsafe_unborn_and_copy_requests_fail_closed(
         (real / "sub" / "leak.txt").write_text("real\n")
         with pytest.raises(WorkspaceCopyPathError, match=f"resolves outside the {root_label} worktree"):
             copy_files_into_ephemeral(src, dest, configured=["sub/leak.txt"])
+        assert list(outside.iterdir()) == []
 
 
 async def test_ephemeral_copy_configuration_overrides_then_falls_back_to_defaults(

@@ -45,3 +45,14 @@ async def test_supervisor_failure_is_scrubbed_and_never_retried(
     assert "Tool Supervisor Failure" in rendered
     assert all(secret not in str(raised) + rendered for secret in (
         "credential-shaped-supervisor-value", "secret-shaped-payload", "boom in str"))
+
+
+async def test_backend_error_reaches_the_console_redacted(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _, output = capture_agent_console(monkeypatch, force_terminal=False, width=200)
+    backend = ScriptedBackend([[RuntimeError("overloaded-502 ZAI_API_KEY=leaked-secret-abc123")]], retry_attempts=0)
+    context = RunContext(InteractionPolicy())
+    with bind_run_context(context), pytest.raises(RuntimeError, match="overloaded-502"):
+        await run_agent(backend, tmp_path, "review", phase=DaydreamPhase.REVIEW)
+    out = output.getvalue()
+    assert all(text in out for text in ("Backend Execution Error", "overloaded-502", "[REDACTED_ENV_VAR]"))
+    assert ("leaked-secret-abc123" in out, context.active_backends()) == (False, ())

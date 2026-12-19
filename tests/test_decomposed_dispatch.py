@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from daydream.review_capacity import ScheduleBudgets, follow_up_groups
+from daydream.review_capacity import MIN_WORK_CALLS, ScheduleBudgets, follow_up_groups
 from daydream.review_system1_hooks import System1Hooks
 
 
@@ -14,8 +14,8 @@ def test_decomposition_policy_ordering_and_solo_capacity_retry() -> None:
     assert carve(started=0.0, deadline=120.0, tool_calls=20, batch_count=4).decompose
     tight = carve(started=0.0, deadline=120.0, tool_calls=18, batch_count=4)
     limit = tight.investigation.limit
-    assert (not tight.decompose, limit is not None, limit is not None and limit - tight.cross_calls < 48) == (
-        True, True, True)
+    assert (not tight.decompose, limit is not None,
+        limit is not None and limit - tight.cross_calls < MIN_WORK_CALLS * 4) == (True, True, True)
     fake = SimpleNamespace(targets={'big.py': SimpleNamespace(file='src/big.py'), 'auth.py': \
      SimpleNamespace(file='auth/tokens.py'), 'small.py': SimpleNamespace(file='src/small.py')}, \
      inputs=SimpleNamespace(diffs={'big.py': 'x' * 500, 'auth.py': 'x' * 10, 'small.py': 'x' * 20}))

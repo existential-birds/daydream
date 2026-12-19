@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from daydream.commands.search import handle_search_command, search_repository
+from daydream.repository_paths import is_test_path
 from tests.harness.git_helpers import git
 
 if TYPE_CHECKING:
@@ -82,3 +83,6 @@ def test_search_reports_bounded_scope_instead_of_clean_absence(git_repo: Path, l
         True, True, True)
     assert (limit != "bytes" or result["matches"] == [], limit != "output" or len(result["matches"]) < 90) == (
         True, True)
+def test_test_path_classification_uses_names_and_directories() -> None:
+    paths = ("app/spec/user.py", "app/specs.py", "src/WidgetTest.java", "src/widgettest.java", "SRC/Tests/widget.java")
+    assert tuple(map(is_test_path, paths)) == (True, False, True, False, True)

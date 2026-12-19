@@ -116,7 +116,9 @@ def test_cli_retains_source_bound_correction_after_human_judgment(tmp_path: Path
     assert command(store, "build", "--state-dir", str(state), pin=pin) == 0
     assert json.loads((state / "queue.json").read_text())[0]["correction"] == capture
     assert command(store, "materialize", "--out-dir", str(out), pin=pin) == 0
-    assert effective_judgment(store.read_snapshot(pin), "run-1", automatic["item_uid"])["correction"] == capture
+    row = json.loads((out / "annotations.jsonl").read_text())
+    effective = effective_judgment(store.read_snapshot(pin), "run-1", automatic["item_uid"])
+    assert (row["disposition"], row["correction"], effective["correction"]) == ("accepted", capture, capture)
 def test_cli_conflicting_raters_resolve_only_with_adjudicator(tmp_path: Path, capsys: pytest.CaptureFixture[str],
     ) -> None:
     store = record_store(tmp_path / "records", ("unanswered",))
@@ -166,7 +168,7 @@ def test_cli_derived_outputs_refuse_record_namespace_symlink_alias_without_mutat
 def test_bare_corpus_prints_supported_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli_main([]) == 2
     output = capsys.readouterr().out
-    assert all(verb in output for verb in ("dataset", "harvest", "build", "label", "adjudicate"))
+    assert all(verb in output for verb in ("dataset", "harvest", "build", "label", "adjudicate", "calibrate-system1"))
 def test_run_label_appends_human_history_and_refuses_ambiguous_prefix(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],) -> None:
     store = LocalRecordStore(tmp_path / "records")
@@ -268,7 +270,8 @@ def test_digest_drift_reopens_item_and_missing_digest_fails_closed() -> None:
     drifted = build_queue([_session("s1", "fp-a", "ambiguous", "e" * 64)], prior_observations={record_id_val: prior})
     assert (drifted[0]["status"], drifted[0]["prior_disposition"]) == ("reopened", "accepted")
     auto = dict(prior, role="automatic")
-    _ = build_queue([_session("s1", "fp-a", "ambiguous", "e" * 64)], prior_observations={record_id_val: auto})
+    auto_item = build_queue([_session("s1", "fp-a", "ambiguous", "e" * 64)], prior_observations={record_id_val: auto})
+    assert auto_item[0]["status"] == "open"
     session = _session("s1", "fp-a", "ambiguous", "e" * 64)
     del session["resolutions"][0]["evidence_digest"]  # type: ignore[index]
     with pytest.raises(ValueError, match="fp-a"):
@@ -293,7 +296,7 @@ def _snapshot_session(resolutions: list[dict[str, object]] | None = None) -> dic
         "resolutions": resolutions if resolutions is not None else [
         {"fingerprint": "fp-1", "item_uid": "item:1", "profile_name": "pr_review"}]}
 def test_canonical_record_rejects_invalid_required_resolution_fields() -> None:
-    for field, value in (("fingerprint", ""), ("disposition", "other")):
+    for field, value in (("fingerprint", ""), ("disposition", "other"), ("evidence_digest", "")):
         resolution = _resolution()
         resolution[field] = value
         with pytest.raises(ValueError, match=field):

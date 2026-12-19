@@ -26,9 +26,8 @@ from daydream import (
     review_diagram,
     review_enrichments,
 )
-from daydream.backends import Backend, BackendCapabilities, BackendExecutionInput, PiSettings
+from daydream.backends import Backend, BackendCapabilities, BackendExecutionInput, PiSettings, pi_hosted
 from daydream.backends.pi import PiBackend
-from daydream.backends.pi_hosted import HOSTED_PI_SINGLE_BATCH_TOOLS, UnsupportedHostedPolicy
 from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
 from daydream.committed_review import (
     CommittedReviewRequest,
@@ -69,6 +68,7 @@ from tests.harness.review_helpers import (
     immutable_envelope,
     materialize_immutable_source,
     outcome,
+    profile_with_pipeline as _profile_with_pipeline,
     request_for,
     sealed_of,
     subject_repo,
@@ -77,7 +77,6 @@ from tests.harness.review_helpers import (
 from tests.harness.stub_backend import judge_packet
 from tests.harness.system1 import chat_response as _chat_response, fast_one_shot
 from tests.harness.trajectory import read_trajectory, root_trajectory
-from tests.test_deep_orchestrator import _profile_with_pipeline
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -141,8 +140,16 @@ def _summarize_after_rejections( rejections: list[str], monkeypatch: pytest.Monk
 def _assert_enrichment_rejections(rejections: list[str], extra_rejections: dict[str, str]) -> None:
     assert (len(rejections), len(extra_rejections)) == (8, 2)
     assert all(token in rejections[0] for token in ("overview:", "600", "key_changes[1]:", "240"))
+    assert (len(rejections[0].encode()) <= 1024, all(x not in rejections[0] for x in ("é", "bbbb", "dddd"))) == (
+        True, True)
     assert all(token in rejections[1] for token in ("HTML tags/comments", "control or bidi", "duplicate path"))
+    assert all(x not in rejections[1] for x in ("invented.py", "<!--", "\u202e"))
+    assert ("files[0]: unexpected field" in rejections[2], rejections[2].count("unexpected field")) == (True, 3)
+    assert all(x not in rejections[2] for x in ("unexpected_canary_key", "nested_canary", "kkkk"))
     assert rejections[5] == "summary: overview: String should have at most 600 characters; +1 more"
+    assert len(rejections[5].encode("utf-8")) == 69
+    assert (rejections[6], rejections[7]) == ("summary: invalid schema", "invalid schema")
+    assert extra_rejections == {"confidence": "confidence: unexpected field", "risk": "risk: unexpected field"}
 
 
 def _exhaust(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
@@ -340,13 +347,17 @@ repaired: dict[str, Any], ) -> None:
     request = (CommittedReviewRequest(repo, git(repo, "rev-parse", "main"), hosted_policy=operator_policy,
         diagram=True) if hosted else request_for(repo, author=f"Draws it ({SENTINEL}).", diagram=True))
     value = sealed_of(await run_committed_review(request))
-    _author, repair = (call for call in reviewer.calls if call["kind"].startswith("diagram"))
+    author, repair = (call for call in reviewer.calls if call["kind"].startswith("diagram"))
     assert ([call["kind"] for call in reviewer.calls], value["terminal_result"]["analysis_state"]) == (
     ["discovery", "diagram", "diagram-repair"], "complete")
     packet = judge_packet(repair["prompt"])[1]  # type: ignore[index]
     assert (packet["previous_spec"], packet["rejected"], packet["changed_line_ranges"]["store/db.py"]) == (
         INVENTED, [{"element": "participant", "ref": "Cache", "reason": "PARTICIPANT_FILE_MISSING"},
                    {"element": "message", "ref": "4", "reason": "CALLEE_NOT_DEFINED_IN_TARGET"}], [[1, 2]])
+    for call in (author, repair):
+        assert (call["read_only"], call["cwd"], call["budget"].limit <= 24) == (True, reviewer.calls[0]["cwd"], True)
+        assert call["binding"].allowed_tools == (pi_hosted.HOSTED_PI_SUBMISSION_TOOLS if hosted else None)
+        assert SENTINEL not in call["prompt"] + call["review_system_instructions"]
     if repaired is UNGROUNDED:
         assert value["diagram"] == {"kind": "unavailable", "reason": "ungrounded"}
         return
@@ -500,7 +511,7 @@ tmp_path: Path, operator_policy: HostedReviewPolicy, ) -> None:
         with pytest.raises(ValueError, match=refusal):
             ImmutableReviewInput(value)
     identity = ImmutableReviewInput(envelope)
-    with pytest.raises(UnsupportedHostedPolicy, match="explicit HostedReviewPolicy authority"):
+    with pytest.raises(pi_hosted.UnsupportedHostedPolicy, match="explicit HostedReviewPolicy authority"):
         await run_committed_review(CommittedReviewRequest(repo, git(repo, "rev-parse", "main"),
         immutable_input=identity))
     with pytest.raises(ValueError, match="differs from materialized requested base"):
@@ -680,7 +691,7 @@ def _assert_inert_discovery(
     reviewer: Reviewer, value: dict[str, Any], repo: Path, policy: HostedReviewPolicy,) -> None:
     discovery = reviewer.calls[0]
     assert (Path(discovery["cwd"]) != repo, discovery["binding"].allowed_tools) == (
-        True, HOSTED_PI_SINGLE_BATCH_TOOLS)
+        True, pi_hosted.HOSTED_PI_SINGLE_BATCH_TOOLS)
     assert ("diff --git a/api.py b/api.py\n" in discovery["prompt"],
             "-VALUE = 1\n+VALUE = 0\n" in discovery["prompt"],
             not any(t in discovery["prompt"] for t in ("TEXTCONV-OUTPUT", "EXTERNAL-OUTPUT", "\x1b["))) == (
@@ -873,7 +884,7 @@ def _assert_default_hosted_phases(value: dict[str, Any], result: CommittedReview
 async def _assert_malformed_hosted_telemetry_refused(
 request: CommittedReviewRequest, conflict: RunSpec, operator_policy: HostedReviewPolicy, ) -> None:
     malformed = replace(operator_policy, telemetry=cast("Any", {"trace_id": "not-a-telemetry-identity"}))
-    with pytest.raises(UnsupportedHostedPolicy,
+    with pytest.raises(pi_hosted.UnsupportedHostedPolicy,
         match="Hosted review telemetry must be a RunTelemetryIdentity or None"):
         await run_committed_review(replace(request, spec=conflict, hosted_policy=malformed))
 
@@ -986,7 +997,7 @@ tmp_path: Path, operator_policy: HostedReviewPolicy, ) -> None:
     "discovery": HostedPhaseOverride(provider="nous", model="base-m"),
     "challenge": HostedPhaseOverride(provider="nous", model="fast-m")}), "does not declare exact")]
     for policy, match in cases:
-        with pytest.raises(UnsupportedHostedPolicy, match=match):
+        with pytest.raises(pi_hosted.UnsupportedHostedPolicy, match=match):
             await run_committed_review(CommittedReviewRequest(source, "main", hosted_policy=policy))
         assert (policy.private_base.exists(), policy.output_dir.exists()) == (False, False)
     for bad_registry, match in (("{not json", "models.json could not be validated"),
@@ -998,11 +1009,11 @@ tmp_path: Path, operator_policy: HostedReviewPolicy, ) -> None:
     ({"providers": {"nous": {"modelOverrides": []}}}, "modelOverrides must map"),
     ({"providers": {"nous": {"modelOverrides": {" ": {}}}}}, "nonblank string ids")):
         _write_models_json(base.agent_dir, bad_registry)
-        with pytest.raises(UnsupportedHostedPolicy, match=match):
+        with pytest.raises(pi_hosted.UnsupportedHostedPolicy, match=match):
             await run_committed_review(CommittedReviewRequest(source, "main", hosted_policy=base))
     (base.agent_dir / "models.json").unlink()
     (base.agent_dir / "models.json").symlink_to(tmp_path / "elsewhere.json")
-    with pytest.raises(UnsupportedHostedPolicy, match="cannot be a link or special file"):
+    with pytest.raises(pi_hosted.UnsupportedHostedPolicy, match="cannot be a link or special file"):
         await run_committed_review(CommittedReviewRequest(source, "main", hosted_policy=base))
 
 

@@ -85,7 +85,9 @@ def test_cli_rival_manifest_commit_preserves_both_record_sets(
     destination = tmp_path / "download"
     assert cli_main(["dataset", "download", "--revision", hub.revision, "--output", str(destination)]) == 0
     assert json.loads(capsys.readouterr().out)["runs"] == 2
-    assert {r["run_id"] for r in LocalRecordStore(destination).read_records()["runs"]} == {"first", "rival"}
+    downloaded = LocalRecordStore(destination).read_records()
+    assert ({r["run_id"] for r in downloaded["runs"]}, {r["observation_id"] for r in downloaded["observations"]}) == (
+        {"first", "rival"}, {"first-judgment", "rival-judgment"})
     for store, queued, error in ((first, 2, "records_skipped"), (rival, 0, None)):
         assert cli_main(["dataset", "status", "--store", str(store.root)]) == (1 if error else 0)
         status = json.loads(capsys.readouterr().out)
@@ -174,9 +176,10 @@ def test_rejected_records_are_skipped_with_safe_errors(tmp_path: Path, fault: st
     assert (publisher.upload().skipped, len(hub.commits)) == (result.skipped, 1)
 @pytest.mark.parametrize(("fault", "expected"), [("path", "unsafe_storage_path"), ("unknown", "unknown_shard")])
 def test_unsafe_store_entries_abort_publication(tmp_path: Path, fault: str, expected: str) -> None:
+    hub = FakeDatasetHub()
     store, _shard = _faulty_store(tmp_path, fault)
-    result = api.DatasetUploader(store, TEST_REPO, backend=FakeDatasetHub(), max_shard_bytes=2048).upload()
-    assert (result.error, result.published) == (expected, 0)
+    result = api.DatasetUploader(store, TEST_REPO, backend=hub, max_shard_bytes=2048).upload()
+    assert (result.error, result.published, hub.commits) == (expected, 0, [])
 def test_bounded_publication_keeps_whole_records_and_never_resends_published_identities(tmp_path: Path) -> None:
     between = [LocalRecordStore(tmp_path / "between")]
     between[0].commit_run(run_record("between"))

@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING
 
-from daydream.review_profile import ResolvedProfile, build_default_profile, parse_profile
 from daydream.review_publish.models import PRInfo
 from tests.harness.git_helpers import git
+from tests.harness.review_helpers import profile_with_pipeline as _profile_with_pipeline
 from tests.harness.stub_backend import install_stub_backend, silence
 
 if TYPE_CHECKING:
@@ -13,15 +12,10 @@ if TYPE_CHECKING:
 
     import pytest
 
+__all__ = ["_profile_with_pipeline"]
 _silence = silence
 _install_stub_backend = install_stub_backend
 PR_SENTINEL = "DELIBERATE_RATIO_PASS_THROUGH_IS_INTENTIONAL"
-
-
-def _profile_with_pipeline(**overrides: object) -> ResolvedProfile:
-    pipeline = "\n".join(f"{key} = {json.dumps(value)}" for key, value in overrides.items())
-    parsed = parse_profile(f"[pipeline]\n{pipeline}")
-    return ResolvedProfile(build_default_profile().model_copy(update={"pipeline": parsed.pipeline}), "test")
 
 
 def _pin_findings_pr(monkeypatch: pytest.MonkeyPatch, target: Path) -> PRInfo:

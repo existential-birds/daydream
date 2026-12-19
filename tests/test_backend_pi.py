@@ -173,6 +173,7 @@ async def test_cancel_terminates_then_kills(monkeypatch:pytest.MonkeyPatch)->Non
     late.cancel()
     with pytest.raises(asyncio.CancelledError):
         await late
+    assert (spawner.procs[1].terminate_calls, spawner.procs[1].reaped) == (1, True)
 async def test_process_exit_records_a_redacted_bounded_tail(tmp_path:Path,monkeypatch:pytest.MonkeyPatch)->None:
     binary=tmp_path/"bin"
     binary.mkdir()
@@ -188,8 +189,13 @@ raise SystemExit(7)
     child.chmod(0o700)
     monkeypatch.setenv("PATH",str(binary)+os.pathsep+os.environ["PATH"])
     events:list[_db.AgentEvent]=[]
-    with pytest.raises(PiError,match="return code 7"):
+    with pytest.raises(PiError,match="return code 7")as raised:
         await _hf.collect(PiBackend(model="m").execute(tmp_path,_db.AgentRequest("p")),events)
+    assert (raised.value.category,raised.value.retryable)==("PROCESS_EXIT",False)
+    failure=_first(events,_db.DiagnosticEvent,"pi_process_failure")
+    tail=cast("list[str]",failure.metadata["diagnostic_tail"])
+    assert (failure.metadata["process_returncode"],len(tail),max(map(len,tail))<=1024,
+        "canary" in json.dumps(tail))==(7,20,True,False)
 def _host_peer(monkeypatch:pytest.MonkeyPatch,case:str)->list[_hf.FakeCliProcess]:
     monkeypatch.setenv("PATH","")
     procs:list[_hf.FakeCliProcess]=[]
@@ -232,6 +238,7 @@ async def test_host_tools_admit_and_accept_through_the_shared_endpoint(monkeypat
         events:list[_db.AgentEvent]=[]
         with pytest.raises(expected):
             await _hf.collect(PiBackend(model="m").execute(Path("/tmp"),request),events)
+        assert (binding.accepted,binding.accepted_result,"fatal-canary" in repr(events))==(False,None,False)
         return
     recorder=make_recorder(tmp_path)
     backend=PiBackend(model="m")
@@ -359,17 +366,20 @@ async def _shim_probe(tmp_path:Path,mp:pytest.MonkeyPatch,probed:list[str],repli
     shim_backend=_bound_hosted_pi(tmp_path,shim_bin)
     for _ in range(2):
         await shim_backend.validate_hosted_policy()
+    assert probed == ["node", "pi"]
     mp.chdir(shim_bin)
     probed.clear()
     replies[:]=[(0,PI_VERSION),(0,PI_VERSION)]
     rel_backend=_bound_hosted_pi(tmp_path,Path())
     for _ in range(2):
         await rel_backend.validate_hosted_policy()
+    assert probed == ["node", "pi", "node", "pi"]
     probed.clear()
     with mp.context()as scoped:
         scoped.setattr("daydream.backends.pi.PI_VERSION","9.9.9")
         with pytest.raises(UnsupportedHostedPolicy,match=rf"reported {PI_VERSION!r}; expected 9\.9\.9"):
             await backend.validate_hosted_policy()
+    assert probed == []
     _make_fake_bin(bindir2:=tmp_path/"bin2")
     probed.clear()
     replies[:]=[(0,"1.6.0"),(1,PI_VERSION),OSError("missing"),(0,PI_VERSION)]
@@ -426,5 +436,6 @@ async def test_host_tool_packet_marks_only_read_only_tools_parallel(monkeypatch:
         request=_db.AgentRequest("Review",_db.HostToolOutput(_SCHEMA,binding),read_only=True,persist_session=False)
         await _hf.collect(PiBackend(model="m").execute(tmp_path,request),[])
     await _hf.collect(PiBackend(model="m").execute(tmp_path,_db.AgentRequest("Answer",_db.JsonOutput(_SCHEMA))),[])
-    assert ([packet.get("parallel_tools") for packet in packets], set(packets[0]["schemas"])) == (
-        [["review_source"], [], None], {"review_source", "review_admit", "structured_output"})
+    assert ([packet.get("parallel_tools") for packet in packets], "parallel_tools" in packets[2],
+            set(packets[0]["schemas"])) == (
+        [["review_source"], [], None], False, {"review_source", "review_admit", "structured_output"})

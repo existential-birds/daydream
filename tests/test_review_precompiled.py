@@ -34,8 +34,9 @@ def test_validate_precompiled_blocks_accepts_and_normalizes_valid_inputs() -> No
     normalized = rp.validate_precompiled_blocks(blocks)
     assert (len(normalized), [(x.path, x.target_id) for x in (normalized[0], normalized[1], normalized[4])]) == (
         5, [("src/app.py", "src/app.py"), ("src/lib.py", "part:000001"), ("src/app.py", "part:123456")])
-    _exact_max = rp.validate_precompiled_blocks([_block(label=f"b{i}") for i in range(MAXN)])
-    _single = rp.validate_precompiled_block(_block(path="./src/one.py", target_id="part:000007"), index=3)
+    exact_max = rp.validate_precompiled_blocks([_block(label=f"b{i}") for i in range(MAXN)])
+    single = rp.validate_precompiled_block(_block(path="./src/one.py", target_id="part:000007"), index=3)
+    assert (len(exact_max), single.path, single.target_id) == (MAXN, "src/one.py", "part:000007")
     assert (rp.file_lines(""), rp.file_lines("a\r\nb\n"), rp.file_lines("a\nb")) == ([], ["a", "b"], ["a", "b"])
 @pytest.mark.parametrize("bad_input", ["", "not-a-list", b"", b"bytes", bytearray(b"x"), 42, {"a": 1}, ["not-a-block"]])
 def test_validate_precompiled_blocks_rejects_bad_containers_and_elements(bad_input: object) -> None:

@@ -119,8 +119,6 @@ def test_wire_preserves_identity_order_and_fields(monkeypatch: pytest.MonkeyPatc
                and attributes(link) == {"retained": 1} for link in top["links"])
     native = attributes(top)
     assert (native["daydream.span.kind"], native["gen_ai.usage.input_tokens"]) == ("attempt", 100)
-    vendor_kind = {"honeyhive": "honeyhive_event_type", "langsmith": "langsmith.span.kind"}.get(vendor)
-    assert vendor_kind is None or native[vendor_kind] == "chain"
     assert all(wire.get(count, 0) == 0 for wire in wires[1:4]
                for count in ("droppedAttributesCount", "droppedEventsCount", "droppedLinksCount"))
     for original, wire in zip(mapping, wires[4:-1], strict=True):

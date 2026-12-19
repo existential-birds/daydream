@@ -51,7 +51,12 @@ async def test_malformed_mcp_tool_name_is_string_safe_and_diagnosed()->None:
     events=await _run(_lines({"type":"item.started","item":null_tool},{"type":"item.completed","item":{**null_tool,
         "result":{"content":None}}},{"type":"item.started","item":mapping_tool},{"type":"item.completed","item":{**
         mapping_tool,"result":{"content":[]}}},{"type":"x"*54+" ghp_"+"y"*12},{"type":"turn.completed","usage":{}},))
-    diagnostics=_of(events,_db.DiagnosticEvent)
+    starts,diagnostics=_of(events,_db.ToolStartEvent),_of(events,_db.DiagnosticEvent)
+    assert [(e.id,e.name) for e in starts]==[("null-tool","unknown"),("mapping-tool","unknown")]
+    assert [(e.id,e.output) for e in _of(events,_db.ToolResultEvent)]==[("null-tool",""),("mapping-tool","")]
+    assert [(e.code,cast("dict[str, Any]",e.metadata["warnings"])["reasons"]) for e in diagnostics]==[
+        ("codex_parser_coverage",{"tool_not_string":1}),("codex_parser_coverage",{"tool_not_string":2})]
+    assert (events.index(diagnostics[0])<events.index(starts[0]),"private-value" not in repr(diagnostics))==(True,True)
     (label,)=cast("dict[str, Any]",diagnostics[-1].metadata["unknown_event_types"])["labels"]
     assert(len(label)<=64,"ghp_" in label,"[REDACTED" in label)==(True,False,True)
 def _change(item_id:str,changes:object,**item:object)->dict[str,Any]:

@@ -24,7 +24,7 @@ from tests.harness.dataset import read_runs
 from tests.harness.git_helpers import TreeEntry, bare_remote, git, init_repo, tree_entries
 from tests.harness.review_agent import assignment_of, lookup
 from tests.harness.specs import collapse_panel_text, make_spec
-from tests.harness.stub_backend import StubBackend
+from tests.harness.stub_backend import StubBackend, judge_packet
 from tests.harness.trajectory import read_trajectory
 from tests.test_deep_orchestrator import _pin_findings_pr
 
@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from daydream.backends import AgentEvent, AgentRequest
     from daydream.deep.review_state import DeepRun
     from daydream.host_tools import HostToolBinding
+    from daydream.review_publish.models import PRInfo
     from tests.harness.fake_gh import FakeGitHubClient
     ReviewAnswer = Callable[[str, HostToolBinding], dict[str, Any]]
     ReviewScript = Callable[[ReviewAnswer, str, HostToolBinding], dict[str, Any]]
@@ -165,18 +166,52 @@ async def test_comment_pins_pr_head_independently_and_excludes_local_edits(
     (repo / '.daydream.toml').write_text('[phases.review]\nbackend = "codex"\n')
     assert await review.run(PRCommentMode(), approve_on_clean=True) == 0
     term, (posted,) = review.sealed()['terminal_result'], fake_gh.calls('POST', REVIEWS)
-    assert (read_trajectory(review.tmp / RUN_DOCUMENT_NAME)['extra']['review_backend'],
-            posted.payload['event'], posted.payload['commit_id'], bool(roots), GitRepo(repo).head_sha() == local_head,
-            (repo / '.git/index').read_bytes() == before, (repo / 'api.py').read_text()) == (
-        'codex', 'COMMENT', review.pr.head_sha, True, True, True, 'LOCAL_WORKING = True\n')
     assert ('evidence_incomplete' in term['reason_codes'],
             review_output.render_github_review_context(term, review_warnings=review_warnings(term))
             in posted.payload['body'], 'excludes local tracked and untracked edits' in collapse_panel_text(capsys)) == (
         True, True, True)
-    assert [review.post(head_sha='0' * 40), review.post(repo='o/other'), review.post(pr_number=8)] == [1, 1, 1]
+    assert (read_trajectory(review.tmp / RUN_DOCUMENT_NAME)['extra']['review_backend'],
+            posted.payload['event'], posted.payload['commit_id'], GitRepo(repo).head_sha() == local_head,
+            (repo / '.git/index').read_bytes() == before, (repo / 'api.py').read_text(),
+            (repo / 'untracked.py').read_text(), 'LOCAL_' not in (repo / '.daydream/diff.patch').read_text(),
+            bool(roots), not any(root.exists() or root == repo for root in roots)) == (
+        'codex', 'COMMENT', review.pr.head_sha, True, True, 'LOCAL_WORKING = True\n',
+        'LOCAL_UNTRACKED = True\n', True, True, True)
+async def test_moved_pr_head_stays_pinned_and_posts_only_for_its_event(
+    review: ReviewRun, fake_gh: FakeGitHubClient, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _route_review(review)
+    live, calls = review.pr, []
+    def lookup(*_a: object, **_k: object) -> PRInfo:
+        calls.append(live)
+        return live
+    def advance(_prompt: str) -> None:
+        nonlocal live
+        live = replace(review.pr, head_sha=review.pr.base_sha)
+    review.patch.setattr('daydream.review_publish.placement.find_pr_by_number', lookup)
+    claims, review.backend = review.backend.review_claims, EmptyReviewBackend(review.repo, responder=advance)
+    review.backend.review_claims, review.backend.review_script = claims, _restate_first_challenge()
+    assert await review.run(change_summary=True, risk=True) == 0
+    assert [judged[0] for call in review.backend.calls
+            if (judged := judge_packet(call['prompt'])) is not None] == ['summary', 'confidence', 'risk']
+    assert collapse_panel_text(capsys).count('Review complete: 3 confirmed findings. Confidence: 3/5. Risk: low.') == 1
+    assert all(line in review.report() for line in ('Confidence: 3/5. Implementation issues: ',
+                                                    'Risk: low. Low risk: ', '## Change summary'))
+    data = review.load()
+    assert (data['terminal_result']['analysis_state'], len(calls),
+            sorted((f['path'], f['title'], f['placement'], f['line']) for f in data['findings'])) == (
+        'complete', 1, sorted([('api.py', 'Grounded defect, restated', 'inline', 2),
+            *((route, f'Route defect in {route}', 'inline', 2) for route in ROUTES)]))
+    assert [review.post(head_sha=live.head_sha), review.post(repo='o/other'), review.post(pr_number=8)] == [1, 1, 1]
+    assert (fake_gh.calls('POST', REVIEWS), review.post()) == ([], 0)
+    (posted,) = fake_gh.calls('POST', REVIEWS)
+    assert (posted.payload['event'], posted.payload['commit_id'], sorted(
+        (comment['path'], comment['line']) for comment in posted.payload['comments'])) == (
+        'APPROVE', review.pr.head_sha, sorted([('api.py', 2), *((route, 2) for route in ROUTES)]))
     fake_gh.set_response('POST', REVIEWS, {'__error__': 'HTTP 422: unprocessable'})
     printed = StringIO()
-    assert (review.post(printed=printed), bool(printed.getvalue())) == (1, True)
+    assert (review.post(printed=printed), 'Could not confirm the PR review was posted' in ' '.join(
+        printed.getvalue().split())) == (1, True)
 async def test_spent_challenge_exports_truthful_incomplete_coverage(
     review: ReviewRun, fake_gh: FakeGitHubClient, capsys: pytest.CaptureFixture[str],
 ) -> None:

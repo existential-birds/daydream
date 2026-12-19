@@ -65,7 +65,7 @@ def test_untrusted_and_oversized_reads_fail_closed(tmp_path: Path, monkeypatch: 
     path = tmp_path / "artifact.json"
     path.write_text(json.dumps(findings_artifact([_FINDING])))
     loaded = _load(path)
-    assert (loaded.analysis_complete, loaded.coverage_notice) == (True, ())
+    assert (loaded.analysis_complete, loaded.coverage_notice, loaded.findings[0].posted_line) == (True, (), 12)
     _reject_load(path, "head_sha", head_sha="d" * 40)
     path.write_text(json.dumps(findings_artifact(terminal_result=terminal_result("incomplete"))))
     assert _load(path).coverage_notice[0].startswith("Review analysis is incomplete")
@@ -88,14 +88,15 @@ def test_untrusted_and_oversized_reads_fail_closed(tmp_path: Path, monkeypatch: 
     monkeypatch.setattr(Path, "stat", grow_after_stat)
     _reject_load(path, "size")
     cited, uncited = {**_FINDING, "rule_id": "no-raw-sql"}, {**_FINDING, "fingerprint": "e" * 64, "rule_id": None}
-    versions = ((10, findings_artifact([cited, uncited], schema_version=10), _load),
-                (11, immutable_findings_artifact([cited, uncited]) | {"schema_version": 11}, _imm))
-    for version, artifact, loader in versions:
+    cases = ((fnd.FINDINGS_SCHEMA_VERSION, findings_artifact([_FINDING]), _load, [None]),
+             (fnd.IMMUTABLE_FINDINGS_SCHEMA_VERSION, immutable_findings_artifact([_FINDING]), _imm, [None]),
+             (10, findings_artifact([cited, uncited], schema_version=10), _load, ["no-raw-sql", None]),
+             (11, immutable_findings_artifact([cited, uncited]) | {"schema_version": 11}, _imm, ["no-raw-sql", None]))
+    for version, artifact, loader, expected in cases:
         rule_path = tmp_path / f"v{version}.json"
         fnd.write_findings_artifact(rule_path, artifact)
-        loaded = loader(rule_path)
-        expected = [None] if version < 10 else ["no-raw-sql", None]
-        assert (loaded.schema_version, [p.finding.rule_id for p in loaded.findings]) == (version, expected)
+        assert ((loaded := loader(rule_path)).schema_version,
+                [p.finding.rule_id for p in loaded.findings]) == (version, expected)
 def test_optional_context_fits_remaining_budget_without_changing_findings(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     key = ExecutionKey(session_id="s", argv=("uv", "run", "pytest"), tree_key="t", head_sha="h" * 40,

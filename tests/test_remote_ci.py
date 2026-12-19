@@ -26,7 +26,6 @@ TARGET = rci.RemoteCITarget(base_repository="example/project", base_ref="main", 
                             head_ref="feature/ci", pr_number=42, pr_url="https://github.com/example/project/pull/42",
                             remote="origin", pushed_sha=PUSHED)
 SECRET = "sk-12345678901234567890"
-BUILD = rci.Policy(contexts=(rci.RequiredContext(context="Build"),))
 
 
 def _pull(head: str = PUSHED, /, **overrides: object) -> dict[str, object]:
@@ -67,7 +66,9 @@ def test_observations_keep_the_latest_row_per_identity_and_fail_closed_on_foreig
     assert [(o.context, o.state) for o in found] == [
         ("Build", "fail"), ("Build", "pending"), ("Lint", "pass"), ("Unsafe", "pass"), ("lint", "pending")]
     lint, unsafe = found[2], found[3]
-    assert (SECRET not in (lint.url or "") + (lint.diagnostic or ""), unsafe.url is None) == (True, True)
+    assert (SECRET not in (lint.url or "") + (lint.diagnostic or ""),
+            len(lint.diagnostic or "") <= 2000) == (True, True)
+    assert ((lint.url or "").startswith("https://ci.test/run?"), unsafe.url is None) == (True, True)
     rejected: list[tuple[list[dict[str, object]], list[dict[str, object]]]] = [
         ([_check(1, "Build", head_sha=MERGE)], []), ([_check(1, "Build", "mystery")], []),
         ([], [_status(1, "ci", "exploded")]), ([{"id": 1}], []), ([_check(1, "Build", None)], []),
@@ -75,16 +76,17 @@ def test_observations_keep_the_latest_row_per_identity_and_fail_closed_on_foreig
     for checks, statuses in rejected:
         with pytest.raises(ValueError, match=r"different SHA|strict validation|exactly when it is completed"):
             rci.observations(checks, statuses, sha=PUSHED)
-        rules: list[dict[str, object]] = [
-            {"type": "pull_request", "parameters": {"required_approving_review_count": 1}},
-            {"type": "required_status_checks", "parameters": {"required_status_checks": [
-                {"context": "Build", "integration_id": 10}, {"context": "Docs"}]}}]
-        classic = {"strict": True, "contexts": ["Build", "Lint"], "checks": [{"context": "Lint", "app_id": None}]}
-        workflows: list[dict[str, object]] = [{"id": 1, "state": "active"}, {"id": 2, "state": "disabled_manually"}]
-        assert rci.branch_policy(rules, classic, workflows) == rci.Policy(contexts=(
-            rci.RequiredContext(context="Build", app_id=10), rci.RequiredContext(context="Docs"),
-            rci.RequiredContext(context="Lint")), active_workflows=1)
-        assert rci.branch_policy([], None, []) == rci.Policy()
+    rules: list[dict[str, object]] = [
+        {"type": "pull_request", "parameters": {"required_approving_review_count": 1}},
+        {"type": "required_status_checks", "parameters": {"required_status_checks": [
+            {"context": "Build", "integration_id": 10}, {"context": "Docs"}]}}]
+    classic = {"strict": True, "contexts": ["Build", "Lint"], "checks": [{"context": "Lint", "app_id": None}]}
+    workflows: list[dict[str, object]] = [{"id": 1, "state": "active"}, {"id": 2, "state": "disabled_manually"}]
+    assert rci.branch_policy(rules, classic, workflows) == rci.Policy(contexts=(
+        rci.RequiredContext(context="Build", app_id=10), rci.RequiredContext(context="Docs"),
+        rci.RequiredContext(context="Lint")), active_workflows=1)
+    assert rci.branch_policy([], None, []) == rci.Policy()
+
 
 def test_app_pinned_contexts_and_merge_fallback_bind_the_right_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     for poll in (_poll(_run("Advisory"), state="closed"),
@@ -117,19 +119,21 @@ async def _wait(published: list[rci.RemoteCIOutcome]) -> rci.RemoteCIOutcome:
 
 
 async def test_wait_contracts(fake_gh: FakeGitHubClient) -> None:
-    error: dict[str, object] = {"__error__": f"HTTP 500 token={SECRET}"}
-    for pull in (error, _pull(state="merged", title=SECRET)):
-        published: list[rci.RemoteCIOutcome] = []
-        _serve(fake_gh, [pull], [])
-        outcome = await _wait(published)
-        assert (outcome.status, published) == ("unavailable", [outcome])
-    times, published = iter([0.0, 10_000.0]), []
-    outcome = await rci.wait(TARGET, auth=None, publish=published.append, clock=lambda: next(times, 10_000.0))
-    assert (outcome.status, outcome.evidence, published) == ("timed_out", None, [outcome])
-    published = []
+    published: list[rci.RemoteCIOutcome] = []
     _serve(fake_gh, [_pull()], [_check(1, "Build")])
     assert (await _wait(published)).status == "passed"
     assert [outcome.status for outcome in published] == ["pending", "passed"]
+    error: dict[str, object] = {"__error__": f"HTTP 500 token={SECRET}"}
+    for pull in (error, _pull(state="merged", title=SECRET)):
+        published = []
+        _serve(fake_gh, [pull], [])
+        outcome = await _wait(published)
+        assert (outcome.status, published) == ("unavailable", [outcome])
+        assert (SECRET not in (outcome.diagnostic or SECRET),
+                len(outcome.diagnostic or "") <= 2000) == (True, True)
+    times, published = iter([0.0, 10_000.0]), []
+    outcome = await rci.wait(TARGET, auth=None, publish=published.append, clock=lambda: next(times, 10_000.0))
+    assert (outcome.status, outcome.evidence, published) == ("timed_out", None, [outcome])
     published = []
     _serve(fake_gh, [_pull("3" * 40), _pull(), _pull("4" * 40)], [_check(1, "Build", None, status="queued")])
     outcome = await _wait(published)
@@ -138,7 +142,8 @@ async def test_wait_contracts(fake_gh: FakeGitHubClient) -> None:
 
 
 async def test_runner_remote_ci_cancellation_persists_the_cancelled_verdict(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGitHubClient, no_ci_remote: NoCIRemote,
+    tmp_path: Path, workspaces_root: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGitHubClient,
+    no_ci_remote: NoCIRemote,
 ) -> None:
     project = tmp_path / "remote ci project"
     seed_feature_branch(project, base={"main.py": "A = 1\n"}, feature={"main.py": "A = 2\n"})
@@ -158,6 +163,8 @@ async def test_runner_remote_ci_cancellation_persists_the_cancelled_verdict(
         fake_gh.blocked.set()
         await waiter
         assert task not in done, f"runner ended before the blocking remote-CI request started: {task!r}"
+        (live,) = workspaces_root.glob("*/runs/*/.daydream/deep")
+        assert not (live / "remote-ci-verdict.json").exists()
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

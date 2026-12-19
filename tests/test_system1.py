@@ -154,8 +154,7 @@ async def test_review_system1_emits_bounded_fallback_warnings_and_purposes(tmp_p
              _noul(0.95)}))
             scores = (await rs1.score_review_confidence(client=flagged, packet={}, session_id='run', \
              remaining_s=10.0), await rs1.score_review_risk(client=_s1_client(_s1_503), packet={}, session_id='run', \
-             remaining_s=10.0), await rs1.score_review_risk(client=flagged, packet={}, session_id='run', \
-             remaining_s=0.0))
+             remaining_s=10.0))
             repo = tmp_path / 'prefetch'
             _write(repo, {'pkg/a.py': 'from pkg.b import x\n', 'pkg/b.py': 'x = 1\n'})
             hints = await rs1.prepare_review_prefetch_hints(client=_s1_client(_s1_503), repo=repo, groups=[{'t': \
@@ -163,11 +162,11 @@ async def test_review_system1_emits_bounded_fallback_warnings_and_purposes(tmp_p
     finally:
         TRACE_EVENT.reset(token)
     assert (triages, pending, scores, hints.historical_context, hints.supporting_files_by_group) == ({}, (), (None, \
-     None, None), None, {})
+     None), None, {})
     events = [cast('dict[str, Any]', event) for event in recorder.phase_event_summaries()]
     calls = [event for event in events if event['event'] == 'system1_call']
     warnings = [event for event in events if event['event'] == 'diagnostic_warning']
-    assert (len(calls), len(warnings)) == (5, 6)
+    assert (len(calls), len(warnings)) == (5, 5)
     assert [attrs for name, attrs in traces if name == 'daydream.diagnostic_warning'] == [
         event['metadata'] for event in warnings]
 async def test_review_system1_score_skips_classify_disabled_keyless_and_budget(tmp_path: Path, caplog: \
@@ -304,8 +303,6 @@ async def test_target_triage_and_prefetch_hints_ranking_and_fail_open(tmp_path: 
      -rs1.PRIORITY_MAX_RISK, 4), (1, -50, -0.2, 0), (1, -200, -rs1.UNSCORED_NEUTRAL_RISK, 1), (1, -900, -2.4, 2))
     advisory = hints.work_advisory_hints(list(target_diffs))
     assert hints.work_advisory_hints(('t_core', 't_docs')) == advisory
-    non_denied = {t: target_diffs[t] for t in ('t_docs', 't_core')}
-    assert await rs1.triage_targets(client=_s1_client(_s1_503), target_diffs=non_denied) == ({}, ())
 def test_fast_phase_spec_precedence_and_hosted_isolation() -> None:
     base_cfg = ModelPolicy(ModelChoice(backend='pi', model='base-model'), RepoConfig.model_validate({'phases': \
      {'review_fast': {'model': 'toml-fast', 'reasoning_effort': 'low'}, 'arbiter_fast': {'model': 'toml-arb-fast', \

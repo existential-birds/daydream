@@ -15,6 +15,7 @@ import tests.harness.claude_provider as _hc
 from daydream import clock
 from daydream.backends import claude as claude_backend
 from daydream.backends.claude import ClaudeAgentError, ClaudeBackend
+from daydream.config import TEST_WALL_BUDGET_S
 from daydream.host_tools import HostTool, HostToolBinding, HostToolEndpoint, HostToolFatal
 from daydream.prompts import grounding
 from daydream.review_budget import BudgetLedger
@@ -111,7 +112,11 @@ async def test_audit_execute_rejects_unsafe_invocation_before_client(monkeypatch
     with pytest.raises(ValueError,match=r"Unknown backend: 'invalid'\. Expected one of: .*pi"):
         _db.create_backend("invalid")
     await _run(backend,root,_db.AgentRequest("audit",read_only=True))
-    assert captured["options"].env["GIT_DIR"]==str(root/".git")
+    env,git_dir=captured["options"].env,root/".git"
+    expected={"PWD":str(root),"OLDPWD":str(root),"GIT_DIR":str(git_dir),"GIT_WORK_TREE":str(root),
+        "GIT_INDEX_FILE":str(git_dir/"index"),"GIT_OBJECT_DIRECTORY":str(git_dir/"objects"),"GIT_COMMON_DIR":str(git_dir),
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES":"","GIT_CEILING_DIRECTORIES":str(tmp_path),"GIT_PREFIX":""}
+    assert {key:env[key] for key in expected}==expected
 _SEARCH=shlex.join((sys.executable,"-m","daydream","search"))
 _SPACED=shlex.join(("/opt/py env/bin/python","-m","daydream","search"))
 _READ_ONLY_COMMANDS=[("git log --grep='fix|bug'",True),("git log",True),("git blame -L 10,10 src.py",True),(
@@ -150,6 +155,9 @@ async def test_execute_registers_one_policy_guard_per_profile(monkeypatch:pytest
     backend,captured=_capturing_backend(monkeypatch)
     await _run(backend,Path("/tmp"),_db.AgentRequest("Go",read_only=read_only))
     options=captured["options"]
+    expected_ms=str(int(TEST_WALL_BUDGET_S*1000))
+    assert (options.env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"],options.env["BASH_DEFAULT_TIMEOUT_MS"],
+        options.env["BASH_MAX_TIMEOUT_MS"])==("1",expected_ms,expected_ms)
     commands=_READ_ONLY_COMMANDS if read_only else _WRITABLE_COMMANDS
     cases=[(_bash(command),allowed)for command,allowed in commands]
     assert await _misjudged(options,cases+_SHARED_PAYLOADS+(_READ_ONLY_PAYLOADS if read_only else[]))==[]

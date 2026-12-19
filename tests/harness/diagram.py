@@ -19,11 +19,8 @@ LAYERED = {"api/handlers.py": "from service.orders import place_order\n\n\ndef h
 TREE = {**LAYERED, "vendor/client.lua": "local function fetch(items)\n  return http.get(items)\nend\n",
         "store/flags.py": "loop = 0\nmatch = pattern.match(text)\n"}
 class MapTree:
-    def __init__(self, files: dict[str, str], reads: list[str] | None = None) -> None:
-        self._files, self._reads = files, reads
+    def __init__(self, files: dict[str, str]) -> None: self._files = files
     def read(self, path: str) -> bytes | None:
-        if self._reads is not None:
-            self._reads.append(path)
         return self._files[path].encode() if path in self._files else None
 def tree() -> MapTree: return MapTree(TREE)
 def ground(spec: dict[str, Any], hunks: dict[str, list[tuple[int, int]]] | None = None) -> review_diagram.Grounding:

@@ -156,16 +156,32 @@ def test_coordinate_skeleton_extracts_trims_budget_and_handles_local_vs_qualifie
         Grounder(_MapTree(ret_heavy), ret_hunks), ["b/svc.py"], {"a/caller.py": {"b/svc.py"}}, ret_hunks) is None
 def test_coordinate_skeleton_filters_non_code_hard_denied_and_oversize_blobs() -> None:
     huge = "def huge_fn():\n    return 1\n" + ("# " + "x" * 100 + "\n") * 2600
-    files = {"api/handler.py": (
-            "from svc.worker import execute_job\n\ndef handle_request(p: str) -> str:\n    return execute_job(p)\n"),
+    files = {
+        "api/handler.py": (
+            "from svc.worker import execute_job\n\ndef handle_request(p: str) -> str:\n"
+            '    """fake execute_job(p)"""\n    # execute_job(p)\n'
+            '    note = "— execute_job(p)"; real = execute_job(p)\n    return real\n'),
         "svc/worker.py": "def execute_job(item: str) -> str:\n    return item\n",
-        "big/caller.py": f"from api.handler import handle_request\ndef go():\n    return handle_request('b')\n{huge}",
-        "big/generated.py": huge}
-    hunks = {"api/handler.py": [(1, 3)], "svc/worker.py": [(1, 2)]}
+        "auth/secret.py": "def sign(v):\n    return v\n", "auth/tokens.py": "def verify(v):\n    return v\n",
+        "secrets/caller.py": "from api.handler import handle_request\ndef boot():\n    return handle_request('x')\n",
+        "big/generated.py": huge,
+        "big/caller.py": f"from api.handler import handle_request\ndef go():\n    return handle_request('b')\n{huge}"}
+    reads = list[str]()
+    class Tree(_MapTree):
+        def read(self, path: str) -> bytes | None:
+            reads.append(path)
+            return super().read(path)
+    hunks = {"api/handler.py": [(3, 7)], "svc/worker.py": [(1, 2)], "auth/secret.py": [(1, 2)],
+             "big/generated.py": [(1, 2)]}
     by_path = _by_path(extract_coordinate_skeleton(
-        Grounder(_MapTree(files), hunks), ["api/handler.py", "svc/worker.py", "big/generated.py"],
-        {"api/handler.py": {"svc/worker.py"}}, hunks, find_files=lambda _w: ["big/caller.py"]))
+        Grounder(Tree(files), hunks), ["api/handler.py", "svc/worker.py", "auth/secret.py", "big/generated.py"],
+        {"api/handler.py": {"svc/worker.py", "auth/tokens.py", "big/generated.py"}},
+        hunks, find_files=lambda _w: ["secrets/caller.py", "big/caller.py"]))
     assert set(by_path) == {"api/handler.py", "svc/worker.py"}
+    assert not ({"auth/secret.py", "auth/tokens.py", "secrets/caller.py"} & set(reads))
+    handler = by_path["api/handler.py"]
+    assert ([c["line"] for c in handler["calls"]], [r["line"] for r in handler["returns"]], handler["branches"]) == (
+        [6], [7], [])
 def test_coordinate_skeleton_unchanged_callers_caps_and_external_calls_ground() -> None:
     many = "\n".join(f"    execute_job('u{i}')" for i in range(15))
     files = {"api/handler.py": (

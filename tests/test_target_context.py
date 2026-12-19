@@ -79,21 +79,26 @@ def test_bounds_oversize_and_confinement(tmp_path: Path) -> None:
             read_confined_utf8(tmp_path, "multi.py", max_bytes=40, reject_oversize=True),
             fit_whole_lines(["abc", "def"], 1, 2, 3), fit_whole_lines(["abcdef"], 1, 1, 3),
             safe_frozen_path(repo, "link.py"), safe_frozen_path(repo, "auth/tokens.py"),
-            conventional_test_paths("pkg/foo.go"), conventional_test_paths("README.md")) == (
-        None, "é" * 20, (1, "abc"), None, None, None, ("pkg/foo_test.go",), ())
+            conventional_test_paths("pkg/sub/foo.py")[0], conventional_test_paths("pkg/foo.ts")[0],
+            conventional_test_paths("pkg/foo.go"), conventional_test_paths("src/foo.rs"),
+            conventional_test_paths("README.md")) == (
+        None, "é" * 20, (1, "abc"), None, None, None, "tests/test_foo.py", "pkg/foo.test.ts",
+        ("pkg/foo_test.go",), ("tests/foo_test.rs", "tests/foo.rs"), ())
 def test_single_target_budget_and_caller_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write(tmp_path, "small.py", "def ping() -> int:\n    return 1\n")
     small_diff = "--- a/small.py\n+++ b/small.py\n@@ -1,2 +1,2 @@\n def ping() -> int:\n-    return 0\n+    return 1\n"
     def boom(_words: object, _timeout: float) -> list[str]: raise GitError("grep failed")
-    _blocks = target_context.supplied_target_context(tmp_path, [(_target("small.py"), small_diff)], {"small.py"},
-                                                     find_files=boom)
+    blocks = target_context.supplied_target_context(tmp_path, [(_target("small.py"), small_diff)], {"small.py"},
+                                                    find_files=boom)
+    assert len(_by_ctx(blocks, "enclosing_definition")) == 1
     val = "x" * 70
     body_lines = "\n".join(f"    v_{i} = '{val}'" for i in range(130))
     _write(tmp_path, "medium.py", f"def roomy() -> None:\n{body_lines}\n")
     med_diff = (f"--- a/medium.py\n+++ b/medium.py\n@@ -1,2 +1,2 @@\n def roomy() -> None:\n"
                 f"-    pass\n+    v_0 = '{val}'\n")
     med_blocks = target_context.supplied_target_context(tmp_path, [(_target("medium.py"), med_diff)], {"medium.py"})
-    _enc_bytes = len(_by_ctx(med_blocks, "enclosing_definition")[0][1].encode())
+    enc_bytes = len(_by_ctx(med_blocks, "enclosing_definition")[0][1].encode())
+    assert 8 * 1024 < enc_bytes <= target_context.SUPPLIED_TARGET_SINGLE_MAX_BYTES
     monkeypatch.setattr(target_context, "CALLER_SCAN_WALL_BUDGET_S", -1.0)
     called = False
     def spy(_words: object, _timeout: float) -> list[str]:
@@ -107,27 +112,33 @@ def test_call_sites_and_first_call_line_across_languages() -> None:
     py_idx = tsi.index_for_path("a.py", py)
     assert py_idx is not None
     assert ([(c.line, c.symbol) for c in tsi.call_sites(py_idx.tree.root_node)],
+            tsi.first_call_line(py_idx.tree.root_node, py.decode().splitlines(), "remote"),
             tsi.first_call_line(py_idx.tree.root_node, py.decode().splitlines(), "missing")) == (
-        [(3, "foo"), (4, "local"), (5, "remote")], None)
+        [(3, "foo"), (4, "local"), (5, "remote")], 5, None)
     diff = ("@@ -2,1 +1,0 @@\n-deleted_only\n@@ -5 +5 @@\n-old_single\n+new_single\n@@ -10,3 +10,3 @@\n"
             " ctx_a\n-old_mid\n+new_mid\n ctx_b\n\\ No newline at end of file\n")
     assert diff_hunk_lines(diff) == ([(2, 1), (5, 4), (11, 10)], [(5, 5), (11, 11)])
-    for name, src in (("a.rs", b"fn f() { foo::<u32>(1); }\n"), ("a.go", b"package p\nfunc f(h) { h[0](3) }\n")):
+    for name, src, expected in (
+        ("a.ts", b"foo<number>(1);\nobj?.bar?.<string>(2);\nnew Widget<number>(3);\n", ["foo", "bar", "Widget"]),
+        ("a.rs", b"fn f() { foo::<u32>(1); Self::bar(2); Mod::baz::<T>(3); }\n", ["foo", "bar", "baz"]),
+        ("a.go", b"package p\nfunc f(h []func(int)) { foo(1); pkg.Bar(2); h[0](3) }\n", ["foo", "Bar"]),
+    ):
         idx = tsi.index_for_path(name, src)
         assert idx is not None
-        assert tsi.call_sites(idx.tree.root_node) is not None
+        assert [c.symbol for c in tsi.call_sites(idx.tree.root_node)] == expected
 def test_receiver_owner_disambiguation_old_budget_sharing_and_last_line_deletion(tmp_path: Path) -> None:
     old_go = "package p\n\nfunc (a *Alpha) Run() int {\n\treturn 1\n}\n\nfunc (b *Beta) Run() int {\n\treturn 99\n}\n"
     new_go = old_go.replace("return 1", "return 2")
     _write(tmp_path, "svc.go", new_go)
     go_diff = "--- a/svc.go\n+++ b/svc.go\n@@ -4,1 +4,1 @@\n-\treturn 1\n+\treturn 2\n"
-    _go_blocks = _anchor_blocks(tmp_path, "svc.go", go_diff, {("old", "svc.go"): old_go, ("new", "svc.go"): new_go})
+    go_blocks = _anchor_blocks(tmp_path, "svc.go", go_diff, {("old", "svc.go"): old_go, ("new", "svc.go"): new_go})
     pad = "\n".join(f"    step_{i} = '{'y' * 80}'" for i in range(1, 220))
     old_tail = f"def huge_tail() -> int:\n{pad}\n    keep_end = 1\n    drop_final = 2\n"
     new_tail = f"def huge_tail() -> int:\n{pad}\n    keep_end = 1\n"
     _write(tmp_path, "tail.py", new_tail)
     tail_diff = "--- a/tail.py\n+++ b/tail.py\n@@ -222,1 +221,0 @@\n-    drop_final = 2\n"
-    _tail = _anchor_blocks(tmp_path, "tail.py", tail_diff, {("old", "tail.py"): old_tail, ("new", "tail.py"): new_tail})
+    tail_blocks = _anchor_blocks(tmp_path, "tail.py", tail_diff,
+                                 {("old", "tail.py"): old_tail, ("new", "tail.py"): new_tail})
     big_a = "\n".join(f"    a_{i} = '{'a' * 70}'" for i in range(1, 45))
     big_b = "\n".join(f"    b_{i} = '{'b' * 70}'" for i in range(1, 45))
     old_shared = f"import json\n\ndef fn_a() -> None:\n{big_a}\n    old_line = 1\n\ndef fn_b() -> None:\n{big_b}\n"
@@ -136,11 +147,13 @@ def test_receiver_owner_disambiguation_old_budget_sharing_and_last_line_deletion
     shared_diff = ("--- a/shared.py\n+++ b/shared.py\n@@ -48,1 +47,0 @@\n-    old_line = 1\n"
                    "@@ -93,0 +93,1 @@\n+    added = 2\n")
     extra = [(_target(f"noop{i}.py"), "") for i in range(5)]
-    _sh = target_context.supplied_target_context(tmp_path, [(_target("shared.py"), shared_diff), *extra], {"shared.py"},
+    shared_blocks = target_context.supplied_target_context(
+        tmp_path, [(_target("shared.py"), shared_diff), *extra], {"shared.py"},
         read_side=lambda side, path: (old_shared if side == "old" else new_shared) if path == "shared.py" else None)
-    assert (all("Beta" not in body for _, body in _go_blocks),
-            any("keep_end = 1" in body for _, body in _by_ctx(_tail, "enclosing_definition")),
-            bool(_by_ctx(_sh, "imports"))) == (True, True, True)
+    assert (all("Beta" not in body for _, body in go_blocks),
+            any("Alpha" in body and "return 1" in body for _, body in _by_ctx(go_blocks, "old_definition")),
+            any("keep_end = 1" in body for _, body in _by_ctx(tail_blocks, "enclosing_definition")),
+            any("import json" in body for _, body in _by_ctx(shared_blocks, "imports"))) == (True, True, True, True)
 def test_decorated_test_match_renamed_pure_deletion_and_multifile_diff_scoping(tmp_path: Path) -> None:
     _write(tmp_path, "svc.py", "def compute_fee(x: int) -> int:\n    return x * 2\n")
     test_src = ("def test_other() -> None:\n    assert True\n\n"

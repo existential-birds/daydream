@@ -143,7 +143,13 @@ async def test_host_tool_outcomes_require_acceptance_and_zero_exit(tmp_path:Path
                 structured_output for event in events if isinstance(event,_db.ResultEvent)],bound.budget.charged)
     finally:
         checked.set()
-    assert outcomes["settled"][0]=={"final":{"ok":True}}
+    accepted={"final":{"ok":True}}
+    assert outcomes=={
+        "settled":(accepted,True,True,True,None,[accepted],1),
+        "failed exit":(accepted,False,True,True,"PROCESS_EXIT",[],1),
+        "revoked":(None,False,True,False,"STREAM_TRUNCATION",[None],0),
+        "overrun":({"final":{"ok":True,"shells":2}},False,True,True,"capacity_exhausted",[],2),
+        "ended during a check":(None,False,True,False,None,[],0)}
 _NATIVE_FAILURE={"type":"item.completed","item":{"id":"item_1","type":"mcp_tool_call","server":"daydream","tool":
     "structured_output","arguments":{},"result":None,"error":{"message":"tool call requires approval"},"status":"failed"
     }}
@@ -165,3 +171,4 @@ async def test_bound_invocation_stops_report_what_happened(tmp_path:Path,monkeyp
         HostToolFatal),match=reason)as stopped:
         assert not [e async for e in _codex().execute(tmp_path,request) if isinstance(e,_db.ResultEvent)]
     assert(getattr(stopped.value,"code",None),bound.fatal_error)==(code,stopped.value if code else None)
+    assert (bound.closed,bound.cleanup_complete,bound.possibly_accepted)==(code is not None,True,False)

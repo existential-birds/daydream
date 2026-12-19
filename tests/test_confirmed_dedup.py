@@ -137,10 +137,11 @@ async def test_fits_inline_batch_and_cross_assignment_preinlined_targets(tmp_pat
 
 
 async def test_system1_confirmed_dedup_skips_without_same_file_pairs(tmp_path: Path) -> None:
-    with _open_review(tmp_path, "nopair", {"a.py": "x = 1\n"}, {"a.py": "x = 2\n"}) as review:
-        _add_confirmed(review, 1, attempt_id="attempt:10", claim="Token expired.", trigger="Use old.",
+    base: dict[str, str | bytes] = {"a.py": "x = 1\n", "b.py": "y = 1\n"}
+    with _open_review(tmp_path, "nopair", base, {**base, "a.py": "x = 2\n", "b.py": "y = 2\n"}) as review:
+        _add_confirmed(review, 1, file="a.py", attempt_id="attempt:10", claim="Token expired.", trigger="Use old.",
                        consequence="Auth bypass.")
-        _add_confirmed(review, 2, attempt_id="attempt:10", claim="Null pointer.", trigger="Missing.",
+        _add_confirmed(review, 2, file="b.py", attempt_id="attempt:11", claim="Null pointer.", trigger="Missing.",
                        consequence="Crash.")
         client = _s1_client(lambda _request: pytest.fail("unexpected System 1 call"))
         await hooks.System1Hooks(client).dedup_confirmed_claims(
