@@ -200,6 +200,30 @@ An applicable item that is incomplete remains unchecked and blocks readiness for
 review; report it as a blocker. Refresh the checklist and evidence after changes
 so they describe the latest PR HEAD.
 
+## Merge gate
+
+Before merging any PR, verify the complete merge gate on the latest PR HEAD:
+
+- **Every check is successful.** No check on the latest PR HEAD may be failed or
+  pending — not only the ruleset-required `check` status. Every check, including
+  `Daydream Code Review`, must succeed; checks configured to skip (such as
+  `Proof`) are acceptable. The repository ruleset currently requires only `check`,
+  so mergeability alone does not prove the gate passed.
+- **Local gate is necessary, not sufficient.** A passing `make check` run
+  satisfies the [required local gate](#everyday-commands-and-the-required-gate),
+  but `gh pr view` reporting `MERGEABLE` or `mergeStateStatus: UNSTABLE`, or
+  `gh pr merge` succeeding, is not evidence that the merge gate passed.
+- **Daydream Cloud review succeeded and is settled.** The `daydream-review[bot]`
+  review must complete successfully on the latest HEAD with its findings settled
+  and its review threads resolved. Never resolve a disputed thread to unblock a
+  merge. If you believe a finding is invalid and the review check remains failed,
+  either fix or restructure the change so the review succeeds, or stop and report
+  the blocker for a human decision.
+
+Refresh check results and review state after the latest push: a new commit needs
+its own successful checks. Use the shared review-loop workflow above to collect,
+verify, and respond to feedback.
+
 ## Where to look deeper
 
 This guide links rather than duplicates; these documents carry the detail:
@@ -241,8 +265,10 @@ all reviewer and bot feedback with
 (`--include-author --include-self`), then verify, fix and reply with
 [receive-feedback](.agents/skills/receive-feedback/SKILL.md) and
 [respond-pr-feedback](.agents/skills/respond-pr-feedback/SKILL.md). Report merge
-readiness only when that review succeeded, its findings are settled, and required
-CI covers the latest PR HEAD. The workflow stops before merging.
+readiness only when the [merge gate](#merge-gate) passes on the latest PR HEAD:
+every check succeeded, the Daydream Cloud review completed successfully with its
+findings settled, and every review thread is resolved. The workflow stops before
+merging.
 
 For a curated simplification, use
 [publish-improve-finding](.agents/skills/publish-improve-finding/SKILL.md) to capture

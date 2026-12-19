@@ -43,6 +43,7 @@ do not claim a check ran. Unresolved applicable items stay unchecked and block r
 
 - [ ] Repository PR template followed and every required section completed
 - [ ] Root and workflow gate `make check` completed successfully
+- [ ] All checks on the latest PR HEAD pass, including `Daydream Code Review`, and all review findings/threads are resolved (keep unchecked until verified; record evidence in Test Plan)
 - [ ] Run `$test-audit` on all test files created or updated in this PR (N/A if no test files changed)
 - [ ] Documentation updated (if applicable)
 - [ ] Semantic Versioning compatibility impact stated in the PR (or N/A with a reason)
