@@ -165,13 +165,18 @@ def _captured_batches(tmp_path: Path, name: str, diff: str, files: list[str],
     return inputs, inputs.batches([target.target_id for target in inputs.targets], graph)
 
 
+def _lf_lines(text: str) -> list[str]:
+    lines = text.split("\n")
+    return [line + "\n" for line in lines[:-1]] + ([lines[-1]] if lines[-1] else [])
+
+
 def _chunk_payload(text: str) -> list[str]:
-    lines = text.splitlines(keepends=True)
+    lines = _lf_lines(text)
     return lines[next(i for i, line in enumerate(lines) if line.startswith("@@ ")) + 1:]
 
 
-def _assert_chunk_target(target: ReviewTarget, text: str, path: str) -> None:
-    lines = text.splitlines(keepends=True)
+def _assert_chunk_target(target: ReviewTarget, text: str, path: str, *, limit: int = TARGET_MAX_BYTES) -> None:
+    lines = _lf_lines(text)
     start = next(i for i, line in enumerate(lines) if line.startswith("@@ "))
     match = HUNK_HEADER.match(lines[start])
     assert match is not None
@@ -179,11 +184,13 @@ def _assert_chunk_target(target: ReviewTarget, text: str, path: str) -> None:
     assert target.file == path
     assert target.target_id.startswith("part:")
     payload = lines[start + 1:]
-    assert sum(len(line.encode()) for line in payload) <= TARGET_MAX_BYTES
+    assert sum(len(line.encode()) for line in payload) <= limit
     header = (int(match[1]), int(match[2] or 1), int(match[3]), int(match[4] or 1))
     assert header == (target.old_start, target.old_count, target.new_start, target.new_count)
-    assert (sum(line[:1] in {"-", " "} for line in payload),
-            sum(line[:1] in {"+", " "} for line in payload)) == (target.old_count, target.new_count)
+    stripped = [line.removesuffix("\n") for line in payload]
+    assert (sum(line[:1] in {"-", " ", ""} for line in stripped),
+            sum(line[:1] in {"+", " ", ""} for line in stripped)) == (
+                target.old_count, target.new_count)
 
 
 def _assert_contiguous_refs(chunks: list[tuple[ReviewTarget, str]], old_total: int, new_total: int) -> None:
@@ -235,16 +242,58 @@ def test_oversized_hunks_chunk_into_bounded_targets() -> None:
 
 
 def test_chunk_headers_track_zero_count_line_positions(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(review_stage_inputs, "TARGET_MAX_BYTES", 20)
+    monkeypatch.setattr(review_stage_inputs, "TARGET_MAX_BYTES", 30)
+    payload = [
+        " ctx = 1\n", "-old_line = 1\n", "-old_line = 2\n",
+        "+new_line = 1\n", "+new_line = 2\n", " ctx = 2\n",
+    ]
     diff = ("diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n"
-            "@@ -10,3 +20,3 @@\n ctx = 1\n-old_line = 1\n+new_line = 1\n")
+            f"@@ -10,4 +20,4 @@\n{''.join(payload)}")
     targets = plan_targets(diff, ["f.py"])
     assert all(isinstance(target, HunkTarget) for target, _ in targets)
+    headers = [(target.old_start, target.old_count, target.new_start, target.new_count)
+               for target, _ in targets if isinstance(target, HunkTarget)]
+    assert headers == [(10, 2, 20, 1), (12, 1, 20, 0), (12, 0, 21, 1), (13, 1, 22, 2)]
+    assert [line for _, text in targets for line in _chunk_payload(text)] == payload
+    assert (sum(header[1] for header in headers), sum(header[3] for header in headers)) == (4, 4)
+
+
+def test_chunking_splits_lf_only_and_counts_unprefixed_empty_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(review_stage_inputs, "TARGET_MAX_BYTES", 70)
+    payload = [
+        " context before\n",
+        "\n",
+        "-removed\u2028-again\n",
+        "+added \u2028+part\u2029-part\r part\f+part\n",
+        " context after\n",
+    ]
+    diff = ("diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n"
+            f"@@ -10,4 +20,4 @@\n{''.join(payload)}")
+    chunks = [(target, text) for target, text in plan_targets(diff, ["f.py"]) if isinstance(target, HunkTarget)]
+    assert len(chunks) == 2
+    for target, text in chunks:
+        _assert_chunk_target(target, text, "f.py", limit=70)
+        assert any(line[:1] in {"-", "+"} for line in _chunk_payload(text))
+    assert [line for _, text in chunks for line in _chunk_payload(text)] == payload
     assert [(target.old_start, target.old_count, target.new_start, target.new_count)
-            for target, _ in targets if isinstance(target, HunkTarget)] == [
-                (10, 1, 20, 1), (11, 1, 20, 0), (11, 0, 21, 1)]
-    assert [line for _, text in targets for line in _chunk_payload(text)] == [
-        " ctx = 1\n", "-old_line = 1\n", "+new_line = 1\n"]
+            for target, _ in chunks] == [(10, 3, 20, 2), (13, 1, 22, 2)]
+    assert (sum(target.old_count for target, _ in chunks),
+            sum(target.new_count for target, _ in chunks)) == (4, 4)
+
+
+def test_chunking_never_emits_context_only_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(review_stage_inputs, "TARGET_MAX_BYTES", 50)
+    payload = [" " + "c" * 18 + "\n", "-" + "r" * 18 + "\n", "+" + "a" * 18 + "\n"]
+    diff = ("diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n"
+            f"@@ -1,2 +1,2 @@\n{''.join(payload)}")
+    chunks = [(target, text) for target, text in plan_targets(diff, ["f.py"]) if isinstance(target, HunkTarget)]
+    assert len(chunks) == 2
+    for target, text in chunks:
+        _assert_chunk_target(target, text, "f.py", limit=50)
+        assert any(line[:1] in {"-", "+"} for line in _chunk_payload(text))
+    assert [line for _, text in chunks for line in _chunk_payload(text)] == payload
+    assert (sum(target.old_count for target, _ in chunks),
+            sum(target.new_count for target, _ in chunks)) == (2, 2)
 
 
 _LARGE_PROD = {
@@ -257,19 +306,28 @@ _LARGE_TEST_LINES = [
 
 
 def test_batches_cap_diff_and_isolate_oversized_test_files(tmp_path: Path) -> None:
-    files = [*_LARGE_PROD, "tests/test_big.py"]
-    diff = "".join(_new_file_diff(name, lines)
-                   for name, lines in {**_LARGE_PROD, "tests/test_big.py": _LARGE_TEST_LINES}.items())
-    inputs, batches = _captured_batches(tmp_path, "large.patch", diff, files, {"tests/test_big.py": {"src/m0.py"}})
+    files = [*_LARGE_PROD, "tests/test_big.py", "zzzz.py"]
+    diff = "".join(_new_file_diff(name, lines) for name, lines in {
+        **_LARGE_PROD, "tests/test_big.py": _LARGE_TEST_LINES, "zzzz.py": ["VALUE = 1"],
+    }.items())
+    inputs, batches = _captured_batches(tmp_path, "large.patch", diff, files, {
+        "tests/test_big.py": {"src/m0.py", "zzzz.py"},
+    })
     target_files = {target.target_id: target.file for target in inputs.targets}
     assert sorted(tid for batch in batches for tid in batch) == sorted(target_files)
     assert all(len(batch) <= 4 for batch in batches)
     assert max(sum(len(inputs.diffs[tid].encode()) for tid in batch) for batch in batches) <= BATCH_MAX_BYTES
     test_targets = {tid for tid, path in target_files.items() if path == "tests/test_big.py"}
     test_batches = [batch for batch in batches if set(batch) & test_targets]
+    prod_targets = set(target_files) - test_targets
+    prod_batches = [batch for batch in batches if not set(batch) & test_targets]
     assert len(test_targets) >= 2
     assert len(test_batches) >= 2
     assert all(set(batch) <= test_targets for batch in test_batches)
+    assert all(set(batch) <= prod_targets for batch in prod_batches)
+    assert (len(batches), len(prod_batches)) == (4, 2)
+    anchored = next(batch for batch in prod_batches if "src/m0.py" in batch)
+    assert {"src/m0.py", "zzzz.py"} <= set(anchored)
     small_diff = (_new_file_diff("src/small.py", ["VALUE = 1"])
                   + _new_file_diff("tests/test_small.py", ["def test_small():", "    assert True"]))
     small_inputs, small_batches = _captured_batches(

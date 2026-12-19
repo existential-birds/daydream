@@ -112,11 +112,26 @@ class StageInputs:
         batches: list[list[str]] = []
         for unit in _components([by_id[target_id] for target_id in target_ids], graph):
             for target_id in unit:
-                candidate = [*batches[-1], target_id] if batches else []
-                if not candidate or not self._fits_batch(candidate, by_id=by_id, isolated=isolated):
-                    batches.append([])
-                batches[-1].append(target_id)
+                batch = self._batch_for(target_id, batches, by_id=by_id, isolated=isolated)
+                if batch is None:
+                    batches.append([target_id])
+                else:
+                    batch.append(target_id)
         return [tuple(batch) for batch in batches]
+
+    def _batch_for(
+        self, target_id: str, batches: list[list[str]], *, by_id: Mapping[str, ReviewTarget],
+        isolated: frozenset[str],
+    ) -> list[str] | None:
+        if not batches:
+            return None
+        batch: list[str] | None = batches[-1]
+        if not is_test_path(by_id[target_id].file) and not isolated.isdisjoint(batches[-1]):
+            batch = next((item for item in reversed(batches)
+                          if isolated.isdisjoint(item)), None)
+        if batch is not None and self._fits_batch([*batch, target_id], by_id=by_id, isolated=isolated):
+            return batch
+        return None
 
     def _isolated_test_targets(self) -> frozenset[str]:
         sizes: dict[str, int] = {}
