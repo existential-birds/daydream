@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from daydream import clock, retry
+from daydream import clock, config, retry
 from daydream.agent import run_agent
 from daydream.backends import AgentEvent, Backend, BackendExecutionInput, ResultEvent, TextEvent
 from daydream.backends.pi import PiBackend, PiError
@@ -27,6 +27,7 @@ from tests.harness.fake_clock import FakeClock, patch_retry_sleep
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
     from unittest.mock import MagicMock
 
@@ -280,3 +281,41 @@ async def test_retry_backoff_recording_failure_never_interrupts_recovery(
     else:
         assert len([event for event in recorder.phase_event_summaries()
                     if event.get("event") == "retry_backoff"]) == 1
+
+
+@pytest.mark.parametrize("broken", ["recorder", "trace"])
+async def test_outage_circuit_observation_isolates_recorder_and_trace_failures(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, broken: str,
+) -> None:
+    """A failing recorder or trace callback never suppresses the other circuit observer."""
+    recorder = make_recorder(tmp_path)
+    run_context = RunContext(InteractionPolicy(interactive=False))
+    trace_events: list[tuple[str, dict[str, object]]] = []
+
+    def broken_record(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("observation sink failed")
+
+    def healthy_trace(name: str, attrs: Mapping[str, object]) -> None:
+        trace_events.append((name, dict(attrs)))
+
+    token = TRACE_EVENT.set(healthy_trace if broken == "recorder" else broken_record)
+    if broken == "recorder":
+        monkeypatch.setattr(recorder, "emit_phase_event", broken_record)
+    try:
+        async with recorder:
+            threshold = config.RETRY_CIRCUIT_FAILURE_THRESHOLD
+            assert not any(run_context.outage_circuit.record_failure(float(now))
+                           for now in range(threshold - 1))
+            assert run_context.outage_circuit.record_failure(float(threshold)) is True
+    finally:
+        TRACE_EVENT.reset(token)
+    expected = {"transition": "opened", "failures": config.RETRY_CIRCUIT_FAILURE_THRESHOLD}
+    circuit_events = [event for event in recorder.phase_event_summaries()
+                      if event.get("event") == "outage_circuit"]
+    if broken == "recorder":
+        assert trace_events == [("daydream.outage_circuit", {
+            f"daydream.outage_circuit.{key}": value for key, value in expected.items()})]
+        assert circuit_events == []
+    else:
+        assert trace_events == []
+        assert [event["metadata"] for event in circuit_events] == [expected]

@@ -1561,7 +1561,10 @@ async def test_one_shot_generation_metadata_on_success(tmp_path: Path) -> None:
         usage={"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.0042},
         extra={"upstream_provider": "ReportedProvider"},
     )
-    events, _, _ = await _run_backend(tmp_path, _config(httpx.MockTransport(lambda _req: response)))
+    events, binding, backend = await _run_backend(tmp_path, _config(httpx.MockTransport(lambda _req: response)))
+    assert (binding.accepted, binding.native_settled) == (True, True)
+    assert backend.take_escalation_reason(binding) is None
+    assert not [ev for ev in events if isinstance(ev, DiagnosticEvent)]
     usage = next(ev for ev in events if isinstance(ev, UsageEvent))
     assert (usage.cost_usd, usage.cost_source) == (0.0042, "reported")
     turn_end = next(ev for ev in events if isinstance(ev, TurnEndEvent))

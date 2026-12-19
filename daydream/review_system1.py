@@ -315,9 +315,14 @@ def _historical_hint(outcomes: Mapping[str, DecisionOutcome]) -> dict[str, JsonV
         for name, p in scores.items()}}
 
 
-def _emit_fallback_warning(outcome: DecisionOutcome) -> None:
+def _emit_prefetch_warning(outcome: DecisionOutcome, answer_key: str) -> None:
     if isinstance(outcome, FallbackError):
-        emit_diagnostic_warning(DaydreamPhase.REVIEW, "system1", f"system1_{outcome.reason}")
+        code = f"system1_{outcome.reason}"
+    elif (decided := usable(outcome)) is None or decided.noul(answer_key) is None:
+        code = "no_usable_answer"
+    else:
+        return
+    emit_diagnostic_warning(DaydreamPhase.REVIEW, "system1", code)
 
 
 async def prepare_review_prefetch_hints(
@@ -343,11 +348,11 @@ async def prepare_review_prefetch_hints(
     outcomes = iter(await client.evaluate_many(items, session_id=session_id, purpose="prefetch"))
     historical_outcomes = {name: next(outcomes) for name in historical}
     for outcome in historical_outcomes.values():
-        _emit_fallback_warning(outcome)
+        _emit_prefetch_warning(outcome, "substantive_intent")
     historical_hint = _historical_hint(historical_outcomes)
     ranked: dict[int, list[tuple[float, float, SupportingCandidate]]] = {}
     for (idx, candidate), outcome in zip(slots, outcomes, strict=True):
-        _emit_fallback_warning(outcome)
+        _emit_prefetch_warning(outcome, "relevant_to_diff")
         decided = usable(outcome)
         if decided and (p := decided.noul("relevant_to_diff")) is not None and p >= SUPPORTING_RELEVANCE_THRESHOLD:
             score = decided.score("relevance_score")

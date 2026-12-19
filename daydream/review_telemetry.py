@@ -194,7 +194,7 @@ def _one_shot_summary(sealed: SealedReview) -> dict[str, object]:
     raw_reasons = raw.get("by_reason")
     if isinstance(raw_reasons, dict):
         for reason, count in raw_reasons.items():
-            bounded = reason if reason in _ESCALATION_REASON_SET else "other"
+            bounded = bounded_escalation_reason(reason)
             observed = _nonneg_int(count)
             if observed is not None:
                 by_reason[bounded] = by_reason.get(bounded, 0) + observed

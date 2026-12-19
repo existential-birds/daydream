@@ -106,11 +106,12 @@ class RunContext:
         metadata = event.metadata()
         phase = _attempt_phase.get()
         phase = phase if isinstance(phase, DaydreamPhase) else DaydreamPhase.REVIEW
-        with suppress(Exception):
-            if (recorder := get_current_recorder()) is not None:
+        if (recorder := get_current_recorder()) is not None:
+            with suppress(Exception):
                 recorder.emit_phase_event(phase, "outage_circuit", scope_id=recorder.next_id("event"),
                                           metadata=metadata)
-            if (record := TRACE_EVENT.get()) is not None:
+        if (record := TRACE_EVENT.get()) is not None:
+            with suppress(Exception):
                 record("daydream.outage_circuit",
                        {f"daydream.outage_circuit.{key}": value for key, value in metadata.items()})
 

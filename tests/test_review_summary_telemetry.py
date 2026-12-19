@@ -429,10 +429,22 @@ def _judge(
 
 
 def _assert_enrichment_warnings(
-    recorder: EvidenceRecorder, traces: list[tuple[str, dict[str, object]]], caplog_text: str, secret: str,
+    recorder: EvidenceRecorder, traces: list[tuple[str, dict[str, object]]],
+    caplog: pytest.LogCaptureFixture, secret: str,
 ) -> None:
-    assert secret not in caplog_text
-    assert "x" * 600 not in caplog_text
+    assert secret not in caplog.text
+    assert "x" * 600 not in caplog.text
+    records = [record for record in caplog.records if record.name == "daydream.review_enrichments"]
+    assert all(record.levelname == "WARNING" for record in records)
+    messages = [record.getMessage() for record in records]
+    stage_failures = [message for message in messages
+                      if " failed (" in message and "judge failed (" not in message]
+    judge_failures = [message for message in messages if "judge failed (" in message]
+    no_usable = [message for message in messages if "returned no usable answer" in message]
+    assert (len(messages), len(stage_failures), len(judge_failures), len(no_usable)) == (11, 3, 6, 2)
+    assert all("enrichment failed TOKEN=[REDACTED_ENV_VAR]" in message for message in stage_failures)
+    assert all("judge failed TOKEN=[REDACTED_ENV_VAR]" in message for message in judge_failures)
+    assert all(len(message) < 600 for message in stage_failures + judge_failures)
     events = [cast("dict[str, Any]", event) for event in recorder.phase_event_summaries()
               if event["event"] == "diagnostic_warning"]
     expected = [
@@ -512,7 +524,7 @@ async def test_enrichment_warnings_are_bounded_redacted_and_emitted(
                     failed) is failed
     finally:
         TRACE_EVENT.reset(token)
-    _assert_enrichment_warnings(recorder, traces, caplog.text, secret)
+    _assert_enrichment_warnings(recorder, traces, caplog, secret)
 
 
 def test_one_shot_settings_break_down_escalations_by_bounded_reason() -> None:
