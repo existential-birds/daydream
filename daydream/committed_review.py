@@ -1,5 +1,4 @@
 """Embedder entry: review captured source on its own workspace, session, recorder and backends.
-
 Contract and limits: docs/runtime.md#committed-review-requestresult."""
 from __future__ import annotations
 
@@ -91,11 +90,10 @@ class HostedReviewPolicy(_HostedPolicyOverrides):
 
     def resolve(self, source: Path) -> tuple[str, dict[HostedPhase, ResolvedHostedPhase]]:
         """Validate authority, roots, phase overrides and registry before source preparation."""
-        pi_hosted.validate_hosted_policy(
-            trusted_prepared_source=self.trusted_prepared_source, backend=self.backend,
-            profile_valid=isinstance(self.profile, ResolvedProfile),
-            telemetry_valid=isinstance(self.telemetry, RunTelemetryIdentity | None),
-            roots=(source, self.agent_dir, self.output_dir, self.private_base))
+        pi_hosted.validate_hosted_policy(trusted_prepared_source=self.trusted_prepared_source, backend=self.backend,
+                                         profile_valid=isinstance(self.profile, ResolvedProfile),
+                                         telemetry_valid=isinstance(self.telemetry, RunTelemetryIdentity | None),
+                                         roots=(source, self.agent_dir, self.output_dir, self.private_base))
         thinking = pi_hosted.resolve_hosted_thinking(self.thinking, self.environment)
         resolved = pi_hosted.resolve_hosted_phases(provider=self.provider, model=self.model, thinking=thinking,
                                                    overrides=self.phases)
@@ -137,10 +135,12 @@ async def run_committed_review(request: CommittedReviewRequest) -> CommittedRevi
     guidance = validate_review_guidance(request.operator_instructions, request.repository_rules)
     acceleration = validate_acceleration(request.precompiled_context, request.prior_decisions, request.one_shot)
     hosted = request.hosted_policy
+    if hosted is not None and not isinstance(hosted.telemetry, RunTelemetryIdentity | None):
+        raise UnsupportedHostedPolicy("Hosted review telemetry must be a RunTelemetryIdentity or None")
     telemetry = effective_telemetry(None if hosted is None else hosted.telemetry, request.spec.evidence.telemetry)
     observability = request.spec.evidence.observability
-    async with trace_run(resolve_observability_config() if observability is None else observability,
-                         resolve_run_context().hooks.trace_exporters, flow="committed-review",
+    trace_config = resolve_observability_config() if observability is None else observability
+    async with trace_run(trace_config, resolve_run_context().hooks.trace_exporters, flow="committed-review",
                          telemetry=telemetry) as run:
         result = await _review_request(request, started=started, guidance=guidance, acceleration=acceleration)
         # As the deep flow's exit: failed analysis or uninstalled output fails the run.

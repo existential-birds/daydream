@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 REASONING_EFFORTS: frozenset[str] = frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max"})
 _REASONING_EFFORT_WIRE: dict[str, str] = {"off": "none", "max": "xhigh"}
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_MAX_TOKEN_COUNT = 2**63 - 1
 
 
 def require_nonblank(value: object, name: str) -> None:
@@ -93,7 +94,7 @@ def validate_headers(headers: object) -> MappingProxyType[str, str]:
 
 
 def nonneg_int(value: object) -> int | None:
-    return value if type(value) is int and value >= 0 else None
+    return value if type(value) is int and 0 <= value <= _MAX_TOKEN_COUNT else None
 
 
 def nested_int(mapping: dict[str, object], outer: str, inner: str) -> int | None:

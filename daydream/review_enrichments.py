@@ -26,6 +26,7 @@ from daydream import (
     review_enrichment_models as em,
 )
 from daydream.backends.pi_hosted import HOSTED_PI_SUBMISSION_TOOLS
+from daydream.config import system1_flag_enabled
 from daydream.diagnostics import has_unicode_controls
 from daydream.diff_parser import diff_file_stats, parse_diff
 from daydream.evidence.lifecycle import maybe_fork, phase_scope
@@ -298,6 +299,8 @@ class Enrichments:
         """System 1 when enabled, else the reviewer model; returns ``failed`` on failure or ``None`` if unavailable."""
         flag = f"DAYDREAM_SYSTEM1_SCORE_{judge.label.upper()}"
         client = resolve_system1_client(self.env, flag=flag) if judge.system1_field else None
+        if client is None and judge.system1_field and system1_flag_enabled(self.env, flag):
+            _warn_judge(judge.label, judge.phase, "system1_missing_api_key")
         if client is not None and (scored := await self._system1(judge, client)) is not None:
             return scored
         if judge.backend is None:

@@ -146,6 +146,22 @@ def test_system1_config_environment_parsing_and_validation(caplog: pytest.LogCap
             invalid()
 
 
+def test_system1_config_malformed_bool_flags_warn_and_use_default(caplog: pytest.LogCaptureFixture) -> None:
+    """Malformed boolean env values log one bounded warning each and fall back to their false default."""
+    env = {"DAYDREAM_SYSTEM1_ENABLED": "maybe", "DAYDREAM_SYSTEM1_ZDR": " typo ",
+           "DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL": "2", "DAYDREAM_SYSTEM1_GATE_CROSS_ASSIGNMENT": "  ",
+           "DAYDREAM_SYSTEM1_FAST_REJECT_CLAIMS": "off"}
+    with caplog.at_level("WARNING", logger="daydream.system1_config"):
+        config = s1.System1Config.from_environment(env)
+    assert config == s1.System1Config()
+    messages = [record.getMessage() for record in caplog.records if record.name == "daydream.system1_config"]
+    assert sorted(messages) == sorted([
+        "daydream system1: invalid DAYDREAM_SYSTEM1_ENABLED='maybe' — using its default",
+        "daydream system1: invalid DAYDREAM_SYSTEM1_ZDR='typo' — using its default",
+        "daydream system1: invalid DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL='2' — using its default",
+    ])
+
+
 async def test_openrouter_decisions_wire_roundtrip_and_recorder_billing(tmp_path: Path) -> None:
     """Wire payload matches OpenRouter /api/alpha/decisions, parses every primitive and refusal, and bills."""
     captured: list[httpx.Request] = []
@@ -1098,6 +1114,18 @@ async def test_committed_review_system1_standalone_scorers_and_reviewer_fallback
             sealed["risk"]["level"], sealed["risk"]["scorer"]) == (
         ["confidence", "risk"], 2, 1, model_scorer, "critical", model_scorer)
     assert not {"system1_confidence", "system1_risk"} & sealed["settings"].keys()
+    # Enabled standalone scorers without a key warn once per scorer and still fall back to the reviewer model.
+    monkeypatch.delenv("OPENROUTER_API_KEY")
+    sealed, judged = await review(0.02, confidence={"score": 1}, risk={"level": "high"})
+    assert (judged, requests, sealed["confidence"]["score"], sealed["confidence"]["scorer"],
+            sealed["risk"]["level"], sealed["risk"]["scorer"]) == (
+        ["confidence", "risk"], [], 1, model_scorer, "high", model_scorer)
+    events = _trajectory(workspaces_root, sealed["run_id"])["extra"]["phase_events"]
+    assert [(event["phase"], event["metadata"]) for event in events
+            if event["event"] == "diagnostic_warning"
+            and event["metadata"].get("code") == "system1_missing_api_key"] == [
+        ("challenge", {"component": "confidence", "code": "system1_missing_api_key"}),
+        ("challenge", {"component": "risk", "code": "system1_missing_api_key"})]
 
 
 _DECOMPOSED_TARGETS = {

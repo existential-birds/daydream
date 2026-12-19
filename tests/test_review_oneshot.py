@@ -1555,6 +1555,41 @@ async def test_one_shot_unpriced_invalid_cost_has_no_cost(tmp_path: Path, cost: 
     assert (usage_event.cost_usd, usage_event.cost_source) == (None, None)
 
 
+@pytest.mark.parametrize(("model", "cost", "expected"), [
+    (_MODEL, None, None),
+    (_MODEL, 0.0042, (0.0042, "reported")),
+    ("unpriced-custom-model", None, None),
+    ("unpriced-custom-model", 0.0042, (0.0042, "reported")),
+], ids=["priced-no-cost", "priced-reported", "unpriced-no-cost", "unpriced-reported"])
+async def test_one_shot_huge_token_counts_are_bounded_without_aborting_submission(
+    tmp_path: Path, model: str, cost: float | None, expected: tuple[float, str] | None,
+) -> None:
+    """Out-of-range token counts become unavailable instead of overflowing priced cost estimation."""
+    huge = 10**400
+    usage: dict[str, object] = {
+        "prompt_tokens": huge, "completion_tokens": huge,
+        "prompt_tokens_details": {"cached_tokens": huge},
+        "completion_tokens_details": {"reasoning_tokens": huge},
+    }
+    if cost is not None:
+        usage["cost"] = cost
+    payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
+    config = OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model=model,
+        transport=httpx.MockTransport(lambda _req: _chat_response(payload, model=model, usage=usage)))
+    events, binding, _ = await _run_backend(tmp_path, config)
+    assert binding.accepted is True
+    usage_events = [event for event in events if isinstance(event, UsageEvent)]
+    if expected is None:
+        assert usage_events == []
+    else:
+        assert len(usage_events) == 1
+        event = usage_events[0]
+        assert (event.cost_usd, event.cost_source) == expected
+        assert (event.usage.input_tokens, event.usage.output_tokens, event.usage.cached_tokens,
+                event.usage.reasoning_tokens) == (None, None, None, None)
+
+
 async def test_one_shot_generation_metadata_on_success(tmp_path: Path) -> None:
     secret = "sk-generation-secret-123456"
     response = _chat_response(

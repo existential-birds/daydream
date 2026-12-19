@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import Field, StringConstraints, ValidationError
 
-from daydream.config import DEFAULT_SYSTEM1_MODEL, system1_flag_enabled
+from daydream.config import DEFAULT_SYSTEM1_MODEL
 from daydream.repo_config import Positive, StrictModel, Timeout
 
 if TYPE_CHECKING:
@@ -71,6 +71,17 @@ class FastTierConfig(StrictModel):
 # Environment names that do not follow ``<prefix><FIELD>``; ``None`` means not environment-settable.
 _ENV_NAMES: Mapping[str, str | None] = {"api_key": "OPENROUTER_API_KEY", "max_request_tokens": None,
                                         "max_question_tokens": None}
+_TRUE_FLAG_TOKENS = frozenset({"1", "true", "yes", "on"})
+_FALSE_FLAG_TOKENS = frozenset({"0", "false", "no", "off"})
+
+
+def _bool_from_env(env_var: str, raw: str) -> bool:
+    token = raw.strip().lower()
+    if token in _TRUE_FLAG_TOKENS:
+        return True
+    if token and token not in _FALSE_FLAG_TOKENS:
+        logger.warning("daydream system1: invalid %s=%r — using its default", env_var, raw.strip())
+    return False
 
 
 def _section_from_env[M: StrictModel](cls: type[M], source: Mapping[str, str], prefix: str) -> M:
@@ -79,7 +90,7 @@ def _section_from_env[M: StrictModel](cls: type[M], source: Mapping[str, str], p
         if (env_var := _ENV_NAMES.get(name, f"{prefix}{name.upper()}")) is None:
             continue
         if info.annotation is bool:
-            values[name] = system1_flag_enabled(source, env_var)
+            values[name] = _bool_from_env(env_var, source.get(env_var, ""))
         elif raw := source.get(env_var, "").strip():
             try:
                 parsed = cls.model_validate_strings({name: raw.lower() if name == "data_collection" else raw},

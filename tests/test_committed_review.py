@@ -1262,6 +1262,15 @@ def _assert_default_hosted_phases(value: dict[str, Any], result: CommittedReview
             {call["backend"].reasoning_effort for call in reviewer.calls}) == (expected, expected, {"high"})
 
 
+async def _assert_malformed_hosted_telemetry_refused(
+    request: CommittedReviewRequest, conflict: RunSpec, operator_policy: HostedReviewPolicy,
+) -> None:
+    malformed = replace(operator_policy, telemetry=cast("Any", {"trace_id": "not-a-telemetry-identity"}))
+    with pytest.raises(UnsupportedHostedPolicy,
+                       match="Hosted review telemetry must be a RunTelemetryIdentity or None"):
+        await run_committed_review(replace(request, spec=conflict, hosted_policy=malformed))
+
+
 @pytest.mark.parametrize("mode", ["complete", "caller-change", "interrupted"])
 async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy, mode: str,
@@ -1291,6 +1300,7 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
             telemetry=RunTelemetryIdentity(attempt_id="other-attempt")))
         with pytest.raises(ValueError, match="conflicting telemetry"):
             await run_committed_review(replace(request, spec=conflict))
+        await _assert_malformed_hosted_telemetry_refused(request, conflict, operator_policy)
     result = await run_committed_review(request)
     value = sealed_of(result)
     assert ({Path(call["cwd"]) for call in reviewer.calls}, list(operator_policy.private_base.rglob("*.py")),

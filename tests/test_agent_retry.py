@@ -74,7 +74,9 @@ def _assert_bounded_retry_telemetry(
                               for key in _CIRCUIT_SHAPES[str(attrs["daydream.outage_circuit.transition"])]}
                for attrs in circuit_spans)
     backoff_spans = [attrs for name, attrs in span_events if name == "daydream.retry.backoff"]
-    assert [attrs["daydream.retry.delay_s"] for attrs in backoff_spans] == [1.0, 2.0, 4.0, 1.0]
+    assert [(attrs["daydream.retry.delay_s"], attrs["daydream.retry.attempt"], attrs["daydream.retry.failure_class"])
+            for attrs in backoff_spans] == [
+        (meta["delay_s"], meta["attempt"], meta["failure_class"]) for meta in backoffs]
     assert all(set(attrs) == {"daydream.retry.delay_s", "daydream.retry.attempt", "daydream.retry.failure_class"}
                for attrs in backoff_spans)
     encoded = json.dumps([circuit_events, backoffs, circuit_spans, backoff_spans])

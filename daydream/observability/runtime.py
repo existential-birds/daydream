@@ -33,7 +33,7 @@ from daydream.observability.config import ObservabilityConfig, ObservabilityErro
 from daydream.redaction import environment_secrets, redact
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
     from types import TracebackType
 
     from pydantic import JsonValue
@@ -78,14 +78,6 @@ class _TelemetryIdGenerator(IdGenerator):
 _GENERATION_KEYS = ("ttft_ns", "upstream_provider", "response_status")
 
 
-def _generation_entry(step: JsonObject) -> JsonObject | None:
-    extra = step.get("extra")
-    if step.get("source") != "agent" or not isinstance(extra, dict):
-        return None
-    entry = extra.get("generation")
-    return entry if isinstance(entry, dict) else None
-
-
 def _ttft_fallback(attempt: AttemptAccumulator) -> int | None:
     observed = getattr(attempt, "ttft_ns", ())
     return valid_ttft_ns(observed[-1]) if isinstance(observed, (list, tuple)) and observed else None
@@ -95,25 +87,17 @@ def _generation_value(key: str, value: JsonValue) -> JsonValue:
     return valid_ttft_ns(value) if key == "ttft_ns" else value
 
 
-def _add_generation(generation: JsonObject, entry: JsonObject, *, overwrite: bool) -> None:
+def _add_generation(generation: JsonObject, entry: JsonObject) -> None:
     for key in _GENERATION_KEYS:
         value = _generation_value(key, entry.get(key))
-        if value is not None and (overwrite or key not in generation):
+        if value is not None:
             generation[key] = value
-
-
-def _generation_from_steps(steps: Iterable[JsonObject]) -> JsonObject:
-    generation: JsonObject = {}
-    for step in steps:
-        if (entry := _generation_entry(step)) is not None:
-            _add_generation(generation, entry, overwrite=False)
-    return generation
 
 
 def last_generation(attempt: AttemptAccumulator) -> JsonObject:
     """The last observed non-null value of each exported generation field across agent turns."""
-    generation = _generation_from_steps(reversed(attempt.steps))
-    _add_generation(generation, attempt.generation, overwrite=True)
+    generation: JsonObject = {}
+    _add_generation(generation, attempt.generation)
     if (fallback := _ttft_fallback(attempt)) is not None:
         generation["ttft_ns"] = fallback
     return generation
