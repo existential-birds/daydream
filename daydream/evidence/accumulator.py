@@ -11,7 +11,6 @@ from __future__ import annotations
 import copy
 import time
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import anyio
@@ -32,6 +31,7 @@ from daydream.backends import (
 from daydream.backends.driver import StagedRequestEvent
 from daydream.evidence.models import GENERIC_MODEL_LABELS, JsonObject, RequestContextRecord, TraceSink, UsageLedger
 from daydream.evidence.steps import (
+    InFlight,
     Turn,
     diagnostic_record,
     fold_subsets,
@@ -45,6 +45,7 @@ from daydream.evidence.steps import (
     step_metrics,
     tool_result,
     valid_duration_ms,
+    valid_ttft_ns,
     with_result,
 )
 from daydream.redaction import redact
@@ -63,17 +64,6 @@ _console = ui.create_console()
 _BILLED = ("prompt", "completion", "cached", "cost")
 _USAGE = (("prompt", "input_tokens"), ("completion", "output_tokens"), ("cached", "cached_tokens"),
           ("reasoning", "reasoning_tokens"), ("cache_creation", "cache_creation_tokens"))
-
-
-@dataclass
-class _InFlight:
-    """A started tool: its open turn, or the index of the step that turn closed into."""
-
-    turn: Turn | None
-    span: object
-    started_at: str
-    started_ns: int  # monotonic clock at start: the fallback duration
-    closed_index: int = -1
 
 
 class AttemptAccumulator:
@@ -97,11 +87,12 @@ class AttemptAccumulator:
         self.total: UsageEvent | None = None
         self.message_usage: list[UsageEvent] = []
         self.turn_durations_ms: list[float] = []
+        self.ttft_ns: list[int] = []
         self.models: list[str] = []
         self.providers: list[str] = []
         self.finish_reason: str | None = None
         self._turn: Turn | None = None
-        self._in_flight: dict[str, _InFlight] = {}
+        self._in_flight: dict[str, InFlight] = {}
         self._requests: list[tuple[JsonObject, RequestContextRecord | None]] = []
         self._metered: set[str] = set()
         self._step_ids = 0
@@ -211,6 +202,9 @@ class AttemptAccumulator:
     def _turn_end(self, event: TurnEndEvent) -> None:
         if (duration_ms := valid_duration_ms(event.duration_ms)) is not None:
             self.turn_durations_ms.append(duration_ms)
+        if isinstance(event.generation, dict) and (ttft_ns := valid_ttft_ns(
+                event.generation.get("ttft_ns"))) is not None:
+            self.ttft_ns.append(ttft_ns)
         if self._turn is not None:
             self._turn.extra.update({"generation_duration_ms": duration_ms, "generation": step_generation(event)})
             self._turn.extra = {key: value for key, value in self._turn.extra.items() if value is not None}
@@ -225,15 +219,16 @@ class AttemptAccumulator:
         if event.code == "pi_compaction" and self.recorder is not None:
             # The host's invocation identity wins over the diagnostic's.
             metadata = record.get("metadata")
-            self.recorder.emit_phase_event(self.phase, "compaction", metadata={
-                **(metadata if isinstance(metadata, dict) else {}), "invocation_id": self.invocation_id})
+            self.recorder.emit_phase_event(
+                self.phase, "compaction", scope_id=self.recorder.next_id("event"),
+                metadata={**(metadata if isinstance(metadata, dict) else {}), "invocation_id": self.invocation_id})
 
     def _tool_start(self, event: ToolStartEvent) -> None:
         turn = self._open()
         turn.tool_calls.append({"tool_call_id": event.id, "function_name": event.name, "arguments": event.input or {}})
         if (previous := self._in_flight.get(event.id)) is not None:
             self.sink.tool_finished(previous.span, None, "interrupted")
-        self._in_flight[event.id] = _InFlight(turn, self.sink.tool_started(event), event.timestamp,
+        self._in_flight[event.id] = InFlight(turn, self.sink.tool_started(event), event.timestamp,
                                               time.monotonic_ns())
 
     def _tool_result(self, event: ToolResultEvent) -> None:
@@ -255,10 +250,10 @@ class AttemptAccumulator:
             step["extra"] = merge_step_redaction(step.get("extra"), {"observation"}, failed=redacted.failed)
         self.steps[host.closed_index] = step
 
-    def _charge(self, values: dict[str, float | None]) -> None:
-        """Charge this attempt and its document identically."""
+    def _charge(self, values: dict[str, float | None], *, cost_source: str | None = None) -> None:
+        """Charge this attempt and its document identically, retaining observed cost provenance."""
         for ledger in (self.usage, *(() if self.recorder is None else (self.recorder.usage,))):
-            ledger.charge(self.phase.value, **values)
+            ledger.charge(self.phase.value, cost_source=cost_source, **values)
 
     def _turn_usage(self, event: UsageEvent) -> None:
         if event.message_id and event.message_id in self._metered:
@@ -276,7 +271,7 @@ class AttemptAccumulator:
         else:
             self._fold_into_last_step(lambda metrics: merge_metrics(metrics, incoming), event.model_name)
         self._note_model(event.model_name)
-        self._charge(values)
+        self._charge(values, cost_source=event.cost_source)
 
     def _total(self, event: UsageEvent) -> None:
         """Charge the positive residual of the total over this attempt's charges; unknown dimensions stay absent.
@@ -291,7 +286,7 @@ class AttemptAccumulator:
         subsets = {key: None if value is None else int(value) for key, value in counted.items()}
         self._place_total(event, {key: residual[key] for key in _BILLED}, subsets)
         self._note_model(event.model_name)
-        self._charge(residual)
+        self._charge(residual, cost_source=event.cost_source)
 
     def _place_total(self, event: UsageEvent, billed: dict[str, float | None], subsets: dict[str, int | None]) -> None:
         """Put a total's billed residual and token subsets on the open turn, a minted turn or the last step."""
@@ -383,6 +378,8 @@ class AttemptAccumulator:
         if lifecycle is not None:
             summary["backend_lifecycle"] = {**lifecycle.to_dict()}
         summary.update(copy.deepcopy(self._summary))
+        if self.ttft_ns:
+            summary["ttft_ns"] = list(self.ttft_ns)
         if self._requests:
             requests: list[JsonValue] = [entry for entry, _context in self._requests]
             summary["requests"] = redact(requests).value  # A whole-walk failure keeps the FAILED marker.

@@ -39,7 +39,7 @@ from daydream.review_result import ImmutableReviewInput, analyzed_subject
 from daydream.review_scheduler import ReviewChange, ReviewPlan
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_run_context
 from daydream.run_session import GitHubTarget, resolve_backend
-from daydream.run_spec import ModelChoice, ModelPolicy, RunSpec, RunTelemetryIdentity
+from daydream.run_spec import ModelChoice, ModelPolicy, RunSpec, RunTelemetryIdentity, effective_telemetry
 from daydream.workspace import WorkContext, WorkspaceRequest, open_workspace
 
 if TYPE_CHECKING:
@@ -136,9 +136,12 @@ async def run_committed_review(request: CommittedReviewRequest) -> CommittedRevi
         raise ValueError("local captured review requires ordinary local source, without hosted/immutable authority")
     guidance = validate_review_guidance(request.operator_instructions, request.repository_rules)
     acceleration = validate_acceleration(request.precompiled_context, request.prior_decisions, request.one_shot)
+    hosted = request.hosted_policy
+    telemetry = effective_telemetry(None if hosted is None else hosted.telemetry, request.spec.evidence.telemetry)
     observability = request.spec.evidence.observability
     async with trace_run(resolve_observability_config() if observability is None else observability,
-                         resolve_run_context().hooks.trace_exporters, flow="committed-review") as run:
+                         resolve_run_context().hooks.trace_exporters, flow="committed-review",
+                         telemetry=telemetry) as run:
         result = await _review_request(request, started=started, guidance=guidance, acceleration=acceleration)
         # As the deep flow's exit: failed analysis or uninstalled output fails the run.
         failed = not result.output_installed or result.sealed.terminal_result.analysis_state == "failed"
@@ -195,7 +198,6 @@ class _Outputs:
         if hosted is None:
             return cls(session.review_output, session.daydream_dir / "committed-review.json",
                        session.daydream_dir / "review-summary.json")
-        # The session created the hosted directory; every output there is published at finalization.
         paths = [session.register_destination(hosted.output_dir / name).write_path for name in (
             "review-output.md", "committed-review.json", "review-summary.json", "run-record.jsonl",
             partial_document_path(Path("run-record.jsonl")).name)]
@@ -240,15 +242,14 @@ class _Run:
             _refuse_external_routes(spec)
             return repo, spec, profile
         assert self._hosted_resolved is not None
-        if None not in (hosted.telemetry, spec.evidence.telemetry) and hosted.telemetry != spec.evidence.telemetry:
-            raise ValueError("conflicting telemetry identities on hosted_policy and spec.evidence")
+        telemetry = effective_telemetry(hosted.telemetry, spec.evidence.telemetry)
         thinking, resolved = self._hosted_resolved
         discovery, challenge = resolved["discovery"], resolved["challenge"]
         repo = RepoConfig(backend=hosted.backend, model=hosted.model, reasoning_effort=thinking, phases={
             "review": PhaseSettings(model=discovery.model, reasoning_effort=discovery.thinking),
             "arbiter": PhaseSettings(model=challenge.model, reasoning_effort=challenge.thinking)})
         spec = RunSpec(models=ModelChoice(backend=hosted.backend),
-                       evidence=run_spec.EvidenceOptions(telemetry=hosted.telemetry or spec.evidence.telemetry))
+                       evidence=run_spec.EvidenceOptions(telemetry=telemetry))
         return repo, spec, ResolvedProfile(deepcopy(hosted.profile.profile), "operator")
 
     async def _bind_hosted(self, hosted: HostedReviewPolicy, settings: Settings) -> None:

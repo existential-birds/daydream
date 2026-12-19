@@ -322,7 +322,8 @@ async def test_spent_challenge_exports_truthful_incomplete_coverage(
     assert (cause['code'], cause['owner'], cause['attempts']) == (
         'host_tool_budget_exhaustion', 'committed:challenge', 1)
     summary = json.loads((review.repo / '.daydream/deep/review-summary.json').read_text())
-    assert summary['counts']['claims'] == {'proposed': 2, 'confirmed': 1, 'rejected': 0, 'unresolved': 1}
+    assert summary['counts']['claims'] == {
+        'proposed': 2, 'confirmed': 1, 'rejected': 0, 'unresolved': 1, 'duplicate': 0}
     assert summary['budget_stops'] == {'host_tool_budget_exhaustion': 2}
     assert [finding['title'] for finding in exported['findings']] == [f'Route defect in {ROUTES[0]}']
     assert review.post(partial) == 0

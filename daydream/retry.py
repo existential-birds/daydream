@@ -11,16 +11,19 @@ from __future__ import annotations
 import math
 import random
 import re
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from threading import RLock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from daydream.diagnostics import exception_text
 from daydream.json_utils import extract_json
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
+
+type RetrySuppression = Literal["possibly_accepted", "fatal_error", "outage_circuit"]
 
 
 class FailureClass(StrEnum):
@@ -189,18 +192,37 @@ class HalfOpen:
     """One probe retry is in flight; others are refused until it resolves."""
 
 type CircuitState = Closed | Open | HalfOpen
+type CircuitTransition = Literal["opened", "probe", "closed", "suppressed"]
+
+
+@dataclass(frozen=True)
+class CircuitEvent:
+    """One bounded circuit transition or denied admission; never carries a timestamp."""
+
+    transition: CircuitTransition
+    failures: int | None = None
+    state: Literal["open", "half_open"] | None = None
+
+    def metadata(self) -> dict[str, str | int]:
+        """Bounded metadata shared by local evidence and span attributes."""
+        return {"transition": self.transition,
+                **({} if self.failures is None else {"failures": self.failures}),
+                **({} if self.state is None else {"state": self.state})}
 
 
 class OutageCircuit:
-    """The run's shared retry circuit; callers supply the clock."""
+    """The run's shared retry circuit; callers supply the clock and an optional observer."""
 
-    def __init__(self, *, failure_threshold: int, probe_interval_s: float) -> None:
-        self._failure_threshold, self._probe_interval_s = failure_threshold, probe_interval_s
+    def __init__(self, *, failure_threshold: int, probe_interval_s: float,
+                 observer: Callable[[CircuitEvent], None] | None = None) -> None:
+        self._failure_threshold, self._probe_interval_s, self._observer = failure_threshold, probe_interval_s, observer
         self._lock = RLock()
         self._state: CircuitState = Closed()
 
     def record_failure(self, now: float) -> bool:
         """Count a retryable failure; True when it opens or reopens the circuit (that caller's retry proceeds)."""
+        event: CircuitEvent | None = None
+        opened = False
         with self._lock:
             match self._state:
                 case Closed(failures) if failures + 1 < self._failure_threshold:
@@ -209,22 +231,41 @@ class OutageCircuit:
                     pass
                 case _:  # a threshold failure, or a failed probe, opens the circuit for a full interval
                     self._state = Open(now)
-                    return True
-            return False
+                    event = CircuitEvent("opened", failures=self._failure_threshold)
+                    opened = True
+        self._notify(event)
+        return opened
 
     def record_success(self) -> None:
+        event: CircuitEvent | None = None
         with self._lock:
+            if not isinstance(self._state, Closed):
+                event = CircuitEvent("closed")
             self._state = Closed()
+        self._notify(event)
 
     def admit_retry(self, now: float) -> tuple[bool, CircuitState]:
         """Whether a retry may dispatch, and the state the decision was made in."""
+        event: CircuitEvent | None = None
         with self._lock:
             state = self._state
             if isinstance(state, Open) and now >= state.opened_at + self._probe_interval_s:
                 self._state = state = HalfOpen()
-                return True, state
-            return isinstance(state, Closed), state
+                event, allowed = CircuitEvent("probe"), True
+            elif isinstance(state, Closed):
+                allowed = True
+            else:
+                event = CircuitEvent("suppressed", state="open" if isinstance(state, Open) else "half_open")
+                allowed = False
+        self._notify(event)
+        return allowed, state
 
     def state(self) -> CircuitState:
         with self._lock:
             return self._state
+
+    def _notify(self, event: CircuitEvent | None) -> None:
+        if event is None or self._observer is None:
+            return
+        with suppress(Exception):  # observation never changes retry decisions
+            self._observer(event)

@@ -28,8 +28,9 @@ from daydream.committed_review_prompts import (
 from daydream.context_fulfillment import FULFILL_TOTAL_MAX_BYTES, fulfill_context_need
 from daydream.evidence.models import DAYDREAM_DIRNAME, DaydreamRunFlow, run_directory, run_document_path
 from daydream.evidence.recorder import EvidenceRecorder
+from daydream.evidence.steps import step_generation
 from daydream.git.snapshot import capture_source
-from daydream.host_tools import HostToolBinding, HostToolEndpoint
+from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal, HostToolRejected
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.review_budget import BudgetLedger, ReasonCode
 from daydream.review_engine import Review
@@ -48,7 +49,7 @@ from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import commit, git, init_repo, seed_feature_branch, write_and_stage
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Mapping
     from pathlib import Path
 
     from daydream.host_tool_state import JsonObject
@@ -142,14 +143,16 @@ def _source(review: Review, file: str, side: str = "new") -> str:
     return next(opt.source_id for opt in review.targets[file].source_options if opt.side == side)
 
 
-def _chat_response(
-    content: dict[str, object] | str,
+def _chat_response(  # noqa: PLR0913 -- test response builder mirrors OpenAI chat shapes
+    content: Mapping[str, object] | str,
     *,
     status_code: int = 200,
     usage: dict[str, object] | None = None,
     finish_reason: str = "stop",
     msg_id: str = "chatcmpl-oneshot-1",
     model: str = _MODEL,
+    headers: dict[str, str] | None = None,
+    extra: dict[str, object] | None = None,
 ) -> httpx.Response:
     text = content if isinstance(content, str) else json.dumps(content)
     body: dict[str, object] = {
@@ -159,7 +162,9 @@ def _chat_response(
     }
     if usage is not None:
         body["usage"] = usage
-    return httpx.Response(status_code, json=body)
+    if extra is not None:
+        body.update(extra)
+    return httpx.Response(status_code, json=body, headers=headers)
 
 
 def _budget(limit: int = 20, wall_s: float = 60.0) -> BudgetLedger:
@@ -1471,3 +1476,272 @@ async def test_one_shot_pool_shares_lazily_and_closes_cleanly(tmp_path: Path) ->
     await pool.aclose()
     assert pool.get() is None
     await pool.aclose()
+
+
+async def _run_backend(
+    tmp_path: Path,
+    config: OneShotConfig,
+    *,
+    binding: HostToolBinding | None = None,
+    backend: OneShotHttpBackend | None = None,
+) -> tuple[list[Any], HostToolBinding, OneShotHttpBackend]:
+    """Run one discovery invocation through *backend* (or a fresh one), returning events and the binding."""
+    owned = backend is None
+    active = OneShotHttpBackend(config) if backend is None else backend
+    binding = binding if binding is not None else HostToolBinding(
+        accept=lambda value: value, deadline=clock.monotonic() + 30.0)
+    try:
+        events = [ev async for ev in active.execute(
+            tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], binding)))]
+    finally:
+        if owned:
+            await active.cancel()
+    return events, binding, active
+
+
+@pytest.mark.parametrize(("cost", "tokens", "expected_cost", "expected_source"), [
+    (0, True, 0.0, "reported"),
+    (0.0042, True, 0.0042, "reported"),
+    (2, True, 2.0, "reported"),
+    (0.25, False, 0.25, "reported"),
+    (None, True, 3e-6, "estimated"),
+    (-0.01, True, 3e-6, "estimated"),
+    (True, True, 3e-6, "estimated"),
+    ("0.01", True, 3e-6, "estimated"),
+    ({}, True, 3e-6, "estimated"),
+])
+async def test_one_shot_reported_cost_and_estimate_fallback(
+    tmp_path: Path, cost: object, *, tokens: bool, expected_cost: float, expected_source: str,
+) -> None:
+    """Finite non-negative provider cost wins; invalid or absent cost falls back to static pricing."""
+    usage: dict[str, object] = {"cost": cost}
+    if tokens:
+        usage |= {"prompt_tokens": 10, "completion_tokens": 5}
+    payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
+    events, _, _ = await _run_backend(
+        tmp_path, _config(httpx.MockTransport(lambda _req: _chat_response(payload, usage=usage))))
+    usage_event = next(ev for ev in events if isinstance(ev, UsageEvent))
+    # 10 input * $0.10/1M + 5 output * $0.40/1M for deepseek/deepseek-v4.1-flash-1214.
+    assert usage_event.cost_usd == pytest.approx(expected_cost)
+    assert usage_event.cost_source == expected_source
+    if not tokens:
+        assert (usage_event.usage.input_tokens, usage_event.usage.output_tokens) == (None, None)
+
+
+async def test_one_shot_unpriced_invalid_cost_has_no_cost(tmp_path: Path) -> None:
+    payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
+    config = OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model="unpriced-custom",
+        transport=httpx.MockTransport(lambda _req: _chat_response(payload, model="unpriced-custom", usage={
+            "prompt_tokens": 10, "completion_tokens": 5, "cost": "bad"})))
+    events, _, _ = await _run_backend(tmp_path, config)
+    usage_event = next(ev for ev in events if isinstance(ev, UsageEvent))
+    assert (usage_event.cost_usd, usage_event.cost_source) == (None, None)
+
+
+async def test_one_shot_generation_metadata_on_success(tmp_path: Path) -> None:
+    secret = "sk-generation-secret-123456"
+    response = _chat_response(
+        {"targets": [], "claims": [], "need_more_context": None},
+        headers={
+            "X-Request-Id": f"OPENAI_API_KEY={secret} {'r' * 600}",
+            "X-OpenRouter-Provider": "HeaderProvider",
+            "X-Upstream-Provider": "LowerPriorityProvider",
+            "Set-Cookie": "session=secret",
+            "Authorization": "Bearer header-secret",
+            "X-Not-Allowed": "ignored",
+        },
+        usage={"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.0042},
+        extra={"upstream_provider": "ReportedProvider"},
+    )
+    events, _, _ = await _run_backend(tmp_path, _config(httpx.MockTransport(lambda _req: response)))
+    usage = next(ev for ev in events if isinstance(ev, UsageEvent))
+    assert (usage.cost_usd, usage.cost_source) == (0.0042, "reported")
+    turn_end = next(ev for ev in events if isinstance(ev, TurnEndEvent))
+    generation = turn_end.generation
+    assert generation is not None
+    assert generation["response_status"] == 200
+    assert generation["upstream_provider"] == "ReportedProvider"
+    assert generation["sampling"] == {"temperature": 0}
+    assert generation["headers_truncated"] is True
+    assert "ttft_ns" not in generation
+    headers = cast("dict[str, str]", generation["response_headers"])
+    assert set(headers) == {"x-request-id", "x-openrouter-provider", "x-upstream-provider"}
+    assert len(headers["x-request-id"]) == 512
+    serialized = json.dumps(generation)
+    assert all(leak not in serialized for leak in (secret, "header-secret", "session=secret"))
+    step = step_generation(turn_end)
+    assert step is not None
+    assert (step["sampling"], "ttft_ns" in step) == ({"temperature": 0}, False)
+
+
+async def test_one_shot_generation_metadata_uses_routing_headers_without_reported_provider(tmp_path: Path) -> None:
+    payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
+    events, _, _ = await _run_backend(tmp_path, _config(httpx.MockTransport(lambda _req: _chat_response(
+        payload, headers={"X-Provider": "Lowest", "X-Upstream-Provider": "Routed"}))))
+    turn_end = next(ev for ev in events if isinstance(ev, TurnEndEvent))
+    assert turn_end.generation is not None
+    assert turn_end.generation["upstream_provider"] == "Routed"
+    assert turn_end.generation["response_headers"] == {"x-upstream-provider": "Routed", "x-provider": "Lowest"}
+    assert "headers_truncated" not in turn_end.generation
+
+
+async def test_one_shot_generation_metadata_on_non_200_response(tmp_path: Path) -> None:
+    response = httpx.Response(
+        503,
+        json={"error": "unavailable"},
+        headers={"X-Request-Id": "req-503", "X-Upstream-Provider": "Routed503", "Set-Cookie": "secret=1"},
+    )
+    events, binding, backend = await _run_backend(
+        tmp_path, _config(httpx.MockTransport(lambda _req: response)))
+    turn_end = next(ev for ev in events if isinstance(ev, TurnEndEvent))
+    assert turn_end.generation == {
+        "sampling": {"temperature": 0},
+        "response_status": 503,
+        "response_headers": {"x-request-id": "req-503", "x-upstream-provider": "Routed503"},
+        "upstream_provider": "Routed503",
+    }
+    assert "ttft_ns" not in turn_end.generation
+    assert backend.take_escalation_reason(binding) == "http_5xx"
+    assert backend.take_escalation_reason(binding) is None
+
+
+async def test_one_shot_escalation_reason_classification(tmp_path: Path) -> None:
+    need_payload: dict[str, object] = {
+        "targets": [], "claims": [],
+        "need_more_context": {"reason": "Need more context.", "paths": ["api.py"], "symbols": []},
+    }
+    valid_payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
+    cases: tuple[tuple[str, Callable[[httpx.Request], httpx.Response], str], ...] = (
+        ("need_more_context", lambda _req: _chat_response(need_payload), "need_more_context"),
+        ("http_429", lambda _req: httpx.Response(429, json={"error": "rate"}), "http_429"),
+        ("http_5xx", lambda _req: httpx.Response(503, json={"error": "down"}), "http_5xx"),
+        ("http_400", lambda _req: httpx.Response(400, json={"error": "bad"}), "other"),
+        ("invalid_json", lambda _req: _chat_response("{not valid json"), "invalid_json"),
+        ("schema_error", lambda _req: _chat_response(
+            {"targets": [], "claims": [], "unexpected": True}), "invalid_json"),
+        ("missing_choices", lambda _req: httpx.Response(200, json={"id": "x", "choices": []}), "other"),
+        ("non_json_body", lambda _req: httpx.Response(200, content=b"<html>502</html>"), "invalid_json"),
+        ("http_429_non_json", lambda _req: httpx.Response(429, text="slow down"), "http_429"),
+        ("http_503_non_json", lambda _req: httpx.Response(503, text="unavailable"), "http_5xx"),
+    )
+    for case, handler, expected in cases:
+        _events, binding, backend = await _run_backend(tmp_path, _config(httpx.MockTransport(handler)))
+        assert backend.take_escalation_reason(binding) == expected, case
+        assert backend.take_escalation_reason(binding) is None, case
+
+    def reject(_payload: dict[str, Any]) -> object:
+        raise HostToolRejected("payload rejected")
+
+    rejecting = HostToolBinding(accept=reject, deadline=clock.monotonic() + 30.0)
+    _events, binding, backend = await _run_backend(
+        tmp_path, _config(httpx.MockTransport(lambda _req: _chat_response(valid_payload))), binding=rejecting)
+    assert backend.take_escalation_reason(binding) == "host_tool_rejected"
+    assert backend.take_escalation_reason(binding) is None
+
+
+async def test_one_shot_attempt_reports_backend_escalation_reason(tmp_path: Path) -> None:
+    review, _ = _make_review(tmp_path)
+    (attempt_id,) = review.plan("discovery", [("api.py", "caller.py")])
+    cfg = _config(httpx.MockTransport(lambda _req: httpx.Response(429, json={"error": "rate limit"})))
+    outcome = await run_one_shot_attempt(
+        cfg, review, review.attempts[attempt_id], instructions="Discover.", prompt="Check.",
+        budget=_budget(), reserves={},
+    )
+    assert (outcome.settled, outcome.escalate, outcome.reason, outcome.stop) == (
+        False, True, "http_429", None)
+
+
+async def test_one_shot_escalation_reason_timeout_and_generation_without_response(
+    tmp_path: Path, fake_clock: FakeClock,
+) -> None:
+    def read_timeout(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=req)
+
+    events, binding, backend = await _run_backend(tmp_path, _config(httpx.MockTransport(read_timeout)))
+    assert backend.take_escalation_reason(binding) == "timeout"
+    turn_end = next(ev for ev in events if isinstance(ev, TurnEndEvent))
+    assert turn_end.generation is not None
+    assert "response_status" not in turn_end.generation
+    assert "response_headers" not in turn_end.generation
+    assert turn_end.generation["sampling"] == {"temperature": 0}
+    assert "ttft_ns" not in turn_end.generation
+
+    payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
+    expired = HostToolBinding(accept=lambda value: value, deadline=clock.monotonic() - 1.0)
+    expired_backend = OneShotHttpBackend(_config(httpx.MockTransport(lambda _req: _chat_response(payload))))
+    try:
+        with pytest.raises(HostToolFatal) as exc_info:
+            _ = [ev async for ev in expired_backend.execute(
+                tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], expired)))]
+    finally:
+        await expired_backend.cancel()
+    assert exc_info.value.code == "deadline_expired"
+    assert expired_backend.take_escalation_reason(expired) == "timeout"
+
+    def wall_timeout(req: httpx.Request) -> httpx.Response:
+        fake_clock.advance(10.0)
+        raise httpx.ReadTimeout("deadline hit", request=req)
+
+    wall_binding = HostToolBinding(accept=lambda value: value, deadline=clock.monotonic() + 5.0)
+    wall_backend = OneShotHttpBackend(_config(httpx.MockTransport(wall_timeout)))
+    try:
+        with pytest.raises(HostToolFatal) as wall_exc:
+            _ = [ev async for ev in wall_backend.execute(
+                tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], wall_binding)))]
+    finally:
+        await wall_backend.cancel()
+    assert wall_exc.value.code == "deadline_expired"
+    assert wall_backend.take_escalation_reason(wall_binding) == "timeout"
+
+
+async def test_one_shot_need_more_context_resolution_then_turn2_need_keeps_need_reason(tmp_path: Path) -> None:
+    payload: dict[str, object] = {
+        "targets": [], "claims": [],
+        "need_more_context": {"reason": "Need helper.", "paths": ["api.py"], "symbols": []},
+    }
+    calls = 0
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return _chat_response(payload)
+
+    def resolve(_need: object, _token: str, _budget_s: float | None = None) -> str:
+        del _need, _token, _budget_s
+        return "resolved context"
+
+    backend = OneShotHttpBackend(_config(httpx.MockTransport(handler)), context_resolver=resolve)
+    binding = HostToolBinding(accept=lambda value: value, deadline=clock.monotonic() + 30.0)
+    try:
+        events = [ev async for ev in backend.execute(
+            tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], binding)))]
+    finally:
+        await backend.cancel()
+    assert calls == 2
+    assert backend.take_escalation_reason(binding) == "need_more_context"
+    turn_ends = [ev for ev in events if isinstance(ev, TurnEndEvent)]
+    assert len(turn_ends) == 2
+    assert all(ev.generation is not None and ev.generation["sampling"] == {"temperature": 0} for ev in turn_ends)
+
+
+async def test_one_shot_escalation_reason_is_per_binding(tmp_path: Path) -> None:
+    payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
+    fail = [True]
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="err") if fail[0] else _chat_response(payload)
+
+    cfg = _config(httpx.MockTransport(handler))
+    backend = OneShotHttpBackend(cfg)
+    first = HostToolBinding(accept=lambda value: value, deadline=clock.monotonic() + 30.0)
+    second = HostToolBinding(accept=lambda value: value, deadline=clock.monotonic() + 30.0)
+    try:
+        await _run_backend(tmp_path, cfg, binding=first, backend=backend)
+        fail[0] = False
+        events, _, _ = await _run_backend(tmp_path, cfg, binding=second, backend=backend)
+    finally:
+        await backend.cancel()
+    assert backend.take_escalation_reason(second) is None
+    assert backend.take_escalation_reason(first) == "http_5xx"
+    assert events

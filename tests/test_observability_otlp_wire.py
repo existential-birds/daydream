@@ -16,7 +16,9 @@ from opentelemetry.trace import Link, SpanContext, TraceFlags, TraceState
 
 from daydream.observability.config import ObservabilityConfig
 from daydream.observability.exporters import honeyhive_exporter, langsmith_exporter, otlp_exporter
-from tests.harness.otlp import attributes, otlp_collector
+from daydream.observability.spans import step_scope, trace_run
+from daydream.run_spec import RunTelemetryIdentity
+from tests.harness.otlp import attributes, kind_of, otlp_collector
 
 if TYPE_CHECKING:
     from opentelemetry.util.types import Attributes
@@ -161,3 +163,31 @@ def test_wire_preserves_identity_order_and_fields(monkeypatch: pytest.MonkeyPatc
     assert wires[-1]["droppedAttributesCount"] == 2
     assert [dict(span.attributes or {}) for span in originals] == before
     assert attrs.dropped == events.dropped == links.dropped == 1
+
+
+@pytest.mark.anyio
+async def test_owned_run_wire_identity_preserves_caller_trace_and_remote_parent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    trace_hex, parent_hex = "0123456789abcdef0123456789abcdef", "0011223344556677"
+    cases = [
+        (RunTelemetryIdentity(trace_id=trace_hex), None),
+        (RunTelemetryIdentity(traceparent=f"00-{trace_hex}-{parent_hex}-01"), parent_hex),
+    ]
+    for telemetry, expected_parent in cases:
+        with otlp_collector() as receiver:
+            monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", receiver.base_url + "/v1/traces")
+            async with trace_run(ObservabilityConfig(destinations=("otlp",)), flow="review",
+                                 telemetry=telemetry) as root:
+                with step_scope("wire-child") as child:
+                    child.finish()
+                root.finish()
+            [root_wire] = kind_of(receiver.spans, "run")
+            [child_wire] = [span for span in receiver.spans if span["name"] == "daydream.step.wire-child"]
+        assert _hex(root_wire["traceId"]) == _hex(child_wire["traceId"]) == trace_hex
+        assert _hex(child_wire["parentSpanId"]) == _hex(root_wire["spanId"])
+        if expected_parent is None:
+            assert "parentSpanId" not in root_wire
+        else:
+            assert _hex(root_wire["parentSpanId"]) == expected_parent
+        assert root_wire["flags"] & 1 == 1

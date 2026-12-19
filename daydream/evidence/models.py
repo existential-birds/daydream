@@ -254,10 +254,12 @@ def step_id(step: JsonObject) -> int:
     return value
 
 
-#: Ledger dimensions, their step-metric keys and their final-metric totals; the last two only reach spans.
+#: Ledger dimensions, their usage/step-metric keys and their final-metric totals; reasoning and
+#: cache-write totals have no ATIF top-level total and are emitted in ``final_metrics.extra``.
 _DIMENSIONS = (("prompt", "prompt_tokens", "total_prompt_tokens"), ("completion", "completion_tokens",
                "total_completion_tokens"), ("cached", "cached_tokens", "total_cached_tokens"),
-               ("cost", "cost_usd", "total_cost_usd"), ("reasoning", "", ""), ("cache_creation", "", ""))
+               ("reasoning", "reasoning_tokens", ""), ("cache_creation", "cache_write_tokens", ""),
+               ("cost", "cost_usd", "total_cost_usd"))
 
 
 @dataclass
@@ -276,30 +278,46 @@ class UsageLedger:
     cache_creation: int | None = None
     folded_forks: bool = False
     phases: dict[str, UsageLedger] = field(default_factory=dict)
+    cost_sources: set[str] = field(default_factory=set)
 
-    def charge(self, phase: str, **values: float | None) -> None:
-        """Add each observed dimension to the total and to *phase*'s share; an absent one changes nothing."""
+    def charge(self, phase: str, *, cost_source: str | None = None, **values: float | None) -> None:
+        """Add each observed dimension to the total and to *phase*'s share; an absent one changes nothing.
+
+        A cost charge carrying a known ``cost_source`` records its provenance on both ledgers.
+        """
         share = self.phases.setdefault(phase, UsageLedger())
         for ledger in (self, share):
             for name, value in values.items():
                 if value is not None:
                     setattr(ledger, name, (getattr(ledger, name) or 0) + value)
+            if cost_source in {"reported", "estimated"} and values.get("cost") is not None:
+                ledger.cost_sources.add(cost_source)
 
     def fold(self, child: UsageLedger) -> None:
         """Fold one completed fork's phase shares, and so its total, into this ledger exactly once."""
         for phase, share in child.phases.items():
             self.charge(phase, **{name: getattr(share, name) for name, _metric, _total in _DIMENSIONS})
+            self.phases[phase].cost_sources.update(share.cost_sources)
+        self.cost_sources.update(child.cost_sources)
         self.folded_forks = True
 
     def final_metrics(self, total_steps: int) -> JsonObject:
-        """Project the document totals; folded fork totals carry an explicit scope label."""
+        """Project the document totals; folded fork totals carry an explicit scope label.
+
+        Top-level keys stay limited to Harbor's ATIF ``FinalMetrics``; observed reasoning and
+        cache-write totals live in ``extra`` alongside any scope labels and are omitted when absent.
+        """
         metrics: JsonObject = {total: getattr(self, name) for name, _metric, total in _DIMENSIONS
                                if total and getattr(self, name) is not None}
         metrics["total_steps"] = total_steps
+        extra: JsonObject = {metric: getattr(self, name) for name, metric, total in _DIMENSIONS
+                             if not total and getattr(self, name) is not None}
         if self.folded_forks:
             # Token and cost totals include successful forks; total_steps stays this document's own count.
-            metrics["extra"] = {"daydream_metric_scope": "whole_run_including_forks",
-                                "total_steps_scope": "local_trajectory"}
+            extra = {"daydream_metric_scope": "whole_run_including_forks",
+                     "total_steps_scope": "local_trajectory", **extra}
+        if extra:
+            metrics["extra"] = extra
         return metrics
 
     def usage(self) -> JsonObject:

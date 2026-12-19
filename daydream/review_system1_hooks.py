@@ -274,14 +274,17 @@ class System1Hooks:
         """Whether the opt-in gate verified decoupled batches, so cross-assignment is a recorded host noop."""
         if (ready := self._ready(ledger)) is None:
             return False
+        from daydream.system1 import purpose_scope  # noqa: PLC0415
         from daydream.system1_triage import prepare_cross_assignment_plan  # noqa: PLC0415
 
         gates = ready.config.gates
         async with phase_scope(DaydreamPhase.REVIEW, stage="system1-cross-gate"):
-            plan = self.cross = await prepare_cross_assignment_plan(
-                client=ready, batches=[_diffs(review, batch) for batch in batches], import_graph=self.import_graph,
-                import_graph_complete=self.graph_complete,
-                admitted_claims=[c.model_dump(mode="json") for c in review.claims.values()], session_id=review.run_id)
+            with purpose_scope("cross_gate"):
+                plan = self.cross = await prepare_cross_assignment_plan(
+                    client=ready, batches=[_diffs(review, batch) for batch in batches], import_graph=self.import_graph,
+                    import_graph_complete=self.graph_complete,
+                    admitted_claims=[c.model_dump(mode="json") for c in review.claims.values()],
+                    session_id=review.run_id)
         unfinished = review.unfinished_target_count()
         meta: dict[str, JsonValue] = {
             "model": redact_value(plan.model or ready.config.model), "p_cross_needed": plan.p_cross_needed,
@@ -333,6 +336,7 @@ class System1Hooks:
         """Triage newly arrived unowned pending claims: calibrated severities, duplicate clusters and fast reject."""
         if (ready := self._ready(ledger)) is None:
             return
+        from daydream.system1 import purpose_scope  # noqa: PLC0415
         from daydream.system1_triage import prepare_challenge_triage  # noqa: PLC0415
 
         prev = self.challenge
@@ -344,11 +348,12 @@ class System1Hooks:
         pending_uids = {c.uid for c in pending}
         prior = [c for c in all_pending if c.uid not in pending_uids]
         async with phase_scope(DaydreamPhase.CHALLENGE, stage="system1-challenge-triage"):
-            plan = await prepare_challenge_triage(
-                client=ready, repo=review.root, pending_claims=[c.model_dump(mode="json") for c in pending],
-                prior_claims=[c.model_dump(mode="json") for c in prior],
-                diff_by_file=diff_by_file, session_id=review.run_id, read_side=review.source_text,
-                file_paths=_target_paths(review))
+            with purpose_scope("challenge_triage"):
+                plan = await prepare_challenge_triage(
+                    client=ready, repo=review.root, pending_claims=[c.model_dump(mode="json") for c in pending],
+                    prior_claims=[c.model_dump(mode="json") for c in prior],
+                    diff_by_file=diff_by_file, session_id=review.run_id, read_side=review.source_text,
+                    file_paths=_target_paths(review))
         self._apply_challenge_triage(review, pending, plan, ready.config.model, ready.config.gates, settings)
 
     async def dedup_confirmed_claims(self, review: Review, ledger: BudgetLedger) -> None:
@@ -391,7 +396,8 @@ class System1Hooks:
         items = [duplicate_pair_item(left, right, allowed_paths=file_paths.get(left.payload.file))
                  for left, right in capped]
         async with phase_scope(DaydreamPhase.CHALLENGE, stage="system1-confirmed-dedup"):
-            outcomes = await ready.evaluate_many(items, phase=DaydreamPhase.CHALLENGE, session_id=review.run_id)
+            outcomes = await ready.evaluate_many(items, phase=DaydreamPhase.CHALLENGE, session_id=review.run_id,
+                                                 purpose="dedup")
         _apply_semantic_dedup(review, keepers, capped, outcomes, file_paths, attempts)
 
     def challenge_groups(self, allowances: Mapping[str, int], sizes: Mapping[str, int], *, has_fast: bool,

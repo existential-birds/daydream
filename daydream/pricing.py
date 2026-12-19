@@ -73,6 +73,8 @@ MODEL_PRICES: dict[str, ModelPrice] = {
     # https://platform.claude.com/docs/en/about-claude/pricing (reviewed 2026-11-01).
     "claude-sonnet-5-5": ModelPrice(input=2.00, cached_input=0.10, output=10.00),
     "glm-5.2": ModelPrice(input=1.40, cached_input=0.26, output=4.40),
+    # OpenRouter z-ai fallback pricing for one-shot structured output.
+    "z-ai/glm-5.3-flash": ModelPrice(input=0.30, cached_input=0.03, output=1.20),
     # Nous-hosted DeepSeek V4 Flash (Pi default) and OpenRouter TypeSafe Jev, keyed by their defaults.
     DEFAULT_PI_MODEL: ModelPrice(input=0.28, cached_input=0.028, output=0.42),
     DEFAULT_SYSTEM1_MODEL: ModelPrice(input=0.042, cached_input=0.042, output=0.0),

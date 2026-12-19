@@ -116,9 +116,25 @@ tokens within output. Missing values stay absent; observed zero stays zero. Usag
 under one message id counts once, and a total can raise but never lower summed turn usage
 (a per-dimension residual), so evidence steps and attempt spans report the same totals
 (except two Codex turns in one invocation,
-[#1796](https://github.com/existential-birds/daydream/issues/1796)). Daydream records no
-provider request spans: a `TurnEndEvent`'s host-observed `duration_ms` is kept on its step
-as `extra.generation_duration_ms` and on the attempt span as `daydream.turn_duration_ms`.
+[#1796](https://github.com/existential-birds/daydream/issues/1796)). Each document's ledger
+also records the observed `cost_source` values charged for cost, so consumers can distinguish
+reported, estimated, mixed and absent cost. Its seal (and signal snapshot) `final_metrics`
+keeps top-level keys limited to Harbor's ATIF `FinalMetrics`
+(`total_prompt_tokens`, `total_completion_tokens`, `total_cached_tokens`, `total_cost_usd`,
+`total_steps`); observed reasoning and cache-write totals are emitted in
+`final_metrics.extra` as `reasoning_tokens` and `cache_write_tokens` (omitted when absent and
+merged with `daydream_metric_scope` and `total_steps_scope` when completed forks were folded).
+The run usage projection (`FinalizedReview.usage` and the headless result file's `usage`)
+carries `prompt_tokens`, `completion_tokens`, `cached_tokens`, `reasoning_tokens`,
+`cache_write_tokens` and `cost_usd` when observed, plus `total_tokens` as prompt plus
+completion when both are known. Daydream records no provider request spans: a
+`TurnEndEvent`'s host-observed `duration_ms` is kept on its step as
+`extra.generation_duration_ms` and on the attempt span as `daydream.turn_duration_ms`. The
+one-shot HTTP backend emits the same per-turn `extra.generation` response metadata:
+`response_status`, allowlisted case-insensitive safe `response_headers` (redacted and bounded
+to 512 characters, with `headers_truncated` when a value was clipped), `upstream_provider`
+(reported response metadata before routing headers), and scalar `sampling` parameters
+(`temperature: 0`); it omits `ttft_ns` because it reads complete non-streaming responses.
 Each `RequestEvent` records its `RequestControls` (read-only, session persistence, resume,
 tool count, native schema, host tools, isolation) as `daydream.request.config.*`; absent
 controls stay absent.
@@ -139,6 +155,37 @@ and, when set, `daydream.phase_scope.reason_code`. Each fan-out adds
 `daydream.dispatch.start` and `daydream.dispatch.end` events with the evidence `dispatch_id` as
 `daydream.dispatch.id`. The evidence recorder assigns both ids, so a run without one
 records neither event.
+
+Each `trace_run` owns a fresh OpenTelemetry `Context` for its `daydream.run` root: ambient
+global spans and enclosing runs are never its parent or trace source, and nested runs stay
+isolated. `RunTelemetryIdentity.trace_id` seeds the owned root's trace ID through the
+provider's ID generator, so every span in that run shares it and `current_run_trace_id()`
+(and captured run-record `trace_id`) agree; without it the root trace ID is random.
+`RunTelemetryIdentity.traceparent` may instead attach a validated lowercase W3C version-00
+remote parent (`00-<32hex trace-id>-<16hex parent-span-id>-<2hex flags>`, non-zero IDs;
+uppercase, other versions, extra fields, malformed values, and zero IDs are rejected) to
+that fresh root context without reading ambient context. The root span's own ID stays
+locally generated. When both `trace_id` and `traceparent` are supplied their trace IDs
+must match. `runner` passes `spec.evidence.telemetry` into tracing; `run_committed_review`
+resolves the effective identity (`hosted_policy.telemetry` or `spec.evidence.telemetry`)
+before opening `trace_run` and refuses conflicting non-null hosted/spec identities before
+any span or exporter starts. Run records keep their existing telemetry fields
+(`attempt_id`, `job_id`, `trace_id`, root producer provenance); `traceparent` is an OTel
+parenting input and is not itself a run-record field.
+
+The attempt span also carries the last observed per-turn generation metadata from redacted
+`extra.generation` values: `daydream.ttft_ns` (non-negative integer nanoseconds),
+`daydream.upstream_provider` (admitted and bounded like provider labels; unsafe values are
+omitted and emit a backend diagnostic), and `daydream.response_status` (non-negative
+integer HTTP status). Absent observations stay absent.
+
+Outage-circuit transitions emit identified local `outage_circuit` phase events and
+`daydream.outage_circuit` span events with bounded `daydream.outage_circuit.*` attributes
+(`transition` is `opened`, `probe`, `closed` or `suppressed`; opening adds `failures`;
+suppression adds `state` `open` or `half_open`), never raw monotonic timestamps. Each planned
+retry wait emits an identified `retry_backoff` phase event and a `daydream.retry.backoff`
+span event carrying bounded `delay_s`, `attempt` and `failure_class` values. Observer
+failures never change retry decisions.
 
 [Span construction](../daydream/observability/spans.py),
 [evidence and billing](../daydream/evidence/), and
@@ -261,7 +308,8 @@ reads them.
 
 Every [stop record](runtime.md#budget-ledger) appears on the trace once as `daydream.stop.*`
 attributes, nested facts flattened one level (`daydream.stop.error.status`) and absent facts
-omitted. The stop that ends an agent invocation is recorded on its agent span, including one
+omitted; optional `expired_stage`, `returncode`, `stdout_eof`, `lines`, `elapsed_s` and
+`retry_suppressed` facts follow the same rule and stay omitted when unset. The stop that ends an agent invocation is recorded on its agent span, including one
 that ends in an exception; a dispatch the host refuses before any agent runs is a
 `daydream.stop` event with the same attributes on the active span.
 A span a stop ended carries its code as status. Local evidence writes each invocation's

@@ -7,124 +7,43 @@ from ``DAYDREAM_SYSTEM1_*`` and ``OPENROUTER_API_KEY``; an invalid variable logs
 from __future__ import annotations
 
 import logging
-import os
+import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal
 
 import anyio
 import httpx
-from pydantic import AliasPath, BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import AliasPath, BaseModel, ConfigDict, Field, StringConstraints
 
 from daydream import clock
-from daydream.config import DEFAULT_SYSTEM1_MODEL, system1_flag_enabled
+from daydream.evidence.lifecycle import TRACE_EVENT
 from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import get_current_recorder
 from daydream.json_utils import canonical_json
 from daydream.pricing import compute_cost_from_totals
 from daydream.prompts.grounding import UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY
 from daydream.redaction import redact_structured_text
-from daydream.repo_config import Positive, StrictModel, Timeout
+from daydream.system1_config import ClientConfig, FastPhase, FastTierConfig, GateThresholds, System1Config
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
 
+__all__ = [
+    "INJECTION_QUESTION_KEY", "PROMPT_INJECTION_QUESTION", "ChoiceAnswer", "ChoiceQuestion", "ClientConfig",
+    "Decided", "DecisionItem", "DecisionOutcome", "DecisionQuestion", "DecisionResponse", "DecisionUsage",
+    "FallbackError", "FallbackReason", "FastPhase", "FastTierConfig", "GateThresholds", "NoulAnswer",
+    "NoulQuestion", "Probability", "Purpose", "RefusalAnswer", "ScoreAnswer", "ScoreQuestion", "System1Client",
+    "System1Config", "TargetDiffs", "charge_usage_to_recorder", "emit_diagnostic_warning", "fits_context_budget",
+    "injection_detected", "parse_decisions_response", "purpose_scope", "usable", "with_injection_guard",
+]
 logger = logging.getLogger(__name__)
 type Probability = Annotated[float, Field(ge=0.0, le=1.0)]
 type _Count = Annotated[int, Field(ge=0)]
 type _NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-type _Threshold = Annotated[float, Field(gt=0.5, le=1.0)]
-type _SmallFraction = Annotated[float, Field(ge=0.0, le=0.5)]
 
 INJECTION_QUESTION_KEY = "prompt_injection_attempt"
-
-
-class ClientConfig(StrictModel):
-    """Decisions endpoint, credentials, deadlines, and privacy routing."""
-
-    enabled: bool = False
-    model: _NonEmpty = DEFAULT_SYSTEM1_MODEL
-    endpoint: _NonEmpty = "https://openrouter.ai/api/alpha/decisions"
-    api_key: str | None = Field(default=None, repr=False, exclude=True)
-    timeout_s: Timeout = 5.0
-    batch_timeout_s: Timeout = 15.0
-    max_concurrency: Positive = 8
-    # Conservative Jev context ceilings (total request vs state + single longest question).
-    max_request_tokens: Positive = 64_000
-    max_question_tokens: Positive = 32_000
-    zdr: bool = False
-    data_collection: Literal["allow", "deny"] | None = None
-
-
-class GateThresholds(StrictModel):
-    """Opt-in System 1 gates and their calibrated probability thresholds."""
-
-    skip_non_behavioral: bool = False
-    skip_threshold: _Threshold = 0.98
-    cross_file_max: _SmallFraction = 0.05
-    fast_reject_claims: bool = False
-    claim_reject_threshold: _Threshold = 0.95
-    local_challenge_search_max: _SmallFraction = 0.15
-    gate_cross_assignment: bool = False
-    cross_assignment_threshold: Annotated[float, Field(gt=0.0, le=0.5)] = 0.10
-    improve_prefilter: bool = False
-    improve_reject_threshold: _Threshold = 0.95
-
-
-class FastPhase(StrictModel):
-    """Optional fast-tier ``(backend, model, effort)`` override for one phase."""
-
-    backend: str | None = None
-    model: str | None = None
-    effort: str | None = None
-
-
-class FastTierConfig(StrictModel):
-    review: FastPhase = Field(default_factory=FastPhase)
-    arbiter: FastPhase = Field(default_factory=FastPhase)
-
-
-# Environment names that do not follow ``<prefix><FIELD>``; ``None`` means not environment-settable.
-_ENV_NAMES: Mapping[str, str | None] = {"api_key": "OPENROUTER_API_KEY", "max_request_tokens": None,
-                                        "max_question_tokens": None}
-
-
-def _section_from_env[M: StrictModel](cls: type[M], source: Mapping[str, str], prefix: str) -> M:
-    values: dict[str, object] = {}
-    for name, info in cls.model_fields.items():
-        if (env_var := _ENV_NAMES.get(name, f"{prefix}{name.upper()}")) is None:
-            continue
-        if info.annotation is bool:
-            values[name] = system1_flag_enabled(source, env_var)
-        elif raw := source.get(env_var, "").strip():
-            try:
-                parsed = cls.model_validate_strings({name: raw.lower() if name == "data_collection" else raw},
-                                                    strict=False)
-            except ValidationError:
-                logger.warning("daydream system1: invalid %s=%r — using its default", env_var, raw)
-                continue
-            values[name] = getattr(parsed, name)
-    return cls.model_validate(values)
-
-
-class System1Config(StrictModel):
-    """Host-owned System 1 settings: client, opt-in gates, and fast-tier overrides."""
-
-    client: ClientConfig = Field(default_factory=ClientConfig)
-    gates: GateThresholds = Field(default_factory=GateThresholds)
-    fast: FastTierConfig = Field(default_factory=FastTierConfig)
-
-    @property
-    def model(self) -> str:
-        return self.client.model
-
-    @classmethod
-    def from_environment(cls, env: Mapping[str, str] | None = None) -> System1Config:
-        """Resolve host-owned settings from environment variables (disabled by default)."""
-        source, prefix = (os.environ if env is None else env), "DAYDREAM_SYSTEM1_"
-        return cls(client=_section_from_env(ClientConfig, source, prefix),
-                   gates=_section_from_env(GateThresholds, source, prefix),
-                   fast=FastTierConfig(review=_section_from_env(FastPhase, source, f"{prefix}FAST_REVIEW_"),
-                                       arbiter=_section_from_env(FastPhase, source, f"{prefix}FAST_ARBITER_")))
 
 
 def _payload(kind: str, criteria: object, instructions: str | None) -> dict[str, object]:
@@ -219,6 +138,7 @@ class DecisionUsage(_Wire):
     output_tokens: _Count
     cached_tokens: _Count | None = Field(None, validation_alias=AliasPath("input_tokens_details", "cached_tokens"))
     cost_usd: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = Field(None, validation_alias="cost")
+    cost_source: Literal["reported", "estimated"] | None = Field(default=None, exclude=True)
 
     def to_usage_dict(self) -> dict[str, int | float | None]:
         """Canonical usage fields of the sealed System 1 settings."""
@@ -237,6 +157,82 @@ class DecisionResponse(_Wire):
 
 FallbackReason = Literal["disabled", "missing_api_key", "context_limit", "timeout", "http_error", "transport_error",
                          "malformed_response"]
+Purpose = Literal["triage", "prefetch", "cross_gate", "challenge_triage", "score", "dedup", "decision"]
+_PURPOSE_SCOPE: ContextVar[Purpose | None] = ContextVar("daydream_system1_purpose", default=None)
+
+
+@contextmanager
+def purpose_scope(purpose: Purpose) -> Iterator[None]:
+    """Label default-purpose System 1 calls made through helpers that take no explicit purpose."""
+    token = _PURPOSE_SCOPE.set(purpose)
+    try:
+        yield
+    finally:
+        _PURPOSE_SCOPE.reset(token)
+
+
+def _resolve_purpose(purpose: Purpose) -> Purpose:
+    if purpose == "decision" and (active := _PURPOSE_SCOPE.get()) is not None:
+        return active
+    return purpose
+
+
+def _bounded_latency_s(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        latency = float(value)
+    except OverflowError:
+        return None
+    return round(latency, 3) if math.isfinite(latency) and latency >= 0 else None
+
+
+def emit_diagnostic_warning(phase: DaydreamPhase, component: str, code: str) -> None:
+    """Record one bounded component warning in local evidence and on the active trace span."""
+    metadata = {"component": component, "code": code}
+    if (recorder := get_current_recorder()) is not None:
+        recorder.emit_phase_event(phase, "diagnostic_warning", scope_id=recorder.next_id("event"), metadata=metadata)
+    if (trace := TRACE_EVENT.get()) is not None:
+        trace("daydream.diagnostic_warning", metadata)
+
+
+def _call_latency(outcome: DecisionOutcome, *, attempted: bool) -> object:
+    if not attempted:
+        return None
+    return outcome.response.latency_s if isinstance(outcome, Decided) else outcome.latency_s
+
+
+def _unavailable_reason(client: ClientConfig) -> FallbackReason | None:
+    if not client.enabled:
+        return "disabled"
+    return None if client.api_key else "missing_api_key"
+
+
+def _charge_decided(outcome: DecisionOutcome, phase: DaydreamPhase) -> None:
+    if isinstance(outcome, Decided):
+        charge_usage_to_recorder(outcome.response.usage, phase=phase)
+
+
+def _shortcut_outcomes(count: int, phase: DaydreamPhase, purpose: Purpose,
+                       reason: FallbackReason) -> list[DecisionOutcome]:
+    results: list[DecisionOutcome] = [FallbackError(reason)] * count
+    for outcome in results:
+        _emit_system1_call(phase, purpose, outcome)
+    return results
+
+
+def _emit_system1_call(phase: DaydreamPhase, purpose: Purpose, outcome: DecisionOutcome,
+                       latency_s: object = None) -> None:
+    metadata: dict[str, object] = {"purpose": purpose,
+                                   "outcome": "fallback" if isinstance(outcome, FallbackError) else "decided"}
+    if isinstance(outcome, FallbackError):
+        metadata["reason"] = outcome.reason
+    if (latency := _bounded_latency_s(latency_s)) is not None:
+        metadata["latency_s"] = latency
+    if (recorder := get_current_recorder()) is not None:
+        recorder.emit_phase_event(phase, "system1_call", scope_id=recorder.next_id("event"), metadata=metadata)
+    if (trace := TRACE_EVENT.get()) is not None:
+        trace("daydream.system1.call", dict(metadata))
 
 
 @dataclass(frozen=True)
@@ -323,12 +319,15 @@ def parse_decisions_response(
         if (error := _answer_error(question, response.answers.get(key))) is not None:
             raise ValueError(f"answers.{key}: {error}")
     usage = response.usage
+    reported = usage.cost_usd is not None
     for priced_model in (response.model, request_model):
         if usage.cost_usd is None:
             usage = usage.model_copy(update={"cost_usd": compute_cost_from_totals(
                 priced_model, total_input_tokens=usage.input_tokens,
                 cached_input_tokens=usage.cached_tokens or 0, output_tokens=usage.output_tokens,
             )})
+    if usage.cost_usd is not None:
+        usage = usage.model_copy(update={"cost_source": "reported" if reported else "estimated"})
     return response.model_copy(update={"usage": usage, "latency_s": latency_s})
 
 
@@ -336,7 +335,7 @@ def charge_usage_to_recorder(usage: DecisionUsage, *, phase: DaydreamPhase = Day
     """Record one System 1 DecisionUsage on the active EvidenceRecorder, if any."""
     if (recorder := get_current_recorder()) is not None:
         recorder.usage.charge(phase.value, prompt=usage.input_tokens, completion=usage.output_tokens,
-                              cached=usage.cached_tokens, cost=usage.cost_usd)
+                              cached=usage.cached_tokens, cost=usage.cost_usd, cost_source=usage.cost_source)
 
 
 class System1Client:
@@ -394,18 +393,23 @@ class System1Client:
         return Decided(parsed)
 
     async def evaluate(self, state: object, questions: Mapping[str, DecisionQuestion], *,
-                       phase: DaydreamPhase = DaydreamPhase.REVIEW, session_id: str | None = None) -> DecisionOutcome:
+                       phase: DaydreamPhase = DaydreamPhase.REVIEW, session_id: str | None = None,
+                       purpose: Purpose = "decision") -> DecisionOutcome:
         """Evaluate typed questions against *state*; fail open on operational errors."""
-        (outcome,) = await self.evaluate_many([(state, questions)], phase=phase, session_id=session_id)
+        (outcome,) = await self.evaluate_many([(state, questions)], phase=phase, session_id=session_id,
+                                              purpose=purpose)
         return outcome
 
     async def evaluate_many(self, items: Sequence[DecisionItem], *, phase: DaydreamPhase = DaydreamPhase.REVIEW,
-                            session_id: str | None = None, record_usage: bool = True) -> list[DecisionOutcome]:
+                            session_id: str | None = None, purpose: Purpose = "decision",
+                            record_usage: bool = True) -> list[DecisionOutcome]:
         """Evaluate states concurrently under one shared HTTP client, concurrency cap, and batch deadline."""
+        resolved = _resolve_purpose(purpose)
         client = self.config.client
-        if not (client.enabled and client.api_key):
-            return [FallbackError("missing_api_key" if client.enabled else "disabled")] * len(items)
+        if (reason := _unavailable_reason(client)) is not None:
+            return _shortcut_outcomes(len(items), phase, resolved, reason)
         results: list[DecisionOutcome] = [FallbackError("timeout")] * len(items)
+        attempted = [False] * len(items)
         deadline = clock.monotonic() + client.batch_timeout_s
         limiter = anyio.CapacityLimiter(client.max_concurrency)
 
@@ -416,13 +420,16 @@ class System1Client:
                 if not fits_context_budget(*items[index], client):
                     results[index] = FallbackError("context_limit")
                     return
+                attempted[index] = True
                 outcome = results[index] = await self._decide(
                     http, items[index], timeout_s=min(client.timeout_s, remaining), session_id=session_id)
-                if record_usage and not isinstance(outcome, FallbackError):
-                    charge_usage_to_recorder(outcome.response.usage, phase=phase)
+                if record_usage:
+                    _charge_decided(outcome, phase)
 
         async with (httpx.AsyncClient(transport=self._transport, timeout=client.timeout_s) as http,
                     anyio.create_task_group() as group):
             for index in range(len(items)):
                 group.start_soon(_run_one, http, index)
+        for index, outcome in enumerate(results):
+            _emit_system1_call(phase, resolved, outcome, _call_latency(outcome, attempted=attempted[index]))
         return results

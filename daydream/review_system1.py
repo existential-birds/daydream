@@ -38,6 +38,7 @@ from daydream.system1 import (
     System1Client,
     System1Config,
     TargetDiffs,
+    emit_diagnostic_warning,
     usable,
     with_injection_guard,
 )
@@ -292,8 +293,13 @@ async def triage_targets(
     scored = {tid: ({"path": path, "diff": diff}, TARGET_TRIAGE_QUESTIONS)
               for tid, (path, diff) in target_diffs.items() if tid not in triages}
     has_recorder = get_current_recorder() is not None
-    outcomes = await client.evaluate_many(list(scored.values()), session_id=session_id, record_usage=has_recorder)
+    outcomes = await client.evaluate_many(list(scored.values()), session_id=session_id, purpose="triage",
+                                          record_usage=has_recorder)
     triages |= {tid: _target_triage(outcome) for tid, outcome in zip(scored, outcomes, strict=True)}
+    for tid, outcome in zip(scored, outcomes, strict=True):
+        if triages[tid].fallback:
+            code = f"system1_{outcome.reason}" if isinstance(outcome, FallbackError) else "no_usable_answer"
+            emit_diagnostic_warning(DaydreamPhase.REVIEW, "system1", code)
     pending = () if has_recorder else tuple(o.response.usage for o in outcomes if not isinstance(o, FallbackError))
     return (triages if any(not t.fallback for t in triages.values()) else {}), pending
 
@@ -329,7 +335,7 @@ async def prepare_review_prefetch_hints(
     items += [({"changed_files": excerpts[idx][0], "diff_excerpt": excerpts[idx][1], "supporting_file": candidate.path,
                 "relation": candidate.relation, "supporting_preview": candidate.preview}, SUPPORTING_FILE_QUESTIONS)
               for idx, candidate in slots]
-    outcomes = iter(await client.evaluate_many(items, session_id=session_id))
+    outcomes = iter(await client.evaluate_many(items, session_id=session_id, purpose="prefetch"))
     historical_hint = _historical_hint({name: next(outcomes) for name in historical})
     ranked: dict[int, list[tuple[float, float, SupportingCandidate]]] = {}
     for (idx, candidate), outcome in zip(slots, outcomes, strict=True):
@@ -351,13 +357,21 @@ async def _score_review(client: System1Client, packet: Mapping[str, object], que
     label = next(iter(questions))
     if (ready := client.with_remaining_budget(remaining_s)) is None:
         logger.warning("daydream system1: %s skipped (remaining budget exhausted)", label)
+        emit_diagnostic_warning(DaydreamPhase.CHALLENGE, "system1", "budget_exhausted")
         return None
-    outcome = await ready.evaluate(packet, questions, phase=DaydreamPhase.CHALLENGE, session_id=session_id)
+    outcome = await ready.evaluate(packet, questions, phase=DaydreamPhase.CHALLENGE, session_id=session_id,
+                                   purpose="score")
     decided = usable(outcome)
     answer = None if decided is None else decided.choice(label) or decided.score(label)
     if decided is None or answer is None:
-        reason = outcome.reason if isinstance(outcome, FallbackError) else "refused, injection-flagged or missing"
-        logger.warning("daydream system1: %s unusable (%s)", label, reason)
+        log_reason: str
+        if isinstance(outcome, FallbackError):
+            log_reason = outcome.reason
+            code = f"system1_{outcome.reason}"
+        else:
+            log_reason, code = "refused, injection-flagged or missing", "no_usable_answer"
+        logger.warning("daydream system1: %s unusable (%s)", label, log_reason)
+        emit_diagnostic_warning(DaydreamPhase.CHALLENGE, "system1", code)
         return None
     meta: dict[str, JsonValue] = {"model": decided.response.model,
                                   "injection_probability": decided.noul(INJECTION_QUESTION_KEY),

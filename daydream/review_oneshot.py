@@ -36,6 +36,7 @@ from daydream.review_prior import (
     validate_prior_decisions,
     verify_prior_decisions,
 )
+from daydream.review_telemetry import bounded_escalation_reason
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
@@ -177,7 +178,11 @@ def claims_all_preinlined(claims: Mapping[str, int], preinlined: Sequence[tuple[
 
 @dataclass(frozen=True)
 class OneShotOutcome:
-    """Result of one stateless one-shot review attempt."""
+    """Result of one stateless one-shot review attempt.
+
+    ``reason`` is ``None`` when settled, the host stop code for a hard stop, or a bounded
+    escalation cause (``partial_submission``, a backend-classified reason, or ``other``).
+    """
 
     settled: bool
     escalate: bool
@@ -244,9 +249,9 @@ def _hard_stop(
     return None
 
 
-def _finalize_attempt(
+def _finalize_attempt(  # noqa: PLR0913 -- one-shot finalization carries ledger, binding and escalation cause
     review: Review, attempt: Attempt, budget: BudgetLedger, binding: HostToolBinding, stop: StopRecord | None, *,
-    keep_ownership: bool = False,
+    escalation_reason: str | None = None, keep_ownership: bool = False,
 ) -> OneShotOutcome:
     accepted, native_settled = binding.accepted, binding.native_settled
     hard = _hard_stop(stop, binding.fatal_error, budget)
@@ -271,8 +276,9 @@ def _finalize_attempt(
     else:
         review.close(attempt.attempt_id)
     review.finish(attempt.attempt_id, None, settled=False, allocation=budget.limit, route="one_shot_escalated")
+    reason = "partial_submission" if accepted else bounded_escalation_reason(escalation_reason)
     return OneShotOutcome(
-        settled=False, escalate=True, reason="partial_submission" if accepted else "escalated", stop=None,
+        settled=False, escalate=True, reason=reason, stop=None,
         remaining_targets=remaining_targets, remaining_claims=remaining_claims,
     )
 
@@ -353,10 +359,12 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
     except Exception as exc:  # noqa: BLE001 -- preserve fatal host stops or fail open to escalation
         stop = budget.stopped or budget.fail(exc)
     finally:
+        escalation_reason = active_backend.take_escalation_reason(binding)
         if owned:
             with anyio.CancelScope(shield=True):
                 await active_backend.cancel()
-    return _finalize_attempt(review, attempt, budget, binding, stop, keep_ownership=keep_ownership)
+    return _finalize_attempt(review, attempt, budget, binding, stop,
+                             escalation_reason=escalation_reason, keep_ownership=keep_ownership)
 
 
 def plan_one_shot_fallback(review: Review, attempt: Attempt, outcome: OneShotOutcome) -> str | None:
@@ -410,6 +418,13 @@ def record_one_shot_settings(
     bucket["attempts"] = _counter(bucket, "attempts") + 1
     bucket["settled"] = _counter(bucket, "settled") + int(outcome.settled)
     bucket["escalations"] = _counter(bucket, "escalations") + int(outcome.escalate)
+    if outcome.escalate:
+        reason = bounded_escalation_reason(outcome.reason)
+        for target in (entry, bucket):
+            raw_reasons = target.get("by_reason")
+            reasons: JsonObject = raw_reasons if isinstance(raw_reasons, dict) else {}
+            target["by_reason"] = reasons
+            reasons[reason] = _counter(reasons, reason) + 1
 
 
 class OneShotPool:

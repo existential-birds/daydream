@@ -6,13 +6,15 @@ import re
 import threading
 from dataclasses import asdict, dataclass
 from enum import StrEnum
+from functools import partial
+from operator import is_
 from typing import TYPE_CHECKING, Annotated, Literal, TypedDict
 
 from pydantic import ConfigDict, Field, WithJsonSchema, with_config
 
 from daydream import clock
 from daydream.repo_config import StrictModel
-from daydream.retry import FailureClass, classify_failure
+from daydream.retry import FailureClass, RetrySuppression, classify_failure
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -67,7 +69,9 @@ _CATEGORY = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 _Name = Annotated[str, WithJsonSchema({"type": "string", "pattern": f"^{_NAME.pattern}$"})]
 _Count = Annotated[int, Field(ge=0)]
 _Seconds = Annotated[float, Field(ge=0)]
+_ReturnCode = Annotated[int, Field(ge=-2_147_483_648, le=2_147_483_647)]
 LifecycleStage = Literal["preterminal_stream", "terminal_drain", "process_reap", "cleanup"]
+_is_none = partial(is_, None)
 
 
 @with_config(ConfigDict(extra="forbid", strict=True))
@@ -125,7 +129,8 @@ class StopRecord(StrictModel):
     """One content-free stop, carried unchanged from where it is observed to the sealed result.
 
     ``owner`` is the work that stopped; ``bound`` the ledger whose ``limit`` applied, with its ``spent``.
-    ``error`` keeps the last backend failure even when a deadline ended the call.
+    ``error`` keeps the last backend failure even when a deadline ended the call; optional lifecycle
+    facts and ``retry_suppressed`` stay unset and omitted when unobserved.
     """
 
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
@@ -138,6 +143,12 @@ class StopRecord(StrictModel):
     attempts: _Count = 0
     error: _ErrorFacts | None = None
     progress: ProgressFacts | None = None
+    expired_stage: LifecycleStage | None = Field(default=None, exclude_if=_is_none)
+    returncode: _ReturnCode | None = Field(default=None, exclude_if=_is_none)
+    stdout_eof: bool | None = Field(default=None, exclude_if=_is_none)
+    lines: _Count | None = Field(default=None, exclude_if=_is_none)
+    elapsed_s: _Seconds | None = Field(default=None, exclude_if=_is_none)
+    retry_suppressed: RetrySuppression | None = Field(default=None, exclude_if=_is_none)
 
     @classmethod
     def of(cls, exc: BaseException, owner: str) -> StopRecord:
@@ -201,7 +212,6 @@ class BudgetLedger:
     def pooled(self) -> bool:
         """Whether this ledger draws from a shared parent pool with protected minimum starts."""
         return self.reserve.minimum > 0
-
     @property
     def has_held_last_terminal(self) -> bool:
         """Whether this ledger holds a terminal start that consumed its last spendable start."""
@@ -221,7 +231,6 @@ class BudgetLedger:
         self.reserve.own = new_reserved
         for ledger in self._chain():
             ledger.reserve.subtree += delta
-
     def _sync_reserved(self) -> None:
         reserve = self.reserve
         if reserve.released or reserve.minimum <= 0:
@@ -232,8 +241,7 @@ class BudgetLedger:
         self._set_reserved(target)
 
     def _spendable(self, *, refund: int = 0) -> int | None:
-        amount = min(max(0, refund), self.charged)
-        own = self.reserve.own
+        amount, own = min(max(0, refund), self.charged), self.reserve.own
         return min((max(0, ledger.limit - (ledger.charged - amount) - (ledger.reserve.subtree - own))
                     for ledger in self._chain() if ledger.limit is not None), default=None)
 
@@ -246,7 +254,6 @@ class BudgetLedger:
         child.deadline_owner = child if own_deadline else self.deadline_owner
         child.limit_owner = child if limit_owner is None else limit_owner
         return child
-
     def _apply_charge(self, spendable: int | None, *, terminal: bool) -> None:
         for ledger in self._chain():
             ledger.charged += 1
@@ -262,7 +269,6 @@ class BudgetLedger:
                 self.deadline, self.deadline_owner = now + self.wall_s, self
             self.wall_s = None
             return self
-
     def begin(self) -> BudgetLedger:
         """Start one invocation: a reused ledger forgets the previous attempts and stop."""
         with self.reserve.lock:
@@ -278,7 +284,6 @@ class BudgetLedger:
             return self._child(owner, limit=remaining if inherits_limit else limit,
                                limit_owner=self.limit_owner if inherits_limit else None,
                                deadline=deadline, start_floor=start_floor)
-
     def carve_pool(self, owner: str, count: int, *, minimum: int) -> list[BudgetLedger] | None:
         """Atomically reserve *minimum* starts for each of *count* pooled siblings, or return None."""
         if minimum < 1:
@@ -299,7 +304,6 @@ class BudgetLedger:
                     ledger.reserve.subtree += minimum
                 siblings.append(child)
             return siblings
-
     def carve_isolated(self, owner: str, sibling: BudgetLedger, *, limit: int, reserve: int) -> BudgetLedger | None:
         """Atomically cap *sibling* and carve a non-overlapping child (keeping *reserve*), or None if tight."""
         if reserve < 0 or sibling.reserve.lock is not self.reserve.lock:
@@ -323,7 +327,6 @@ class BudgetLedger:
             capped = self.charged + max(0, max_remaining)
             if self.limit is None or capped < self.limit:
                 self.limit, self.limit_owner = capped, self
-
     @property
     def remaining_tool_calls(self) -> int | None:
         with self.reserve.lock:
@@ -333,10 +336,8 @@ class BudgetLedger:
         """Spendable tool calls once *refund* pending charges on this ledger are restored."""
         with self.reserve.lock:
             return self._spendable(refund=refund)
-
     def remaining_s(self) -> float | None:
         return None if self.deadline is None else max(0.0, self.deadline - clock.monotonic())
-
     def expired(self) -> bool:
         return self.deadline is not None and clock.monotonic() >= self.deadline
 
@@ -350,11 +351,9 @@ class BudgetLedger:
                 return "protected"
             self._apply_charge(spendable, terminal=terminal)
             return "charged"
-
     def charge(self, *, terminal: bool = False) -> bool:
         """Charge one tool start, unless the spendable balance is spent."""
         return self.admit_start(terminal=terminal) == "charged"
-
     def dispatch(self) -> int:
         """Count one dispatched attempt; the returned count is its refund point."""
         with self.reserve.lock:
@@ -371,12 +370,10 @@ class BudgetLedger:
                 ledger.charged -= 1
             self._sync_reserved()
             return True
-
     def clear_held_terminal(self) -> None:
         """Clear any held-terminal marker once validation completes or fails closed."""
         with self.reserve.lock:
             self.reserve.held_last_terminal = False
-
     def refund(self, since: int) -> None:
         """Refund charges made after the ``since`` dispatch snapshot; time is never refunded."""
         with self.reserve.lock:
@@ -395,7 +392,6 @@ class BudgetLedger:
             self.reserve.released = True
             self.reserve.held_last_terminal = False
             self._set_reserved(0)
-
     def transfer(self, owner: str) -> BudgetLedger:
         """Atomically transfer balance, net charges, reservation and deadline to a continuation ledger."""
         with self.reserve.lock:
@@ -421,26 +417,30 @@ class BudgetLedger:
                 started = now if bound.started is None else bound.started
                 limit = None if bound.deadline is None else round(max(0.0, bound.deadline - started), 3)
                 return bound.owner, limit, round(now - started, 3)
-            own = self.reserve.own
-            capped = [(max(0, ledger.limit - ledger.charged - (ledger.reserve.subtree - own)), ledger)
+            capped = [(max(0, ledger.limit - ledger.charged - (ledger.reserve.subtree - self.reserve.own)), ledger)
                       for ledger in self._chain() if ledger.limit is not None]
             if code is not ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION or not capped:
                 return None, None, None
             bound = min(capped, key=lambda pair: pair[0])[1].limit_owner
             return bound.owner, bound.limit, bound.charged
 
-    def stop(self, code: ReasonCode, *, error: BaseException | None = None,
-             progress: AttemptLifecycle | None = None) -> StopRecord:
+    def stop(self, code: ReasonCode, *, error: BaseException | None = None, progress: AttemptLifecycle | None = None,
+             retry_suppressed: RetrySuppression | None = None) -> StopRecord:
         """Record this owner's one stop; a ledger limit names the ledger whose limit applied."""
         bound, limit, spent = self._bound(code)
-        self.stopped = StopRecord(code=code, owner=self.owner, bound=bound, limit=limit, spent=spent,
-                                  attempts=self.attempts, error=None if error is None else _error_facts(error),
-                                  progress=None if progress is None else progress.progress_facts())
+        self.stopped = StopRecord.model_validate({
+            "code": code, "owner": self.owner, "bound": bound, "limit": limit, "spent": spent,
+            "attempts": self.attempts, "error": None if error is None else _error_facts(error),
+            "progress": None if progress is None else progress.progress_facts(),
+            "retry_suppressed": retry_suppressed, **({} if progress is None else {
+                "expired_stage": progress.expired, "returncode": progress.returncode,
+                "stdout_eof": progress.stdout_eof, "lines": progress.lines, "elapsed_s": progress.elapsed_s})})
         return self.stopped
 
-    def fail(self, exc: BaseException, *, progress: AttemptLifecycle | None = None) -> StopRecord:
+    def fail(self, exc: BaseException, *, progress: AttemptLifecycle | None = None,
+             retry_suppressed: RetrySuppression | None = None) -> StopRecord:
         """Record a failure that ended this owner's work: the one exception-to-code mapping and its facts."""
-        return self.stop(reason_for_exception(exc), error=exc, progress=progress)
+        return self.stop(reason_for_exception(exc), error=exc, progress=progress, retry_suppressed=retry_suppressed)
 
 
 class BudgetExhausted(Exception):

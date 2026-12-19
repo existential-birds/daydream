@@ -1639,6 +1639,10 @@ async def test_committed_review_one_shot_need_more_context_escalates_inline_to_m
     assert sealed["settings"]["one_shot"]["attempts"] == 2
     assert sealed["settings"]["one_shot"]["escalations"] == 2
     assert sealed["settings"]["one_shot"]["settled"] == 0
+    assert sealed["settings"]["one_shot"]["by_reason"] == {"need_more_context": 2}
+    summary = json.loads((repo / ".daydream/review-summary.json").read_text())
+    assert summary["runtime_telemetry"]["one_shot"] == {
+        "attempts": 2, "settled": 0, "escalations": 2, "by_reason": {"need_more_context": 2}}
 
     # Partial one-shot discovery + native_capacity on inline fallback re-plans only undecided targets without crashing.
     from daydream.host_tools import HostToolFatal  # noqa: PLC0415
@@ -1675,6 +1679,29 @@ async def test_committed_review_one_shot_need_more_context_escalates_inline_to_m
     assert (partial_sealed["terminal_result"]["analysis_state"], cap_hit) == ("complete", True)
     assert partial_sealed["terminal_result"]["targets"]["reviewed"] == 2
     await _assert_pooled_oneshot_continuation_and_scheduler_bounds(tmp_path, monkeypatch)
+
+
+async def test_one_shot_http_429_escalation_records_bounded_reason_and_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rate-limited one-shot attempt escalates with http_429 and breaks down counters by reason."""
+    from daydream.backends.openai_compat import OneShotConfig  # noqa: PLC0415
+
+    repo = subject_repo(tmp_path)
+    profile = _profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=40)
+    install(monkeypatch, Reviewer())
+    one_shot = OneShotConfig(
+        endpoint_url="https://api.example.test/v1", model="fast-model", provider="test-provider",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(429, json={"error": {"message": "slow down"}})),
+    )
+    res = await run_committed_review(request_for(repo, profile=profile, one_shot=one_shot))
+    sealed = sealed_of(res)
+    assert sealed["terminal_result"]["analysis_state"] == "complete"
+    assert (sealed["settings"]["one_shot"]["attempts"], sealed["settings"]["one_shot"]["escalations"],
+            sealed["settings"]["one_shot"]["by_reason"]) == (2, 2, {"http_429": 2})
+    summary = json.loads((repo / ".daydream/review-summary.json").read_text())
+    assert summary["runtime_telemetry"]["one_shot"] == {
+        "attempts": 2, "settled": 0, "escalations": 2, "by_reason": {"http_429": 2}}
 
 
 def _assert_pooled_oneshot_evidence(split: Path, sealed: dict[str, Any], sibling_denied: list[str]) -> None:

@@ -12,16 +12,18 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from daydream import retry
 from daydream.agent import run_agent
-from daydream.backends import Backend, BackendExecutionInput
+from daydream.backends import Backend, BackendExecutionInput, ResultEvent, TextEvent
 from daydream.backends.pi import PiBackend, PiError
 from daydream.evidence.models import DaydreamPhase
 from daydream.observability.config import ObservabilityConfig
 from daydream.observability.spans import trace_run
 from daydream.retry import RetryPolicy
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_cli_process import make_mock_process
 from tests.harness.fake_clock import FakeClock, patch_retry_sleep
+from tests.harness.trajectory import make_recorder, read_trajectory
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -75,7 +77,8 @@ async def test_run_agent_stops_on_a_server_hint_longer_than_the_deadline(
     assert ledger.stopped == StopRecord(
         code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="fix", bound="fix", limit=5.0, spent=0.0, attempts=1,
         error={"type": "PiError", "failure_class": "RATE_LIMIT", "category": "RATE_LIMIT", "status": 429,
-               "retryable": True}, progress={"idle_s": 0.0, "active_tools": 0})
+               "retryable": True}, progress={"idle_s": 0.0, "active_tools": 0},
+        returncode=0, stdout_eof=False, lines=5, elapsed_s=0.0)
     assert {key: value for key, value in (agent_span.attributes or {}).items()
             if key.startswith("daydream.stop.")} == ledger.stopped.attributes()
     # One dispatch, the header outranks message text, and no shortened wait replaces the hint.
@@ -104,3 +107,89 @@ async def test_retry_settings_and_hints_refuse_invalid_evidence(tmp_path: Path) 
     with patch.object(retry, "sample_retry_delay", return_value=1e9):
         assert [retry.plan_retry_delay(RetryPolicy(3, 1.0, 4.0), attempt=5, deadline_remaining_s=left, hint=hint)
                 for left, hint in ((None, 30.0), (5.0, 0.0), (5.0, 6.0), (None, None))] == [30.0, 0.0, None, 4.0]
+
+
+def test_outage_circuit_observer_reports_bounded_transitions() -> None:
+    """Transitions are bounded events with no timestamp; observer failures never change circuit decisions."""
+    events: list[retry.CircuitEvent] = []
+    circuit = retry.OutageCircuit(failure_threshold=2, probe_interval_s=5.0, observer=events.append)
+    assert (circuit.record_failure(10.0), events) == (False, [])
+    assert circuit.record_failure(20.0) is True
+    assert [event.metadata() for event in events] == [
+        {"transition": "opened", "failures": 2}]
+    assert circuit.admit_retry(21.0) == (False, retry.Open(20.0))
+    assert circuit.admit_retry(25.0)[0] is True
+    assert isinstance(circuit.state(), retry.HalfOpen)
+    assert circuit.admit_retry(26.0)[0] is False
+    assert circuit.record_failure(27.0) is True  # a failed half-open probe reopens the circuit
+    circuit.record_success()
+    circuit.record_success()  # steady-state closed success emits nothing
+    assert [event.metadata() for event in events] == [
+        {"transition": "opened", "failures": 2},
+        {"transition": "suppressed", "state": "open"},
+        {"transition": "probe"},
+        {"transition": "suppressed", "state": "half_open"},
+        {"transition": "opened", "failures": 2},
+        {"transition": "closed"},
+    ]
+
+    reset_events: list[retry.CircuitEvent] = []
+    reset = retry.OutageCircuit(failure_threshold=2, probe_interval_s=5.0, observer=reset_events.append)
+    assert reset.record_failure(0.0) is False
+    reset.record_success()  # resets consecutive failures within Closed without emitting a transition
+    assert (reset_events, reset.record_failure(1.0), reset.state()) == ([], False, retry.Closed(1))
+
+    def broken(_event: retry.CircuitEvent) -> None:
+        raise RuntimeError("observer failure")
+
+    resilient = retry.OutageCircuit(failure_threshold=1, probe_interval_s=0.0, observer=broken)
+    assert resilient.record_failure(0.0) is True
+    assert isinstance(resilient.state(), retry.Open)
+
+
+async def test_retry_backoff_and_outage_circuit_evidence_and_span_events(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Circuit transitions and planned waits are bounded evidence/span events, never raw timestamps."""
+    fake_clock = FakeClock(monotonic_value=1_000.0).install(monkeypatch)
+    patch_retry_sleep(monkeypatch, fake_clock)
+    monkeypatch.setattr(retry, "sample_retry_delay", lambda cap: cap)
+    run_context = RunContext(InteractionPolicy(interactive=False))
+    recorder = make_recorder(tmp_path)
+    exporter = InMemorySpanExporter()
+    policy = RetryPolicy(attempts=4, base_delay_s=1.0, max_delay_s=4.0)
+    failing = ScriptedBackend(events=[_RetryableError("transient")], model="mock-model", retry_policy=policy)
+    success = ScriptedBackend(events=[TextEvent("ok"), ResultEvent(None, None)], model="mock-model")
+    first_budget = BudgetLedger("fix")
+    async with trace_run(ObservabilityConfig(destinations=("memory",)), {"memory": lambda _: exporter},
+                         flow="review") as run:
+        async with recorder:
+            with bind_run_context(run_context):
+                with pytest.raises(_RetryableError):
+                    await run_agent(failing, tmp_path, "go", phase=DaydreamPhase.FIX, budget=first_budget)
+                assert first_budget.stopped is not None
+                assert first_budget.stopped.retry_suppressed == "outage_circuit"
+                assert isinstance(run_context.outage_circuit.state(), retry.Open)
+                fake_clock.advance(30.0)
+                with pytest.raises(_RetryableError):
+                    await run_agent(failing, tmp_path, "go", phase=DaydreamPhase.FIX, budget=BudgetLedger("fix"))
+                outcome = await run_agent(success, tmp_path, "go", phase=DaydreamPhase.FIX, budget=BudgetLedger("fix"))
+                assert outcome.output == "ok"
+        run.finish(1)
+    events = read_trajectory(recorder.path)["extra"]["phase_events"]
+    backoffs = [event["metadata"] for event in events if event["event"] == "retry_backoff"]
+    assert [(meta["delay_s"], meta["attempt"], meta["failure_class"]) for meta in backoffs] == [
+        (1.0, 1, "SERVER_ERROR"), (2.0, 2, "SERVER_ERROR"), (4.0, 3, "SERVER_ERROR"), (1.0, 1, "SERVER_ERROR")]
+    circuit_events = [event["metadata"] for event in events if event["event"] == "outage_circuit"]
+    transitions = ["opened", "suppressed", "probe", "suppressed", "opened", "closed"]
+    assert [meta["transition"] for meta in circuit_events] == transitions
+    assert all(set(meta) <= {"transition", "failures", "state"} for meta in circuit_events)
+    span_events = [(event.name, dict(event.attributes or {})) for span in exporter.get_finished_spans()
+                   for event in span.events]
+    circuit_spans = [attrs for name, attrs in span_events if name == "daydream.outage_circuit"]
+    assert [attrs["daydream.outage_circuit.transition"] for attrs in circuit_spans] == transitions
+    backoff_spans = [attrs for name, attrs in span_events if name == "daydream.retry.backoff"]
+    assert [attrs["daydream.retry.delay_s"] for attrs in backoff_spans] == [1.0, 2.0, 4.0, 1.0]
+    encoded = json.dumps([circuit_events, backoffs, circuit_spans, backoff_spans])
+    assert "opened_at" not in encoded
+    assert str(fake_clock.monotonic_value) not in encoded

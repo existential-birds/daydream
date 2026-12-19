@@ -25,6 +25,7 @@ from daydream.backends import (
     TokenUsage,
     ToolResultEvent,
     ToolStartEvent,
+    TurnEndEvent,
     UsageEvent,
 )
 from daydream.evidence.accumulator import accumulate
@@ -33,6 +34,7 @@ from daydream.observability.config import ObservabilityConfig, TraceExporterFact
 from daydream.observability.runtime import PrivacyPolicy, current_run_trace_id, current_session, diagnostic_scope
 from daydream.observability.spans import agent_scope, attempt_scope, step_scope, trace_run
 from daydream.review_budget import AttemptLifecycle
+from daydream.run_spec import RunTelemetryIdentity
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_clock import ControlledCancelScopes
 
@@ -315,3 +317,115 @@ async def test_run_trace_identity_and_delivery_failures_never_block_the_run(
     assert dict(rejected[0].resource.attributes).items() >= {
         "service.name": "operator-service", "telemetry.sdk.name": "opentelemetry",
         "service.instance.id": "operator-instance", "deployment.api_key": "[REDACTED_CREDENTIAL]"}.items()
+
+
+@pytest.mark.anyio
+async def test_caller_trace_id_seeds_owned_root_and_isolates_nested_runs() -> None:
+    """A caller trace ID seeds only the owned root; ambient context and nested runs stay isolated."""
+    outer_trace = "0123456789abcdef0123456789abcdef"
+    inner_trace = "fedcba9876543210fedcba9876543210"
+    outer_exporter, outer_registry = _memory()
+    inner_exporter, inner_registry = _memory()
+    ambient = NonRecordingSpan(SpanContext(123, 456, is_remote=False, trace_flags=TraceFlags(TraceFlags.SAMPLED)))
+    with trace.use_span(ambient):
+        async with trace_run(ObservabilityConfig(destinations=("memory",)), outer_registry, flow="review",
+                             telemetry=RunTelemetryIdentity(trace_id=outer_trace)) as outer:
+            assert current_run_trace_id() == outer_trace
+            assert outer.span is not None
+            assert outer.span.get_span_context().trace_id == int(outer_trace, 16)
+            with step_scope("outer-child") as child:
+                child.finish()
+                assert child.span is not None
+                assert child.span.get_span_context().trace_id == int(outer_trace, 16)
+            async with trace_run(ObservabilityConfig(destinations=("memory",)), inner_registry, flow="review",
+                                 telemetry=RunTelemetryIdentity(trace_id=inner_trace)):
+                assert current_run_trace_id() == inner_trace
+                with step_scope("inner-child") as inner_child:
+                    inner_child.finish()
+                    assert inner_child.span is not None
+                    assert inner_child.span.get_span_context().trace_id == int(inner_trace, 16)
+            assert current_run_trace_id() == outer_trace
+    [outer_root] = [span for span in outer_exporter.get_finished_spans() if span.name == "daydream.run"]
+    [inner_root] = [span for span in inner_exporter.get_finished_spans() if span.name == "daydream.run"]
+    assert outer_root.parent is None
+    assert inner_root.parent is None
+    assert outer_root.context is not None
+    assert outer_root.context.trace_id == int(outer_trace, 16)
+    assert inner_root.context is not None
+    assert inner_root.context.trace_id == int(inner_trace, 16)
+    assert outer_root.context.trace_id != inner_root.context.trace_id
+    assert {span.context.trace_id for span in outer_exporter.get_finished_spans()} == {int(outer_trace, 16)}
+    assert {span.context.trace_id for span in inner_exporter.get_finished_spans()} == {int(inner_trace, 16)}
+
+
+@pytest.mark.anyio
+async def test_explicit_traceparent_attaches_remote_parent_on_fresh_context() -> None:
+    """A caller traceparent is the root's remote parent, never the ambient or enclosing span."""
+    trace_hex = "0123456789abcdef0123456789abcdef"
+    parent_hex = "0011223344556677"
+    inner_trace = "fedcba9876543210fedcba9876543210"
+    inner_parent = "8899aabbccddeeff"
+    outer_exporter, outer_registry = _memory()
+    inner_exporter, inner_registry = _memory()
+    ambient = NonRecordingSpan(SpanContext(123, 456, is_remote=False, trace_flags=TraceFlags(TraceFlags.SAMPLED)))
+    with trace.use_span(ambient):
+        async with trace_run(
+                ObservabilityConfig(destinations=("memory",)), outer_registry, flow="review",
+                telemetry=RunTelemetryIdentity(traceparent=f"00-{trace_hex}-{parent_hex}-01")):
+            assert current_run_trace_id() == trace_hex
+            with step_scope("child") as child:
+                child.finish()
+            async with trace_run(
+                    ObservabilityConfig(destinations=("memory",)), inner_registry, flow="review",
+                    telemetry=RunTelemetryIdentity(traceparent=f"00-{inner_trace}-{inner_parent}-01")):
+                assert current_run_trace_id() == inner_trace
+    [root] = [span for span in outer_exporter.get_finished_spans() if span.name == "daydream.run"]
+    assert root.context is not None
+    assert root.context.trace_id == int(trace_hex, 16)
+    assert root.parent == SpanContext(trace_id=int(trace_hex, 16), span_id=int(parent_hex, 16), is_remote=True,
+                                      trace_flags=TraceFlags(1))
+    assert root.parent is not None
+    assert root.parent.is_remote
+    assert {span.context.trace_id for span in outer_exporter.get_finished_spans()} == {int(trace_hex, 16)}
+    [inner_root] = [span for span in inner_exporter.get_finished_spans() if span.name == "daydream.run"]
+    assert inner_root.context is not None
+    assert inner_root.context.trace_id == int(inner_trace, 16)
+    assert inner_root.parent == SpanContext(trace_id=int(inner_trace, 16), span_id=int(inner_parent, 16),
+                                            is_remote=True, trace_flags=TraceFlags(1))
+    assert {span.context.trace_id for span in inner_exporter.get_finished_spans()} == {int(inner_trace, 16)}
+
+
+def test_traceparent_validation_rejects_invalid_and_conflicting_identities() -> None:
+    trace_hex = "0123456789abcdef0123456789abcdef"
+    parent_hex = "0011223344556677"
+    assert RunTelemetryIdentity(trace_id=trace_hex.upper(),
+                                traceparent=f"00-{trace_hex}-{parent_hex}-ff").trace_id == trace_hex
+    for value in (f"ff-{trace_hex}-{parent_hex}-01", f"01-{trace_hex}-{parent_hex}-01",
+                  f"00-{trace_hex}-{parent_hex}", f"00-{trace_hex.upper()}-{parent_hex}-01",
+                  f"00-{'0' * 32}-{parent_hex}-01", f"00-{trace_hex}-{'0' * 16}-01",
+                  f"00-{trace_hex}-{parent_hex}-0", f"00-{trace_hex}-{parent_hex}-01-extra", ""):
+        with pytest.raises(ValueError):  # noqa: PT011 - each row names its own invalid traceparent
+            RunTelemetryIdentity(traceparent=value)
+    with pytest.raises(ValueError, match="traceparent trace ID"):
+        RunTelemetryIdentity(trace_id="f" * 32, traceparent=f"00-{trace_hex}-{parent_hex}-01")
+
+
+@pytest.mark.anyio
+async def test_attempt_span_propagates_generation_metadata() -> None:
+    exporter, registry = _memory()
+    async with trace_run(ObservabilityConfig(destinations=("memory",)), registry, flow="review"):
+        with agent_scope("review", backend="scripted"):
+            async with attempt_scope(1) as sink, accumulate(None, DaydreamPhase.REVIEW, sink) as attempt:
+                attempt.observe(RequestEvent("prompt", RequestControls(backend="scripted")))
+                attempt.observe(TextEvent("answer"))
+                attempt.observe(TurnEndEvent("msg-1", duration_ms=12.5, generation={
+                    "ttft_ns": 125, "upstream_provider": "Fireworks", "response_status": 200,
+                    "duration_ns": 12_500_000}))
+                attempt.observe(ResultEvent("answer", None))
+            async with attempt_scope(2) as sink, accumulate(None, DaydreamPhase.REVIEW, sink) as attempt:
+                attempt.observe(TurnEndEvent("msg-2", generation={"ttft_ns": 7}))
+    first, second = [dict(span.attributes or {}) for span in _kind(exporter, "attempt")]
+    assert (first["daydream.ttft_ns"], first["daydream.upstream_provider"], first["daydream.response_status"]) == (
+        125, "Fireworks", 200)
+    assert second["daydream.ttft_ns"] == 7
+    assert not {"daydream.upstream_provider", "daydream.response_status"} & set(second)

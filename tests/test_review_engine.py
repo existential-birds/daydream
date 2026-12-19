@@ -524,7 +524,8 @@ async def test_rendered_report_and_summary_present_every_disposition(review: Rev
         assert expected in report
     summary = build_review_summary(sealed, models=ModelPolicy(ModelChoice(backend="pi"), RepoConfig()),
                                    recorder=None, delivered=1)
-    assert summary.counts["claims"] == {"proposed": 3, "confirmed": 1, "rejected": 1, "unresolved": 1}
+    assert summary.counts["claims"] == {"proposed": 3, "confirmed": 1, "rejected": 1, "unresolved": 1,
+                                       "duplicate": 0}
     terminal = sealed.terminal_result.model_dump(mode="json")
     assert "- challenge: host wall budget exhaustion" in render_github_review_context(terminal)
     assert review_warnings(terminal) == ("challenge: host_wall_budget_exhaustion",)

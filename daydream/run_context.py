@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from threading import RLock
@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from rich.console import Console
 
     from daydream.backends import Backend
+    from daydream.evidence.models import DaydreamPhase
+    from daydream.retry import CircuitEvent
     from daydream.review_result import FinalizedReview
 
 
@@ -38,6 +40,7 @@ class InteractionPolicy:
 _registry_lock = RLock()
 _active_registrations: dict[object, tuple[object, Backend]] = {}
 _current_context: ContextVar[RunContext | None] = ContextVar("daydream_run_context", default=None)
+_attempt_phase: ContextVar[DaydreamPhase | None] = ContextVar("daydream_attempt_phase", default=None)
 
 
 class RunContext:
@@ -54,7 +57,8 @@ class RunContext:
         self.github_identity = github_identity or GitHubIdentity("unknown")
         self.review_result_handler = review_result_handler
         self.outage_circuit = OutageCircuit(failure_threshold=config.RETRY_CIRCUIT_FAILURE_THRESHOLD,
-                                            probe_interval_s=config.RETRY_CIRCUIT_PROBE_INTERVAL_S)
+                                            probe_interval_s=config.RETRY_CIRCUIT_PROBE_INTERVAL_S,
+                                            observer=self._observe_circuit)
         self._run_token = object()
         self._used_backends: dict[int, Backend] = {}
 
@@ -94,6 +98,22 @@ class RunContext:
         with _registry_lock:
             return _unique(backend for run, backend in _active_registrations.values() if run is self._run_token)
 
+    def _observe_circuit(self, event: CircuitEvent) -> None:
+        """Project a circuit transition onto local evidence and the active span; never affect retry decisions."""
+        from daydream.evidence.lifecycle import TRACE_EVENT  # noqa: PLC0415 -- keep run startup light
+        from daydream.evidence.models import DaydreamPhase  # noqa: PLC0415
+        from daydream.evidence.recorder import get_current_recorder  # noqa: PLC0415
+        metadata = event.metadata()
+        phase = _attempt_phase.get()
+        phase = phase if isinstance(phase, DaydreamPhase) else DaydreamPhase.REVIEW
+        with suppress(Exception):
+            if (recorder := get_current_recorder()) is not None:
+                recorder.emit_phase_event(phase, "outage_circuit", scope_id=recorder.next_id("event"),
+                                          metadata=metadata)
+            if (record := TRACE_EVENT.get()) is not None:
+                record("daydream.outage_circuit",
+                       {f"daydream.outage_circuit.{key}": value for key, value in metadata.items()})
+
 
 def current_run_context() -> RunContext | None:
     return _current_context.get()
@@ -111,6 +131,16 @@ def bind_run_context(context: RunContext) -> Iterator[RunContext]:
         yield context
     finally:
         _current_context.reset(token)
+
+
+@contextmanager
+def bind_attempt_phase(phase: DaydreamPhase) -> Iterator[None]:
+    """Name the attempt phase for host events emitted while it runs."""
+    token = _attempt_phase.set(phase)
+    try:
+        yield
+    finally:
+        _attempt_phase.reset(token)
 
 
 def active_backends() -> tuple[Backend, ...]:

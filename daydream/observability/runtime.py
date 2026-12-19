@@ -19,21 +19,26 @@ from typing import TYPE_CHECKING, TypedDict
 from urllib.parse import unquote_to_bytes
 
 import anyio
+from opentelemetry.context import Context
 from opentelemetry.metrics import NoOpMeterProvider
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
+from opentelemetry.sdk.trace.id_generator import IdGenerator, RandomIdGenerator
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, set_span_in_context
 
 import daydream
 from daydream.observability.config import ObservabilityConfig, ObservabilityError, TraceExporterFactory, has_controls
 from daydream.redaction import environment_secrets, redact
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
     from types import TracebackType
 
     from pydantic import JsonValue
 
+    from daydream.evidence.accumulator import AttemptAccumulator
+    from daydream.evidence.models import JsonObject
     from daydream.observability.spans import SpanScope
 
 _logger = logging.getLogger(__name__)
@@ -51,6 +56,79 @@ _MISSING_DEPENDENCIES = (
 _RESOURCE_SECRET_KEY = re.compile(r"api[_-]?key|auth|token|secret|passw(or)?d|credential|bearer|private[_-]?key", re.I)
 _RESOURCE_DIAGNOSTIC = ("OTEL_RESOURCE_ATTRIBUTES ignored: malformed, invalid, or duplicate operator resource "
                         "settings; using Daydream defaults")
+_TRACEPARENT = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$")
+_TRACE_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+class _TelemetryIdGenerator(IdGenerator):
+    """Seed the owned root trace from the caller's trace ID; every span ID stays freshly generated."""
+
+    def __init__(self, trace_id: int | None) -> None:
+        self._trace_id = trace_id
+        self._random = RandomIdGenerator()
+
+    def generate_trace_id(self) -> int:
+        return self._random.generate_trace_id() if self._trace_id is None else self._trace_id
+
+    def generate_span_id(self) -> int:
+        return self._random.generate_span_id()
+
+
+_GENERATION_KEYS = ("ttft_ns", "upstream_provider", "response_status")
+
+
+def _generation_entry(step: JsonObject) -> JsonObject | None:
+    extra = step.get("extra")
+    if step.get("source") != "agent" or not isinstance(extra, dict):
+        return None
+    entry = extra.get("generation")
+    return entry if isinstance(entry, dict) else None
+
+
+def _ttft_fallback(attempt: AttemptAccumulator) -> JsonValue | None:
+    observed = getattr(attempt, "ttft_ns", ())
+    if isinstance(observed, (list, tuple)) and observed:
+        value = observed[-1]
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+
+def _generation_from_steps(steps: Iterable[JsonObject]) -> JsonObject:
+    generation: JsonObject = {}
+    for step in steps:
+        entry = _generation_entry(step)
+        if entry is None:
+            continue
+        for key in _GENERATION_KEYS:
+            if key not in generation and (value := entry.get(key)) is not None:
+                generation[key] = value
+    return generation
+
+
+def last_generation(attempt: AttemptAccumulator) -> JsonObject:
+    """The last observed non-null value of each exported generation field across agent turns."""
+    generation = _generation_from_steps(reversed(attempt.steps))
+    if generation.get("ttft_ns") is None and (fallback := _ttft_fallback(attempt)) is not None:
+        generation["ttft_ns"] = fallback
+    return generation
+
+
+def _telemetry_trace_id(telemetry: object) -> int | None:
+    value = getattr(telemetry, "trace_id", None)
+    if not isinstance(value, str) or _TRACE_ID.fullmatch(value) is None or value == "0" * 32:
+        return None
+    return int(value, 16)
+
+
+def _telemetry_remote_parent(telemetry: object) -> SpanContext | None:
+    value = getattr(telemetry, "traceparent", None)
+    if not isinstance(value, str) or (match := _TRACEPARENT.fullmatch(value)) is None:
+        return None
+    trace_id, span_id, flags = (int(part, 16) for part in match.groups())
+    if trace_id == 0 or span_id == 0:
+        return None
+    return SpanContext(trace_id=trace_id, span_id=span_id, is_remote=True, trace_flags=TraceFlags(flags))
 
 
 class PrivacyPolicy:
@@ -263,11 +341,13 @@ class _SafeExporter(SpanExporter):
 class TraceSession:
     """One owned OTel provider; never installs globals or automatic instrumentors."""
 
-    def __init__(self, config: ObservabilityConfig, *, cleanup_timeout_s: float = 10) -> None:
+    def __init__(self, config: ObservabilityConfig, *, cleanup_timeout_s: float = 10,
+                 telemetry: object | None = None) -> None:
         self.policy = PrivacyPolicy(capture_content=config.capture_content)
         self.run_id = str(uuid.uuid4())
         self.root_scope: SpanScope | None = None
         self.cleanup_timeout_s = cleanup_timeout_s
+        self.root_parent = _telemetry_remote_parent(telemetry)
         self._closed = False
         self._remote: list[_SafeExporter] = []
         self._ended = _EndedSpans()
@@ -277,8 +357,16 @@ class TraceSession:
         limits = SpanLimits(max_attributes=512, max_span_attributes=512, max_events=100000,
                             max_attribute_length=SpanLimits.UNSET, max_span_attribute_length=SpanLimits.UNSET,
                             max_event_attributes=128)
-        self.provider = TracerProvider(resource=self._resource(config), shutdown_on_exit=False, span_limits=limits)
+        self.provider = TracerProvider(resource=self._resource(config), shutdown_on_exit=False,
+                                       id_generator=_TelemetryIdGenerator(_telemetry_trace_id(telemetry)),
+                                       span_limits=limits)
         self.tracer = self.provider.get_tracer("daydream", daydream.__version__)
+
+    def root_context(self) -> Context:
+        """A fresh owned root context: never ambient, with only an explicit traceparent as remote parent."""
+        if self.root_parent is None:
+            return Context()
+        return set_span_in_context(NonRecordingSpan(self.root_parent), Context())
 
     def _resource(self, config: ObservabilityConfig) -> Resource:
         """Declared sources only (no ambient detectors); application identity wins reserved keys except

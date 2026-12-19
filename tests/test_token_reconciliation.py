@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from daydream.backends import AgentEvent, TextEvent, TokenUsage, TurnEndEvent, UsageEvent
-from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.models import DaydreamPhase, UsageLedger
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 if TYPE_CHECKING:
@@ -59,3 +59,65 @@ async def test_usage_subsets_merge_fold_and_mint_without_phantom_steps(tmp_path:
     assert metrics[6]["cost_usd"] == pytest.approx(0.02)
     assert metrics[7] == {"extra": _extra(8, 11)}
     assert metrics[8] == {"completion_tokens": 4, "cost_usd": 0.01}
+    final_extra = traj["final_metrics"]["extra"]
+    for key in ("reasoning_tokens", "cache_write_tokens"):
+        assert final_extra[key] == sum((entry.get("extra") or {}).get(key) or 0 for entry in metrics)
+
+
+def test_usage_ledger_usage_and_final_metrics_extra_omit_absent_dimensions() -> None:
+    """Observed reasoning/cache-write (including zero) project to usage and seal extra; absent stay omitted."""
+    empty = UsageLedger()
+    assert empty.usage() == {}
+    assert empty.final_metrics(0) == {"total_steps": 0}
+
+    empty.charge("review", prompt=10, completion=4, reasoning=0, cache_creation=0)
+    assert empty.cost_sources == set()
+    assert empty.usage() == {
+        "prompt_tokens": 10, "completion_tokens": 4, "reasoning_tokens": 0,
+        "cache_write_tokens": 0, "total_tokens": 14}
+    assert empty.final_metrics(4) == {
+        "total_prompt_tokens": 10, "total_completion_tokens": 4, "total_steps": 4,
+        "extra": {"reasoning_tokens": 0, "cache_write_tokens": 0}}
+
+    full = UsageLedger()
+    full.charge("review", prompt=10, completion=4, cached=2, reasoning=1, cache_creation=3, cost=0.001)
+    assert list(full.usage()) == [
+        "prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens",
+        "cache_write_tokens", "cost_usd", "total_tokens"]
+
+
+def test_usage_ledger_folds_forks_once_with_scope_extras_and_cost_sources() -> None:
+    """Folding merges phase shares, reasoning/cache extras and observed cost provenance once."""
+    parent, child = UsageLedger(), UsageLedger()
+    parent.charge("review", prompt=100, completion=10, cost=0.01, cost_source="estimated")
+    parent.charge("review", prompt=1, cost=None, cost_source="reported")  # absent cost records no source
+    child.charge("review", prompt=50, completion=5, reasoning=3, cache_creation=2,
+                 cost=0.02, cost_source="reported")
+    child.charge("challenge", cache_creation=0, cost=0.0, cost_source="reported")
+    assert (parent.cost_sources, parent.phases["review"].cost_sources) == ({"estimated"}, {"estimated"})
+
+    parent.fold(child)
+    usage = parent.usage()
+    assert usage["cost_usd"] == pytest.approx(0.03)
+    assert {key: value for key, value in usage.items() if key != "cost_usd"} == {
+        "prompt_tokens": 151, "completion_tokens": 15, "reasoning_tokens": 3,
+        "cache_write_tokens": 2, "total_tokens": 166}
+    metrics = parent.final_metrics(2)
+    assert metrics["total_cost_usd"] == pytest.approx(0.03)
+    assert {key: value for key, value in metrics.items() if key != "total_cost_usd"} == {
+        "total_prompt_tokens": 151, "total_completion_tokens": 15, "total_steps": 2,
+        "extra": {"daydream_metric_scope": "whole_run_including_forks",
+                  "total_steps_scope": "local_trajectory",
+                  "reasoning_tokens": 3, "cache_write_tokens": 2}}
+    assert parent.cost_sources == {"estimated", "reported"}
+    assert parent.phases["review"].cost_sources == {"estimated", "reported"}
+    assert parent.phases["challenge"].cost_sources == {"reported"}
+
+    folded = UsageLedger()
+    plain = UsageLedger()
+    plain.charge("fix", prompt=2)
+    folded.fold(plain)
+    assert folded.final_metrics(0) == {
+        "total_prompt_tokens": 2, "total_steps": 0,
+        "extra": {"daydream_metric_scope": "whole_run_including_forks",
+                  "total_steps_scope": "local_trajectory"}}
