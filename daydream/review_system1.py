@@ -244,13 +244,13 @@ class ReviewPrefetchHints:
         return tuple(sorted(targets, key=lambda target: (-self._risk(target), inventory_index.get(target, 0))))
 
     def group_priority(
-        self, targets: Sequence[str], fallback_index: int, *, diff_bytes: int = 0,
-    ) -> tuple[int, int, float, int]:
-        """Hybrid ``(risk_tier_rank, -diff_bytes, -max_risk, fallback_index)`` (LPT within priority band)."""
+        self, targets: Sequence[str], fallback_index: int, *, diff_bytes: int = 0, is_test: bool = False,
+    ) -> tuple[int, bool, int, float, int]:
+        """Hybrid ``(risk_tier_rank, is_test, -diff_bytes, -max_risk, fallback_index)`` (production first, then LPT)."""
         if not self.target_triages:
-            return (0, -diff_bytes, 0.0, fallback_index)
+            return (0, is_test, -diff_bytes, 0.0, fallback_index)
         tier = min((self._tier_rank(target) for target in targets), default=_RISK_TIER_RANK["medium"])
-        return (tier, -diff_bytes, -max(map(self._risk, targets), default=0.0), fallback_index)
+        return (tier, is_test, -diff_bytes, -max(map(self._risk, targets), default=0.0), fallback_index)
 
     def is_fast_tier_group(self, targets: Sequence[str]) -> bool:
         return bool(targets) and all((t := self.target_triages.get(target)) is not None and t.qualifies_for_fast_tier()

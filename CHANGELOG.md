@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Discovery target planning splits any diff hunk over 24 KiB (including large newly-added files) into balanced contiguous sub-hunks, packs batches within a fixed 32 KiB cap, isolates test files over 24 KiB from production batches, and orders production batches before test-only batches within each risk tier ([#2184](https://github.com/existential-birds/daydream/issues/2184)).
 - `UsageLedger.usage()` and `FinalizedReview.usage`/headless `ReviewResult.usage` now include observed `reasoning_tokens` and `cache_write_tokens` (absent stays omitted, observed zero stays zero); evidence `final_metrics` keeps Harbor ATIF top-level totals and emits those totals in `final_metrics.extra` alongside folded-fork scope labels, preserving ATIF v1.7 validation ([#2181](https://github.com/existential-birds/daydream/issues/2181)).
 
 ## [0.57.0] - 2026-12-18

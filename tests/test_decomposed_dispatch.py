@@ -8,18 +8,24 @@ from typing import TYPE_CHECKING, Any
 import anyio
 import pytest
 
+from daydream import review_stage_inputs
 from daydream.committed_review import run_committed_review
+from daydream.committed_review_model import HunkTarget
+from daydream.diff_parser import HUNK_HEADER
 from daydream.review_capacity import MIN_WORK_CALLS, ScheduleBudgets, follow_up_groups
+from daydream.review_stage_inputs import BATCH_MAX_BYTES, TARGET_MAX_BYTES, StageInputs, plan_targets
+from daydream.review_system1 import ReviewPrefetchHints
 from daydream.review_system1_hooks import System1Hooks
 from tests.harness.fake_clock import FakeClock
-from tests.harness.git_helpers import seed_feature_branch
-from tests.harness.review_agent import Reviewer, install
+from tests.harness.git_helpers import git, seed_feature_branch
+from tests.harness.review_agent import Reviewer, install, lookup
 from tests.test_committed_review import request_for, sealed_of
 from tests.test_deep_orchestrator import _profile_with_pipeline
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from daydream.committed_review_model import ReviewTarget
     from daydream.host_tools import HostToolBinding
 
 
@@ -104,17 +110,24 @@ async def test_lpt_orders_largest_decomposed_batch_first_at_t0(
     assert [a["targets"][0][:3] for a in discovery_attempts] == ["b01", "b02", "b00"]
 
 
-def test_order_batches_prioritizes_hard_denied_paths_without_system1_hints() -> None:
+def test_order_batches_prioritizes_hard_denied_then_production_before_tests() -> None:
     fake_review = SimpleNamespace(
         targets={
             "big.py": SimpleNamespace(file="src/big.py"),
             "auth.py": SimpleNamespace(file="auth/tokens.py"),
             "small.py": SimpleNamespace(file="src/small.py"),
+            "test_big.py": SimpleNamespace(file="tests/test_big.py"),
         },
-        inputs=SimpleNamespace(diffs={"big.py": "x" * 500, "auth.py": "x" * 10, "small.py": "x" * 20}),
+        inputs=SimpleNamespace(diffs={"big.py": "x" * 500, "auth.py": "x" * 10, "small.py": "x" * 20,
+                                      "test_big.py": "x" * 900}),
     )
-    ordered = System1Hooks(None, {}).order_batches([("small.py",), ("big.py",), ("auth.py",)], fake_review)  # type: ignore[arg-type]
-    assert ordered == [["auth.py"], ["big.py"], ["small.py"]]
+    batches = [("small.py",), ("test_big.py",), ("big.py",), ("auth.py",)]
+    ordered = System1Hooks(None, {}).order_batches(batches, fake_review)  # type: ignore[arg-type]
+    assert ordered == [["auth.py"], ["big.py"], ["small.py"], ["test_big.py"]]
+    hinted = System1Hooks(None, {})
+    hinted.hints = ReviewPrefetchHints()
+    assert hinted.order_batches(batches, fake_review) == [  # type: ignore[arg-type]
+        ["big.py"], ["small.py"], ["auth.py"], ["test_big.py"]]
 
 
 def test_follow_up_groups_retries_solo_capacity_stopped_target_unsupplied_once() -> None:
@@ -136,3 +149,173 @@ def test_follow_up_groups_retries_solo_capacity_stopped_target_unsupplied_once()
     fake_review.attempts["a2"] = attempt2
     second = follow_up_groups(fake_review, System1Hooks(None, {}), followed, unsupplied)  # type: ignore[arg-type]
     assert second == []
+
+
+def _new_file_diff(path: str, lines: list[str]) -> str:
+    body = "".join(f"+{line}\n" for line in lines)
+    return (f"diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n"
+            f"@@ -0,0 +1,{len(lines)} @@\n{body}")
+
+
+def _captured_batches(tmp_path: Path, name: str, diff: str, files: list[str],
+                      graph: dict[str, set[str]]) -> tuple[StageInputs, list[tuple[str, ...]]]:
+    path = tmp_path / name
+    path.write_text(diff)
+    inputs = StageInputs.capture(path, files, None)
+    return inputs, inputs.batches([target.target_id for target in inputs.targets], graph)
+
+
+def _chunk_payload(text: str) -> list[str]:
+    lines = text.splitlines(keepends=True)
+    return lines[next(i for i, line in enumerate(lines) if line.startswith("@@ ")) + 1:]
+
+
+def _assert_chunk_target(target: ReviewTarget, text: str, path: str) -> None:
+    lines = text.splitlines(keepends=True)
+    start = next(i for i, line in enumerate(lines) if line.startswith("@@ "))
+    match = HUNK_HEADER.match(lines[start])
+    assert match is not None
+    assert target.kind == "hunk"
+    assert target.file == path
+    assert target.target_id.startswith("part:")
+    payload = lines[start + 1:]
+    assert sum(len(line.encode()) for line in payload) <= TARGET_MAX_BYTES
+    header = (int(match[1]), int(match[2] or 1), int(match[3]), int(match[4] or 1))
+    assert header == (target.old_start, target.old_count, target.new_start, target.new_count)
+    assert (sum(line[:1] in {"-", " "} for line in payload),
+            sum(line[:1] in {"+", " "} for line in payload)) == (target.old_count, target.new_count)
+
+
+def _assert_contiguous_refs(chunks: list[tuple[ReviewTarget, str]], old_total: int, new_total: int) -> None:
+    for side, total in (("old", old_total), ("new", new_total)):
+        ranges = sorted((ref.source_range.start, ref.source_range.end) for target, _ in chunks
+                        for ref in target.source_options if ref.side == side and ref.source_range is not None)
+        if total == 0:
+            assert not ranges
+            continue
+        assert ranges[0][0] == 1
+        assert ranges[-1][1] == total
+        assert all(ranges[i][1] + 1 == ranges[i + 1][0] for i in range(len(ranges) - 1))
+
+
+def test_oversized_hunks_chunk_into_bounded_targets() -> None:
+    added = [f"+VALUE_{i:04d} = compute_with_long_context({i}, {i + 1})  # padding\n" for i in range(900)]
+    modified = [line for i in range(600) for line in (
+        f"-old_{i:04d} = compute_old_value({i})  # padding\n",
+        f"+new_{i:04d} = compute_new_value({i})  # padding\n")]
+    modified.append("\\ No newline at end of file\n")
+    deleted = [f"-REMOVED_{i:04d} = compute_removed_value({i})  # padding\n" for i in range(900)]
+    diff = "".join([
+        "diff --git a/added.py b/added.py\nnew file mode 100644\n--- /dev/null\n+++ b/added.py\n"
+        f"@@ -0,0 +1,{len(added)} @@\n", *added,
+        "diff --git a/modified.py b/modified.py\n--- a/modified.py\n+++ b/modified.py\n@@ -1,600 +1,600 @@\n",
+        *modified,
+        "diff --git a/deleted.py b/deleted.py\ndeleted file mode 100644\n--- a/deleted.py\n+++ /dev/null\n"
+        f"@@ -1,{len(deleted)} +0,0 @@\n", *deleted,
+        "diff --git a/single.py b/single.py\nnew file mode 100644\n--- /dev/null\n+++ b/single.py\n"
+        "@@ -0,0 +1,1 @@\n+" + "x" * (TARGET_MAX_BYTES * 2) + "\n",
+    ])
+    planned: dict[str, list[tuple[ReviewTarget, str]]] = {
+        "added.py": [], "modified.py": [], "deleted.py": [], "single.py": []}
+    for target, text in plan_targets(diff, planned):
+        planned[target.file].append((target, text))
+    expected = {"added.py": (added, 0, 900), "modified.py": (modified, 600, 600), "deleted.py": (deleted, 900, 0)}
+    for path, (payload, old_total, new_total) in expected.items():
+        chunks = planned[path]
+        assert len(chunks) >= 2
+        for target, text in chunks:
+            _assert_chunk_target(target, text, path)
+        assert [line for _, text in chunks for line in _chunk_payload(text)] == payload
+        _assert_contiguous_refs(chunks, old_total, new_total)
+    single = planned["single.py"]
+    assert len(single) == 1
+    assert single[0][0].kind == "hunk"
+    assert single[0][0].new_count == 1
+    assert len(single[0][1].encode()) > TARGET_MAX_BYTES
+
+
+def test_chunk_headers_track_zero_count_line_positions(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(review_stage_inputs, "TARGET_MAX_BYTES", 20)
+    diff = ("diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n"
+            "@@ -10,3 +20,3 @@\n ctx = 1\n-old_line = 1\n+new_line = 1\n")
+    targets = plan_targets(diff, ["f.py"])
+    assert all(isinstance(target, HunkTarget) for target, _ in targets)
+    assert [(target.old_start, target.old_count, target.new_start, target.new_count)
+            for target, _ in targets if isinstance(target, HunkTarget)] == [
+                (10, 1, 20, 1), (11, 1, 20, 0), (11, 0, 21, 1)]
+    assert [line for _, text in targets for line in _chunk_payload(text)] == [
+        " ctx = 1\n", "-old_line = 1\n", "+new_line = 1\n"]
+
+
+_LARGE_PROD = {
+    f"src/m{i}.py": [f"VALUE_{j} = compute({j})  # production line {j}" for j in range(200)]
+    for i in range(5)
+}
+_LARGE_TEST_LINES = [
+    line for i in range(750) for line in (f"def test_case_{i}(value):", f"    assert value == {i}")
+]
+
+
+def test_batches_cap_diff_and_isolate_oversized_test_files(tmp_path: Path) -> None:
+    files = [*_LARGE_PROD, "tests/test_big.py"]
+    diff = "".join(_new_file_diff(name, lines)
+                   for name, lines in {**_LARGE_PROD, "tests/test_big.py": _LARGE_TEST_LINES}.items())
+    inputs, batches = _captured_batches(tmp_path, "large.patch", diff, files, {"tests/test_big.py": {"src/m0.py"}})
+    target_files = {target.target_id: target.file for target in inputs.targets}
+    assert sorted(tid for batch in batches for tid in batch) == sorted(target_files)
+    assert all(len(batch) <= 4 for batch in batches)
+    assert max(sum(len(inputs.diffs[tid].encode()) for tid in batch) for batch in batches) <= BATCH_MAX_BYTES
+    test_targets = {tid for tid, path in target_files.items() if path == "tests/test_big.py"}
+    test_batches = [batch for batch in batches if set(batch) & test_targets]
+    assert len(test_targets) >= 2
+    assert len(test_batches) >= 2
+    assert all(set(batch) <= test_targets for batch in test_batches)
+    small_diff = (_new_file_diff("src/small.py", ["VALUE = 1"])
+                  + _new_file_diff("tests/test_small.py", ["def test_small():", "    assert True"]))
+    small_inputs, small_batches = _captured_batches(
+        tmp_path, "small.patch", small_diff, ["src/small.py", "tests/test_small.py"],
+        {"tests/test_small.py": {"src/small.py"}})
+    assert len(small_batches) == 1
+    assert len(small_batches[0]) == len(small_inputs.targets)
+
+
+async def test_large_added_file_decomposes_within_batch_cap_and_local_phase_share(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "large_added"
+    base = dict.fromkeys(_LARGE_PROD, "VALUE = 0\n")
+    feature = {name: "".join(f"{line}\n" for line in lines) for name, lines in _LARGE_PROD.items()}
+    feature["tests/test_big.py"] = "".join(f"{line}\n" for line in _LARGE_TEST_LINES)
+    seed_feature_branch(repo, base=base, feature=feature)
+    inputs, batches = _captured_batches(
+        tmp_path, "decomposed.patch", git(repo, "diff", "main..HEAD"), [*_LARGE_PROD, "tests/test_big.py"], {})
+    test_targets = {target.target_id for target in inputs.targets if target.file == "tests/test_big.py"}
+    assert len(batches) >= 3
+    entered_test, entered_prod = anyio.Event(), anyio.Event()
+
+    async def concurrent_discovery(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
+        batch_files = {lookup(binding, target["target_id"])["file"] for target in value["targets"]}
+        if "tests/test_big.py" in batch_files:
+            entered_test.set()
+        if batch_files - {"tests/test_big.py"}:
+            entered_prod.set()
+        with anyio.fail_after(5.0):
+            await entered_test.wait()
+            await entered_prod.wait()
+        return value
+
+    reviewer = Reviewer(claimed=lambda _: False, hooks={"discovery": concurrent_discovery})
+    install(monkeypatch, reviewer)
+    profile = _profile_with_pipeline(reviewer_investigation_budget_s=120, reviewer_tool_call_budget=120)
+    value = sealed_of(await run_committed_review(request_for(repo, profile=profile)))
+    limits = value["settings"]["limits"]
+    budgets = ScheduleBudgets.carve(started=100.0, deadline=100.0 + limits["effective_investigation_s"],
+                                    tool_calls=limits["effective_tool_calls"], batch_count=len(batches))
+    discovery = [attempt for attempt in value["attempts"] if attempt["kind"] == "discovery"]
+    assert (value["settings"]["assignment_policy"]["decomposed"], value["terminal_result"]["analysis_state"],
+            len(discovery), entered_test.is_set(), entered_prod.is_set()) == (
+                True, "complete", len(batches), True, True)
+    assert budgets.decompose
+    assert budgets.local.deadline == 100.0 + limits["effective_investigation_s"] * 3 / 8
+    assert all(set(attempt["targets"]) <= test_targets or not (set(attempt["targets"]) & test_targets)
+               for attempt in discovery)

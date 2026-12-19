@@ -164,6 +164,63 @@ def _split_file_diff_hunks(file_diff: str) -> tuple[str, list[_RawDiffHunk]]:
     return lead, hunks
 
 
+type _HunkUnit = tuple[str, int, int, int]
+_LINE_COUNTS: dict[str, tuple[int, int]] = {"-": (1, 0), "+": (0, 1), " ": (1, 1)}
+
+
+def _hunk_units(lines: Sequence[str]) -> list[_HunkUnit]:
+    units: list[_HunkUnit] = []
+    for line in lines:
+        if line[:1] == "\\" and units:
+            text, old, new, size = units[-1]
+            units[-1] = (text + line, old, new, size + len(line.encode()))
+            continue
+        old, new = _LINE_COUNTS.get(line[:1], (0, 0))
+        units.append((line, old, new, len(line.encode())))
+    return units
+
+
+def _chunk_units(units: Sequence[_HunkUnit], max_bytes: int) -> list[list[_HunkUnit]]:
+    groups: list[list[_HunkUnit]] = []
+    start, remaining = 0, sum(unit[3] for unit in units)
+    while start < len(units):
+        chunks_left = max(1, (remaining + max_bytes - 1) // max_bytes)
+        desired = max(1, (remaining + chunks_left - 1) // chunks_left)
+        used, end = 0, start
+        while end < len(units):
+            size = units[end][3]
+            if end > start and (used + size > max_bytes or used + size > desired):
+                break
+            used += size
+            end += 1
+            if size > max_bytes:
+                break
+        groups.append(list(units[start:end]))
+        remaining -= used
+        start = end
+    return groups
+
+
+def chunk_diff_hunk(
+    piece: str, bounds: tuple[int, int, int, int], max_bytes: int,
+) -> list[tuple[tuple[int, int, int, int], str]]:
+    """Split one ``@@`` hunk piece into balanced contiguous sub-hunks within *max_bytes* of payload bytes."""
+    units = _hunk_units(piece.splitlines(keepends=True)[1:])
+    if sum(unit[3] for unit in units) <= max_bytes:
+        return [(bounds, piece)]
+    old_next = bounds[0] + (0 if bounds[1] else 1)
+    new_next = bounds[2] + (0 if bounds[3] else 1)
+    output = []
+    for group in _chunk_units(units, max_bytes):
+        old_count, new_count = sum(unit[1] for unit in group), sum(unit[2] for unit in group)
+        old_start = old_next if old_count else old_next - 1
+        new_start = new_next if new_count else new_next - 1
+        rendered = f"@@ -{old_start},{old_count} +{new_start},{new_count} @@\n{''.join(u[0] for u in group)}"
+        output.append(((old_start, old_count, new_start, new_count), rendered))
+        old_next, new_next = old_next + old_count, new_next + new_count
+    return output
+
+
 def _hunk_distance(hunk: _RawDiffHunk, cited: Sequence[tuple[Literal["old", "new"], int, int]]) -> tuple[int, int]:
     scores: list[tuple[int, int]] = []
     for side, start, end in cited:
