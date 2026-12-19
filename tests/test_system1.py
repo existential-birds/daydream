@@ -569,6 +569,30 @@ async def test_target_triage_and_prefetch_hints_ranking_and_fail_open(tmp_path: 
     assert await rs1.triage_targets(client=_s1_client(_s1_503), target_diffs=non_denied) == ({}, ())
 
 
+@pytest.mark.parametrize("guard", [_noul(0.95), {"type": "refusal"}], ids=["injection-flagged", "refused"])
+async def test_target_triage_injection_or_refusal_warns_no_usable_answer(
+    tmp_path: Path, guard: dict[str, Any],
+) -> None:
+    """An injection-flagged or refused triage reply stays a high-priority triage and warns no_usable_answer."""
+    answers = _target_ans(non_behavioral=0.99, cross_file=0.0, tier="mechanical", risk=0.1)
+    answers["prompt_injection_attempt"] = guard
+    recorder = EvidenceRecorder(path=run_document_path(run_directory(tmp_path, "run-triage-warning")),
+                                agent_model_name="", run_flow=DaydreamRunFlow.DEEP, target_dir=tmp_path,
+                                session_id="run-triage-warning")
+    async with recorder:
+        triages, pending = await rs1.triage_targets(
+            client=_s1_client(lambda _r: _s1_response(answers)),
+            target_diffs={"t": ("pkg/core.py", "+x\n")}, session_id="run")
+    assert pending == ()
+    triage = triages["t"]
+    assert (triage.risk_score, triage.risk_tier, triage.injection_flagged, triage.fallback) == (
+        rs1.PRIORITY_MAX_RISK, "high_critical", True, False)
+    warnings = [cast("dict[str, Any]", event) for event in recorder.phase_event_summaries()
+                if event["event"] == "diagnostic_warning"]
+    assert [(e["phase"], e["metadata"]["component"], e["metadata"]["code"]) for e in warnings] == [
+        ("review", "system1", "no_usable_answer")]
+
+
 def test_fast_phase_spec_precedence_and_hosted_isolation() -> None:
     """Fast-tier specs prefer host env over repository phases, and hosted review refuses non-Pi fast backends."""
     base_cfg = ModelPolicy(ModelChoice(backend="pi", model="base-model"), RepoConfig.model_validate({"phases": {

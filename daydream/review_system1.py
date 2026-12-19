@@ -297,7 +297,7 @@ async def triage_targets(
                                           record_usage=has_recorder)
     triages |= {tid: _target_triage(outcome) for tid, outcome in zip(scored, outcomes, strict=True)}
     for tid, outcome in zip(scored, outcomes, strict=True):
-        if triages[tid].fallback:
+        if triages[tid].fallback or triages[tid].injection_flagged:
             code = f"system1_{outcome.reason}" if isinstance(outcome, FallbackError) else "no_usable_answer"
             emit_diagnostic_warning(DaydreamPhase.REVIEW, "system1", code)
     pending = () if has_recorder else tuple(o.response.usage for o in outcomes if not isinstance(o, FallbackError))

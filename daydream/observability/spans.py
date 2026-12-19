@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, cast
 
 import anyio
 from opentelemetry import trace
+from opentelemetry.context import Context, attach, detach
 from opentelemetry.trace import SpanKind, Status, StatusCode
 
 import daydream
@@ -413,8 +414,13 @@ async def trace_run(config: ObservabilityConfig, exporters: Mapping[str, TraceEx
     lifecycle scopes add their span events through :data:`TRACE_EVENT` while the session is active.
     ``telemetry`` supplies the owned root's trace ID or an explicit remote W3C traceparent."""
     if not config.destinations:
-        with bind_session(None):  # explicit off also isolates nested runs from an enclosing session
-            yield SpanScope(None, "daydream.run", "run")
+        # Explicit off also isolates nested runs from an enclosing session and ambient span context.
+        isolated = attach(Context())
+        try:
+            with bind_session(None):
+                yield SpanScope(None, "daydream.run", "run")
+        finally:
+            detach(isolated)
         return
     session = TraceSession(config, cleanup_timeout_s=cleanup_timeout_s, telemetry=telemetry)
     try:

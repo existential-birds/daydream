@@ -183,7 +183,16 @@ def _ttft_summary(recorder: EvidenceRecorder | None) -> dict[str, float | None]:
 
 
 def _compaction_count(events: Iterable[object]) -> int:
-    return sum(1 for raw in events if isinstance(raw, dict) and raw.get("event") == "compaction")
+    """Count completed compaction cycles; Pi emits paired start/end phase events for one cycle."""
+    count = 0
+    for raw in events:
+        if not isinstance(raw, dict) or raw.get("event") != "compaction":
+            continue
+        metadata = raw.get("metadata")
+        if isinstance(metadata, dict) and metadata.get("phase") == "start":
+            continue
+        count += 1
+    return count
 
 
 def _one_shot_summary(sealed: SealedReview) -> dict[str, object]:

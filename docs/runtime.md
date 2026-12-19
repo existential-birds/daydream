@@ -336,7 +336,7 @@ string in it is a bound code. Its fields are:
 | `timing.phases` | `review` and `arbiter` wall times equal to `phases.<name>.wall_seconds` |
 | `timing.retry_backoff_seconds` | Sum of `delay_s` from identified `retry_backoff` phase events; `0.0` with a recorder that observed none, `null` without a recorder or when the summed finite delays overflow |
 | `timing.ttft_ns` | `median` and `max` streaming `ttft_ns` observations in nanoseconds across flattened invocation summaries; each is `null` when no turn reported a valid finite non-negative value |
-| `timing.compactions` | Count of identified `compaction` phase events; `0` with a recorder that observed none, `null` without a recorder |
+| `timing.compactions` | Count of completed compaction cycles from identified `compaction` phase events (Pi emits paired `phase: "start"` and `phase: "end"` events per cycle; `start` markers are not counted); `0` with a recorder that observed none, `null` without a recorder |
 | `one_shot` | Sealed `settings["one_shot"]` counters: `attempts`, `settled`, `escalations` (`null` when one-shot never recorded) and `by_reason` counts over bounded causes `need_more_context`, `http_429`, `http_5xx`, `timeout`, `invalid_json`, `host_tool_rejected`, `partial_submission`, `other` (unknown causes count as `other`; `{}` when none) |
 | `system1.calls` | Count of identified `system1_call` phase events (including disabled/missing-key/context-limit shortcuts); `0` with a recorder that ran no System 1 calls, `null` without a recorder |
 | `system1.errors` | Counts by `FallbackReason` code (`disabled`, `missing_api_key`, `context_limit`, `timeout`, `http_error`, `transport_error`, `malformed_response`) of fallback calls; `{}` with a recorder when none, `null` without a recorder |
@@ -353,7 +353,7 @@ bounded `component` and `code`. One-shot escalation causes are bounded; escalati
 report `partial_submission` when accepted work remained, otherwise the backend-classified cause
 or `other`, while hard stops keep their host stop code and settled outcomes use `null`. The
 summary also reads `retry_backoff` events for cumulative backoff and `compaction` events for
-compaction count.
+the completed compaction cycle count (ignoring `phase: "start"` markers).
 
 ### Review confidence
 

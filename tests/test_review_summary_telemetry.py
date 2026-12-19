@@ -357,9 +357,35 @@ def test_runtime_telemetry_timing_open_recorder_defaults_and_unparseable(
     assert timing.total_seconds == 4.25
     assert (timing.retry_backoff_seconds, timing.compactions) == (0.0, 0)
     assert timing.ttft_ns.model_dump() == {"median": None, "max": None}
+    assert summary.runtime_telemetry.warnings == {}
+    assert summary.runtime_telemetry.system1.model_dump() == {
+        "calls": 0, "errors": {}, "latency_s": {"median": None, "max": None}, "triage_skips": 0,
+        "prefetch": 0, "cross_gate": 0, "challenge_triage": 0}
     recorder.run_ended_at = "not-a-timestamp"
     bad = build_review_summary(_sealed_review(), models=_MODELS, recorder=recorder, delivered=0)
     assert bad.runtime_telemetry.timing.total_seconds is None
+
+
+@pytest.mark.parametrize(("metadata_events", "expected"), [
+    (({"phase": "start"}, {"phase": "end"}), 1),
+    (({},), 1),
+    (({"phase": "start"}, {"phase": "end"}, {"phase": "start"}, {"phase": "end"}), 2),
+], ids=["start-end-pair", "legacy-no-phase", "two-cycles"])
+async def test_runtime_telemetry_counts_completed_compaction_cycles(
+    tmp_path: Path, metadata_events: Sequence[Mapping[str, Any]], expected: int,
+) -> None:
+    """Paired Pi start/end diagnostics count once per cycle; phase events without phase still count."""
+    recorder = make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW)
+    async with recorder:
+        async with recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:
+            for metadata in metadata_events:
+                inv.observe(DiagnosticEvent(code="pi_compaction", message="Pi native compaction",
+                                            metadata=dict(metadata)))
+        compaction_events = [event for event in recorder.phase_event_summaries()
+                             if event.get("event") == "compaction"]
+        assert len(compaction_events) == len(metadata_events)
+        summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=recorder, delivered=0)
+    assert summary.runtime_telemetry.timing.compactions == expected
 
 
 @pytest.mark.parametrize(("charges", "expected_source", "expected_cost"), [

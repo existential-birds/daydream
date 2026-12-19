@@ -164,7 +164,11 @@ def _chat_response(  # noqa: PLR0913 -- test response builder mirrors OpenAI cha
         body["usage"] = usage
     if extra is not None:
         body.update(extra)
-    return httpx.Response(status_code, json=body, headers=headers)
+    try:
+        return httpx.Response(status_code, json=body, headers=headers)
+    except ValueError:
+        # Non-finite provider costs use JSON wire tokens (Infinity/NaN), not standard finite JSON.
+        return httpx.Response(status_code, content=json.dumps(body, allow_nan=True), headers=headers)
 
 
 def _budget(limit: int = 20, wall_s: float = 60.0) -> BudgetLedger:
@@ -1515,6 +1519,9 @@ async def _run_backend(
     ("0.01", True, 3e-6, "estimated"),
     ({}, True, 3e-6, "estimated"),
     pytest.param(10**400, True, 3e-6, "estimated", id="overflowing-int"),
+    pytest.param(float("inf"), True, 3e-6, "estimated", id="infinite"),
+    pytest.param(float("-inf"), True, 3e-6, "estimated", id="negative-infinite"),
+    pytest.param(float("nan"), True, 3e-6, "estimated", id="nan"),
 ])
 async def test_one_shot_reported_cost_and_estimate_fallback(
     tmp_path: Path, cost: object, *, tokens: bool, expected_cost: float, expected_source: str,
@@ -1534,7 +1541,9 @@ async def test_one_shot_reported_cost_and_estimate_fallback(
         assert (usage_event.usage.input_tokens, usage_event.usage.output_tokens) == (None, None)
 
 
-@pytest.mark.parametrize("cost", ["bad", pytest.param(10**400, id="overflowing-int")])
+@pytest.mark.parametrize("cost", [
+    "bad", pytest.param(10**400, id="overflowing-int"), pytest.param(float("inf"), id="infinite"),
+    pytest.param(float("-inf"), id="negative-infinite"), pytest.param(float("nan"), id="nan")])
 async def test_one_shot_unpriced_invalid_cost_has_no_cost(tmp_path: Path, cost: object) -> None:
     payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
     config = OneShotConfig(
