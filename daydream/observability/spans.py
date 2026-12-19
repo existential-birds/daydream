@@ -43,6 +43,10 @@ _scope_attributes: ContextVar[Mapping[str, object]] = ContextVar("daydream_trace
 # Only nested agent scopes create subagent attribution; retries and siblings do not.
 _agent_depth: ContextVar[int] = ContextVar("daydream_agent_depth", default=0)
 _PRIVATE_PATH = re.compile(r"^(?:/|\\\\|~|[A-Za-z]:[\\/]|home/|Users/)")
+# Redaction markers represent withheld values, never observed identities; exporting one would fake a label.
+_REDACTION_MARKER = re.compile(
+    r"\[REDACTED(?:_[A-Z0-9]+)*\]|\[REDACTION_FAILED\]|\[DIAGNOSTIC_REDACTION_FAILED\]|\[withheld:|<redacted>",
+    re.IGNORECASE)
 _INHERITED = frozenset({
     "daydream.run.id", "daydream.session.id", "daydream.trajectory.id", "daydream.trajectory.descriptor",
     "daydream.flow", "daydream.step", "daydream.phase", "daydream.iteration", "daydream.backend", "daydream.attempt",
@@ -63,7 +67,8 @@ def admit_observed_identity_list(values: object, *, max_chars: int) -> tuple[tup
         return None, None
     if not isinstance(values, (list, tuple)) or not all(
             isinstance(value, str) and 0 < len(value) <= max_chars and not has_unicode_controls(value)
-            and redact_structured_text(value) == value and _PRIVATE_PATH.match(value) is None for value in values):
+            and redact_structured_text(value) == value and _PRIVATE_PATH.match(value) is None
+            and _REDACTION_MARKER.search(value) is None for value in values):
         return None, "config_list_member_unsafe"
     distinct = tuple(dict.fromkeys(values))
     return (None, "config_list_overflow") if len(distinct) > 16 else (distinct, None)

@@ -310,6 +310,43 @@ async def test_review_system1_emits_bounded_fallback_warnings_and_purposes(tmp_p
     assert [attrs for _, attrs in warning_traces] == [event["metadata"] for event in warnings]
 
 
+async def test_review_system1_score_skips_classify_disabled_keyless_and_budget(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Disabled, keyless and budget-exhausted scorer skips warn with their actual cause and never call transport."""
+    recorder = EvidenceRecorder(path=run_document_path(run_directory(tmp_path, "run-s1-score-skips")),
+                                agent_model_name="", run_flow=DaydreamRunFlow.DEEP, target_dir=tmp_path,
+                                session_id="run-s1-score-skips")
+    calls: list[httpx.Request] = []
+
+    def counting(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return _s1_response({"merge_readiness": _score(3), "change_risk": _choice("low"), **_GUARD_OK})
+
+    with caplog.at_level("WARNING", logger="daydream.review_system1"):
+        async with recorder:
+            assert await rs1.score_review_confidence(
+                client=_s1_client(counting, enabled=False), packet={}, session_id="run") is None
+            assert await rs1.score_review_risk(
+                client=_s1_client(counting, api_key=None), packet={}, session_id="run") is None
+            assert await rs1.score_review_confidence(
+                client=_s1_client(counting), packet={}, session_id="run", remaining_s=0.0) is None
+    assert calls == []
+    events = [cast("dict[str, Any]", event) for event in recorder.phase_event_summaries()]
+    warnings = [event for event in events if event["event"] == "diagnostic_warning"]
+    assert [(e["phase"], e["metadata"]["component"], e["metadata"]["code"]) for e in warnings] == [
+        ("challenge", "system1", "system1_disabled"),
+        ("challenge", "system1", "system1_missing_api_key"),
+        ("challenge", "system1", "budget_exhausted"),
+    ]
+    assert not any(event["event"] == "system1_call" for event in events)
+    assert [record.getMessage() for record in caplog.records] == [
+        "daydream system1: merge_readiness skipped (disabled)",
+        "daydream system1: change_risk skipped (missing API key)",
+        "daydream system1: merge_readiness skipped (remaining budget exhausted)",
+    ]
+
+
 async def test_prefetch_warns_only_for_unusable_or_missing_answers(tmp_path: Path) -> None:
     """Injection-flagged replies and refused expected answers warn; valid below-threshold answers stay quiet."""
     recorder = EvidenceRecorder(path=run_document_path(run_directory(tmp_path, "run-s1-prefetch-warnings")),

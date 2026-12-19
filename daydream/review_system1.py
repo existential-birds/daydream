@@ -364,14 +364,25 @@ async def prepare_review_prefetch_hints(
     return ReviewPrefetchHints(historical_hint, supporting, target_triages or {})
 
 
+def _score_skip_warning(client: System1Client) -> tuple[str, str]:
+    """The diagnostic warning code and log reason when a scorer client is unavailable."""
+    config = client.config.client
+    if not config.enabled:
+        return "system1_disabled", "disabled"
+    if not config.api_key:
+        return "system1_missing_api_key", "missing API key"
+    return "budget_exhausted", "remaining budget exhausted"
+
+
 async def _score_review(client: System1Client, packet: Mapping[str, object], questions: Mapping[str, DecisionQuestion],
                         *, session_id: str | None, remaining_s: float | None) -> tuple[
                             ScoreAnswer | ChoiceAnswer, dict[str, JsonValue]] | None:
     """One standalone review-level scorer: ``(answer, sealed_meta)`` or ``None`` when skipped or unusable."""
     label = next(iter(questions))
     if (ready := client.with_remaining_budget(remaining_s)) is None:
-        logger.warning("daydream system1: %s skipped (remaining budget exhausted)", label)
-        emit_diagnostic_warning(DaydreamPhase.CHALLENGE, "system1", "budget_exhausted")
+        code, reason = _score_skip_warning(client)
+        logger.warning("daydream system1: %s skipped (%s)", label, reason)
+        emit_diagnostic_warning(DaydreamPhase.CHALLENGE, "system1", code)
         return None
     outcome = await ready.evaluate(packet, questions, phase=DaydreamPhase.CHALLENGE, session_id=session_id,
                                    purpose="score")

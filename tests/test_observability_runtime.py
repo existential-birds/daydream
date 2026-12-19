@@ -32,7 +32,13 @@ from daydream.evidence.accumulator import accumulate
 from daydream.evidence.models import DaydreamPhase
 from daydream.observability.config import ObservabilityConfig, TraceExporterFactory, resolve_observability_config
 from daydream.observability.runtime import PrivacyPolicy, current_run_trace_id, current_session, diagnostic_scope
-from daydream.observability.spans import agent_scope, attempt_scope, step_scope, trace_run
+from daydream.observability.spans import (
+    admit_observed_identity_list,
+    agent_scope,
+    attempt_scope,
+    step_scope,
+    trace_run,
+)
 from daydream.review_budget import AttemptLifecycle
 from daydream.run_spec import RunTelemetryIdentity
 from tests.harness.backend import ScriptedBackend
@@ -494,3 +500,27 @@ async def test_attempt_span_authoritatively_uses_latest_valid_generation_metadat
     assert (floating["daydream.ttft_ns"], floating["daydream.response_status"]) == (125, 503)
     assert not {"daydream.ttft_ns", "daydream.response_status"} & set(bounded)
     assert (low["daydream.ttft_ns"], "daydream.response_status" not in low) == (0, True)
+
+
+@pytest.mark.anyio
+async def test_attempt_span_rejects_redacted_generation_provider_identity() -> None:
+    """A redacted generation provider becomes an unsafe marker, never an exported fake provider label."""
+    exporter, registry = _memory()
+    async with trace_run(ObservabilityConfig(destinations=("memory",)), registry, flow="review"):
+        with agent_scope("review", backend="scripted"):
+            async with attempt_scope(1) as sink, accumulate(None, DaydreamPhase.REVIEW, sink) as attempt:
+                attempt.observe(TextEvent("answer"))
+                attempt.observe(TurnEndEvent("msg-1", generation={"upstream_provider": "sk-secret123456"}))
+                assert attempt.generation["upstream_provider"] == "[REDACTED_API_KEY]"
+    [span] = _kind(exporter, "attempt")
+    attrs = dict(span.attributes or {})
+    assert "daydream.upstream_provider" not in attrs
+    assert "sk-secret123456" not in str(attrs)
+    assert [dict(event.attributes or {}) for event in span.events
+            if event.name == "daydream.backend_diagnostic"] == [
+        {"daydream.backend_diagnostic.code": "config_list_member_unsafe"}]
+    for marker in ("[REDACTED_CREDENTIAL]", "[REDACTED_API_KEY]", "[withheld: 3 characters, sha256 abc]",
+                   "[REDACTION_FAILED]", "<redacted>"):
+        assert admit_observed_identity_list(["Fireworks", marker], max_chars=128) == (
+            None, "config_list_member_unsafe"), marker
+    assert admit_observed_identity_list(["Fireworks", "Nous"], max_chars=128) == (("Fireworks", "Nous"), None)

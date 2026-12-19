@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 import anyio
 import httpx
 import pytest
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from rich.console import Console
 
 from daydream import (
@@ -50,7 +51,9 @@ from daydream.git import github
 from daydream.git.models import GitError, SourceTooLargeError
 from daydream.git.repo import GitRepo, decode_diff
 from daydream.git.snapshot import inert_env
+from daydream.hooks import Hooks
 from daydream.host_tools import HostToolBinding, HostToolRejected
+from daydream.observability.config import ObservabilityConfig
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
 from daydream.review_dispatch_prompt import VIRTUAL_WORKSPACE_ROOT
 from daydream.review_output import render_committed_review
@@ -59,6 +62,7 @@ from daydream.review_prior import PriorReviewDecisions, PriorTargetDecision, com
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_result import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput, analyzed_subject
 from daydream.review_stage_inputs import StageInputs
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.run_record.stream import commit_run
 from daydream.run_spec import (
     EvidenceOptions,
@@ -1320,6 +1324,37 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     assert not commit_run(tmp_path / "store", output / "run-record.jsonl").committed
     # Teardown removes only the private Git storage.
     assert list((operator_policy.private_base / "immutable-inputs").iterdir()) == []
+
+
+async def test_committed_review_trace_root_uses_effective_hosted_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy,
+) -> None:
+    """The owned committed-review trace root seeds its trace ID from declared or planned telemetry."""
+    install(monkeypatch, Reviewer())
+    monkeypatch.setattr(PiBackend, "validate_hosted_policy", _readiness)
+    planned_trace = "fedcba9876543210fedcba9876543210"
+    for name, hosted_telemetry, planned_telemetry, expected_trace in (
+        ("hosted", TELEMETRY, None, TELEMETRY.trace_id),
+        ("planned", None, RunTelemetryIdentity(trace_id=planned_trace), planned_trace),
+    ):
+        repo = subject_repo(tmp_path / name)
+        exporter = InMemorySpanExporter()
+        hooks = Hooks(trace_exporters={"memory": lambda _config, target=exporter: target})
+        policy = replace(operator_policy, telemetry=hosted_telemetry, output_dir=tmp_path / name / "output",
+                         private_base=tmp_path / name / "private")
+        spec = RunSpec(models=ModelChoice(backend="pi"), evidence=EvidenceOptions(
+            observability=ObservabilityConfig(destinations=("memory",)), telemetry=planned_telemetry))
+        with bind_run_context(RunContext(InteractionPolicy(interactive=False), hooks=hooks)):
+            result = await run_committed_review(CommittedReviewRequest(
+                repo, git(repo, "rev-parse", "main"), spec=spec, hosted_policy=policy))
+        assert result.complete
+        spans = exporter.get_finished_spans()
+        root, = [span for span in spans if span.name == "daydream.run"]
+        assert root.context is not None
+        assert (format(root.context.trace_id, "032x"), (root.attributes or {})["daydream.flow"], root.parent) == (
+            expected_trace, "committed-review", None)
+        assert {format(context.trace_id, "032x") for span in spans
+                if (context := span.context) is not None} == {expected_trace}
 
 
 async def test_prepared_source_reuses_caller_isolated_repo_without_rebundling(
