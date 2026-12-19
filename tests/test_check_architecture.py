@@ -1,5 +1,4 @@
 """Architectural anti-slop ratchets in scripts/check_architecture.py, driven through its CLI."""
-
 from __future__ import annotations
 
 import json
@@ -14,38 +13,27 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import pytest
-
 _MAIN = "if __name__ == '__main__':\n"
-# Clean shapes that must not trip any rule: a validated Pydantic schema with a private validator and core code
-# used only by a workspace package (the gate's own run over the real tree covers the other clean shapes).
-_CLEAN = (
-    "from pydantic import BaseModel, model_validator\n"
-    "class StrictPayload(BaseModel):\n    name: str\n"
-    "    @model_validator(mode='after')\n    def _named(self) -> 'StrictPayload':\n        return self\n"
-    "def called_by_workspace_package() -> int:\n    return 3\n"
-    f"PAYLOAD_SCHEMA = StrictPayload.model_json_schema()\n{_MAIN}    print(PAYLOAD_SCHEMA)\n"
-)
+_CLEAN = ("from pydantic import BaseModel, model_validator\nclass StrictPayload(BaseModel):\n    name: str\n"
+          "    @model_validator(mode='after')\n    def _named(self) -> 'StrictPayload':\n        return self\n"
+          "def called_by_workspace_package() -> int:\n    return 3\n"
+          f"PAYLOAD_SCHEMA = StrictPayload.model_json_schema()\n{_MAIN}    print(PAYLOAD_SCHEMA)\n")
 _FILES = {
     "daydream/__init__.py": '__version__ = "0.1.0"\n',
     "daydream/clean.py": _CLEAN,
     "daydream/github_app.py": (
         "from http.server import BaseHTTPRequestHandler\nclass Handler(BaseHTTPRequestHandler):\n"
         "    def do_GET(self) -> None:\n        pass\n    def log_message(self, *args: object) -> None:\n        pass\n"
-        # Only the named framework hooks are exempt; another unused override on the same module is not.
-        "    def do_POST(self) -> None:\n        pass\n"
-        f"{_MAIN}    print(Handler)\n"
-    ),
+        f"    def do_POST(self) -> None:\n        pass\n{_MAIN}    print(Handler)\n"),
     "daydream/big.py": (
         "def oversized() -> int:\n    total = 0\n" + "".join(f"    total += {idx}\n" for idx in range(62))
-        + "    return total\n" + "".join(f"CONST_{idx} = {idx}\n" for idx in range(400)) + f"{_MAIN}    oversized()\n"
-    ),
+        + "    return total\n" + "".join(f"CONST_{idx} = {idx}\n" for idx in range(400)) + f"{_MAIN}    oversized()\n"),
     "daydream/bad_schema.py": (
         "import copy\nimport jsonschema\nfrom pydantic import BaseModel\nclass Good(BaseModel):\n    name: str\n"
         "GOOD_SCHEMA = Good.model_json_schema()\nBAD_SCHEMA = {'type': 'object'}\n"
         "ALT_SCHEMA = dict(type='object')\nMERGED_SCHEMA = BAD_SCHEMA | {'additionalProperties': False}\n"
         f"COPIED_SCHEMA = copy.deepcopy(BAD_SCHEMA)\n{_MAIN}"
-        "    print(jsonschema, GOOD_SCHEMA, BAD_SCHEMA, ALT_SCHEMA, MERGED_SCHEMA, COPIED_SCHEMA)\n"
-    ),
+        "    print(jsonschema, GOOD_SCHEMA, BAD_SCHEMA, ALT_SCHEMA, MERGED_SCHEMA, COPIED_SCHEMA)\n"),
     "daydream/models.py": (
         "from dataclasses import dataclass\nfrom typing import Optional, Protocol\n"
         "@dataclass\nclass OptionalSoup:\n    status: str\n    a: str | None = None\n"
@@ -53,32 +41,23 @@ _FILES = {
         "@dataclass\nclass TooManyFields:\n" + "".join(f"    f{idx}: int = {idx}\n" for idx in range(11))
         + "class SingleSeam(Protocol):\n    def only_one(self) -> int: ...\n"
         "class OneImpl:\n    def only_one(self) -> int:\n        return 1\n"
-        f"{_MAIN}    print(OptionalSoup('x'), TooManyFields(), SingleSeam, OneImpl().only_one())\n"
-    ),
+        f"{_MAIN}    print(OptionalSoup('x'), TooManyFields(), SingleSeam, OneImpl().only_one())\n"),
     "daydream/_internal.py": f"def helper() -> int:\n    return 1\n{_MAIN}    helper()\n",
-    "daydream/mod.py": (
-        "def public_live() -> int:\n    return 1\ndef _private_only_tested() -> int:\n    return 2\n"
-        f"def dead_but_tested() -> int:\n    return 3\n{_MAIN}    public_live()\n"
-    ),
+    "daydream/mod.py": ("def public_live() -> int:\n    return 1\ndef _private_only_tested() -> int:\n    return 2\n"
+                        f"def dead_but_tested() -> int:\n    return 3\n{_MAIN}    public_live()\n"),
     "packages/pkg/src/pkg/__init__.py": (
         "from daydream.clean import called_by_workspace_package\nVALUE = called_by_workspace_package()\n"
-        "def package_dead() -> int:\n    return 4\n"
-    ),
+        "def package_dead() -> int:\n    return 4\n"),
     "tests/test_mod.py": (
         "import daydream._internal\nfrom daydream import __version__\nfrom daydream._internal import helper\n"
         "from daydream.mod import _private_only_tested, dead_but_tested, public_live\n"
-        "from daydream.clean import StrictPayload\n"
-    ),
+        "from daydream.clean import StrictPayload\n"),
 }
-
-
 def _check(root: Path, baseline: dict[str, object] | None) -> int:
     path = root / "baseline.json"
     if baseline is not None:
         path.write_text(json.dumps(baseline))
     return check_architecture.main(["--root", str(root), "--baseline", str(path)])
-
-
 def test_every_ratchet_rejects_exactly_the_new_violations_with_remediation_and_fails_closed(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -103,12 +82,9 @@ def test_every_ratchet_rejects_exactly_the_new_violations_with_remediation_and_f
         "[arch:vulture-prod-unused] daydream/mod.py::function::dead_but_tested",
         "[arch:vulture-prod-unused] daydream/mod.py::function::_private_only_tested",
         "[arch:vulture-prod-unused] daydream/github_app.py::method::do_POST",
-        "[arch:vulture-prod-unused] packages/pkg/src/pkg/__init__.py::function::package_dead",
-    ])
+        "[arch:vulture-prod-unused] packages/pkg/src/pkg/__init__.py::function::package_dead"])
     remediations = [value for name, value in vars(check_architecture).items() if name.startswith("REMEDIATION_")]
-    assert len(remediations) == 7
-    assert all(remediation in err for remediation in remediations)
-    # A legacy cap admits only its recorded size.
+    assert (len(remediations), all(remediation in err for remediation in remediations)) == (7, True)
     assert _check(tmp_path, {"function_loc": {"daydream/big.py::oversized": 64}}) == 1
     assert "65 LOC grew above legacy baseline cap 64" in capsys.readouterr().err
     (tmp_path / "baseline.json").unlink()

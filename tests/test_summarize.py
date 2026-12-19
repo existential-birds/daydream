@@ -1,7 +1,3 @@
-"""CLI summarization, renderer parity, and user price overrides."""
-
-from __future__ import annotations
-
 import json
 from pathlib import Path
 
@@ -20,28 +16,22 @@ _FIXTURE_DIR = Path(__file__).parent / "fixtures" / "trajectories"
 def test_missing_empty_unparseable_or_non_json_input_returns_nonzero(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert summarize(tmp_path / "no-such-thing.json") != 0
-    assert "does not exist" in capsys.readouterr().err
+    assert all((summarize(tmp_path / "no-such-thing.json") != 0, "does not exist" in capsys.readouterr().err))
     empty = tmp_path / "empty-run"
     empty.mkdir()
-    assert summarize(empty) != 0
-    assert f"no {RUN_DOCUMENT_NAME}" in capsys.readouterr().err
+    assert all((summarize(empty) != 0, f"no {RUN_DOCUMENT_NAME}" in capsys.readouterr().err))
     run_dir = tmp_path / "broken-run"
     run_dir.mkdir()
     (run_dir / RUN_DOCUMENT_NAME).write_text("{not json", encoding="utf-8")
-    assert summarize(run_dir) != 0
-    assert "*run details unavailable*" in capsys.readouterr().out
+    assert all((summarize(run_dir) != 0, "*run details unavailable*" in capsys.readouterr().out))
     bad = tmp_path / "trajectory.json"
     bad.write_text(json.dumps({"schema_version": "ATIF-v1.6"}), encoding="utf-8")
-    assert summarize(bad) != 0
-    assert DOCUMENT_SUFFIX in capsys.readouterr().err
+    assert all((summarize(bad) != 0, DOCUMENT_SUFFIX in capsys.readouterr().err))
 
 
 def test_run_info_applies_price_overrides_folds_forks_and_never_shows_unknown_cost_as_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A model absent from MODEL_PRICES renders a dollar cost only through the user price file; fork documents
-    fold into one per-phase table, and a ledger's unobserved cost renders a dash."""
     phase = {"daydream_phase": "review", "daydream_run_flow": "normal"}
     steps = ({"step_id": 1, "timestamp": "2026-05-02T00:00:00.000000Z", "source": "user", "message": "review",
               "extra": phase},
@@ -53,21 +43,16 @@ def test_run_info_applies_price_overrides_folds_forks_and_never_shows_unknown_co
     prices = tmp_path / "prices.toml"
     prices.write_text('[prices."my-custom-model"]\ninput = 10.0\noutput = 20.0\n', encoding="utf-8")
     monkeypatch.setenv("DAYDREAM_PRICES_FILE", str(prices))
-
     outputs = []
-    for verb in (["evidence", "summarize"], ["summarize"]):  # the hidden alias behaves identically
+    for verb in (["evidence", "summarize"], ["summarize"]):
         with pytest.raises(SystemExit) as caught:
             cli.main([*verb, str(trajectory)])
         assert caught.value.code == 0
         outputs.append(capsys.readouterr().out)
     out = outputs[0]
-    assert outputs[1] == out
-    assert "- **Cost:** $2.00" in out
+    assert all((outputs[1] == out, "- **Cost:** $2.00" in out, "not in the price table" not in out))
     review_row = next(line for line in out.splitlines() if line.startswith("| Review |"))
-    assert "$2.00" in review_row
-    assert "| — |" not in review_row
-    assert "not in the price table" not in out
-
+    assert all(("$2.00" in review_row, "| — |" not in review_row))
     views = [json.loads((_FIXTURE_DIR / f"deep_mode_{name}.json").read_text())
              for name in ("parent", "fork_a", "fork_b")]
     out = render_run_info(usage_from_documents(views, MODEL_PRICES))

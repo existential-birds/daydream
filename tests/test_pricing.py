@@ -1,5 +1,3 @@
-"""Tests for the cost-synthesis price table and user overrides."""
-
 from datetime import date
 from typing import TYPE_CHECKING
 
@@ -12,29 +10,20 @@ if TYPE_CHECKING:
 
 
 def test_dated_and_long_context_rates_apply_to_the_usage() -> None:
-    """Introductory pricing lasts through 2026-08-31; an omitted date uses standard rates."""
     def cost(model: str = "claude-sonnet-5", effective_date: date | None = None) -> float | None:
         return compute_cost_from_totals(model, total_input_tokens=2_000_000, cached_input_tokens=1_000_000,
                                         output_tokens=1_000_000, effective_date=effective_date)
 
     assert cost(effective_date=date(2026, 8, 31)) == pytest.approx(12.20)
     assert cost(effective_date=date(2026, 9, 1)) == cost() == pytest.approx(18.30)
-    # 2M > 272k context doubles input rates and scales output by 1.5; unknown models are unpriced.
     assert cost("gpt-6.1-sol") == pytest.approx(1 * 2.00 * 2 + 1 * 0.10 * 2 + 1 * 10.00 * 1.5)
-    assert cost("deepseek/deepseek-v4.1-flash-1017") == cost("deepseek-v4.1-flash-1017") == pytest.approx(
-        1 * 0.30 + 1 * 0.006 + 1 * 1.20)
-    assert cost("deepseek/deepseek-v4.1-flash-1214") == cost("deepseek-v4.1-flash-1214") == pytest.approx(
-        1 * 0.10 + 1 * 0.10 + 1 * 0.40)
+    for model, expected in (("deepseek/deepseek-v4.1-flash-1017", 0.30 + 0.006 + 1.20),
+                            ("deepseek/deepseek-v4.1-flash-1214", 0.10 + 0.10 + 0.40)):
+        assert cost(model) == cost(model.removeprefix("deepseek/")) == pytest.approx(expected)
     assert cost("unknown-model") is None
-
-
-def test_z_ai_glm_5_3_flash_fallback_pricing_is_effective() -> None:
-    expected = ModelPrice(input=0.30, cached_input=0.03, output=1.20)
-    assert MODEL_PRICES["z-ai/glm-5.3-flash"] == expected
-    assert effective_prices({})["z-ai/glm-5.3-flash"] == expected
-    assert compute_cost_from_totals(
-        "z-ai/glm-5.3-flash", total_input_tokens=2_000_000, cached_input_tokens=1_000_000, output_tokens=1_000_000,
-    ) == pytest.approx(1.53)
+    price = ModelPrice(input=0.30, cached_input=0.03, output=1.20)
+    assert MODEL_PRICES["z-ai/glm-5.3-flash"] == effective_prices({})["z-ai/glm-5.3-flash"] == price
+    assert cost("z-ai/glm-5.3-flash") == pytest.approx(1.53)
 
 
 def test_effective_prices_merge_valid_overrides_and_skip_invalid_entries(

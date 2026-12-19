@@ -1,5 +1,4 @@
 """Operator observability configuration, independent of reviewed repository settings."""
-
 import pytest
 
 from daydream.cli import main

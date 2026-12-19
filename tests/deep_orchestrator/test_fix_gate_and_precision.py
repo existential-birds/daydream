@@ -1,5 +1,4 @@
 """Gate prompts and distinct Git-timeout reporting."""
-
 from __future__ import annotations
 
 from io import StringIO
@@ -18,12 +17,8 @@ from tests.harness.stub_backend import force_interactive, install_stub_backend, 
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-
 def test_closed_stdin_resolves_a_gate_prompt_to_its_safe_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """EOF at an interactive gate (closed stdin) is caught and resolves to the default, never a crash."""
     answers: list[str | BaseException] = [EOFError("simulated closed stdin"), "", "y"]
-
     def scripted_input(*_a: object) -> str:
         answer = answers.pop(0)
         if isinstance(answer, BaseException):
@@ -33,10 +28,7 @@ def test_closed_stdin_resolves_a_gate_prompt_to_its_safe_default(monkeypatch: py
     console = Console(file=(output := StringIO()), width=200)
     choices = [resolve_run_context().choice("Apply fixes?", default="n", safe_default="n", console=console)
                for _ in range(3)]
-    assert choices == ["n", "n", "y"]
-    assert "stdin closed (EOF)" in output.getvalue()
-
-
+    assert (choices, "stdin closed (EOF)" in output.getvalue()) == (["n", "n", "y"], True)
 @pytest.mark.usefixtures("fake_gh")
 async def test_deep_run_reports_persistent_git_timeout_distinctly(
     multi_stack_target: Path, monkeypatch: pytest.MonkeyPatch,
@@ -44,12 +36,10 @@ async def test_deep_run_reports_persistent_git_timeout_distinctly(
     silence(monkeypatch)
     force_interactive(monkeypatch)
     install_stub_backend(monkeypatch, multi_stack_target)
-
     def always_timeout(*_args: object, **_kwargs: object) -> str:
         raise GitTimeoutError("git diff main...HEAD timed out after 30s (3 attempts)")
     monkeypatch.setattr(GitRepo, "diff", always_timeout)
     errors: list[str] = []
     monkeypatch.setattr("daydream.deep.orchestrator.print_error", lambda _c, title, *_a: errors.append(title))
     assert await run(make_spec(multi_stack_target, FixLoopMode(), interaction=Interactive())) == 1
-    assert "Git Timeout" in errors
-    assert "Git Error" not in errors
+    assert ("Git Timeout" in errors, "Git Error" in errors) == (True, False)

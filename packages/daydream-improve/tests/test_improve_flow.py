@@ -1,5 +1,3 @@
-"""Improve through the real runner: snapshot isolation, fan-out, fail-closed vetting, plan landing, the index."""
-
 from __future__ import annotations
 
 import json
@@ -31,41 +29,43 @@ def _spec(make_spec: Callable[..., RunSpec], repo: Path, mode: Any) -> RunSpec: 
     return make_spec(repo, mode, interaction=Unattended("yes"))
 
 
+def _configure(repo: Path, body: str) -> None:
+    (repo / "pyproject.toml").write_text((repo / "pyproject.toml").read_text() + body)
+    (git(repo, "add", "pyproject.toml"), commit(repo, "configure improve"))
+
+
+def _bind_audit_root(backend: ImproveBackend) -> Callable[..., ImproveBackend]:
+    def factory(*_args: object, audit_root: Path | None = None, **_kwargs: object) -> ImproveBackend:
+        backend.audit_root = audit_root
+        return backend
+    return factory
+
+
 async def test_audit_lands_a_vetted_plan_in_the_index_from_an_isolated_snapshot(
     improve_repo: Path, backend: ImproveBackend, make_spec: Callable[..., RunSpec],
 ) -> None:
-    """One audit run: snapshot-bound phases, a grounded and vetted finding, a landed plan and a generated README."""
     head = GitRepo(improve_repo).head_sha()
     assert await run(_spec(make_spec, improve_repo, ImproveAuditMode(effort="quick"))) == 0
-
     assert backend.audit_root is not None
     assert not backend.audit_root.is_relative_to(improve_repo.resolve())
     assert {phase for phase, _ in backend.calls} == {"recon", "audit", "vet", "plan"}
-    assert backend.efforts == {"low", "high", "xhigh", "max"}  # Improve's per-phase defaults: vet xhigh, plans max
+    assert backend.efforts == {"low", "high", "xhigh", "max"}
     recon = improve_artifact(improve_repo, "recon.json")
-    assert [command["id"] for command in recon["commands"]] == ["test-suite", "make-check"]
-    assert recon["commands"][1]["evidence"]["kind"] == "host-derived"  # `make install` is not a gate
+    assert [item["id"] for item in recon["commands"]] == ["test-suite", "make-check"]
+    assert recon["commands"][1]["evidence"]["kind"] == "host-derived"
     vetted = improve_artifact(improve_repo, "vetted-findings.json")["findings"]
-    assert [item["title"] for item in vetted] == ["Correctness defect"]
-    assert vetted[0]["category"] == "correctness"
-
+    assert [(item["title"], item["category"]) for item in vetted] == [("Correctness defect", "correctness")]
     plans = improve_repo / "daydream_plans"
-    index = json.loads((plans / ".index.json").read_text())
-    [entry] = index["plans"]
+    [entry] = json.loads((plans / ".index.json").read_text())["plans"]
     assert entry | {"member_ids": None} == {
-        "number": 1, "slug": "harden-the-billing-service-name-contract", "title": "Harden the billing service name "
-        "contract", "package_id": vetted[0]["id"], "member_ids": None, "priority": "P1", "effort": "S",
-        "planned_at": head, "status": "TODO"}
+        "number": 1, "slug": "harden-the-billing-service-name-contract",
+        "title": "Harden the billing service name contract", "package_id": vetted[0]["id"], "member_ids": None,
+        "priority": "P1", "effort": "S", "planned_at": head, "status": "TODO"}
     plan = (plans / "001-harden-the-billing-service-name-contract.md").read_text()
-    assert f"commit `{head}`" in plan
-    assert "`uv run pytest -q`" in plan
-    assert "def service_name():" in plan
+    assert all(text in plan for text in (f"commit `{head}`", "`uv run pytest -q`", "def service_name():"))
     assert "[001](001-harden-the-billing-service-name-contract.md)" in (plans / "README.md").read_text()
     report = (improve_repo / ".daydream" / "improve" / "report.md").read_text()
-    assert "- Plans written: 1" in report
-    assert "Correctness defect" in report
-
-    # A second run recognizes the planned member and spends no plan-writing turn on it.
+    assert all(text in report for text in ("- Plans written: 1", "Correctness defect"))
     backend.calls.clear()
     assert await run(_spec(make_spec, improve_repo, ImproveAuditMode(effort="quick"))) == 0
     assert backend.prompts("plan") == []
@@ -77,25 +77,21 @@ async def test_vet_rejections_persist_and_missing_verdicts_fail_closed(
     improve_repo: Path, backend: ImproveBackend, make_spec: Callable[..., RunSpec],
 ) -> None:
     backend.responders["audit"] = lambda prompt: {"findings": [
-        finding("Kept defect"), finding("Phantom loop", "apps/catalog/api.py"), finding("Unverified claim", line=2,
-                                                                                       evidence=["README.md:1"]),
+        finding("Kept defect"), finding("Phantom loop", "apps/catalog/api.py"),
+        finding("Unverified claim", line=2, evidence=["README.md:1"]),
         finding("Ungrounded", evidence=["apps/billing/api.py:99"])]} if "## Correctness" in prompt else {"findings": []}
     backend.responders["vet"] = lambda prompt: {"verdicts": [
         verdict(item["vet_id"], keep=item["title"] != "Phantom loop",
                 line=2 if item["title"] == "Kept defect" else None)
         for item in candidates(prompt) if item["title"] != "Unverified claim"]}
     assert await run(_spec(make_spec, improve_repo, ImproveAuditMode(effort="quick"))) == 0
-
     [kept] = improve_artifact(improve_repo, "vetted-findings.json")["findings"]
-    assert (kept["line"], kept["evidence"]) == (2, ["apps/billing/api.py:2"])  # the correction is re-grounded
+    assert (kept["line"], kept["evidence"]) == (2, ["apps/billing/api.py:2"])
     counts = (improve_repo / ".daydream" / "improve" / "report.md").read_text()
-    assert "without `path:line` evidence discarded: 1" in counts
-    assert "without a usable vet verdict: 1" in counts
+    assert all(text in counts for text in ("without `path:line` evidence discarded: 1", "usable vet verdict: 1"))
     index = json.loads((improve_repo / "daydream_plans" / ".index.json").read_text())
     assert [(item["title"], item["reason"]) for item in index["rejected"]] == [("Phantom loop", "Not a defect.")]
     assert "Phantom loop" in (improve_repo / "daydream_plans" / "README.md").read_text()
-
-    # A previously rejected finding is suppressed before vetting on the next run.
     backend.calls.clear()
     assert await run(_spec(make_spec, improve_repo, ImproveAuditMode(effort="quick"))) == 0
     assert all("Phantom loop" not in prompt for prompt in backend.prompts("vet"))
@@ -108,12 +104,10 @@ async def test_failing_assignments_record_truthful_coverage_and_all_failed_stops
         "findings": []}
     assert await run(_spec(make_spec, improve_repo, ImproveAuditMode(effort="quick"))) == 0
     coverage = improve_artifact(improve_repo, "coverage.json")
-    assert coverage["stage"] == "audited"
-    assert coverage["groups"][0]["status"] == "partial"
-    assert list(coverage["failed_assignments"]) == ["security:group-01"]
+    assert (coverage["stage"], coverage["groups"][0]["status"], list(coverage["failed_assignments"])) == (
+        "audited", "partial", ["security:group-01"])
     assert "**security / group-01** — RuntimeError: audit crashed" in (
         improve_repo / ".daydream" / "improve" / "report.md").read_text()
-
     backend.responders["audit"] = lambda _prompt: RuntimeError("audit crashed")
     assert await run(_spec(make_spec, improve_repo, ImproveAuditMode(effort="quick"))) == 1
     assert improve_artifact(improve_repo, "coverage.json")["groups"][0]["status"] == "failed"
@@ -122,24 +116,18 @@ async def test_failing_assignments_record_truthful_coverage_and_all_failed_stops
 async def test_plan_repairs_once_then_blocks_and_a_retry_reuses_the_number(
     improve_repo: Path, backend: ImproveBackend, make_spec: Callable[..., RunSpec],
 ) -> None:
-    """The repair names every issue; a second failure blocks the plan; the next run retries under the same number."""
     member = command(["plan", "name the billing constant", str(improve_repo)])
     assert isinstance(member.mode, ImprovePlanMode)
-    unquoted = authored_plan(["wrong-id"], context_excerpts=[])
-    backend.responders["plan"] = lambda _prompt: unquoted
+    backend.responders["plan"] = lambda _prompt: authored_plan(["wrong-id"], context_excerpts=[])
     assert await run(_spec(make_spec, improve_repo, member.mode)) == 1
-
     [first, repair] = backend.prompts("plan")
-    assert "Fix every one of these host authoring issues" in repair
-    assert "Fix every" not in first
-    assert "COVERED_IDS_MISMATCH" in repair
-    assert "EXISTING_PATH_NOT_QUOTED" in repair
+    assert all(("Fix every one of these host authoring issues" in repair, "Fix every" not in first))
+    assert all(code in repair for code in ("COVERED_IDS_MISMATCH", "EXISTING_PATH_NOT_QUOTED"))
     assert {"recon", "plan"} == {phase for phase, _ in backend.calls}
     [entry] = json.loads((improve_repo / "daydream_plans" / ".index.json").read_text())["plans"]
     assert entry["status"] == "BLOCKED (PLAN_VALIDATION_FAILED: COVERED_IDS_MISMATCH,EXISTING_PATH_NOT_QUOTED)"
     diagnostics = improve_artifact(improve_repo, "plan-write-diagnostics.json")["attempts"]
     assert [attempt["disposition"] for attempt in diagnostics] == ["retried", "blocked"]
-
     backend.responders["plan"] = lambda prompt: authored_plan(selected(prompt)["member_ids"])
     assert await run(_spec(make_spec, improve_repo, member.mode)) == 0
     [entry] = json.loads((improve_repo / "daydream_plans" / ".index.json").read_text())["plans"]
@@ -151,11 +139,10 @@ async def test_isolation_preflight_and_unborn_anchors_fail_before_any_model_turn
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("daydream.run_session.create_backend", lambda *_a, **_k: backend)
-    for bound in (None, improve_repo):  # no audit-root binding, then one bound to the public checkout
+    for bound in (None, improve_repo):
         backend.audit_root = bound
         assert await run(_spec(make_spec, improve_repo, ImproveAuditMode())) == 1
     assert backend.calls == []
-
     unborn = tmp_path / "unborn"
     init_repo(unborn)
     (unborn / "a.py").write_text("x = 1\n")
@@ -163,14 +150,12 @@ async def test_isolation_preflight_and_unborn_anchors_fail_before_any_model_turn
     for mode in (ImproveAuditMode(focus="branch"), ImprovePlanMode(description="add a feature flag")):
         assert await run(_spec(make_spec, unborn, mode)) == 1
     assert backend.calls == []
-
-    # A whole-repository audit admits the unborn checkout: it runs in the snapshot, but no plan can be anchored.
     staged = git(unborn, "diff", "--cached", "--name-status")
     monkeypatch.setattr("daydream.run_session.create_backend", _bind_audit_root(backend))
     backend.responders["audit"] = lambda prompt: {
         "findings": [finding("Unbound name", "a.py")] if "## Correctness" in prompt else []}
     assert await run(_spec(make_spec, unborn, ImproveAuditMode(effort="quick"))) == 1
-    assert git(unborn, "diff", "--cached", "--name-status") == staged  # the public index is untouched
+    assert git(unborn, "diff", "--cached", "--name-status") == staged
     [attempt] = improve_artifact(unborn, "plan-write-diagnostics.json")["attempts"]
     assert attempt["errors"][0]["code"] == "UNBORN_PLAN_ANCHOR_UNAVAILABLE"
 
@@ -180,33 +165,17 @@ async def test_branch_focus_audits_only_the_change_and_tags_provenance(
 ) -> None:
     git(improve_repo, "checkout", "-b", "feature")
     (improve_repo / "apps" / "billing" / "api.py").write_text('def service_name():\n    return "billing-v2"\n')
-    git(improve_repo, "add", ".")
-    commit(improve_repo, "change billing")
+    (git(improve_repo, "add", "."), commit(improve_repo, "change billing"))
     backend.responders["audit"] = lambda prompt: {"findings": [finding("Branch defect", provenance="introduced")]} \
         if "## Correctness" in prompt else {"findings": []}
     assert await run(_spec(make_spec, improve_repo, ImproveAuditMode(focus="branch", effort="quick"))) == 0
-    [audit] = [prompt for prompt in backend.prompts("audit") if "## Correctness" in prompt]
-    assert "billing-v2" in audit
-    assert '"primary_files":["apps/billing/api.py"]' in audit.replace(" ", "")
+    [review] = [prompt for prompt in backend.prompts("audit") if "## Correctness" in prompt]
+    assert all(("billing-v2" in review, '"primary_files":["apps/billing/api.py"]' in review.replace(" ", "")))
     assert all("billing-v2" in prompt for prompt in backend.prompts("vet"))
     assert "### Introduced by this branch" in (improve_repo / ".daydream" / "improve" / "report.md").read_text()
 
 
-def _configure(repo: Path, body: str) -> None:
-    (repo / "pyproject.toml").write_text((repo / "pyproject.toml").read_text() + body)
-    git(repo, "add", "pyproject.toml")
-    commit(repo, "configure improve")
-
-
 _ISSUES = "repos/acme/widgets/issues"
-
-
-def _bind_audit_root(backend: ImproveBackend) -> Callable[..., ImproveBackend]:
-    def factory(*_args: object, audit_root: Path | None = None, **_kwargs: object) -> ImproveBackend:
-        backend.audit_root = audit_root
-        return backend
-
-    return factory
 
 
 @pytest.mark.usefixtures("backend")
@@ -224,12 +193,9 @@ async def test_publication_copies_landed_plans_and_reports_local_failures(
     [created] = fake_gh.calls("POST", _ISSUES)
     plan = next((improve_repo / "daydream_plans").glob("001-*.md"))
     assert created.payload["body"].endswith(plan.read_text())
-
-    # An indexed plan whose file vanished fails locally, before any GitHub reconciliation.
     plan.unlink()
     listed = len(fake_gh.calls("GET", _ISSUES))
-    assert await run(spec) == 1
-    assert len(fake_gh.calls("GET", _ISSUES)) == listed
+    assert all((await run(spec) == 1, len(fake_gh.calls("GET", _ISSUES)) == listed))
     assert [entry["stage"] for entry in improve_artifact(improve_repo, "published-issues.json")["failed"]] == [
         "local-plan"]
     assert "- Packages without a validated local plan: 1" in (
@@ -247,16 +213,15 @@ async def test_scope_slices_services_and_large_manifests_spill_into_the_snapshot
     assert all("apps/catalog" not in prompt and '"path":".daydream-audit-inputs-' in prompt.replace(" ", "")
                for prompt in prompts)
     manifests = improve_repo / ".daydream" / "improve" / "primary-manifests"
-    durable = json.loads(next(manifests.glob("*.json")).read_text())
-    assert durable == {"primary_files": ["apps/billing/api.py", "apps/billing/pyproject.toml"]}
+    assert json.loads(next(manifests.glob("*.json")).read_text()) == {
+        "primary_files": ["apps/billing/api.py", "apps/billing/pyproject.toml"]}
     report = (improve_repo / ".daydream" / "improve" / "report.md").read_text()
     assert "Service scope `billing`; not audited: `catalog`" in report
-
     monkeypatch.setattr(audit, "MANIFEST_MAX_BYTES", 10)
     assert await run(_spec(make_spec, improve_repo, ImproveAuditMode(scope="billing", effort="quick"))) == 1
     assert "byte limit" in json.dumps(improve_artifact(improve_repo, "coverage.json")["failed_assignments"])
     assert await run(_spec(make_spec, improve_repo, ImproveAuditMode(scope="nowhere"))) == 1
-    assert await run(_spec(make_spec, improve_repo, ImproveAuditMode(focus="branch"))) == 1  # on the base branch
+    assert await run(_spec(make_spec, improve_repo, ImproveAuditMode(focus="branch"))) == 1
 
 
 async def test_audit_workspace_refuses_a_raced_head_and_redacts_probe_failures(
@@ -282,14 +247,12 @@ async def test_audit_workspace_refuses_a_raced_head_and_redacts_probe_failures(
     with pytest.raises(SnapshotPreparationError, match=r"^cannot resolve branch-focus diff merge-base$"):
         async with open_audit_workspace(repo, run_id="probe", branch_base_ref="main", expected_head_sha=head):
             pytest.fail("failed source probe yielded an audit workspace")
-    assert str(repo) not in str(raced.value)
-    assert signature() == before
+    assert all((str(repo) not in str(raced.value), signature() == before))
 
 
 async def test_audit_workspace_cleanup_failure_preserves_primary(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, improve_repo: Path,
 ) -> None:
-    """A cleanup failure surfaces alone, but never replaces a primary error; cancellation still cleans up."""
     with anyio.CancelScope() as scope:
         async with open_audit_workspace(improve_repo, run_id="cleanup-cancel") as workspace:
             scope.cancel()

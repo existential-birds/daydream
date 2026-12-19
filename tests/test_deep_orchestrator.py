@@ -1,5 +1,3 @@
-"""Shared deep-orchestrator helpers: profiles with pipeline overrides and a pinned findings PR."""
-
 from __future__ import annotations
 
 import json

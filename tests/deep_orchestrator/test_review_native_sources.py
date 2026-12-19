@@ -18,9 +18,6 @@ from tests.harness.git_helpers import git, seed_feature_branch
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-
-
 def _inputs(repo: Path, root: Path, base: str, head: str) -> tuple[StageInputs, Path]:
     patch = GitRepo(repo).branch_diff(base, head)
     root.mkdir()
@@ -28,42 +25,30 @@ def _inputs(repo: Path, root: Path, base: str, head: str) -> tuple[StageInputs, 
     diff_path.write_text(patch)
     files = [line.split(' b/', 1)[1] for line in patch.splitlines() if line.startswith('diff --git ')]
     return StageInputs.capture(diff_path, files, None), diff_path
-
-
 def _supporting(path: str = 'support.py', end: int = 2, side: str = 'new') -> SupportingSelector:
     return SupportingSelector.model_validate(
         {'path': path, 'side': side, 'source_range': {'start': 1, 'end': end}, 'basis': 'source_inspection'})
-
-
 def _commit_unusable_blobs(repo: Path) -> None:
-    # NUL makes Git keep a binary blob; the symlink is not a regular blob.
     (repo / 'binary.dat').write_bytes(b'\xff\0\n')
     (repo / 'oversized.py').write_text('#' * (64 * 1024 + 1))
     (repo / 'symlink.py').symlink_to('support.py')
     git(repo, 'add', 'binary.dat', 'oversized.py', 'symlink.py')
     git(repo, 'commit', '-m', 'add bounded source boundary cases')
-    # Without the worktree link, only the pinned tree can refuse the symlink blob.
     (repo / 'symlink.py').unlink()
-
-
-def test_supporting_selectors_resolve_against_the_pinned_git_blob(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+def test_supporting_selectors_resolve_against_the_pinned_git_blob(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Supporting ranges are bounded by the pinned blob, never the worktree; unusable blobs are correctable."""
     repo = tmp_path / 'pinned_selectors'
-    supported = 'FIRST = "界"\u2028STILL_FIRST = True\nSECOND = True\n'
-    before = 'UNCHANGED = True\nVALUE = 0\nTRAILING = True\n'
+    supported, before = ('FIRST = "界"\u2028STILL_FIRST = True\nSECOND = True\n',
+                         'UNCHANGED = True\nVALUE = 0\nTRAILING = True\n')
     seed_feature_branch(repo, base={'api.py': before, 'support.py': supported},
                         feature={'api.py': before.replace('VALUE = 0', 'VALUE = 1'), 'support.py': supported})
     _commit_unusable_blobs(repo)
     base, head = git(repo, 'rev-parse', 'main'), git(repo, 'rev-parse', 'HEAD')
     inputs, diff_path = _inputs(repo, tmp_path / 'inputs', base, head)
     subject = analyzed_subject('committed', head, base, hashlib.sha256(inputs.text.encode()).hexdigest())
-    # The worktree disagrees after capture: its bytes never bound a supporting range.
     (repo / 'support.py').write_text('MUTABLE_WORKTREE_CONTENT\n')
     resolver = SourceResolver(subject, repo, inputs.options(), captured=None)
     (assigned,) = [ref for ref in inputs.options().values() if ref.path == 'api.py' and ref.side == 'new']
-
     contained = AssignedSelector.model_validate(
         {'source_id': assigned.source_id, 'basis': 'supplied_diff', 'source_range': {'start': 2, 'end': 2}})
     assert resolver.resolve([contained, _supporting(), _supporting('oversized.py', 1)]) == [
@@ -71,8 +56,7 @@ def test_supporting_selectors_resolve_against_the_pinned_git_blob(
         *(SupportingRef.model_validate(ref.model_dump()) for ref in (_supporting(), _supporting('oversized.py', 1)))]
     for selector, expected in ((_supporting(end=3), 'allowed 1..2'), (_supporting('missing.py'), 'no UTF-8'),
                                (_supporting('../support.py', 1), 'inside the repository'),
-                               (_supporting('binary.dat', 1), 'no UTF-8'),
-                               (_supporting('symlink.py', 1), 'no UTF-8')):
+                               (_supporting('binary.dat', 1), 'no UTF-8'), (_supporting('symlink.py', 1), 'no UTF-8')):
         with pytest.raises(HostToolRejected, match=expected) as rejected:
             resolver.resolve([contained, selector])
         assert all(text in str(rejected.value) for text in ('evidence_refs', 'choose a confined UTF-8 regular file'))
@@ -80,14 +64,10 @@ def test_supporting_selectors_resolve_against_the_pinned_git_blob(
         resolver.resolve([_supporting()])
     with pytest.raises(HostToolRejected, match='bytes exceeds 8192'):
         resolver.resolve([contained, *(_supporting('x' * 3000 + str(index)) for index in range(3))])
-    # Lost storage on a real Git reread is not a model error: it ends the invocation, naming only the selector.
-    real_read = read_blob
-    unavailable = repo / '.git-unavailable'
-
+    real_read, unavailable = read_blob, repo / '.git-unavailable'
     def lose_storage(source_repo: GitRepo, ref: str, path: str) -> CapturedFile:
         (repo / '.git').rename(unavailable)
         return real_read(source_repo, ref, path)
-
     monkeypatch.setattr('daydream.review_stage_inputs.read_blob', lose_storage)
     try:
         with pytest.raises(HostToolFatal) as fatal:
@@ -96,15 +76,11 @@ def test_supporting_selectors_resolve_against_the_pinned_git_blob(
         unavailable.rename(repo / '.git')
     assert (fatal.value.code, isinstance(fatal.value.__cause__, GitError)) == ('input_unavailable', True)
     assert ("'support.py' (new)" in str(fatal.value), str(repo) in str(fatal.value)) == (True, False)
-    # The reviewer revalidates the canonical change before every admission; changed bytes stop it.
     inputs.revalidate()
     diff_path.write_text(inputs.text + '# changed after capture\n')
     with pytest.raises(SanctionedInputUnavailable, match='changed after capture'):
         inputs.revalidate()
-
-
 def test_captured_and_working_subjects_read_only_their_own_source(tmp_path: Path) -> None:
-    """A capture answers from its own storage; working edits are read only as a fixing run froze them."""
     repo = tmp_path / 'subjects'
     base_files: dict[str, str | bytes] = {'api.py': 'VALUE = 1\nOTHER = 1\n', 'logo.bin': b'\x00\xff\x02'}
     seed_feature_branch(repo, base=base_files,
@@ -112,7 +88,6 @@ def test_captured_and_working_subjects_read_only_their_own_source(tmp_path: Path
     base, head = git(repo, 'rev-parse', 'main'), git(repo, 'rev-parse', 'HEAD')
     inputs, _ = _inputs(repo, tmp_path / 'inputs', base, head)
     subject = analyzed_subject('committed', head, base, hashlib.sha256(inputs.text.encode()).hexdigest())
-
     captured = capture_source(repo, tmp_path / 'captured', base_sha=base, head_sha=head, local=False, exclude=[])
     from_capture = SourceResolver(subject, captured.root, inputs.options(), captured=captured)
     (ref,) = from_capture.resolve([_supporting('api.py', side='old')], require_assigned=False)

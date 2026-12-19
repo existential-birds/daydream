@@ -1,5 +1,4 @@
 """The required gate is declared once, CI and the Git hooks run it whole, and guidance links only shipped paths."""
-
 from __future__ import annotations
 
 import json
@@ -19,7 +18,6 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     import pytest
-
 _ROOT = Path(__file__).resolve().parents[1]
 _MAKEFILE = (_ROOT / "Makefile").read_text(encoding="utf-8")
 _CI = yaml.safe_load((_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
@@ -27,16 +25,11 @@ _ENTRYPOINTS = ("README.md", "AGENTS.md", "CONTRIBUTING.md", ".github/workflows/
                 ".agents/skills/test-audit/SKILL.md", "daydream/templates/workflows/README.md",
                 "daydream/templates/workflows/single/README.md")
 _GIT_LOCAL_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX")
-# Each shim records its name, cwd, args, piped stdin (the INDEX content) and the Git-local environment.
-_SHIM = (
-    "import json, os, sys\n"
-    "stdin = sys.stdin.read() if not sys.stdin.isatty() else None\n"
-    "with open(os.environ['DAYDREAM_COMMAND_LOG'], 'a', encoding='utf-8') as f:\n"
-    "    print(json.dumps({'command': os.path.basename(sys.argv[0]), 'cwd': os.getcwd(), 'args': sys.argv[1:],\n"
-    f"          'stdin': stdin, 'git_local_env': {{k: os.environ.get(k) for k in {_GIT_LOCAL_ENV!r}}}}}), file=f)\n"
-)
-
-
+_SHIM = ("import json, os, sys\nstdin = sys.stdin.read() if not sys.stdin.isatty() else None\n"
+         "with open(os.environ['DAYDREAM_COMMAND_LOG'], 'a', encoding='utf-8') as f:\n"
+         "    print(json.dumps({'command': os.path.basename(sys.argv[0]), 'cwd': os.getcwd(), 'args': sys.argv[1:],\n"
+         "          'stdin': stdin, 'git_local_env': "
+         f"{{k: os.environ.get(k) for k in {_GIT_LOCAL_ENV!r}}}}}), file=f)\n")
 def test_gate_files_never_restate_the_floor_and_guidance_lists_the_steps_and_links_shipped_paths() -> None:
     check = re.search(r"^check:\s*(\S.*)$", _MAKEFILE, re.MULTILINE)
     assert check
@@ -50,7 +43,6 @@ def test_gate_files_never_restate_the_floor_and_guidance_lists_the_steps_and_lin
     assert [step.strip() for step in guidance.split("#", 1)[1].split(" (the gate)")[0].split("+")] == gate
     contributing = (_ROOT / "CONTRIBUTING.md").read_text().split("which runs, in order:", 1)[1]
     assert contributing.split("```text\n", 1)[1].split("\n```", 1)[0].split() == gate
-    # Ignored local tooling must not hide a broken link, so only tracked paths and their parents count.
     tracked = {_ROOT / name for name in git(_ROOT, "ls-files", "-z").split("\0") if name}
     shipped = tracked | {parent for path in tracked for parent in path.parents if parent.is_relative_to(_ROOT)}
     for path in [*(_ROOT / name for name in _ENTRYPOINTS), *(_ROOT / "docs").rglob("*.md")]:
@@ -58,27 +50,19 @@ def test_gate_files_never_restate_the_floor_and_guidance_lists_the_steps_and_lin
             destination = (path.parent / target).resolve()
             assert "://" in target or (destination in shipped and destination.exists()), (
                 f"broken reference {target!r} in {path.relative_to(_ROOT)}")
-
-
 def test_ci_runs_the_full_local_gate_on_pull_requests_only() -> None:
     assert workflow_triggers(_CI) == {"pull_request": {"branches": ["main", "master"]}}
     assert _CI["permissions"] == {"contents": "read"}
     job = _CI["jobs"]["check"]
-    assert job["runs-on"] == "ubuntu-24.04"
-    assert "if" not in job
+    assert (job["runs-on"], "if" in job) == ("ubuntu-24.04", False)
     assert not any(item.get("continue-on-error") for item in (job, *job["steps"]))
     (gate,) = [step for step in job["steps"] if "run" in step]
-    assert gate["run"] == "make check"
-    assert "if" not in gate
+    assert (gate["run"], "if" in gate) == ("make check", False)
     upload = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
-    assert upload["if"] == "always()"
-    assert upload["with"]["path"] == "coverage.xml"
-    assert upload["with"]["if-no-files-found"] == "error"
-
-
+    assert (upload["if"], upload["with"]["path"], upload["with"]["if-no-files-found"]) == (
+        "always()", "coverage.xml", "error")
 def _run_with_shims(tmp_path: Path, command: list[str], cwd: Path, shims: dict[str, int],
                     env: Mapping[str, str] | None = None) -> tuple[subprocess.CompletedProcess[str], list[Any]]:
-    """Run *command* with recording shims (name -> exit code) first on PATH; Git stays the real binary."""
     fakebin, log = tmp_path / "fakebin", tmp_path / "command-log.jsonl"
     fakebin.mkdir(exist_ok=True)
     log.unlink(missing_ok=True)
@@ -90,24 +74,18 @@ def _run_with_shims(tmp_path: Path, command: list[str], cwd: Path, shims: dict[s
                                "PATH": f"{fakebin}:{os.environ['PATH']}", **(env or {})})
     records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
     return proc, records
-
-
 def test_pre_commit_lints_only_staged_python_bytes_and_propagates_failure(
     tmp_path: Path, linked_worktree: tuple[Path, Path],
 ) -> None:
-    worktree = linked_worktree[1]
-    hook = worktree / "scripts" / "hooks" / "pre-commit"
+    worktree, hook = linked_worktree[1], linked_worktree[1] / "scripts" / "hooks" / "pre-commit"
     hook.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy(_ROOT / "scripts" / "hooks" / "pre-commit", hook)
-    # An empty scope skips Ruff entirely.
     proc, records = _run_with_shims(tmp_path, [str(hook)], worktree, {"uv": 0})
     assert (proc.returncode, records) == (0, []), proc.stdout + proc.stderr
     staged = {"daydream/spike_a.py": "x = 1\n", "tests/spike_b.py": "y = 2\n", "daydream/scope.py": "STAGED = 1\n",
-              # NUL-delimited paths must bypass Git's C-quoting for non-ASCII names.
               "daydream/\u00e9t\u00e9.py": "x = 4\n"}
     write_and_stage(worktree, {**staged, "notes.md": "not python\n", "scripts/out_of_scope.py": "y = 2\n",
                                "mypy_stubs/out_of_scope.py": "z = 3\n"})
-    # Only staged bytes may reach Ruff.
     (worktree / "daydream" / "scope.py").write_text("STAGED = import os  # unstaged experiment\n", encoding="utf-8")
     (worktree / "daydream" / "unstaged.py").write_text("z = 3\n", encoding="utf-8")
     proc, records = _run_with_shims(tmp_path, [str(hook)], worktree, {"uv": 0})
@@ -116,16 +94,11 @@ def test_pre_commit_lints_only_staged_python_bytes_and_propagates_failure(
     assert {path: record["stdin"] for path, record in by_path.items()} == staged
     assert [(r["command"], r["args"], r["cwd"]) for r in by_path.values()] == [
         ("uv", ["run", "ruff", "check", "--stdin-filename", path, "-"], str(worktree)) for path in by_path]
-    # A simulated Ruff failure must propagate through the hook.
     proc, _ = _run_with_shims(tmp_path, [str(hook)], worktree, {"uv": 1})
-    assert proc.returncode != 0
-    assert "ruff" in (proc.stdout + proc.stderr).lower()
-
-
+    assert (proc.returncode != 0, "ruff" in (proc.stdout + proc.stderr).lower()) == (True, True)
 def test_pre_push_runs_the_full_gate_without_git_env_and_propagates_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Inherited Git-local variables would redirect gate fixtures into the pushing worktree's index."""
     monkeypatch.delenv("MAKEFLAGS", raising=False)
     monkeypatch.delenv("MFLAGS", raising=False)
     sentinels = {name: f"/sentinel/{name.lower()}" for name in _GIT_LOCAL_ENV}
@@ -134,5 +107,5 @@ def test_pre_push_runs_the_full_gate_without_git_env_and_propagates_failure(
         proc, records = _run_with_shims(tmp_path, command, _ROOT, {"make": exit_code}, sentinels)
         assert (proc.returncode == 0) == (exit_code == 0), proc.stdout + proc.stderr
         (gate,) = records
-        assert (gate["command"], gate["args"]) == ("make", ["check"])
-        assert gate["git_local_env"] == dict.fromkeys(_GIT_LOCAL_ENV)
+        assert (gate["command"], gate["args"], gate["git_local_env"]) == (
+            "make", ["check"], dict.fromkeys(_GIT_LOCAL_ENV))

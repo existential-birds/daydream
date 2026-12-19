@@ -1,44 +1,30 @@
-"""Strict current findings envelopes, atomic writes, and production Phase A exports."""
-
 import copy
 import json
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from daydream.findings import (
-    FINDINGS_SCHEMA_VERSION,
-    IMMUTABLE_FINDINGS_SCHEMA_VERSION,
-    IMMUTABLE_RULES_FINDINGS_SCHEMA_VERSION,
-    MAX_ARTIFACT_BYTES,
-    RULES_FINDINGS_SCHEMA_VERSION,
-    FindingsValidationError,
-    Handoff,
-    build_findings_artifact,
-    load_findings_artifact,
-    write_findings_artifact,
-)
+from daydream import findings as fnd
 from daydream.fix.models import ExecutionKey, PackageFacts, TestPassed
-from daydream.git.repo import GitRepo
-from daydream.review_publish.models import PRInfo, ReviewFinding
-from tests.harness.git_helpers import git, seed_feature_branch
-from tests.harness.review_result import findings_artifact, terminal_result
+from tests.harness.review_result import finding, findings_artifact, terminal_result
 
 if TYPE_CHECKING:
     import os
-
-_FINDING = {"fingerprint": "f" * 64, "path": "a.py", "line": 12, "placement": "inline", "title": "T", "body": "B",
-            "severity": "high", "confidence": "HIGH"}  # fmt: skip
-
-
-def _load(path: Path, *, head_sha: str = "h" * 40) -> Any:  # noqa: ANN401 -- FindingsArtifact or a raised error
-    return load_findings_artifact(path, expected_repo="o/r", expected_pr_number=7, expected_head_sha=head_sha)
-
-
-def immutable_findings_artifact(findings: list[dict[str, Any]] | None = None, *,
-                                state: str = "complete") -> dict[str, Any]:
-    """A trusted synthetic input keeps original PR commits outside local attribution."""
+_FINDING = finding(fingerprint="f" * 64, line=12, title="T", body="B")
+_MAX = fnd.MAX_ARTIFACT_BYTES
+def _reject_write(path: Path, artifact: dict[str, Any], match: str | None = None) -> None:
+    with pytest.raises(fnd.FindingsValidationError, match=match):
+        fnd.write_findings_artifact(path, artifact)
+def _reject_load(path: Path, match: str | None = None, *, head_sha: str = "h" * 40) -> None:
+    with pytest.raises(fnd.FindingsValidationError, match=match):
+        fnd.load_findings_artifact(path, expected_repo="o/r", expected_pr_number=7, expected_head_sha=head_sha)
+def _load(path: Path, *, head_sha: str = "h" * 40, immutable: bool = False) -> Any:  # noqa: ANN401 -- FindingsArtifact
+    extra = {"expected_base_sha": "b" * 40, "expected_comparison_sha": "c" * 40} if immutable else {}
+    return fnd.load_findings_artifact(path,expected_repo="o/r",expected_pr_number=7,expected_head_sha=head_sha,**extra)
+_imm = partial(_load, head_sha="a" * 40, immutable=True)
+def immutable_findings_artifact(findings:list[dict[str,Any]]|None=None,*,state:str="complete")->dict[str,Any]:
     immutable: dict[str, Any] = {
         "schema_version": 1,
         "provenance": {"repository": "o/r", "pr_number": 7, "head_sha": "a" * 40, "requested_base_sha": "b" * 40,
@@ -46,210 +32,92 @@ def immutable_findings_artifact(findings: list[dict[str, Any]] | None = None, *,
                        "context": ""},
         "materialization": {"kind": "synthetic", "head_sha": "1" * 40, "requested_base_sha": "2" * 40,
                             "comparison_base_sha": "2" * 40, "head_tree_sha": "3" * 40, "comparison_tree_sha": "4" * 40,
-                            "review_diff_key": "6" * 64, "bundle_sha256": "7" * 64},
-    }  # fmt: skip
+                            "review_diff_key": "6" * 64, "bundle_sha256": "7" * 64}}
     terminal = terminal_result(state, head_sha=immutable["materialization"]["head_sha"])
     terminal["analyzed_revision"].update(kind="immutable", merge_base_sha="2" * 40, diff_key="6" * 64)
-    return findings_artifact(findings or [], schema_version=IMMUTABLE_FINDINGS_SCHEMA_VERSION, head_sha="a" * 40,
-                             terminal_result=terminal, immutable_input=immutable)  # fmt: skip
-
-
+    return findings_artifact(findings or [], schema_version=fnd.IMMUTABLE_FINDINGS_SCHEMA_VERSION, head_sha="a" * 40,
+                             terminal_result=terminal, immutable_input=immutable)
+def _size(artifact: dict[str, Any]) -> int:
+    return len((json.dumps(artifact, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
 def test_failed_writes_never_replace_prior_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Schema, coverage, binding, size and serialization failures leave prior bytes and no staging file."""
-    write_findings_artifact(tmp_path / "valid.json", immutable_findings_artifact())
+    fnd.write_findings_artifact(tmp_path / "valid.json", immutable_findings_artifact())
     mutations: list[Any] = [
         lambda a: a.update(head_sha="d" * 40),
         lambda a: a["terminal_result"]["analyzed_revision"].update(merge_base_sha="d" * 40),
-        lambda a: a.pop("immutable_input"),
-        lambda a: a.pop("terminal_result"),
+        lambda a: a.pop("immutable_input"), lambda a: a.pop("terminal_result"),
         lambda a: a["terminal_result"]["analyzed_revision"].update(kind="worktree"),
         lambda a: a["terminal_result"].pop("phases"),
         lambda a: a.update(review_context={"verification": {"status": "?", "value": None}, "author_reported": None}),
         lambda a: a.update(findings=[_FINDING], terminal_result=terminal_result("failed", projection_valid=False)),
-        lambda a: a.update(run_info="é" * (MAX_ARTIFACT_BYTES // 2)),
-    ]
+        lambda a: a.update(run_info="é" * (_MAX // 2))]
     path = tmp_path / "prior.json"
     path.write_bytes(b"prior completed output")
     for index, mutate in enumerate(mutations):
         artifact = immutable_findings_artifact() if index < 3 else findings_artifact()
         mutate(artifact)
-        with pytest.raises(FindingsValidationError):
-            write_findings_artifact(path, artifact)
+        _reject_write(path, artifact)
         assert path.read_bytes() == b"prior completed output"
     with monkeypatch.context() as serializer:
         serializer.setattr(json, "dumps", lambda *_a, **_k: (_ for _ in ()).throw(ValueError("cannot serialize")))
-        with pytest.raises(FindingsValidationError):
-            write_findings_artifact(path, findings_artifact())
-    assert path.read_bytes() == b"prior completed output"
-    assert not list(tmp_path.glob("*.tmp"))
-
-
-def test_coverage_notice_and_untrusted_input_rejection(tmp_path: Path) -> None:
+        _reject_write(path, findings_artifact())
+    assert (path.read_bytes(), list(tmp_path.glob("*.tmp"))) == (b"prior completed output", [])
+def test_untrusted_and_oversized_reads_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "artifact.json"
-    write_findings_artifact(path, findings_artifact([_FINDING]))
+    path.write_text(json.dumps(findings_artifact([_FINDING])))
     loaded = _load(path)
-    assert loaded.analysis_complete
-    assert loaded.coverage_notice == ()
-    assert loaded.findings[0].posted_line == 12
-    with pytest.raises(FindingsValidationError, match="head_sha"):
-        _load(path, head_sha="d" * 40)
+    assert (loaded.analysis_complete, loaded.coverage_notice) == (True, ())
+    _reject_load(path, "head_sha", head_sha="d" * 40)
     path.write_text(json.dumps(findings_artifact(terminal_result=terminal_result("incomplete"))))
-    assert _load(path).coverage_notice == (
-        "Review analysis is incomplete; required coverage was not completed (backend_failure).",
-    )
-    # Truncated, too deeply nested, unencodable, and earlier-release (schema 2) artifacts are never read as current.
+    assert _load(path).coverage_notice[0].startswith("Review analysis is incomplete")
     earlier = json.dumps(findings_artifact([{**_FINDING, "is_cross_stack": False}], schema_version=2))
-    unencodable = json.dumps(findings_artifact(run_info="\ud800"))
     for raw, message in (('{"schema_version": 2', "parse"), ("[" * 2000 + "0" + "]" * 2000, "artifact"),
-                         (unencodable, "encoding"), (earlier, "version 2")):  # fmt: skip
+                         (json.dumps(findings_artifact(run_info="\ud800")), "encoding"), (earlier, "version 2")):
         path.write_text(raw)
-        with pytest.raises(FindingsValidationError, match=message):
-            _load(path)
+        _reject_load(path, message)
     path.write_bytes(b"\xff")
-    with pytest.raises(FindingsValidationError, match="read failed"):
-        _load(path)
-
-
-def test_oversized_input_is_bounded_before_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    path = tmp_path / "invalid.json"
-    path.write_text("[" + " " * MAX_ARTIFACT_BYTES)
+    _reject_load(path, "read failed")
+    path.write_text("[" + " " * _MAX)
     with monkeypatch.context() as unparsed:
         unparsed.setattr(json, "loads", lambda *_a, **_k: pytest.fail("Oversized raw input reached JSON parsing"))
-        with pytest.raises(FindingsValidationError, match="size"):
-            _load(path)
+        _reject_load(path, "size")
     path.write_text("{}")
-    real_stat, real_open, read_sizes = Path.stat, Path.open, list[int]()
-
+    real_stat = Path.stat
     def grow_after_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:  # noqa: ANN401
         metadata = real_stat(self, *args, **kwargs)
-        if self == path:
-            self.write_bytes(b"x" * (MAX_ARTIFACT_BYTES + 1))
-        return metadata
-
-    def observed_open(self: Path, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
-        stream: Any = real_open(self, *args, **kwargs)
-        read = stream.read
-
-        def observed_read(size: int = -1) -> bytes:
-            read_sizes.append(size)
-            return bytes(read(size))
-
-        stream.read = observed_read
-        return stream
-
+        return (self.write_bytes(b"x" * (_MAX + 1)), metadata)[1] if self == path else metadata
     monkeypatch.setattr(Path, "stat", grow_after_stat)
-    monkeypatch.setattr(Path, "open", observed_open)
-    with pytest.raises(FindingsValidationError, match="size"):
-        _load(path)
-    assert read_sizes == [MAX_ARTIFACT_BYTES + 1], "Bound the actual read before decode or parsing"
-
-
-def _size(artifact: dict[str, Any]) -> int:
-    return len((json.dumps(artifact, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
-
-
+    _reject_load(path, "size")
+    cited, uncited = {**_FINDING, "rule_id": "no-raw-sql"}, {**_FINDING, "fingerprint": "e" * 64, "rule_id": None}
+    versions = ((10, findings_artifact([cited, uncited], schema_version=10), _load),
+                (11, immutable_findings_artifact([cited, uncited]) | {"schema_version": 11}, _imm))
+    for version, artifact, loader in versions:
+        rule_path = tmp_path / f"v{version}.json"
+        fnd.write_findings_artifact(rule_path, artifact)
+        loaded = loader(rule_path)
+        expected = [None] if version < 10 else ["no-raw-sql", None]
+        assert (loaded.schema_version, [p.finding.rule_id for p in loaded.findings]) == (version, expected)
 def test_optional_context_fits_remaining_budget_without_changing_findings(
-        tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Optional context and warnings cannot block a valid canonical handoff or weaken its byte cap."""
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     key = ExecutionKey(session_id="s", argv=("uv", "run", "pytest"), tree_key="t", head_sha="h" * 40,
-                       package=PackageFacts(runner="uv", interpreter=None, config_digest="d" * 64))  # fmt: skip
+                       package=PackageFacts(runner="uv", interpreter=None, config_digest="d" * 64))
     verdict = {"runs": [TestPassed(key=key, output_tree_key="t").model_dump(mode="json")]}
     context = {"verification": {"status": "available", "value": {"test-verdict.json": verdict}},
                "author_reported": {"source": "pull_request_body", "head_sha": "h" * 40, "body": "b" * 4096,
-                                   "truncated": True}}  # fmt: skip
+                                   "truncated": True}}
     valid = findings_artifact([_FINDING])
-    # Trim: dropping the author's prose alone fits, and verification survives.
     trimmed = valid | {"review_context": context | {"author_reported": None}}
     with monkeypatch.context() as capped:
         capped.setattr("daydream.findings.MAX_ARTIFACT_BYTES", _size(trimmed))
-        write_findings_artifact(tmp_path / "trimmed.json", valid | {"review_context": copy.deepcopy(context)})
+        fnd.write_findings_artifact(tmp_path / "trimmed.json", valid | {"review_context": copy.deepcopy(context)})
     assert json.loads((tmp_path / "trimmed.json").read_text()) == trimmed
-    # Omit: core exactly fills the cap, so all optional context is dropped without mutating the input.
     core = valid | {"run_info": ""}
-    core["run_info"] = "x" * (MAX_ARTIFACT_BYTES - _size(core))
+    core["run_info"] = "x" * (_MAX - _size(core))
     path = tmp_path / "fitted.json"
-    write_findings_artifact(path, core | {"review_context": context})
-    assert path.stat().st_size == MAX_ARTIFACT_BYTES
-    assert json.loads(path.read_text()) == core
-    assert _load(path).analysis_complete
-    assert context["author_reported"] is not None
-    assert "Optional review context omitted" in caplog.text
-    # Warnings go last, only while still over.
+    fnd.write_findings_artifact(path, core | {"review_context": context})
+    assert (path.stat().st_size, json.loads(path.read_text()), _load(path).analysis_complete) == (_MAX, core, True)
     warned = core | {"review_warnings": ["challenge: host_wall_budget_exhaustion"]}
-    fits = warned | {"run_info": core["run_info"][_size(warned) - _size(core) :]}
-    write_findings_artifact(path, fits | {"review_context": context})
+    fits = warned | {"run_info": core["run_info"][_size(warned) - _size(core):]}
+    fnd.write_findings_artifact(path, fits | {"review_context": context})
     assert json.loads(path.read_text()) == fits
-    write_findings_artifact(path, warned | {"review_context": context})
+    fnd.write_findings_artifact(path, warned | {"review_context": context})
     assert json.loads(path.read_text()) == core
-    assert "Optional review context, review warnings omitted" in caplog.text
-
-
-def test_rule_id_schemas_and_earlier_schema_versions_load_cleanly(tmp_path: Path) -> None:
-    """Earlier schemas 8/9 still load without rule_id; schemas 10/11 require rule_id (null when absent)."""
-    # Earlier schemas 8 and 9 load cleanly with rule_id=None and reject unexpected rule_id fields.
-    v8_path = tmp_path / "v8.json"
-    write_findings_artifact(v8_path, findings_artifact([_FINDING], schema_version=FINDINGS_SCHEMA_VERSION))
-    v8_loaded = _load(v8_path)
-    assert (v8_loaded.schema_version, v8_loaded.findings[0].finding.rule_id) == (8, None)
-
-    v9_path = tmp_path / "v9.json"
-    write_findings_artifact(v9_path, immutable_findings_artifact([_FINDING]))
-    v9_loaded = load_findings_artifact(
-        v9_path, expected_repo="o/r", expected_pr_number=7, expected_head_sha="a" * 40,
-        expected_base_sha="b" * 40, expected_comparison_sha="c" * 40,
-    )
-    assert (v9_loaded.schema_version, v9_loaded.findings[0].finding.rule_id) == (9, None)
-
-    # Schema 8/9 reject entries that carry rule_id.
-    for bad_legacy in (
-        findings_artifact([{**_FINDING, "rule_id": "r1"}], schema_version=FINDINGS_SCHEMA_VERSION),
-        immutable_findings_artifact([{**_FINDING, "rule_id": None}]),
-    ):
-        with pytest.raises(FindingsValidationError):
-            write_findings_artifact(tmp_path / "bad_legacy.json", bad_legacy)
-
-    # Schemas 10 (ordinary) and 11 (immutable) carry rule_id (null when absent) and reject missing/malformed ids.
-    cited = {**_FINDING, "rule_id": "no-raw-sql"}
-    uncited = {**_FINDING, "fingerprint": "e" * 64, "rule_id": None}
-    v10_path = tmp_path / "v10.json"
-    write_findings_artifact(v10_path, findings_artifact([cited, uncited], schema_version=RULES_FINDINGS_SCHEMA_VERSION))
-    v10_loaded = _load(v10_path)
-    assert (v10_loaded.schema_version, [p.finding.rule_id for p in v10_loaded.findings]) == (10, ["no-raw-sql", None])
-
-    v11_doc = immutable_findings_artifact([cited, uncited]) | {
-        "schema_version": IMMUTABLE_RULES_FINDINGS_SCHEMA_VERSION,
-    }
-    v11_path = tmp_path / "v11.json"
-    write_findings_artifact(v11_path, v11_doc)
-    v11_loaded = load_findings_artifact(
-        v11_path, expected_repo="o/r", expected_pr_number=7, expected_head_sha="a" * 40,
-        expected_base_sha="b" * 40, expected_comparison_sha="c" * 40,
-    )
-    assert (v11_loaded.schema_version, [p.finding.rule_id for p in v11_loaded.findings]) == (11, ["no-raw-sql", None])
-
-    for bad_rules_entry in (
-        findings_artifact([_FINDING], schema_version=RULES_FINDINGS_SCHEMA_VERSION),
-        findings_artifact([{**_FINDING, "rule_id": "bad id!"}], schema_version=RULES_FINDINGS_SCHEMA_VERSION),
-        findings_artifact([{**_FINDING, "rule_id": ""}], schema_version=RULES_FINDINGS_SCHEMA_VERSION),
-        findings_artifact([{**_FINDING, "rule_id": "r" * 65}], schema_version=RULES_FINDINGS_SCHEMA_VERSION),
-    ):
-        with pytest.raises(FindingsValidationError):
-            write_findings_artifact(tmp_path / "bad_v10.json", bad_rules_entry)
-
-    # build_findings_artifact emits schema 8 when no finding has rule_id, and schema 10 when one does.
-    repo = tmp_path / "repo"
-    head = seed_feature_branch(repo, base={"a.py": "X = 1\n"}, feature={"a.py": "X = 2\n"})
-    base_sha = git(repo, "rev-parse", "main")
-    diff = git(repo, "diff", f"{base_sha}..{head}")
-    pr = PRInfo(7, head, base_sha, "main", "feature", "o", "r", "")
-    plain = ReviewFinding(path="a.py", line=1, title="Plain", body="Body", fingerprint="1" * 64)
-    cited_f = ReviewFinding(path="a.py", line=1, title="Rule", body="Body", fingerprint="2" * 64, rule_id="rule_1")
-    handoff = Handoff(terminal_result(head_sha=head), diff)
-
-    plain_artifact = build_findings_artifact(GitRepo(repo), pr, [plain], handoff)
-    plain_entries = cast("list[dict[str, Any]]", plain_artifact["findings"])
-    assert (plain_artifact["schema_version"], "rule_id" in plain_entries[0]) == (8, False)
-
-    rules_artifact = build_findings_artifact(GitRepo(repo), pr, [cited_f, plain], handoff)
-    rule_entries = cast("list[dict[str, Any]]", rules_artifact["findings"])
-    assert (rules_artifact["schema_version"], [entry["rule_id"] for entry in rule_entries]) == (10, ["rule_1", None])

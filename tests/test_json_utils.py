@@ -1,5 +1,3 @@
-"""Backend-neutral JSON extraction and the strict structured-output schema gate."""
-
 import json
 from typing import Annotated, Literal
 
@@ -21,10 +19,9 @@ class _Answer(BaseModel):
     tags: Annotated[list[str], Field(max_length=1)]
     note: str | None
     issues: list[_Issue]
-
-
-_ISSUES: dict[str, JsonValue] = {"type": "object", "required": ["issues"], "properties": {"issues": {"type": "array"}},
-           "additionalProperties": False}  # fmt: skip
+_ISSUES: dict[str, JsonValue] = {
+    "type": "object", "required": ["issues"], "properties": {"issues": {"type": "array"}},
+    "additionalProperties": False}
 _SCHEMA = strict_model_schema(_Answer)
 _VALID = {"name": "ab", "count": 1, "kind": "a", "tags": [], "note": None, "issues": [{"id": 1}]}
 
@@ -33,17 +30,16 @@ _VALID = {"name": "ab", "count": 1, "kind": "a", "tags": [], "note": None, "issu
     {"name": ""}, {"name": "abcd"}, {"name": "A"}, {"count": True}, {"count": 10}, {"kind": "c"},
     {"tags": ["x", "y"]}, {"note": 3}, {"issues": [{"id": 1.5}]}, {"extra": 1},
 ])  # fmt: skip
+
+
 def test_strict_gate_rejects_each_violation_of_generated_schemas(change: dict[str, object]) -> None:
-    """Validation follows the schemas we generate, keyword by keyword, including nested records."""
-    assert validates_schema(_VALID, _SCHEMA)
-    assert not validates_schema(_VALID | change, _SCHEMA)
+    assert all((validates_schema(_VALID, _SCHEMA), not validates_schema(_VALID | change, _SCHEMA)))
     assert not validates_schema({key: value for key, value in _VALID.items() if key != "count"}, _SCHEMA)
     with pytest.raises(ValueError, match="unsupported"):
         validates_schema({}, {"oneOf": []})
 
 
 def test_schema_selection_prefers_the_last_accepted_candidate() -> None:
-    """Selection is driven by the boundary's acceptance predicate, never span size."""
     assert extract_json("") is None
     assert extract_json("```json\n42\n```") == 42  # Only a stripped fence leaves a bare scalar to parse.
     assert extract_json('prefix [1] then {"a": [1, 2]}') == {"a": [1, 2]}
@@ -58,16 +54,11 @@ def test_schema_selection_prefers_the_last_accepted_candidate() -> None:
 def test_staged_decoder_consumes_outer_spans_and_bounds_packaging() -> None:
     nested = {"issues": ['braces } ] and escaped " quotes \\']}
     cases = [
-        ('```\n{"issues": []}\n```', {"issues": []}),
-        (json.dumps({"result": nested}), nested),
+        ('```\n{"issues": []}\n```', {"issues": []}), (json.dumps({"result": nested}), nested),
         ('[{"issues": []}] followed by {"issues": []}', {"issues": []}),
-        ('{"result": {"issues": []} tail', None),
-        ("[] " * 128 + '{"issues": []}', None),
-        ('{"issues": []} }', None),
-        ("```\n{}", None),
-        ('{"a": 1} {"b": 2}', None),
-        ('{"issues": 1} {"issues": []}', None),
-    ]
+        ('{"result": {"issues": []} tail', None), ("[] " * 128 + '{"issues": []}', None),
+        ('{"issues": []} }', None), ("```\n{}", None), ('{"a": 1} {"b": 2}', None),
+        ('{"issues": 1} {"issues": []}', None)]
     for text, expected in cases:
         selection = extract_json_by_schema(text, schema=_ISSUES, accept=validates_schema, require_complete_root=True)
         assert selection.value == expected, text
