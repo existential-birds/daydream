@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Annotated, Literal
 from pydantic import Field, StringConstraints, ValidationError
 
 from daydream.config import DEFAULT_SYSTEM1_MODEL
+from daydream.redaction import redact_structured_text
 from daydream.repo_config import Positive, StrictModel, Timeout
 
 if TYPE_CHECKING:
@@ -73,6 +74,12 @@ _ENV_NAMES: Mapping[str, str | None] = {"api_key": "OPENROUTER_API_KEY", "max_re
                                         "max_question_tokens": None}
 _TRUE_FLAG_TOKENS = frozenset({"1", "true", "yes", "on"})
 _FALSE_FLAG_TOKENS = frozenset({"0", "false", "no", "off"})
+_DIAGNOSTIC_VALUE_LIMIT = 128
+
+
+def _invalid_value_warning(env_var: str, raw: str) -> str:
+    value = redact_structured_text(raw.strip())[:_DIAGNOSTIC_VALUE_LIMIT]
+    return f"daydream system1: invalid {env_var}={value!r} — using its default"
 
 
 def _bool_from_env(env_var: str, raw: str) -> bool:
@@ -80,7 +87,7 @@ def _bool_from_env(env_var: str, raw: str) -> bool:
     if token in _TRUE_FLAG_TOKENS:
         return True
     if token and token not in _FALSE_FLAG_TOKENS:
-        logger.warning("daydream system1: invalid %s=%r — using its default", env_var, raw.strip())
+        logger.warning("%s", _invalid_value_warning(env_var, raw))
     return False
 
 
@@ -96,7 +103,7 @@ def _section_from_env[M: StrictModel](cls: type[M], source: Mapping[str, str], p
                 parsed = cls.model_validate_strings({name: raw.lower() if name == "data_collection" else raw},
                                                     strict=False)
             except ValidationError:
-                logger.warning("daydream system1: invalid %s=%r — using its default", env_var, raw)
+                logger.warning("%s", _invalid_value_warning(env_var, raw))
                 continue
             values[name] = getattr(parsed, name)
     return cls.model_validate(values)

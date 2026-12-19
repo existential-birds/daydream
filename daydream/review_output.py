@@ -276,8 +276,12 @@ def _phases(models: ModelPolicy, recorder: EvidenceRecorder | None,
             hosted: Mapping[str, object] | None, walls: Mapping[str, float | None]) -> dict[str, object]:
     resolved, phases = models.phase_settings(SUMMARY_PHASES), dict[str, object]()
     hosted_keys = {"review": "discovery", "arbiter": "challenge"}
+    root = recorder
+    while root is not None and root.parent is not None:
+        root = root.parent
+    root_ledger = None if root is None else root.usage
     for name, phase in SUMMARY_PHASES.items():
-        ledger = None if recorder is None or phase not in recorder.usage.phases else recorder.usage.phases[phase]
+        ledger = None if root_ledger is None or phase not in root_ledger.phases else root_ledger.phases[phase]
         usage = usage_values(ledger)
         spec = None if hosted is None else hosted.get(hosted_keys[name])
         provider = spec.get("provider") if isinstance(spec, dict) else None

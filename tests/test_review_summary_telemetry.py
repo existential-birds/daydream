@@ -233,6 +233,20 @@ async def test_review_summary_reads_root_ledger_with_folded_fork_usage(
         "reasoning_tokens": 7}
     assert (telemetry.cost_usd, telemetry.cost_source) == (0.85, "mixed")
     assert (telemetry.timing.phases.review, telemetry.timing.phases.arbiter) == (1.5, 2.25)
+    child_review, child_arbiter = child_summary.phases["review"], child_summary.phases["arbiter"]
+    assert (child_review.prompt_tokens, child_review.completion_tokens, child_review.cached_tokens,
+            child_review.reasoning_tokens, child_review.cache_write_tokens, child_review.cost_usd) == (
+        120, 45, 10, 7, 5, 0.35)
+    assert (child_arbiter.prompt_tokens, child_arbiter.completion_tokens, child_arbiter.cached_tokens,
+            child_arbiter.reasoning_tokens, child_arbiter.cache_write_tokens, child_arbiter.cost_usd) == (
+        5, 0, 0, 0, 0, 0.5)
+    assert (child_review.wall_seconds, child_arbiter.wall_seconds) == (
+        telemetry.timing.phases.review, telemetry.timing.phases.arbiter) == (1.5, 2.25)
+    phase_usage = [phase.model_dump() for phase in (child_review, child_arbiter)]
+    assert {key: sum(usage[key] for usage in phase_usage) for key in (
+        "prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens",
+        "cache_write_tokens")} == telemetry.tokens.model_dump()
+    assert sum(usage["cost_usd"] for usage in phase_usage) == pytest.approx(telemetry.cost_usd)
     review, arbiter = root_summary.phases["review"], root_summary.phases["arbiter"]
     assert (review.prompt_tokens, review.completion_tokens, review.cached_tokens, review.reasoning_tokens,
             review.cache_write_tokens, review.cost_usd) == (120, 45, 10, 7, 5, 0.35)

@@ -160,6 +160,20 @@ def test_system1_config_malformed_bool_flags_warn_and_use_default(caplog: pytest
         "daydream system1: invalid DAYDREAM_SYSTEM1_ZDR='typo' — using its default",
         "daydream system1: invalid DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL='2' — using its default",
     ])
+    caplog.clear()
+    secret = "sk-live-secret-token-0123456789"
+    with caplog.at_level("WARNING", logger="daydream.system1_config"):
+        leaky = s1.System1Config.from_environment(
+            {"DAYDREAM_SYSTEM1_IMPROVE_PREFILTER": f"{secret} " + "x" * 400})
+    assert leaky == s1.System1Config()
+    assert leaky.gates.improve_prefilter is False
+    (record,) = [entry for entry in caplog.records if entry.name == "daydream.system1_config"]
+    message = record.getMessage()
+    assert "invalid DAYDREAM_SYSTEM1_IMPROVE_PREFILTER=" in message
+    assert secret not in message
+    assert "x" * 400 not in message
+    assert "REDACTED" in message
+    assert len(message) < 256
 
 
 async def test_openrouter_decisions_wire_roundtrip_and_recorder_billing(tmp_path: Path) -> None:

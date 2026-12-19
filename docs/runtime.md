@@ -317,8 +317,9 @@ result). Every value comes from evidence the run retained. A value that was not 
 | `hosted_phases` | For hosted runs (`HostedReviewPolicy`), each resolved Pi phase (`discovery`, `challenge`, plus any configured `discovery_fast`, `cross_assignment`, `challenge_fast`, `change_summary`, or `diagram` overrides and env-configured hosted fast tiers) with its exact `provider`, `model`, and `reasoning_effort`; `null` for non-hosted runs |
 | `runtime_telemetry` | Bounded, sanitized runtime measurements and diagnostic counts described below; required object with stable keys |
 
-Phase usage comes from each evidence document's per-phase [usage share](observability.md#committed-review-evidence)
-and inherits billing's semantics: it sums the dimensions observed, so a cost can be partial when
+Phase usage comes from the root evidence document's folded per-phase
+[usage share](observability.md#committed-review-evidence), matching `runtime_telemetry`, and
+inherits billing's semantics: it sums the dimensions observed, so a cost can be partial when
 some invocations were unpriced, and a fork whose evidence failed to seal drops out as it does
 from the run total. It covers only review work; `FinalizedReview.usage` covers the whole run.
 Resolved settings are what Daydream hands the backend, not the model a provider served; `null`
