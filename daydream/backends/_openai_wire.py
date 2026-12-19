@@ -221,7 +221,11 @@ def reported_cost(value: object) -> float | None:
     """A finite non-negative provider-reported cost (numbers only, never bool)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value) if math.isfinite(value) and value >= 0 else None
+    try:
+        cost = float(value)
+    except OverflowError:
+        return None
+    return cost if math.isfinite(cost) and cost >= 0 else None
 
 
 def http_status_reason(status: int | None) -> str:

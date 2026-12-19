@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
@@ -324,7 +325,6 @@ class AttemptLadder:
     async def _abort(self, code: ReasonCode, scope: EventStreamScope, observers: Observers,
                      display: AgentDisplay) -> None:
         """Describe the stop when observed, then close within a shielded grace that keeps the partial result."""
-        self.stop = self._record_stop(code)
         self.call.close_authority()
         # Stamp the turn before aclose(): a hung subprocess can block the close until the grace fires.
         observers.attempt.abort(code)
@@ -334,6 +334,9 @@ class AttemptLadder:
         if cleanup.cancel_called:
             _logger.warning("post-expiry cleanup exceeded its %ss grace; continuing with the captured partial result",
                             BUDGET_CLEANUP_GRACE_S)
+        # Cleanup may record expiry and final observations; freeze them before describing the stop.
+        self.lifecycle.finalize()
+        self.stop = self._record_stop(code)
         await display.aborted(code)
 
     async def _recover(self, exc: Exception, attempt: int,
@@ -367,11 +370,12 @@ class AttemptLadder:
         delay_s = round(delay, 3)
         metadata = {"delay_s": delay_s, "attempt": attempt + 1,
                     "failure_class": classify_failure(exc).failure_class.value}
-        if (recorder := get_current_recorder()) is not None:
-            recorder.emit_phase_event(self.call.phase, "retry_backoff", scope_id=recorder.next_id("event"),
-                                      metadata=metadata)
-        if (record := TRACE_EVENT.get()) is not None:
-            record("daydream.retry.backoff", {f"daydream.retry.{key}": value for key, value in metadata.items()})
+        with suppress(Exception):  # recording never interrupts retry recovery
+            if (recorder := get_current_recorder()) is not None:
+                recorder.emit_phase_event(self.call.phase, "retry_backoff", scope_id=recorder.next_id("event"),
+                                          metadata=metadata)
+            if (record := TRACE_EVENT.get()) is not None:
+                record("daydream.retry.backoff", {f"daydream.retry.{key}": value for key, value in metadata.items()})
 
     async def _backoff(self, exc: Exception, attempt: int, cap: int, display: AgentDisplay, *, completed: bool) -> bool:
         """Pass the outage circuit, wait the planned delay, and pass it again; False re-raises."""

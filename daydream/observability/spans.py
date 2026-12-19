@@ -22,6 +22,7 @@ from daydream.diagnostics import exception_text, has_unicode_controls
 from daydream.evidence.lifecycle import TRACE_EVENT
 from daydream.evidence.models import JsonObject, TraceSink
 from daydream.evidence.recorder import get_current_recorder
+from daydream.evidence.steps import valid_ttft_ns
 from daydream.observability.config import ObservabilityConfig, ObservabilityError, TraceExporterFactory
 from daydream.observability.runtime import Contained, TraceSession, bind_session, current_session, last_generation
 from daydream.redaction import redact_structured_text
@@ -346,10 +347,10 @@ class OtelTraceSink(TraceSink):
     def _generation(self, attempt: AttemptAccumulator) -> None:
         """Last observed per-turn generation metadata, bounded and sanitized onto the attempt span."""
         generation = last_generation(attempt)
-        ttft, status = generation.get("ttft_ns"), generation.get("response_status")
+        status = generation.get("response_status")
         attributes: dict[str, object] = {
-            "daydream.ttft_ns": ttft if type(ttft) is int and ttft >= 0 else None,
-            "daydream.response_status": status if type(status) is int and status >= 0 else None}
+            "daydream.ttft_ns": valid_ttft_ns(generation.get("ttft_ns")),
+            "daydream.response_status": status if type(status) is int and 100 <= status <= 599 else None}
         if isinstance(upstream := generation.get("upstream_provider"), str):
             admitted, diagnostic = admit_observed_identity_list([upstream], max_chars=128)
             if diagnostic is not None:

@@ -10,10 +10,11 @@ from unittest.mock import patch
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from daydream import retry
+from daydream import clock, retry
 from daydream.agent import run_agent
-from daydream.backends import Backend, BackendExecutionInput, ResultEvent, TextEvent
+from daydream.backends import AgentEvent, Backend, BackendExecutionInput, ResultEvent, TextEvent
 from daydream.backends.pi import PiBackend, PiError
+from daydream.evidence.lifecycle import TRACE_EVENT
 from daydream.evidence.models import DaydreamPhase
 from daydream.observability.config import ObservabilityConfig
 from daydream.observability.spans import trace_run
@@ -29,6 +30,8 @@ if TYPE_CHECKING:
     from pathlib import Path
     from unittest.mock import MagicMock
 
+    from daydream.evidence.recorder import EvidenceRecorder
+
 # The sanitized provider 429, replayed through the real Pi transport by the hint proof below.
 _ERROR_MESSAGE = ('429: {"message":"Temporary admission failure","code":429,'
                   '"metadata":{"headers":{"Retry-After":"-5"," RETRY-AFTER ":10.5}}} retry-after: 99')
@@ -43,6 +46,39 @@ _ERROR_LINES = (
 
 class _RetryableError(RuntimeError):
     retryable = True
+
+
+_CIRCUIT_SHAPES = {"opened": {"transition", "failures"}, "probe": {"transition"},
+                   "closed": {"transition"}, "suppressed": {"transition", "state"}}
+
+
+def _assert_bounded_retry_telemetry(
+    recorder: EvidenceRecorder, exporter: InMemorySpanExporter, observed_clock: set[float],
+) -> None:
+    """Retry and circuit evidence carry only their documented keys and no observed clock value."""
+    events = read_trajectory(recorder.path)["extra"]["phase_events"]
+    backoffs = [event["metadata"] for event in events if event["event"] == "retry_backoff"]
+    assert [(meta["delay_s"], meta["attempt"], meta["failure_class"]) for meta in backoffs] == [
+        (1.0, 1, "SERVER_ERROR"), (2.0, 2, "SERVER_ERROR"), (4.0, 3, "SERVER_ERROR"), (1.0, 1, "SERVER_ERROR")]
+    assert all(set(meta) == {"delay_s", "attempt", "failure_class"} for meta in backoffs)
+    circuit_events = [event["metadata"] for event in events if event["event"] == "outage_circuit"]
+    transitions = ["opened", "suppressed", "probe", "suppressed", "opened", "closed"]
+    assert [meta["transition"] for meta in circuit_events] == transitions
+    assert all(set(meta) == _CIRCUIT_SHAPES[meta["transition"]] for meta in circuit_events)
+    span_events = [(event.name, dict(event.attributes or {})) for span in exporter.get_finished_spans()
+                   for event in span.events]
+    circuit_spans = [attrs for name, attrs in span_events if name == "daydream.outage_circuit"]
+    assert [attrs["daydream.outage_circuit.transition"] for attrs in circuit_spans] == transitions
+    assert all(set(attrs) == {f"daydream.outage_circuit.{key}"
+                              for key in _CIRCUIT_SHAPES[str(attrs["daydream.outage_circuit.transition"])]}
+               for attrs in circuit_spans)
+    backoff_spans = [attrs for name, attrs in span_events if name == "daydream.retry.backoff"]
+    assert [attrs["daydream.retry.delay_s"] for attrs in backoff_spans] == [1.0, 2.0, 4.0, 1.0]
+    assert all(set(attrs) == {"daydream.retry.delay_s", "daydream.retry.attempt", "daydream.retry.failure_class"}
+               for attrs in backoff_spans)
+    encoded = json.dumps([circuit_events, backoffs, circuit_spans, backoff_spans])
+    assert "opened_at" not in encoded
+    assert all(str(value) not in encoded for value in observed_clock)
 
 
 async def test_run_agent_stops_on_a_server_hint_longer_than_the_deadline(
@@ -152,6 +188,15 @@ async def test_retry_backoff_and_outage_circuit_evidence_and_span_events(
 ) -> None:
     """Circuit transitions and planned waits are bounded evidence/span events, never raw timestamps."""
     fake_clock = FakeClock(monotonic_value=1_000.0).install(monkeypatch)
+    observed_clock: list[float] = []
+    monotonic = fake_clock.monotonic
+
+    def recording_monotonic() -> float:
+        value = monotonic()
+        observed_clock.append(value)
+        return value
+
+    monkeypatch.setattr(clock, "monotonic", recording_monotonic)
     patch_retry_sleep(monkeypatch, fake_clock)
     monkeypatch.setattr(retry, "sample_retry_delay", lambda cap: cap)
     run_context = RunContext(InteractionPolicy(interactive=False))
@@ -176,20 +221,40 @@ async def test_retry_backoff_and_outage_circuit_evidence_and_span_events(
                 outcome = await run_agent(success, tmp_path, "go", phase=DaydreamPhase.FIX, budget=BudgetLedger("fix"))
                 assert outcome.output == "ok"
         run.finish(1)
-    events = read_trajectory(recorder.path)["extra"]["phase_events"]
-    backoffs = [event["metadata"] for event in events if event["event"] == "retry_backoff"]
-    assert [(meta["delay_s"], meta["attempt"], meta["failure_class"]) for meta in backoffs] == [
-        (1.0, 1, "SERVER_ERROR"), (2.0, 2, "SERVER_ERROR"), (4.0, 3, "SERVER_ERROR"), (1.0, 1, "SERVER_ERROR")]
-    circuit_events = [event["metadata"] for event in events if event["event"] == "outage_circuit"]
-    transitions = ["opened", "suppressed", "probe", "suppressed", "opened", "closed"]
-    assert [meta["transition"] for meta in circuit_events] == transitions
-    assert all(set(meta) <= {"transition", "failures", "state"} for meta in circuit_events)
-    span_events = [(event.name, dict(event.attributes or {})) for span in exporter.get_finished_spans()
-                   for event in span.events]
-    circuit_spans = [attrs for name, attrs in span_events if name == "daydream.outage_circuit"]
-    assert [attrs["daydream.outage_circuit.transition"] for attrs in circuit_spans] == transitions
-    backoff_spans = [attrs for name, attrs in span_events if name == "daydream.retry.backoff"]
-    assert [attrs["daydream.retry.delay_s"] for attrs in backoff_spans] == [1.0, 2.0, 4.0, 1.0]
-    encoded = json.dumps([circuit_events, backoffs, circuit_spans, backoff_spans])
-    assert "opened_at" not in encoded
-    assert str(fake_clock.monotonic_value) not in encoded
+    observed = set(observed_clock)
+    assert {1_000.0, 1_001.0, 1_003.0, 1_007.0, 1_037.0, 1_038.0} <= observed
+    _assert_bounded_retry_telemetry(recorder, exporter, observed)
+
+
+@pytest.mark.parametrize("broken", ["recorder", "trace"])
+@pytest.mark.parametrize("outcome", ["recovers", "re_raises"])
+async def test_retry_backoff_recording_failure_never_interrupts_recovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, broken: str, outcome: str,
+) -> None:
+    """A raising evidence or trace callback cannot replace retry recovery or its eventual outcome."""
+    fake_clock = FakeClock(monotonic_value=1_000.0).install(monkeypatch)
+    patch_retry_sleep(monkeypatch, fake_clock)
+    recorder = make_recorder(tmp_path)
+
+    def broken_record(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("journal I/O failed")
+
+    token = TRACE_EVENT.set(broken_record) if broken == "trace" else None
+    if broken == "recorder":
+        monkeypatch.setattr(recorder, "emit_phase_event", broken_record)
+    script: list[list[AgentEvent | BaseException]] = (
+        [[_RetryableError("transient")]] if outcome == "re_raises" else
+        [[_RetryableError("transient")], [TextEvent("ok"), ResultEvent(None, None)]])
+    backend = ScriptedBackend(script=script, model="mock-model", retry_policy=RetryPolicy(1, 0.0, 0.0))
+    try:
+        async with recorder:
+            if outcome == "recovers":
+                result = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX)
+                assert (result.output, backend.call_count) == ("ok", 2)
+            else:
+                with pytest.raises(_RetryableError, match="transient"):
+                    await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX)
+                assert backend.call_count == 2
+    finally:
+        if token is not None:
+            TRACE_EVENT.reset(token)

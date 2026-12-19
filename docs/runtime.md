@@ -1260,10 +1260,10 @@ exception-to-code mapping, build one. Its facts are content-free and observed:
   status outside its bounded form is not recorded.
 - `progress`: the last attempt's seconds since native progress, active tool count and
   whether a generation was open, where the backend observes them (Pi).
-- Optional lifecycle facts from the stopped attempt's last observation, each omitted from
-  serialized JSON when unset: `expired_stage` (the first expired `AttemptLifecycle` stage:
-  `preterminal_stream`, `terminal_drain`, `process_reap` or `cleanup`), `returncode`,
-  `stdout_eof`, `lines` and `elapsed_s`. They are populated only from a real attempt
+- Optional lifecycle facts from the stopped attempt's finalized observation after abort
+  cleanup, each omitted from serialized JSON when unset: `expired_stage` (the first expired
+  `AttemptLifecycle` stage: `preterminal_stream`, `terminal_drain`, `process_reap` or
+  `cleanup`), `returncode`, `stdout_eof`, `lines` and `elapsed_s`. They are populated only from a real attempt
   lifecycle snapshot and never carry raw monotonic timestamps.
 - Optional `retry_suppressed`, omitted when unset: the bounded cause that prevented an
   otherwise retryable failure from retrying — `possibly_accepted` (host state may have been

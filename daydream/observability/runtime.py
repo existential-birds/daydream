@@ -28,6 +28,7 @@ from opentelemetry.sdk.trace.id_generator import IdGenerator, RandomIdGenerator
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, set_span_in_context
 
 import daydream
+from daydream.evidence.steps import valid_ttft_ns
 from daydream.observability.config import ObservabilityConfig, ObservabilityError, TraceExporterFactory, has_controls
 from daydream.redaction import environment_secrets, redact
 
@@ -85,13 +86,13 @@ def _generation_entry(step: JsonObject) -> JsonObject | None:
     return entry if isinstance(entry, dict) else None
 
 
-def _ttft_fallback(attempt: AttemptAccumulator) -> JsonValue | None:
+def _ttft_fallback(attempt: AttemptAccumulator) -> int | None:
     observed = getattr(attempt, "ttft_ns", ())
-    if isinstance(observed, (list, tuple)) and observed:
-        value = observed[-1]
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
-    return None
+    return valid_ttft_ns(observed[-1]) if isinstance(observed, (list, tuple)) and observed else None
+
+
+def _generation_value(key: str, value: JsonValue) -> JsonValue:
+    return valid_ttft_ns(value) if key == "ttft_ns" else value
 
 
 def _generation_from_steps(steps: Iterable[JsonObject]) -> JsonObject:
@@ -101,7 +102,7 @@ def _generation_from_steps(steps: Iterable[JsonObject]) -> JsonObject:
         if entry is None:
             continue
         for key in _GENERATION_KEYS:
-            if key not in generation and (value := entry.get(key)) is not None:
+            if key not in generation and (value := _generation_value(key, entry.get(key))) is not None:
                 generation[key] = value
     return generation
 
@@ -109,7 +110,7 @@ def _generation_from_steps(steps: Iterable[JsonObject]) -> JsonObject:
 def last_generation(attempt: AttemptAccumulator) -> JsonObject:
     """The last observed non-null value of each exported generation field across agent turns."""
     generation = _generation_from_steps(reversed(attempt.steps))
-    if generation.get("ttft_ns") is None and (fallback := _ttft_fallback(attempt)) is not None:
+    if (fallback := _ttft_fallback(attempt)) is not None:
         generation["ttft_ns"] = fallback
     return generation
 

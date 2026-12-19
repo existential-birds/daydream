@@ -174,10 +174,11 @@ any span or exporter starts. Run records keep their existing telemetry fields
 parenting input and is not itself a run-record field.
 
 The attempt span also carries the last observed per-turn generation metadata from redacted
-`extra.generation` values: `daydream.ttft_ns` (non-negative integer nanoseconds),
-`daydream.upstream_provider` (admitted and bounded like provider labels; unsafe values are
-omitted and emit a backend diagnostic), and `daydream.response_status` (non-negative
-integer HTTP status). Absent observations stay absent.
+`extra.generation` values: `daydream.ttft_ns` (the latest validated accumulated finite
+non-negative int/float nanoseconds, rounded to a bounded int64; otherwise the latest valid
+step value), `daydream.upstream_provider` (admitted and bounded like provider labels;
+unsafe values are omitted and emit a backend diagnostic), and `daydream.response_status`
+(integer HTTP status 100-599). Absent or invalid observations stay absent.
 
 Outage-circuit transitions emit identified local `outage_circuit` phase events and
 `daydream.outage_circuit` span events with bounded `daydream.outage_circuit.*` attributes

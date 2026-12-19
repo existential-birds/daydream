@@ -1509,6 +1509,7 @@ async def _run_backend(
     (True, True, 3e-6, "estimated"),
     ("0.01", True, 3e-6, "estimated"),
     ({}, True, 3e-6, "estimated"),
+    pytest.param(10**400, True, 3e-6, "estimated", id="overflowing-int"),
 ])
 async def test_one_shot_reported_cost_and_estimate_fallback(
     tmp_path: Path, cost: object, *, tokens: bool, expected_cost: float, expected_source: str,
@@ -1528,12 +1529,13 @@ async def test_one_shot_reported_cost_and_estimate_fallback(
         assert (usage_event.usage.input_tokens, usage_event.usage.output_tokens) == (None, None)
 
 
-async def test_one_shot_unpriced_invalid_cost_has_no_cost(tmp_path: Path) -> None:
+@pytest.mark.parametrize("cost", ["bad", pytest.param(10**400, id="overflowing-int")])
+async def test_one_shot_unpriced_invalid_cost_has_no_cost(tmp_path: Path, cost: object) -> None:
     payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
     config = OneShotConfig(
         endpoint_url="https://api.example.com/v1", model="unpriced-custom",
         transport=httpx.MockTransport(lambda _req: _chat_response(payload, model="unpriced-custom", usage={
-            "prompt_tokens": 10, "completion_tokens": 5, "cost": "bad"})))
+            "prompt_tokens": 10, "completion_tokens": 5, "cost": cost})))
     events, _, _ = await _run_backend(tmp_path, config)
     usage_event = next(ev for ev in events if isinstance(ev, UsageEvent))
     assert (usage_event.cost_usd, usage_event.cost_source) == (None, None)

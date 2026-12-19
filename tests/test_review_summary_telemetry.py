@@ -202,6 +202,25 @@ def test_review_summary_without_recorder_nulls_evidence_values_and_sanitizes_one
         "attempts": None, "settled": None, "escalations": None, "by_reason": {}}
 
 
+async def test_runtime_telemetry_sanitizes_overflowing_evidence_numbers(tmp_path: Path) -> None:
+    """Out-of-range JSON integers in evidence sanitize to null/zero instead of crashing summary builds."""
+    huge = 10**400
+    recorder = make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW)
+    async with recorder:
+        recorder.usage.charge(DaydreamPhase.REVIEW.value, prompt=1, cost=huge, cost_source="reported")
+        _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": huge})
+        _event(recorder, DaydreamPhase.REVIEW, "system1_call",
+               {"purpose": "prefetch", "outcome": "decided", "latency_s": huge})
+        recorder.append_summary({"invocation_id": "inv-huge", "phase": "review", "ttft_ns": [huge]})
+        summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=recorder, delivered=0)
+    telemetry = summary.runtime_telemetry
+    assert (telemetry.cost_usd, telemetry.cost_source) == (None, "none")
+    assert telemetry.timing.retry_backoff_seconds == 0.0
+    assert telemetry.timing.ttft_ns.model_dump() == {"median": None, "max": None}
+    assert telemetry.system1.calls == 1
+    assert telemetry.system1.latency_s.model_dump() == {"median": None, "max": None}
+
+
 def test_runtime_telemetry_timing_open_recorder_defaults_and_unparseable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

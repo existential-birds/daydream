@@ -429,3 +429,32 @@ async def test_attempt_span_propagates_generation_metadata() -> None:
         125, "Fireworks", 200)
     assert second["daydream.ttft_ns"] == 7
     assert not {"daydream.upstream_provider", "daydream.response_status"} & set(second)
+
+
+@pytest.mark.anyio
+async def test_attempt_span_authoritatively_uses_latest_valid_generation_metadata() -> None:
+    exporter, registry = _memory()
+    huge = 10**400
+    async with trace_run(ObservabilityConfig(destinations=("memory",)), registry, flow="review"):
+        with agent_scope("review", backend="scripted"):
+            async with attempt_scope(1) as sink, accumulate(None, DaydreamPhase.REVIEW, sink) as attempt:
+                attempt.observe(TextEvent("answer"))
+                attempt.observe(TurnEndEvent("msg-1", generation={
+                    "ttft_ns": 100, "upstream_provider": "Old", "response_status": 200}))
+                # A later TurnEnd without an open turn updates accumulated TTFT but mints no step.
+                attempt.observe(TurnEndEvent("msg-2", generation={"ttft_ns": 250}))
+            async with attempt_scope(2) as sink, accumulate(None, DaydreamPhase.REVIEW, sink) as attempt:
+                attempt.observe(TextEvent("answer"))
+                attempt.observe(TurnEndEvent("msg-3", generation={"ttft_ns": 125.0, "response_status": 503}))
+            async with attempt_scope(3) as sink, accumulate(None, DaydreamPhase.REVIEW, sink) as attempt:
+                attempt.observe(TextEvent("answer"))
+                attempt.observe(TurnEndEvent("msg-4", generation={"ttft_ns": huge, "response_status": 600}))
+            async with attempt_scope(4) as sink, accumulate(None, DaydreamPhase.REVIEW, sink) as attempt:
+                attempt.observe(TextEvent("answer"))
+                attempt.observe(TurnEndEvent("msg-5", generation={"ttft_ns": 0, "response_status": 99}))
+    stale, floating, bounded, low = [dict(span.attributes or {}) for span in _kind(exporter, "attempt")]
+    assert (stale["daydream.ttft_ns"], stale["daydream.upstream_provider"], stale["daydream.response_status"]) == (
+        250, "Old", 200)
+    assert (floating["daydream.ttft_ns"], floating["daydream.response_status"]) == (125, 503)
+    assert not {"daydream.ttft_ns", "daydream.response_status"} & set(bounded)
+    assert (low["daydream.ttft_ns"], "daydream.response_status" not in low) == (0, True)

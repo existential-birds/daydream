@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import anyio
 import httpx
 import pytest
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from daydream import clock
 from daydream.agent import InvalidStructuredOutput, run_agent, stop_of
@@ -28,6 +29,7 @@ from daydream.backends import (
     ToolStartEvent,
 )
 from daydream.backends.codex import CodexBackend
+from daydream.backends.driver import current_lifecycle
 from daydream.backends.host_endpoint import McpHostEndpoint
 from daydream.backends.pi import PiBackend
 from daydream.config import BUDGET_CLEANUP_GRACE_S, RETRY_CIRCUIT_FAILURE_THRESHOLD
@@ -35,6 +37,8 @@ from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import flush_active_signal_recorders
 from daydream.hooks import RuleBasedToolSupervisor
 from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal, UnsubmittedTurn
+from daydream.observability.config import ObservabilityConfig
+from daydream.observability.spans import trace_run
 from daydream.prompt_budget import prepare_sanctioned_inputs
 from daydream.retry import Closed, HalfOpen, Open, RetryPolicy
 from daydream.review_budget import AttemptLifecycle, BudgetLedger, ReasonCode, StopRecord
@@ -208,6 +212,52 @@ async def test_expiry_cleanup_is_shielded_and_bounded_by_the_grace(
     assert len(controlled.scopes) >= 2
     assert all(d == BUDGET_CLEANUP_GRACE_S for d in controlled.delays[1:])
     assert all(s.shield for s in controlled.scopes[1:])
+
+
+async def test_stop_record_and_span_use_finalized_lifecycle_after_abort_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock,
+) -> None:
+    """Cleanup expiry and post-stop lifecycle observations reach both the StopRecord and its span attrs."""
+    exporter = InMemorySpanExporter()
+
+    async def stream(*_args: object, **_kwargs: object) -> AsyncGenerator[AgentEvent]:
+        lifecycle = current_lifecycle()
+        assert lifecycle is not None
+        lifecycle.activate("pi")
+        lifecycle.line()
+        try:
+            yield ToolStartEvent(id="t", name="Bash", input={"command": "ls"})
+        finally:
+            fake_clock.advance(0.75)
+            lifecycle.line()
+            lifecycle.eof()
+            lifecycle.exited(-9)
+            lifecycle.expiry("cleanup")
+
+    backend = ScriptedBackend(model="mock-model")
+    monkeypatch.setattr(backend, "execute", stream)
+    ledger = BudgetLedger("fix", deadline=fake_clock.monotonic_value + 60.0, limit=0)
+    async with trace_run(ObservabilityConfig(destinations=("memory",)), {"memory": lambda _: exporter},
+                         flow="review") as run:
+        outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=ledger)
+        run.finish(1)
+    stop = stop_of(outcome)
+    assert stop == ledger.stopped == StopRecord(
+        code=TOOL, owner="fix", bound="fix", limit=0, spent=0, attempts=1,
+        progress={"idle_s": 0.0, "active_tools": 0}, expired_stage="cleanup",
+        returncode=-9, stdout_eof=True, lines=2, elapsed_s=0.75)
+    spans = exporter.get_finished_spans()
+    agent_span = next(span for span in spans if (span.attributes or {}).get("daydream.span.kind") == "agent")
+    agent_attrs = dict(agent_span.attributes or {})
+    assert {key: value for key, value in agent_attrs.items() if key.startswith("daydream.stop.")} == stop.attributes()
+    assert agent_attrs["daydream.stop.expired_stage"] == "cleanup"
+    attempt_span = next(span for span in spans if (span.attributes or {}).get("daydream.span.kind") == "attempt")
+    attempt_attrs = dict(attempt_span.attributes or {})
+    assert (attempt_attrs["daydream.backend_lifecycle.expired"],
+            attempt_attrs["daydream.backend_lifecycle.returncode"],
+            attempt_attrs["daydream.backend_lifecycle.stdout_eof"],
+            attempt_attrs["daydream.backend_lifecycle.lines"],
+            attempt_attrs["daydream.backend_lifecycle.elapsed_s"]) == ("cleanup", -9, True, 2, 0.75)
 
 
 @pytest.mark.parametrize("consumer", ["ordinary", "host-tools"])
@@ -585,10 +635,10 @@ async def test_staged_assistant_text_is_bounded_per_turn(tmp_path: Path) -> None
 
 @pytest.mark.parametrize("cause", ["possibly_accepted", "fatal_error"])
 async def test_host_conditions_suppress_retries_with_a_bounded_reason(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cause: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock, cause: str,
 ) -> None:
     """A host terminal condition prevents replay of a retryable failure and names why on the stop."""
-    ledger = BudgetLedger("stage", deadline=1_060.0, limit=10, start_floor=1)
+    ledger = BudgetLedger("stage", deadline=fake_clock.monotonic_value + 60.0, limit=10, start_floor=1)
     binding = HostToolBinding(budget=ledger, accept=lambda payload: payload)
     schema: dict[str, JsonValue] = {"type": "object"}
 

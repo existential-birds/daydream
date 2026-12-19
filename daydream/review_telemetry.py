@@ -115,7 +115,10 @@ def _nonneg_int(value: object) -> int | None:
 def _finite_nonneg(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
     return number if math.isfinite(number) and number >= 0 else None
 
 

@@ -25,6 +25,7 @@ from daydream.json_utils import canonical_json
 from daydream.pricing import compute_cost_from_totals
 from daydream.prompts.grounding import UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY
 from daydream.redaction import redact_structured_text
+from daydream.review_enrichment_warnings import emit_warning as emit_diagnostic_warning
 from daydream.system1_config import ClientConfig, FastPhase, FastTierConfig, GateThresholds, System1Config
 
 if TYPE_CHECKING:
@@ -185,15 +186,6 @@ def _bounded_latency_s(value: object) -> float | None:
     except OverflowError:
         return None
     return round(latency, 3) if math.isfinite(latency) and latency >= 0 else None
-
-
-def emit_diagnostic_warning(phase: DaydreamPhase, component: str, code: str) -> None:
-    """Record one bounded component warning in local evidence and on the active trace span."""
-    metadata = {"component": component, "code": code}
-    if (recorder := get_current_recorder()) is not None:
-        recorder.emit_phase_event(phase, "diagnostic_warning", scope_id=recorder.next_id("event"), metadata=metadata)
-    if (trace := TRACE_EVENT.get()) is not None:
-        trace("daydream.diagnostic_warning", metadata)
 
 
 def _call_latency(outcome: DecisionOutcome, *, attempted: bool) -> object:

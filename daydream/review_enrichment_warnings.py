@@ -1,4 +1,4 @@
-"""Bounded enrichment warning codes in local evidence and active trace spans."""
+"""Bounded component warning codes in local evidence and active trace spans."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ COMPONENT_BY_STAGE = {"risk": "risk", "summary": "change_summary", "diagram": "d
 
 
 def emit_warning(phase: DaydreamPhase, component: str, code: str) -> None:
-    """Record one bounded enrichment warning in local evidence and on the active trace span."""
+    """Record one bounded component warning in local evidence and on the active trace span."""
     metadata = {"component": component, "code": code}
     if (recorder := get_current_recorder()) is not None:
         recorder.emit_phase_event(phase, "diagnostic_warning", scope_id=recorder.next_id("event"), metadata=metadata)
