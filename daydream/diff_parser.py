@@ -164,6 +164,141 @@ def _split_file_diff_hunks(file_diff: str) -> tuple[str, list[_RawDiffHunk]]:
     return lead, hunks
 
 
+type _HunkUnit = tuple[str, int, int, int]
+
+
+def _split_lf_lines(text: str) -> list[str]:
+    """Split on LF only, keeping line endings; the final line may lack one."""
+    lines = text.split("\n")
+    return [line + "\n" for line in lines[:-1]] + ([lines[-1]] if lines[-1] else [])
+
+
+def _hunk_units(lines: Sequence[str], bounds: tuple[int, int, int, int]) -> list[_HunkUnit]:
+    units: list[_HunkUnit] = []
+    old_rem, new_rem = bounds[1], bounds[3]
+    for line in lines:
+        if line[:1] == "\\" and units:
+            text, old, new, size = units[-1]
+            units[-1] = (text + line, old, new, size + len(line.encode()))
+            continue
+        prefix = line[:1]
+        if prefix == "-" and old_rem > 0:
+            old, new = 1, 0
+        elif prefix == "+" and new_rem > 0:
+            old, new = 0, 1
+        elif prefix in {"", " ", "\n"}:
+            old, new = int(old_rem > 0), int(new_rem > 0)
+        else:
+            old, new = 0, 0
+        old_rem, new_rem = old_rem - old, new_rem - new
+        units.append((line, old, new, len(line.encode())))
+    return units
+
+
+def _is_change(unit: _HunkUnit) -> bool:
+    return unit[1] != unit[2]
+
+
+def _byte_reach(units: Sequence[_HunkUnit], max_bytes: int) -> list[int]:
+    prefix = [0]
+    for unit in units:
+        prefix.append(prefix[-1] + unit[3])
+    reach = [0] * len(units)
+    end = 0
+    for start in range(len(units)):
+        while end < len(units) and prefix[end + 1] - prefix[start] <= max_bytes:
+            end += 1
+        reach[start] = end
+    return reach
+
+
+def _first_indices(units: Sequence[_HunkUnit], max_bytes: int) -> tuple[list[int], list[int]]:
+    count = len(units)
+    changes, oversize = [count] * (count + 1), [count] * (count + 1)
+    for index in range(count - 1, -1, -1):
+        changes[index] = index if _is_change(units[index]) else changes[index + 1]
+        oversize[index] = index if units[index][3] > max_bytes else oversize[index + 1]
+    return changes, oversize
+
+
+def _suffix_feasible(units: Sequence[_HunkUnit], max_bytes: int) -> list[bool]:
+    """Whether units from each index onward can split into change-bearing groups within *max_bytes*."""
+    count = len(units)
+    reach = _byte_reach(units, max_bytes)
+    first_change, first_oversize = _first_indices(units, max_bytes)
+    feasible, suffix = [False] * (count + 2), [0] * (count + 2)
+    feasible[count], suffix[count] = True, 1
+    for start in range(count - 1, -1, -1):
+        change = first_change[start]
+        if change < count:
+            bounded = change + 1 <= reach[start] and suffix[change + 1] > suffix[reach[start] + 1]
+            oversize = first_oversize[start]
+            unbounded = oversize < count and suffix[max(change + 1, oversize + 1)] > 0
+            feasible[start] = bounded or unbounded
+        suffix[start] = suffix[start + 1] + int(feasible[start])
+    return feasible
+
+
+def _group_end(
+    units: Sequence[_HunkUnit], start: int, max_bytes: int, desired: int, feasible: Sequence[bool],
+) -> tuple[int, int]:
+    used, end, has_change = 0, start, False
+    last_valid: tuple[int, int] | None = None
+    while end < len(units):
+        size = units[end][3]
+        if end > start and has_change and feasible[end]:
+            last_valid = (end, used)
+            if used + size > max_bytes or used + size > desired:
+                return end, used
+        elif last_valid is not None and used + size > max_bytes:
+            return last_valid
+        used += size
+        end += 1
+        has_change = has_change or _is_change(units[end - 1])
+    return end, used
+
+
+def _chunk_units(units: Sequence[_HunkUnit], max_bytes: int) -> list[list[_HunkUnit]]:
+    """Split into balanced contiguous groups within *max_bytes*, each holding a change when required."""
+    feasible = _suffix_feasible(units, max_bytes)
+    if not feasible[0]:
+        return [list(units)]
+    groups: list[list[_HunkUnit]] = []
+    start, remaining = 0, sum(unit[3] for unit in units)
+    while start < len(units):
+        chunks_left = max(1, (remaining + max_bytes - 1) // max_bytes)
+        desired = max(1, (remaining + chunks_left - 1) // chunks_left)
+        end, used = _group_end(units, start, max_bytes, desired, feasible)
+        groups.append(list(units[start:end]))
+        remaining -= used
+        start = end
+    return groups
+
+
+def chunk_diff_hunk(
+    piece: str, bounds: tuple[int, int, int, int], max_bytes: int,
+) -> list[tuple[tuple[int, int, int, int], str]]:
+    """Split one ``@@`` hunk piece into balanced contiguous sub-hunks within *max_bytes* of payload bytes."""
+    lines = _split_lf_lines(piece)
+    units = _hunk_units(lines[1:], bounds)
+    if sum(unit[3] for unit in units) <= max_bytes:
+        return [(bounds, piece)]
+    header = HUNK_HEADER.match(lines[0])
+    heading = lines[0][header.end():].removesuffix("\n") if header is not None else ""
+    old_next = bounds[0] + (0 if bounds[1] else 1)
+    new_next = bounds[2] + (0 if bounds[3] else 1)
+    output = []
+    for group in _chunk_units(units, max_bytes):
+        old_count, new_count = sum(unit[1] for unit in group), sum(unit[2] for unit in group)
+        old_start = old_next if old_count else old_next - 1
+        new_start = new_next if new_count else new_next - 1
+        rendered = (f"@@ -{old_start},{old_count} +{new_start},{new_count} @@{heading}\n"
+                    f"{''.join(u[0] for u in group)}")
+        output.append(((old_start, old_count, new_start, new_count), rendered))
+        old_next, new_next = old_next + old_count, new_next + new_count
+    return output
+
+
 def _hunk_distance(hunk: _RawDiffHunk, cited: Sequence[tuple[Literal["old", "new"], int, int]]) -> tuple[int, int]:
     scores: list[tuple[int, int]] = []
     for side, start, end in cited:

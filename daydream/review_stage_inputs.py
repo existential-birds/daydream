@@ -27,13 +27,20 @@ from daydream.committed_review_model import (
     SupportingRef,
     SupportingSelector,
 )
-from daydream.diff_parser import HUNK_HEADER, MINUS_HEADER, PLUS_HEADER, iter_diff_blocks, unquote_git_path
+from daydream.diff_parser import (
+    HUNK_HEADER,
+    MINUS_HEADER,
+    PLUS_HEADER,
+    chunk_diff_hunk,
+    iter_diff_blocks,
+    unquote_git_path,
+)
 from daydream.git.models import FrozenSourceRejected, GitError, PathAbsentError, blob_bytes
 from daydream.git.repo import GitRepo
 from daydream.git.snapshot import read_blob
 from daydream.host_tools import HostToolFatal, HostToolRejected
 from daydream.redaction import redact_text
-from daydream.repository_paths import git_observed_path_is_confined
+from daydream.repository_paths import git_observed_path_is_confined, is_test_path
 from daydream.review_result import LocalSubject, WorktreeSubject, source_revision
 
 if TYPE_CHECKING:
@@ -45,9 +52,9 @@ if TYPE_CHECKING:
     from daydream.git.snapshot import IsolatedRepo
     from daydream.review_result import AnalyzedSubject
 
-# A file whose diff exceeds this is reviewed hunk by hunk; a larger hunk is paged by review_source.
+# A file or hunk payload over this splits into bounded targets; batches also align with the 32 KiB one-shot cap.
 TARGET_MAX_BYTES = 24 * 1024
-BATCH_MAX_BYTES = inputs.STAGED_REVIEW_INLINE_MAX_BYTES
+BATCH_MAX_BYTES = 32 * 1024
 BATCH_MAX_FILES = 4
 MAX_REFS_BYTES = 8192
 _RENAME_FROM = re.compile(r"^rename from (.+)$", re.MULTILINE)
@@ -99,16 +106,46 @@ class StageInputs:
                 and sum(len(self.diffs[member].encode()) for member in target_ids) <= BATCH_MAX_BYTES)
 
     def batches(self, target_ids: Iterable[str], graph: Mapping[str, set[str]]) -> list[tuple[str, ...]]:
-        """Pack targets in order into import-coupled batches of at most four files and the inline byte budget."""
+        """Pack targets into import-coupled batches within the file/byte bounds, isolating large test files."""
         by_id = {target.target_id: target for target in self.targets}
+        isolated = self._isolated_test_targets()
         batches: list[list[str]] = []
         for unit in _components([by_id[target_id] for target_id in target_ids], graph):
+            preferred: list[str] | None = None
             for target_id in unit:
-                candidate = [*batches[-1], target_id] if batches else []
-                if not candidate or not self.fits_inline_batch(candidate, by_id=by_id):
-                    batches.append([])
-                batches[-1].append(target_id)
+                batch = self._batch_for(target_id, batches, by_id=by_id, isolated=isolated,
+                                        preferred=preferred)
+                if batch is None:
+                    batch = [target_id]
+                    batches.append(batch)
+                else:
+                    batch.append(target_id)
+                preferred = batch
         return [tuple(batch) for batch in batches]
+
+    def _batch_for(
+        self, target_id: str, batches: list[list[str]], *, by_id: Mapping[str, ReviewTarget],
+        isolated: frozenset[str], preferred: list[str] | None = None,
+    ) -> list[str] | None:
+        candidates = [*reversed(batches)]
+        if preferred is not None:
+            candidates.insert(0, preferred)
+        return next((batch for batch in candidates
+                     if self._fits_batch([*batch, target_id], by_id=by_id, isolated=isolated)), None)
+
+    def _isolated_test_targets(self) -> frozenset[str]:
+        sizes: dict[str, int] = {}
+        for target in self.targets:
+            sizes[target.file] = sizes.get(target.file, 0) + len(self.diffs[target.target_id].encode())
+        return frozenset(target.target_id for target in self.targets
+                         if is_test_path(target.file) and sizes[target.file] > TARGET_MAX_BYTES)
+
+    def _fits_batch(self, candidate: Sequence[str], *, by_id: Mapping[str, ReviewTarget],
+                    isolated: frozenset[str]) -> bool:
+        if not self.fits_inline_batch(candidate, by_id=by_id):
+            return False
+        return not (any(member in isolated for member in candidate)
+                    and any(not is_test_path(by_id[member].file) for member in candidate))
 
 
 def plan_targets(text: str, files: Iterable[str]) -> list[tuple[ReviewTarget, str]]:
@@ -142,7 +179,7 @@ def _hunks(blocks: list[str]) -> Iterator[tuple[str, Hunk, str]]:
 
 def _plan_file(path: str, blocks: list[str], ids: Iterable[int], parts: Iterable[int],
                reserved: set[str]) -> list[tuple[ReviewTarget, str]]:
-    """A whole-file target when its diff fits one target, else one target per hunk."""
+    """A whole-file target when its diff fits, else one target per hunk or bounded sub-hunk chunk."""
     old_path, new_path = _side_paths(path, blocks)
     whole = "".join(blocks)
     split = list(_hunks(blocks))
@@ -163,11 +200,13 @@ def _plan_file(path: str, blocks: list[str], ids: Iterable[int], parts: Iterable
         return [(FileTarget(target_id=path, file=path, binary=binary,
                             source_options=refs(path, [hunk for _, hunk, _ in split])), whole)]
     planned: list[tuple[ReviewTarget, str]] = []
-    for index, (header, hunk, body) in enumerate(split):
-        target_id = next(name for n in parts if (name := f"part:{n:06d}") not in reserved)
-        planned.append((HunkTarget(target_id=target_id, file=path, hunk_index=index, old_start=hunk[0],
-                                   old_count=hunk[1], new_start=hunk[2], new_count=hunk[3],
-                                   source_options=refs(target_id, [hunk])), header + body))
+    for header, hunk, body in split:
+        for chunk, piece in chunk_diff_hunk(body, hunk, TARGET_MAX_BYTES):
+            target_id = next(name for n in parts if (name := f"part:{n:06d}") not in reserved)
+            planned.append((HunkTarget(target_id=target_id, file=path, hunk_index=len(planned),
+                                       old_start=chunk[0], old_count=chunk[1], new_start=chunk[2],
+                                       new_count=chunk[3], source_options=refs(target_id, [chunk])),
+                            header + piece))
     return planned
 
 
