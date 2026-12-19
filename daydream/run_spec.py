@@ -258,6 +258,13 @@ class RunTelemetryIdentity(BaseModel):
             raise ValueError("trace_id conflicts with traceparent trace ID")
         return self
 
+    @property
+    def effective_trace_id(self) -> str | None:
+        """The explicit trace ID, else the validated traceparent trace ID."""
+        if self.trace_id is not None:
+            return self.trace_id
+        return None if self.traceparent is None else self.traceparent.split("-")[1]
+
 
 def effective_telemetry(
     declared: RunTelemetryIdentity | None, planned: RunTelemetryIdentity | None,

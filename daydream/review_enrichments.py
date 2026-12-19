@@ -257,11 +257,14 @@ class Enrichments:
 
     async def _confidence(self) -> em.ScoredConfidence | em.UnscoredConfidence | None:
         review, findings = self.review, self.review.findings()
-        client = resolve_system1_client(self.env, flag="DAYDREAM_SYSTEM1_SCORE_CONFIDENCE")
+        flag = "DAYDREAM_SYSTEM1_SCORE_CONFIDENCE"
+        client = resolve_system1_client(self.env, flag=flag)
         reviewer = self._reviewer
         if not findings and client is not None:
             return scored_confidence(5, [], em.Scorer(id="system1", model=client.config.model))
         if not findings and reviewer is not None:
+            if system1_flag_enabled(self.env, flag):
+                _warn_judge("confidence", DaydreamPhase.CHALLENGE, "system1_missing_api_key")
             return scored_confidence(5, [], em.Scorer(id="model", model=reviewer.model))
         ordered = sorted(findings, key=lambda f: SEVERITY_RANK[f.payload.severity])
         rows: list[JsonValue] = [{"severity": f.payload.severity, "line": f.payload.line, "title": _cut(f.title),

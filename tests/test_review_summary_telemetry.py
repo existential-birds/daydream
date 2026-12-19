@@ -368,13 +368,20 @@ def test_runtime_telemetry_timing_open_recorder_defaults_and_unparseable(
 
 @pytest.mark.parametrize(("metadata_events", "expected"), [
     (({"phase": "start"}, {"phase": "end"}), 1),
+    (({"phase": "start"}, {"phase": "end", "aborted": False, "willRetry": False}), 1),
+    (({"phase": "start"}, {"phase": "end", "aborted": True}), 0),
+    (({"phase": "start"}, {"phase": "end", "willRetry": True}), 0),
+    (({"phase": "start"}, {"phase": "end", "aborted": True},
+      {"phase": "start"}, {"phase": "end", "willRetry": True},
+      {"phase": "start"}, {"phase": "end"}), 1),
     (({},), 1),
     (({"phase": "start"}, {"phase": "end"}, {"phase": "start"}, {"phase": "end"}), 2),
-], ids=["start-end-pair", "legacy-no-phase", "two-cycles"])
+], ids=["start-end-pair", "successful-end-false-flags", "aborted-end", "will-retry-end", "mixed-cycles",
+        "legacy-no-phase", "two-cycles"])
 async def test_runtime_telemetry_counts_completed_compaction_cycles(
     tmp_path: Path, metadata_events: Sequence[Mapping[str, Any]], expected: int,
 ) -> None:
-    """Paired Pi start/end diagnostics count once per cycle; phase events without phase still count."""
+    """Paired Pi start/end diagnostics count once per completed cycle; aborted/retrying and legacy events differ."""
     recorder = make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW)
     async with recorder:
         async with recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:

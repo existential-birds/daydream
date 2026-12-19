@@ -36,8 +36,9 @@ from daydream.review_output import build_review_summary, write_committed_review_
 from daydream.review_profile import ResolvedProfile, resolve_profile
 from daydream.review_result import ImmutableReviewInput, analyzed_subject
 from daydream.review_scheduler import ReviewChange, ReviewPlan
+from daydream.run_artifacts import RunArtifacts, RunWriteCapture, open_recorder
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_run_context
-from daydream.run_session import GitHubTarget, resolve_backend
+from daydream.run_session import BackendPool, GitHubTarget, RunSession, resolve_backend
 from daydream.run_spec import ModelChoice, ModelPolicy, RunSpec, RunTelemetryIdentity, effective_telemetry
 from daydream.workspace import WorkContext, WorkspaceRequest, open_workspace
 
@@ -48,17 +49,13 @@ if TYPE_CHECKING:
     from daydream.artifacts.storage import PrivateWorkspaceOwner
     from daydream.backends import Backend
     from daydream.backends.openai_compat import OneShotConfig
-    from daydream.backends.pi_hosted import ResolvedHostedPhase
     from daydream.committed_review_model import Settings
     from daydream.committed_review_prompts import ReviewGuidance
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.repository_rules import RepositoryRuleInput
-    from daydream.review_planning import ReviewProgram
     from daydream.review_precompiled import PrecompiledContextBlock
     from daydream.review_prior import PriorReviewDecisions
     from daydream.review_result import AnalyzedSubject
-    from daydream.run_artifacts import RunWriteCapture
-    from daydream.run_session import RunSession
 
 __all__ = ["CommittedReviewRequest", "HostedPhase", "HostedPhaseOverride", "HostedReviewPolicy", "run_committed_review"]
 
@@ -88,7 +85,7 @@ class HostedReviewPolicy(_HostedPolicyOverrides):
         if isinstance(self.phases, Mapping):
             object.__setattr__(self, "phases", MappingProxyType(dict(self.phases)))
 
-    def resolve(self, source: Path) -> tuple[str, dict[HostedPhase, ResolvedHostedPhase]]:
+    def resolve(self, source: Path) -> tuple[str, dict[HostedPhase, pi_hosted.ResolvedHostedPhase]]:
         """Validate authority, roots, phase overrides and registry before source preparation."""
         pi_hosted.validate_hosted_policy(trusted_prepared_source=self.trusted_prepared_source, backend=self.backend,
                                          profile_valid=isinstance(self.profile, ResolvedProfile),
@@ -207,7 +204,7 @@ class _Outputs:
 
 @dataclass(frozen=True)
 class _Staged:
-    program: ReviewProgram
+    program: review_planning.ReviewProgram
     session: ArtifactSession
     outputs: _Outputs
     capture: RunWriteCapture
@@ -221,7 +218,7 @@ class _Run:
 
     def __init__(self, request: CommittedReviewRequest, started: float, guidance: ReviewGuidance,
                  acceleration: ReviewAcceleration, prepared: snapshot.IsolatedRepo | None = None,
-                 hosted_resolved: tuple[str, dict[HostedPhase, ResolvedHostedPhase]] | None = None) -> None:
+                 hosted_resolved: tuple[str, dict[HostedPhase, pi_hosted.ResolvedHostedPhase]] | None = None) -> None:
         self.request, self.started, self.guidance = request, started, guidance
         self.acceleration, self.prepared = acceleration, prepared
         self.hosted, self.source = request.hosted_policy, request.source.resolve(strict=True)
@@ -317,14 +314,6 @@ class _Run:
         async with AsyncExitStack() as lifetime:
             staged = await self._stage(lifetime, repo, spec, profile, settings)
             try:
-                async with staged.recorder:
-                    await staged.program.dispatch(staged.recorder)
-            except (asyncio.CancelledError, UnsupportedHostedPolicy) as exc:
-                # Retain interrupted evidence; finalize admitted work before propagating cancellation or blocker.
-                self.raised = exc
-            finally:
-                await staged.program.quiesce()
-            try:
                 return self._finalize(staged)
             finally:
                 # Successful publication precedes session teardown; a failed installation leaves prior bytes intact.
@@ -333,8 +322,6 @@ class _Run:
 
     async def _stage(self, lifetime: AsyncExitStack, repo: RepoConfig, spec: RunSpec, profile: ResolvedProfile,
                      settings: Settings) -> _Staged:
-        from daydream.run_artifacts import RunArtifacts, RunWriteCapture, open_recorder  # noqa: PLC0415
-        from daydream.run_session import BackendPool, RunSession  # noqa: PLC0415
         request, hosted, prep = self.request, self.hosted, self.prepared
         target, historical = self._provenance(spec)
         owner = storage.resolve_private_workspace_owner(
@@ -357,17 +344,30 @@ class _Run:
         assert captured is not None
         diff_path = session.write_review_input(work.repo, Path("committed/diff.patch"), captured.diff)
         imm, change = request.immutable_input, ReviewChange(diff_path, list(captured.files))
-        program = await review_planning.plan_review(profile, work, self.backends, settings, ReviewPlan(
-            run_id=run_id, subject=self._subject(original, captured), change=change, started=self.started,
-            historical_context=historical, immutable_input=imm, requested=request.requested(),
-            allowed_tools=None if hosted is None else HOSTED_PI_TOOLS, guidance=self.guidance,
-            system1_env=None if hosted is None else hosted.environment, acceleration=self.acceleration))
         run_session = RunSession(spec=spec, repo=repo, work=work, profile=profile, backends=BackendPool(self.models),
                                  target=target, artifacts=session, owner=owner)
-        recorder = open_recorder(run_session, artifacts, DaydreamRunFlow.COMMITTED_REVIEW,
-                                 immutable_input=None if imm is None else imm.to_dict())
-        outputs = _Outputs.register(session, hosted, immutable=imm is not None)
-        return _Staged(program, session, outputs, capture, run_session, recorder, captured)
+        staged: _Staged | None = None
+        try:
+            async with open_recorder(run_session, artifacts, DaydreamRunFlow.COMMITTED_REVIEW,
+                                     immutable_input=None if imm is None else imm.to_dict()) as recorder:
+                program = await review_planning.plan_review(profile, work, self.backends, settings, ReviewPlan(
+                    run_id=run_id, subject=self._subject(original, captured), change=change, started=self.started,
+                    historical_context=historical, immutable_input=imm, requested=request.requested(),
+                    allowed_tools=None if hosted is None else HOSTED_PI_TOOLS, guidance=self.guidance,
+                    system1_env=None if hosted is None else hosted.environment, acceleration=self.acceleration))
+                staged = _Staged(program, session, _Outputs.register(session, hosted, immutable=imm is not None),
+                                 capture, run_session, recorder, captured)
+                await program.dispatch(recorder)
+        except (asyncio.CancelledError, UnsupportedHostedPolicy) as exc:
+            # Retain interrupted evidence; finalize admitted work before propagating cancellation or blocker.
+            self.raised = exc
+        finally:
+            if staged is not None:
+                await staged.program.quiesce()
+        if staged is None:
+            assert self.raised is not None
+            raise self.raised
+        return staged
 
     def _provenance(self, spec: RunSpec) -> tuple[GitHubTarget, dict[str, str] | None]:
         if self.request.immutable_input is None:
@@ -438,7 +438,7 @@ class _Run:
             return session.freeze_unproduced()
 
 
-def _require_allowance(program: ReviewProgram, step: str) -> None:
+def _require_allowance(program: review_planning.ReviewProgram, step: str) -> None:
     if clock.monotonic() >= program.finish:
         raise TimeoutError(f"finalization allowance exhausted before {step}")
 

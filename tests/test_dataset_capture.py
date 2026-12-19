@@ -8,8 +8,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from opentelemetry import trace
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import SpanContext, TraceFlags
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 
 import daydream
 from daydream.artifacts.session import artifact_dir_for
@@ -156,9 +157,12 @@ def test_producer_provenance_reports_unknowns_validates_labels_and_redacts(monke
 
 
 @pytest.mark.usefixtures("fake_gh")
+@pytest.mark.parametrize(
+    ("destinations", "exports_spans"), [(("memory",), True), ((), False)], ids=["memory", "zero-export"])
 @pytest.mark.parametrize("explicit_trace_id", [True, False], ids=["trace-id-and-traceparent", "traceparent-only"])
 async def test_runner_traceparent_attaches_remote_parent_and_correlates_capture(
     feature_branch_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, explicit_trace_id: bool,
+    destinations: tuple[str, ...], exports_spans: bool,
 ) -> None:
     trace_hex, parent_hex = "0123456789abcdef0123456789abcdef", "0011223344556677"
 
@@ -178,19 +182,25 @@ async def test_runner_traceparent_attaches_remote_parent_and_correlates_capture(
     telemetry = (RunTelemetryIdentity(trace_id=trace_hex, traceparent=traceparent) if explicit_trace_id
                  else RunTelemetryIdentity(traceparent=traceparent))
     spec = make_spec(feature_branch_repo, evidence=EvidenceOptions(
-        capture=True, store_path=store, observability=ObservabilityConfig(destinations=("memory",)),
+        capture=True, store_path=store, observability=ObservabilityConfig(destinations=destinations),
         telemetry=telemetry))
-    assert await run(spec, hooks=hooks) == 0
+    ambient = NonRecordingSpan(SpanContext(trace_id=int("a" * 32, 16), span_id=int("b" * 16, 16), is_remote=False,
+                                          trace_flags=TraceFlags(TraceFlags.SAMPLED)))
+    with trace.use_span(ambient):
+        assert await run(spec, hooks=hooks) == 0
     (raw,) = read_runs(store)
-    root, = [span for span in exporter.get_finished_spans() if span.name == "daydream.run"]
-    assert root.context is not None
-    assert root.context.trace_id == int(trace_hex, 16)
-    assert root.parent == SpanContext(trace_id=int(trace_hex, 16), span_id=int(parent_hex, 16), is_remote=True,
-                                      trace_flags=TraceFlags(1))
+    if exports_spans:
+        root, = [span for span in exporter.get_finished_spans() if span.name == "daydream.run"]
+        assert root.context is not None
+        assert root.context.trace_id == int(trace_hex, 16)
+        assert root.parent == SpanContext(trace_id=int(trace_hex, 16), span_id=int(parent_hex, 16), is_remote=True,
+                                          trace_flags=TraceFlags(1))
+        assert {span.context.trace_id for span in exporter.get_finished_spans()} == {int(trace_hex, 16)}
+    else:
+        assert exporter.get_finished_spans() == ()
     assert raw["trace_id"] == trace_hex
     assert raw["provenance"].get("external_trace_id") == (trace_hex if explicit_trace_id else None)
     records = [json.loads(line) for document in raw["trajectories"]["value"]["documents"]
                for line in document["evidence_jsonl"].splitlines()]
     assert records
     assert {record["trace_id"] for record in records} == {trace_hex}
-    assert {span.context.trace_id for span in exporter.get_finished_spans()} == {int(trace_hex, 16)}

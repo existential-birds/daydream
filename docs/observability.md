@@ -172,7 +172,10 @@ resolves the effective identity (`hosted_policy.telemetry` or `spec.evidence.tel
 before opening `trace_run` and refuses conflicting non-null hosted/spec identities before
 any span or exporter starts. Run records keep their existing telemetry fields
 (`attempt_id`, `job_id`, `trace_id`, root producer provenance); `traceparent` is an OTel
-parenting input and is not itself a run-record field.
+parenting input and is not itself a run-record field. Without an explicit `trace_id`, a validated
+`traceparent` supplies its trace ID as the effective trace identity for evidence records and
+run-record `trace_id` even when tracing is disabled (no export destinations);
+`provenance.external_trace_id` stays explicit-only.
 
 The attempt span also carries the last observed per-turn generation metadata from redacted
 `extra.generation` values: `daydream.ttft_ns` (the latest validated accumulated finite

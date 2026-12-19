@@ -1057,12 +1057,49 @@ async def test_committed_review_system1_prefetch_claim_triage_and_routing(
     system1_summary = summary["runtime_telemetry"]["system1"]
     scoped_calls = [ev for ev in trajectory["extra"]["phase_events"] if ev["event"] == "system1_call"]
     assert scoped_calls
-    assert system1_summary["calls"] == len(scoped_calls) <= len(s1_requests)
+    assert system1_summary["calls"] == len(scoped_calls) == len(s1_requests)
     assert (system1_summary["prefetch"] > 0, system1_summary["challenge_triage"] > 0) == (True, True)
     # Every claim fast-rejected: no System 2 challenge, and the challenge phase still completes.
     reviewer = _review_agent(monkeypatch, claims_fn=lambda refs: _single_claims(refs)[:1])
     complete, sealed = await _sealed(CommittedReviewRequest(repo, base_sha, spec=spec))
     assert (complete, sealed["findings"], reviewer.kinds()) == (True, [], ["discovery"])
+
+
+async def test_committed_review_records_target_triage_fallback_evidence_and_summary(
+    single_repo: tuple[Path, str, str], monkeypatch: pytest.MonkeyPatch, workspaces_root: Path,
+) -> None:
+    """A target-triage fallback during staging is recorded in evidence and runtime telemetry, never dropped."""
+    repo, base_sha, _ = single_repo
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        qkeys, state = _request(request)
+        if qkeys == set(rs1.TARGET_TRIAGE_QUESTIONS) and state["path"] == "pkg/service.py":
+            return _s1_503()
+        return _s1_response(_single_answers(qkeys, state), tokens=100)
+
+    _setenv(monkeypatch, ENABLED="1", OPENROUTER_API_KEY="sk-or-test")
+    _patch_s1(monkeypatch, handler)
+    _review_agent(monkeypatch)
+    result = await run_committed_review(CommittedReviewRequest(repo, base_sha))
+    sealed = cast("dict[str, Any]", result.to_dict())
+    assert result.complete
+    events = _trajectory(workspaces_root, sealed["run_id"])["extra"]["phase_events"]
+    scoped_calls = [event for event in events if event["event"] == "system1_call"]
+    triage_calls = [event["metadata"] for event in scoped_calls
+                    if event["metadata"].get("purpose") == "triage"]
+    assert sorted((metadata["outcome"], metadata.get("reason") or "") for metadata in triage_calls) == [
+        ("decided", ""), ("fallback", "http_error")]
+    assert [(event["phase"], event["metadata"]) for event in events
+            if event["event"] == "diagnostic_warning"] == [
+        ("review", {"component": "system1", "code": "system1_http_error"})]
+    summary = cast("dict[str, Any]", result.summary)
+    telemetry = summary["runtime_telemetry"]
+    system1_summary = telemetry["system1"]
+    assert system1_summary["calls"] == len(scoped_calls) == len(requests)
+    assert (system1_summary["errors"], telemetry["warnings"]) == (
+        {"http_error": 1}, {"system1": {"system1_http_error": 1}})
 
 
 async def test_committed_review_system1_standalone_scorers_and_reviewer_fallback(
@@ -1126,6 +1163,21 @@ async def test_committed_review_system1_standalone_scorers_and_reviewer_fallback
             and event["metadata"].get("code") == "system1_missing_api_key"] == [
         ("challenge", {"component": "confidence", "code": "system1_missing_api_key"}),
         ("challenge", {"component": "risk", "code": "system1_missing_api_key"})]
+    # A clean no-findings review still warns once when the enabled standalone confidence scorer has no key.
+    requests.clear()
+    _review_agent(monkeypatch)
+    clean = await run_committed_review(CommittedReviewRequest(
+        repo, base_sha, spec=RunSpec(models=ModelChoice(backend="pi", model="pi-full"))))
+    clean_sealed = cast("dict[str, Any]", clean.to_dict())
+    assert (clean.complete, clean_sealed["findings"], clean_sealed["confidence"]["score"],
+            clean_sealed["confidence"]["scorer"], requests) == (True, [], 5, model_scorer, [])
+    clean_events = _trajectory(workspaces_root, clean_sealed["run_id"])["extra"]["phase_events"]
+    assert [(event["phase"], event["metadata"]) for event in clean_events
+            if event["event"] == "diagnostic_warning"
+            and event["metadata"].get("component") == "confidence"] == [
+        ("challenge", {"component": "confidence", "code": "system1_missing_api_key"})]
+    assert cast("dict[str, Any]", clean.summary)["runtime_telemetry"]["warnings"] == {
+        "confidence": {"system1_missing_api_key": 1}}
 
 
 _DECOMPOSED_TARGETS = {

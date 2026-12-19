@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
@@ -27,7 +28,7 @@ from tests.harness.fake_clock import FakeClock, patch_retry_sleep
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
     from unittest.mock import MagicMock
 
@@ -55,16 +56,19 @@ _CIRCUIT_SHAPES = {"opened": {"transition", "failures"}, "probe": {"transition"}
 
 def _assert_bounded_retry_telemetry(
     recorder: EvidenceRecorder, exporter: InMemorySpanExporter, observed_clock: set[float],
+    expected_circuit_phases: Sequence[str] = ("fix", "fix", "challenge", "challenge", "challenge", "fix"),
 ) -> None:
-    """Retry and circuit evidence carry only their documented keys and no observed clock value."""
+    """Retry and circuit evidence carry only their documented keys and phases and no observed clock value."""
     events = read_trajectory(recorder.path)["extra"]["phase_events"]
     backoffs = [event["metadata"] for event in events if event["event"] == "retry_backoff"]
     assert [(meta["delay_s"], meta["attempt"], meta["failure_class"]) for meta in backoffs] == [
         (1.0, 1, "SERVER_ERROR"), (2.0, 2, "SERVER_ERROR"), (4.0, 3, "SERVER_ERROR"), (1.0, 1, "SERVER_ERROR")]
     assert all(set(meta) == {"delay_s", "attempt", "failure_class"} for meta in backoffs)
-    circuit_events = [event["metadata"] for event in events if event["event"] == "outage_circuit"]
+    circuit_records = [event for event in events if event["event"] == "outage_circuit"]
+    circuit_events = [event["metadata"] for event in circuit_records]
     transitions = ["opened", "suppressed", "probe", "suppressed", "opened", "closed"]
     assert [meta["transition"] for meta in circuit_events] == transitions
+    assert [event["phase"] for event in circuit_records] == list(expected_circuit_phases)
     assert all(set(meta) == _CIRCUIT_SHAPES[meta["transition"]] for meta in circuit_events)
     span_events = [(event.name, dict(event.attributes or {})) for span in exporter.get_finished_spans()
                    for event in span.events]
@@ -195,6 +199,90 @@ def test_outage_circuit_observer_reports_bounded_transitions() -> None:
     assert observed_states == [
         ("opened", retry.Open(0.0)), ("probe", retry.HalfOpen()), ("closed", retry.Closed())]
 
+    reentrant_trace: list[str] = []
+    mutating: retry.OutageCircuit
+
+    def mutating_observer(event: retry.CircuitEvent) -> None:
+        reentrant_trace.append(f"{event.transition}:enter")
+        if event.transition == "opened":
+            mutating.record_success()
+        reentrant_trace.append(f"{event.transition}:exit")
+
+    mutating = retry.OutageCircuit(failure_threshold=1, probe_interval_s=5.0, observer=mutating_observer)
+    assert mutating.record_failure(0.0) is True
+    assert (mutating.state(), reentrant_trace) == (
+        retry.Closed(), ["opened:enter", "opened:exit", "closed:enter", "closed:exit"])
+
+
+def test_outage_circuit_observer_runs_without_holding_the_state_lock() -> None:
+    """A concurrent reader observes committed state while the observer callback is blocked."""
+    reader_states: list[retry.CircuitState] = []
+    observer_entered, reader_done = threading.Event(), threading.Event()
+    observer_released: list[tuple[str, bool]] = []
+    circuit: retry.OutageCircuit
+
+    def observer(event: retry.CircuitEvent) -> None:
+        observer_entered.set()
+        observer_released.append((event.transition, reader_done.wait(timeout=5.0)))
+
+    def read_state() -> None:
+        if observer_entered.wait(timeout=5.0):
+            reader_states.append(circuit.state())
+            reader_done.set()
+
+    circuit = retry.OutageCircuit(failure_threshold=1, probe_interval_s=5.0, observer=observer)
+    reader = threading.Thread(target=read_state, daemon=True)
+    reader.start()
+    try:
+        assert circuit.record_failure(10.0) is True
+    finally:
+        reader_done.set()
+        reader.join(timeout=5.0)
+    assert (reader.is_alive(), observer_released, reader_states) == (
+        False, [("opened", True)], [retry.Open(10.0)])
+
+
+def test_outage_circuit_concurrent_transitions_preserve_event_order() -> None:
+    """State updates never wait on observers, and queued transitions run serially in state order."""
+    trace: list[str] = []
+    first_entered, release_first, second_returned = threading.Event(), threading.Event(), threading.Event()
+    active = max_active = 0
+    circuit: retry.OutageCircuit
+
+    def observer(event: retry.CircuitEvent) -> None:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        trace.append(f"{event.transition}:enter")
+        if event.transition == "opened":
+            first_entered.set()
+            if not release_first.wait(timeout=5.0):
+                trace.append("timeout")
+        trace.append(f"{event.transition}:exit")
+        active -= 1
+
+    def close_circuit() -> None:
+        circuit.record_success()
+        second_returned.set()
+
+    circuit = retry.OutageCircuit(failure_threshold=1, probe_interval_s=5.0, observer=observer)
+    first = threading.Thread(target=circuit.record_failure, args=(10.0,), daemon=True)
+    first.start()
+    assert first_entered.wait(timeout=5.0)
+    second = threading.Thread(target=close_circuit, daemon=True)
+    second.start()
+    try:
+        assert second_returned.wait(timeout=5.0)
+        assert trace == ["opened:enter"]
+        assert circuit.state() == retry.Closed()
+    finally:
+        release_first.set()
+        first.join(timeout=5.0)
+        second.join(timeout=5.0)
+    assert (first.is_alive(), second.is_alive()) == (False, False)
+    assert trace == ["opened:enter", "opened:exit", "closed:enter", "closed:exit"]
+    assert max_active == 1
+
 
 async def test_retry_backoff_and_outage_circuit_evidence_and_span_events(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -230,7 +318,8 @@ async def test_retry_backoff_and_outage_circuit_evidence_and_span_events(
                 assert isinstance(run_context.outage_circuit.state(), retry.Open)
                 fake_clock.advance(30.0)
                 with pytest.raises(_RetryableError):
-                    await run_agent(failing, tmp_path, "go", phase=DaydreamPhase.FIX, budget=BudgetLedger("fix"))
+                    await run_agent(failing, tmp_path, "go", phase=DaydreamPhase.CHALLENGE,
+                                    budget=BudgetLedger("challenge"))
                 outcome = await run_agent(success, tmp_path, "go", phase=DaydreamPhase.FIX, budget=BudgetLedger("fix"))
                 assert outcome.output == "ok"
         run.finish(1)
@@ -321,3 +410,4 @@ async def test_outage_circuit_observation_isolates_recorder_and_trace_failures(
     else:
         assert trace_events == []
         assert [event["metadata"] for event in circuit_events] == [expected]
+        assert [event["phase"] for event in circuit_events] == [DaydreamPhase.REVIEW.value]
