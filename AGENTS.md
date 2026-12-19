@@ -42,6 +42,10 @@ make check      # lockcheck + install + static + test + coverage-report (the gat
 
 The pre-push hook checks signatures and runs this gate. Follow
 [CONTRIBUTING.md's setup and focused checks](CONTRIBUTING.md#everyday-commands-and-the-required-gate).
+Local `make check` is necessary but not sufficient for merge: before merging,
+every check on the latest PR HEAD must be green, including `Daydream Code Review`,
+and review findings and threads must be settled — follow
+[CONTRIBUTING.md's merge gate](CONTRIBUTING.md#merge-gate).
 Follow [the coverage ratchet](docs/coverage.md) without lowering it.
 Every static ratchet is at zero debt (no Ruff per-file ignores, complexipy snapshot,
 import-linter `ignore_imports`, explicit `Any` in `daydream/`, or architecture-baseline
