@@ -282,15 +282,16 @@ def test_chunking_splits_lf_only_and_counts_unprefixed_empty_context(monkeypatch
             sum(target.new_count for target, _ in chunks)) == (4, 4)
 
 
-def test_chunking_never_emits_context_only_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_chunking_preserves_heading_and_skips_context_only_targets(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(review_stage_inputs, "TARGET_MAX_BYTES", 50)
     payload = [" " + "c" * 18 + "\n", "-" + "r" * 18 + "\n", "+" + "a" * 18 + "\n"]
     diff = ("diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n"
-            f"@@ -1,2 +1,2 @@\n{''.join(payload)}")
+            f"@@ -1,2 +1,2 @@ def section():\n{''.join(payload)}")
     chunks = [(target, text) for target, text in plan_targets(diff, ["f.py"]) if isinstance(target, HunkTarget)]
     assert len(chunks) == 2
     for target, text in chunks:
         _assert_chunk_target(target, text, "f.py", limit=50)
+        assert next(line for line in _lf_lines(text) if line.startswith("@@ ")).endswith(" @@ def section():\n")
         assert any(line[:1] in {"-", "+"} for line in _chunk_payload(text))
     assert [line for _, text in chunks for line in _chunk_payload(text)] == payload
     assert (sum(target.old_count for target, _ in chunks),
@@ -315,10 +316,8 @@ def test_chunking_keeps_trailing_context_within_byte_cap(monkeypatch: pytest.Mon
 
 def test_oversized_lines_with_adjacent_context_do_not_block_chunking(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(review_stage_inputs, "TARGET_MAX_BYTES", 100)
-    payload = [
-        " ctx lead\n", "-" + "x" * 198 + "\n", "-old = 1\n",
-        "+new = 1\n", "+" + "y" * 198 + "\n", " ctx trail\n",
-    ]
+    payload = [" ctx lead\n", "-" + "x" * 198 + "\n", "-old = 1\n",
+               "+new = 1\n", "+" + "y" * 198 + "\n", " ctx trail\n"]
     diff = ("diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n"
             f"@@ -1,4 +1,4 @@\n{''.join(payload)}")
     chunks = [(target, text) for target, text in plan_targets(diff, ["f.py"]) if isinstance(target, HunkTarget)]
@@ -378,10 +377,8 @@ def test_batches_cap_diff_and_isolate_oversized_test_files(tmp_path: Path) -> No
 def test_batches_backfill_older_production_batch_when_newest_is_full(tmp_path: Path) -> None:
     older = {f"a{i}.py": [f"VALUE_{j} = compute({j})  # production line {j}" for j in range(200)]
              for i in range(3)}
-    newer = {
-        "c_big.py": [f"VALUE_{j} = compute({j})  # production line {j}" for j in range(100)],
-        "d.py": ["VALUE = 1"], "e.py": ["VALUE = 2"], "f.py": ["VALUE = 3"],
-    }
+    newer = {"c_big.py": [f"VALUE_{j} = compute({j})  # production line {j}" for j in range(100)],
+             "d.py": ["VALUE = 1"], "e.py": ["VALUE = 2"], "f.py": ["VALUE = 3"]}
     lines = {**older, "b_test.py": _LARGE_TEST_LINES, **newer, "z.py": ["VALUE = 4"]}
     diff = "".join(_new_file_diff(name, body) for name, body in lines.items())
     inputs, batches = _captured_batches(tmp_path, "backfill.patch", diff, list(lines), {})
@@ -399,6 +396,15 @@ def test_batches_backfill_older_production_batch_when_newest_is_full(tmp_path: P
         ("a0.py", "a1.py", "a2.py", "z.py"),
         ("c_big.py", "d.py", "e.py", "f.py"),
     ]
+
+
+def test_batches_keep_coupled_component_targets_together(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(review_stage_inputs, "BATCH_MAX_BYTES", 800)
+    lines = {"a_old.py": ["x" * 20] * 5, "b_big.py": ["x" * 20] * 25,
+             "c_a.py": ["x" * 20] * 6, "d_b.py": ["x" * 20] * 2}
+    diff = "".join(_new_file_diff(path, body) for path, body in lines.items())
+    _, batches = _captured_batches(tmp_path, "coupled.patch", diff, list(lines), {"c_a.py": {"d_b.py"}})
+    assert batches == [("a_old.py", "c_a.py", "d_b.py"), ("b_big.py",)]
 
 
 async def test_large_added_file_decomposes_within_batch_cap_and_local_phase_share(

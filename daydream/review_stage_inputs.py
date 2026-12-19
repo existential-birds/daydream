@@ -111,19 +111,26 @@ class StageInputs:
         isolated = self._isolated_test_targets()
         batches: list[list[str]] = []
         for unit in _components([by_id[target_id] for target_id in target_ids], graph):
+            preferred: list[str] | None = None
             for target_id in unit:
-                batch = self._batch_for(target_id, batches, by_id=by_id, isolated=isolated)
+                batch = self._batch_for(target_id, batches, by_id=by_id, isolated=isolated,
+                                        preferred=preferred)
                 if batch is None:
-                    batches.append([target_id])
+                    batch = [target_id]
+                    batches.append(batch)
                 else:
                     batch.append(target_id)
+                preferred = batch
         return [tuple(batch) for batch in batches]
 
     def _batch_for(
         self, target_id: str, batches: list[list[str]], *, by_id: Mapping[str, ReviewTarget],
-        isolated: frozenset[str],
+        isolated: frozenset[str], preferred: list[str] | None = None,
     ) -> list[str] | None:
-        return next((batch for batch in reversed(batches)
+        candidates = [*reversed(batches)]
+        if preferred is not None:
+            candidates.insert(0, preferred)
+        return next((batch for batch in candidates
                      if self._fits_batch([*batch, target_id], by_id=by_id, isolated=isolated)), None)
 
     def _isolated_test_targets(self) -> frozenset[str]:

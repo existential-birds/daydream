@@ -279,9 +279,12 @@ def chunk_diff_hunk(
     piece: str, bounds: tuple[int, int, int, int], max_bytes: int,
 ) -> list[tuple[tuple[int, int, int, int], str]]:
     """Split one ``@@`` hunk piece into balanced contiguous sub-hunks within *max_bytes* of payload bytes."""
-    units = _hunk_units(_split_lf_lines(piece)[1:], bounds)
+    lines = _split_lf_lines(piece)
+    units = _hunk_units(lines[1:], bounds)
     if sum(unit[3] for unit in units) <= max_bytes:
         return [(bounds, piece)]
+    header = HUNK_HEADER.match(lines[0])
+    heading = lines[0][header.end():].removesuffix("\n") if header is not None else ""
     old_next = bounds[0] + (0 if bounds[1] else 1)
     new_next = bounds[2] + (0 if bounds[3] else 1)
     output = []
@@ -289,7 +292,8 @@ def chunk_diff_hunk(
         old_count, new_count = sum(unit[1] for unit in group), sum(unit[2] for unit in group)
         old_start = old_next if old_count else old_next - 1
         new_start = new_next if new_count else new_next - 1
-        rendered = f"@@ -{old_start},{old_count} +{new_start},{new_count} @@\n{''.join(u[0] for u in group)}"
+        rendered = (f"@@ -{old_start},{old_count} +{new_start},{new_count} @@{heading}\n"
+                    f"{''.join(u[0] for u in group)}")
         output.append(((old_start, old_count, new_start, new_count), rendered))
         old_next, new_next = old_next + old_count, new_next + new_count
     return output
