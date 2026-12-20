@@ -64,9 +64,12 @@ automated scan does not count as inspecting a code or test file.
    Cite the exact surviving owner and count all migration/dependency costs. New
    helpers qualify only when the complete migration removes more complexity than
    the helper adds.
-5. Consolidate repeated test setup and equivalent input matrices. Preserve distinct
-   failure paths and independently computed expected results. Historical adapters
-   and production branches maintained only for mocks deserve investigation.
+5. Keep the boundary with test-audit: tests are references and evidence for
+   supported behavior, not sweep scope. Do not propose test deletion, test
+   consolidation, or assertion changes here; record them as handoff notes for the
+   repository's `test-audit` skill without a sweep line estimate. Historical
+   adapters and production branches maintained only for mocks deserve
+   investigation, but preserve behavior and the tests that prove live contracts.
 6. Follow a promising cross-area pattern outside the slice. Large files are leads,
    not proof of redundancy. Preserve useful rationale and architecture explanations.
    Cosmetic reformatting, minification, renaming, or file splitting alone earns no finding.
@@ -84,11 +87,14 @@ CLI dispatch, registries, exported APIs, package data, workflow/template consume
 and dynamic loaders. No matches in a slice, a truncated search, or one spelling
 does not prove deadness. Similar text does not prove equivalent behavior.
 
-For a test deletion, identify the surviving test/check and the same behavior,
-inputs, side effects, and failure path it preserves. Passing coverage alone is
-insufficient. For reuse, record the library/API version and semantic comparison;
-include dependency manifests/locks in evidence_paths when their versions support
-the finding, so dependency changes invalidate stale reuse evidence.
+If a production simplification requires test call-site updates, list them as
+migration work and keep existing assertions intact; follow the repository's
+`test-audit` skill for any test edits. Do not emit sweep candidates whose net
+saving comes from deleting or simplifying tests; hand test-only findings to
+`test-audit` instead. Passing branch coverage is not preservation proof. For reuse,
+record the library/API version and semantic comparison; include dependency
+manifests/locks in evidence_paths when their versions support the finding, so
+dependency changes invalidate stale reuse evidence.
 
 ## Evidence and checkpoints
 
@@ -106,6 +112,8 @@ Required fields: kind, path, symbol (or pair), reason, evidence, est_net_lines
 paths. affected_paths lists EVERY file changed; evidence_paths lists supporting
 callers/contracts whose changes would invalidate the conclusion. Include followups,
 the surviving owner, verification, and estimated additions/deletions where known.
+Estimate production/doc savings only; do not count test-only reduction in
+est_net_lines or emit test-only candidates as sweep findings.
 
 A ready finding has enough evidence for implementation, including whole-change
 cost and preserved behavior. Otherwise set readiness to investigate, lower
