@@ -880,10 +880,11 @@ async def test_seal_cleanup_never_masks_real_failures_but_surfaces_when_alone(tm
     pipe = _make_review(tmp_path / "pipe")
     await _discover(pipe)
     pipe.host_stop("cleanup", _stop(ReasonCode.BACKEND_FAILURE, "cleanup"))
+    pipe.host_stop("pipeline", _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "pipeline_earlier"))
     pipe.host_stop("pipeline", _stop(ReasonCode.UNEXPECTED_ANALYSIS_FAILURE, "pipeline"))
     t_pipe = _seal_terminal(pipe)
     _assert_cause(t_pipe, ReasonCode.UNEXPECTED_ANALYSIS_FAILURE, owner="pipeline")
-    assert ReasonCode.BACKEND_FAILURE in t_pipe.reason_codes
+    assert {ReasonCode.BACKEND_FAILURE, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION}.issubset(t_pipe.reason_codes)
 
     integ = _make_review(tmp_path / "integ")
     await _discover(integ)
@@ -900,8 +901,11 @@ async def test_seal_cleanup_never_masks_real_failures_but_surfaces_when_alone(tm
 
     only_clean = _make_review(tmp_path / "only_clean")
     await _discover(only_clean)
-    only_clean.host_stop("cleanup", _stop(ReasonCode.BACKEND_FAILURE, "cleanup"))
-    _assert_cause(_seal_terminal(only_clean), ReasonCode.BACKEND_FAILURE, owner="cleanup")
+    only_clean.host_stop("cleanup", _stop(ReasonCode.BACKEND_FAILURE, "cleanup_earlier"))
+    only_clean.host_stop("cleanup", _stop(ReasonCode.SYNTHESIS_FAILURE, "cleanup"))
+    t_clean = _seal_terminal(only_clean)
+    _assert_cause(t_clean, ReasonCode.SYNTHESIS_FAILURE, owner="cleanup")
+    assert ReasonCode.BACKEND_FAILURE in t_clean.reason_codes
 
     nd_clean = _make_review(tmp_path / "nd_clean", files=[])
     nd_clean.host_stop("cleanup", _stop(ReasonCode.BACKEND_FAILURE, "cleanup"))
@@ -916,12 +920,19 @@ async def test_seal_cleanup_never_masks_real_failures_but_surfaces_when_alone(tm
 
 
 async def _assert_cancellation_causes(tmp_path: Path) -> None:
+    def unsup_stop(owner: str) -> StopRecord:
+        return StopRecord(code=ReasonCode.BACKEND_FAILURE, owner=owner, error={
+            "type": "UnsupportedHostedPolicy", "failure_class": "NOT_RETRYABLE", "category": None, "status": None,
+            "retryable": False})
+
     cancel = _make_review(tmp_path / "cancel")
-    (uid_c,) = await _discover(cancel, _claim(cancel))
-    (chal_c,) = cancel.plan("challenge", claims=[{uid_c: 1}])
+    uid_c, uid_cu = await _discover(cancel, _claim(cancel), _claim(cancel, file="caller.py"))
+    (chal_c, chal_cu) = cancel.plan("challenge", claims=[{uid_c: 1}, {uid_cu: 1}])
     cancel.close(chal_c)
+    cancel.close(chal_cu)
     cancel.host_stop("schedule", _stop(ReasonCode.INTERRUPTION, "schedule_earlier"))
     cancel.host_stop("schedule", _stop(ReasonCode.INTERRUPTION, "schedule"))
+    cancel.finish(chal_cu, unsup_stop("committed:challenge_unsup"), settled=False, allocation=None)
     cancel.finish(chal_c, _stop(ReasonCode.INTERRUPTION, "committed:challenge"), settled=False, allocation=None)
     t_can = _seal_terminal(cancel)
     assert t_can.pipeline_state == "cancelled"
@@ -943,9 +954,7 @@ async def _assert_cancellation_causes(tmp_path: Path) -> None:
     (chal_u, chal_v) = unsup.plan("challenge", claims=[{uid_u: 1}, {uid_v: 1}])
     unsup.close(chal_u)
     unsup.close(chal_v)
-    unsup.finish(chal_u, StopRecord(code=ReasonCode.BACKEND_FAILURE, owner="committed:challenge_1", error={
-        "type": "UnsupportedHostedPolicy", "failure_class": "FATAL", "category": None, "status": None,
-        "retryable": False}), settled=False, allocation=None)
+    unsup.finish(chal_u, unsup_stop("committed:challenge_1"), settled=False, allocation=None)
     unsup.finish(chal_v, _stop(ReasonCode.INTERRUPTION, "committed:challenge_2"), settled=False, allocation=None)
     t_unsup = _seal_terminal(unsup)
     _assert_cause(t_unsup, ReasonCode.BACKEND_FAILURE, owner="committed:challenge_1")
