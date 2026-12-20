@@ -207,7 +207,6 @@ class BudgetLedger:
         self.reserve: _Reserve = _Reserve(threading.RLock() if parent is None else parent.reserve.lock)
     def __repr__(self) -> str:
         return f"BudgetLedger({self.owner!r}, deadline={self.deadline}, limit={self.limit}, charged={self.charged})"
-
     @property
     def pooled(self) -> bool:
         """Whether this ledger draws from a shared parent pool with protected minimum starts."""
@@ -217,7 +216,6 @@ class BudgetLedger:
         """Whether this ledger holds a terminal start that consumed its last spendable start."""
         with self.reserve.lock:
             return self.reserve.held_last_terminal
-
     def _chain(self) -> Iterator[BudgetLedger]:
         ledger: BudgetLedger | None = self
         while ledger is not None:
@@ -256,7 +254,6 @@ class BudgetLedger:
             ledger.charged += 1
         self._sync_reserved()
         self.reserve.held_last_terminal = terminal and spendable == 1
-
     def anchor(self) -> BudgetLedger:
         """Fix a relative wall allowance to an absolute deadline, once."""
         with self.reserve.lock:
@@ -320,7 +317,6 @@ class BudgetLedger:
             if sibling.limit is None or cap < sibling.limit:
                 sibling.limit, sibling.limit_owner = cap, sibling
             return self._child(owner, limit=alloc, limit_owner=None)
-
     def cap_remaining(self, max_remaining: int) -> None:
         """Tighten an unpooled ledger's limit so at most *max_remaining* calls remain."""
         with self.reserve.lock:
@@ -340,7 +336,12 @@ class BudgetLedger:
         return None if self.deadline is None else max(0.0, self.deadline - clock.monotonic())
     def expired(self) -> bool:
         return self.deadline is not None and clock.monotonic() >= self.deadline
-
+    def refusal_code(self, remaining: int | None, *, limit: int | None = None) -> ReasonCode | None:
+        """Return wall or tool-budget exhaustion when *remaining* (capped by *limit*) is below ``start_floor``."""
+        if self.expired():
+            return ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
+        avail = limit if remaining is None else remaining if limit is None else min(remaining, limit)
+        return ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION if avail is not None and avail < self.start_floor else None
     def admit_start(self, *, terminal: bool = False, protect_last: bool = False) -> ChargeResult:
         """Atomically check spendable balance and charge one start, distinguishing protection from exhaustion."""
         with self.reserve.lock:
@@ -359,7 +360,6 @@ class BudgetLedger:
         with self.reserve.lock:
             self.attempts += 1
             return self.charged
-
     def refund_held_terminal(self) -> bool:
         """Atomically refund a rejected protected last submission once and restore its reservation."""
         with self.reserve.lock:

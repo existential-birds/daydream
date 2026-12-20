@@ -580,6 +580,11 @@ attempts, streaming micro-challenges, and optional background enrichments share 
 precedes background work and aggregate concurrency stays within the active fan-out envelope
 (by default ten at a time on Pi, eight on Claude and Codex and two on Antigravity;
 `DAYDREAM_FANOUT_CONCURRENCY` sets a hint up to ten), each in a forked trajectory.
+Expired or tool-spent ledgers are refused before slot wait (releasing any `PriorityBatch`
+reservation immediately), after slot acquisition, after prompt composition, and before
+planning non-overlapping `cross_assignment` — carving a child ledger when `dispatch.budget`
+is `None` so shared parent `stopped` state is never mutated, and emitting `daydream.stop`
+via `pre_agent_stop` without recording stops on fail-open pre-phase one-shot escalations.
 `settings.assignment_policy` records `name` (`broad`), `decomposed`,
 `planned_assignments` and `cross_assignment` (`required` or `not_applicable`).
 

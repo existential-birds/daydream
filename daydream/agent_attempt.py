@@ -189,10 +189,7 @@ class AttemptLadder:
 
     def _refusal(self, remaining: int | None) -> ReasonCode | None:
         """Never dispatch once the deadline is spent or the remaining calls cannot fit minimum work."""
-        budget = self.call.budget
-        code = (_WALL if budget.expired() else ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION
-                if remaining is not None and remaining < budget.start_floor else None)
-        if code is not None:
+        if (code := self.call.budget.refusal_code(remaining)) is not None:
             self.call.close_authority()
         return code
 
