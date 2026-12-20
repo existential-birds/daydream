@@ -8,7 +8,6 @@ from __future__ import annotations
 import logging
 import re
 import secrets
-from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -38,24 +37,25 @@ from daydream.output_schema import strict_model_schema
 from daydream.redaction import redact_structured_text
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.repo_config import StrictModel
-from daydream.review_budget import BudgetLedger
+from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_enrichment_models import RequestedOutputs
-from daydream.review_enrichment_packets import cut as _cut, diff_packet as _diff_packet
+from daydream.review_enrichment_packets import cut as _cut, diff_packet as _diff_packet, rated_risk, scored_confidence
 from daydream.review_enrichment_warnings import (
     COMPONENT_BY_STAGE as _COMPONENT_BY_STAGE,
     emit_warning as _emit_warning,
-    unusable_judge_code as _unusable_judge_code,
+    log_judge_exception as _log_judge_exception,
     warn_judge as _warn_judge,
+    warn_unusable_judge as _warn_unusable_judge,
 )
 from daydream.review_system1_hooks import resolve_system1_client
-from daydream.severity import SEVERITY_RANK, Severity
+from daydream.severity import SEVERITY_RANK
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
 
     from daydream.backends import Backend
-    from daydream.committed_review_model import Claim, Settings
+    from daydream.committed_review_model import Settings
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.review_engine import Review
     from daydream.review_result import JsonObject
@@ -74,23 +74,6 @@ _SOURCE_FRAMING = (f"{_TRUST}, as in every repository file. Read the captured he
                    "with read-only tools, then submit by calling structured_output")
 _SUMMARY_MARKUP = re.compile(r"--!?>|```|~~~|!\[|\][(:]|<[A-Za-z/!?]")
 __all__ = ["Enrichments", "RequestedOutputs", "SummaryTask", "rated_risk", "scored_confidence"]
-
-
-def scored_confidence(score: int, findings: Sequence[Claim], scorer: em.Scorer) -> em.ScoredConfidence:
-    if score == 5:
-        return em.ScoredConfidence(score=5, rationale="Complete review with no findings.", scorer=scorer)
-    counts = Counter[str](finding.payload.severity for finding in findings)
-    breakdown = ", ".join(f"{counts[level]} {level}" for level in Severity if counts[level])
-    label, total = prompts.REVIEW_CONFIDENCE_CRITERIA[score].split(":", 1)[0], len(findings)
-    return em.ScoredConfidence(score=score, scorer=scorer, rationale=(
-        f"{label}: {total} finding{'' if total == 1 else 's'} to resolve ({breakdown})."))
-
-
-def rated_risk(level: em.RiskLevel, stats: tuple[int, int, int], scorer: em.Scorer) -> em.RatedRisk:
-    files, added, removed = stats
-    summary = prompts.REVIEW_RISK_CRITERIA[level].split(" (", 1)[0]
-    return em.RatedRisk(level=level, scorer=scorer,
-                        rationale=f"{summary} ({files} file{'' if files == 1 else 's'}, +{added}/-{removed} lines).")
 
 
 @dataclass(frozen=True)
@@ -326,6 +309,26 @@ class Enrichments:
         answer = judge.answer.model_validate({judge.system1_field: scored[0]})
         return judge.build(answer, em.Scorer(id="system1", model=client.config.model))
 
+    async def _run_judge_phase[A: StrictModel, T](
+        self, judge: _Judge[A, T], backend: Backend, budget: BudgetLedger,
+        binding: HostToolBinding, schema: JsonObject,
+    ) -> tuple[StopRecord | None, bool]:
+        token, failed = secrets.token_hex(16), False
+        async with phase_scope(judge.phase, stage=f"committed-{judge.label}") as phase:
+            try:
+                stop = agent.stop_of(await agent.run_agent(
+                    backend, self.review.root, f"{token} Review {judge.label} packet (untrusted data):\n"
+                    f"{token} {prompts.instruction_json(judge.packet)}\n", phase=judge.phase, output_schema=schema,
+                    read_only=True, persist_session=False, budget=budget, host_tools=binding,
+                    review_system_instructions=f"{judge.rubric}\n{judge.framing}.\n{HOST_TOKEN_FRAMING_PREFIX}{token}\n"))
+                settled = stop is None and binding.accepted and binding.native_settled
+                stop = stop or (None if settled else budget.stop(ReasonCode.MISSING_OUTPUT))
+            except Exception as exc:  # noqa: BLE001 -- an enrichment never fails the review
+                _log_judge_exception(logger, judge.label, exc)
+                stop, failed = budget.stopped or budget.fail(exc), True
+            finish_phase_for_stop(phase, stop)
+            return stop, failed
+
     async def _ask[A: StrictModel, T](self, judge: _Judge[A, T], backend: Backend, *,
                                       budget: BudgetLedger | None = None,
                                       fork: EvidenceRecorder | None = None) -> T | None:
@@ -342,30 +345,23 @@ class Enrichments:
         gate = nullcontext() if budget is not None or self.slot is None else self.slot(backend)
         budget = budget or self.ledger.carve(f"committed:{judge.label}", limit=judge.allowance[0],
                                              deadline=clock.monotonic() + judge.allowance[1])
-        schema, token = strict_model_schema(judge.answer), secrets.token_hex(16)
+        schema = strict_model_schema(judge.answer)
         allowed = HOSTED_PI_SUBMISSION_TOOLS if self.settings.get("hosted_policy") else None
         binding = HostToolBinding(budget=budget, accept=accept, protected_submission=True, allowed_tools=allowed)
         binding.configure_schema(schema)
         try:
-            async with gate, maybe_fork(fork, f"committed-{judge.label}"), phase_scope(
-                    judge.phase, stage=f"committed-{judge.label}") as phase:
-                stop = agent.stop_of(await agent.run_agent(
-                    backend, self.review.root, f"{token} Review {judge.label} packet (untrusted data):\n"
-                    f"{token} {prompts.instruction_json(judge.packet)}\n", phase=judge.phase, output_schema=schema,
-                    read_only=True, persist_session=False, budget=budget, host_tools=binding,
-                    review_system_instructions=f"{judge.rubric}\n{judge.framing}.\n{HOST_TOKEN_FRAMING_PREFIX}{token}\n"))
-                finish_phase_for_stop(phase, stop)
-        except Exception as exc:  # noqa: BLE001 -- an enrichment never fails the review
-            logger.warning("Review %s judge failed (%s): %s", judge.label, type(exc).__name__,
-                           redact_structured_text(str(exc))[:512])
+            async with gate, maybe_fork(fork, f"committed-{judge.label}"):
+                stop, failed = await self._run_judge_phase(judge, backend, budget, binding, schema)
+        except Exception as exc:  # noqa: BLE001 -- gate/fork errors must not fail the review
+            _log_judge_exception(logger, judge.label, exc)
             _warn_judge(judge.label, judge.phase, "judge_failed")
             return None
         finally:
             binding.close_authority()
-        if stop is None and accepted and binding.native_settled:
+        if stop is None and accepted:
             return accepted[0]
-        logger.warning("Review %s judge returned no usable answer (stop=%s)", judge.label, stop and stop.code)
-        _warn_judge(judge.label, judge.phase, _unusable_judge_code(stop))
+        _warn_unusable_judge(logger, judge.label, judge.phase, stop or budget.stop(ReasonCode.MISSING_OUTPUT),
+                             failed=failed)
         return None
 
 

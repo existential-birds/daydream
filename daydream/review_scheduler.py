@@ -80,11 +80,13 @@ class Schedule:
 
     def _refuse_if_expired(self, attempt_id: str, dispatch: DispatchSpec,
                            *, on_skip: Callable[[], None] | None = None) -> bool:
-        if not (dispatch.budget or dispatch.parent).expired():
+        code = streaming.exhausted_code(
+            dispatch.budget or dispatch.parent, limit=None if dispatch.budget is not None else dispatch.allocation)
+        if code is None:
             return False
         attempt = self.review.attempts[attempt_id]
         budget = dispatch.budget or dispatch.parent.carve(f"committed:{attempt.kind}", limit=dispatch.allocation)
-        stop = budget.stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)
+        record_stop(stop := budget.stop(code))
         self.review.close(attempt_id)
         self.review.finish(attempt_id, stop, settled=False, allocation=budget.limit)
         if on_skip is not None:
@@ -135,11 +137,12 @@ class Schedule:
     async def _dispatch_cross(self, ordered_batches: Sequence[Sequence[str]], recorder: EvidenceRecorder | None,
                               *, overlap: bool) -> bool:
         b, inv, s1, r = self._budgets, self._budgets.investigation, self.system1, self.review
-        if s1.cross is None and not inv.expired() and await s1.cross_gate(r, ordered_batches, inv, self.settings):
+        if s1.cross is None and streaming.exhausted_code(inv) is None and await s1.cross_gate(
+                r, ordered_batches, inv, self.settings):
             return True
-        if inv.expired():
+        if (code := streaming.exhausted_code(inv)) is not None:
             if not overlap:
-                self.refuse("cross_assignment", inv.stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION))
+                self.refuse("cross_assignment", inv.stop(code))
             return False
         if overlap and ((s1.cross and not streaming.cross_pairs_ready(s1.cross.focused_pairs, ordered_batches, r))
                         or (budget := inv.carve_isolated("committed:cross_assignment", b.local,
@@ -191,14 +194,13 @@ class Schedule:
         b, discovery = self._budgets, self.backends["discovery"]
         ordered = self.system1.order([t for batch in self.batches for t in batch], self.review)
         (aid,) = self.review.plan("discovery", [ordered])
-        await self._slot_dispatch(
-            self._gate.priority_slot(discovery, priority=cap.SlotPriority.DISCOVERY), aid,
-            DispatchSpec(b.local, b.local_reserves), on_enter=self._discovery_entered.set)
+        await self._slot_dispatch(self._gate.priority_slot(discovery, priority=cap.SlotPriority.DISCOVERY),
+                                  aid, DispatchSpec(b.local, b.local_reserves), on_enter=self._discovery_entered.set)
         if (cap.capacity_stopped(self.review, self._resolved(aid))
                 and (left := [t for t in ordered if t not in self.review.decisions])):
-            await self._slot_dispatch(
-                self._gate.priority_slot(discovery, priority=cap.SlotPriority.DISCOVERY),
-                self.review.plan("discovery", [left])[0], DispatchSpec(b.local, b.local_reserves, supply=False))
+            await self._slot_dispatch(self._gate.priority_slot(discovery, priority=cap.SlotPriority.DISCOVERY),
+                                      self.review.plan("discovery", [left])[0],
+                                      DispatchSpec(b.local, b.local_reserves, supply=False))
 
     async def _investigate_and_challenge(self, recorder: EvidenceRecorder | None) -> None:
         b = self._budgets
@@ -239,8 +241,7 @@ class Schedule:
                 await self._investigate_and_challenge(recorder)
                 await enrichments.run(summary=summary)
         except asyncio.CancelledError:
-            if not any(entry.stop is not None and entry.stop.code == ReasonCode.INTERRUPTION
-                       for entry in self.review.log):
+            if not any(e.stop is not None and e.stop.code == ReasonCode.INTERRUPTION for e in self.review.log):
                 self.refuse("schedule", b.ledger.stop(ReasonCode.INTERRUPTION))
             raise
         finally:
@@ -328,9 +329,8 @@ class Schedule:
                    if kind in {"challenge", "cross_assignment"} else self.backends["discovery"])
         flags = list(supplies) if supplies is not None else [True] * len(attempt_ids)
         if len(attempt_ids) == 1:
-            lane = _LANES.get(kind, cap.SlotPriority.DISCOVERY)
-            await self._slot_dispatch(self._gate.priority_slot(backend, priority=lane), attempt_ids[0],
-                                      DispatchSpec(parent, reserves, supply=flags[0]))
+            slot = self._gate.priority_slot(backend, priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY))
+            await self._slot_dispatch(slot, attempt_ids[0], DispatchSpec(parent, reserves, supply=flags[0]))
             return
         dispatches = [replace(spec, supply=flag) for spec, flag in zip(
             cap.plan_round(attempt_ids, kind, self._gate.limit(backend), recorder, parent, reserves),

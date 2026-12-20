@@ -170,9 +170,8 @@ class CrossBoundary:
         return any(bool(batch) and all(t in review.decisions for t in batch) for batch in batches)
 
 
-def analyze_cross_boundaries(
-    batches: Sequence[Sequence[str]], review: Review, import_graph: Mapping[str, set[str]],
-) -> CrossBoundary:
+def analyze_cross_boundaries(batches: Sequence[Sequence[str]], review: Review,
+                             import_graph: Mapping[str, set[str]]) -> CrossBoundary:
     """Compute cross-batch import boundaries and bounded pre-inlined excerpts for ``cross_assignment``."""
     if len(batches) < 2:
         return CrossBoundary((), frozenset())
@@ -192,9 +191,7 @@ def analyze_cross_boundaries(
     return CrossBoundary(pairs, boundary_targets)
 
 
-def cross_pairs_ready(
-    pairs: Sequence[CoupledBatchPair], batches: Sequence[Sequence[str]], review: Review,
-) -> bool:
+def cross_pairs_ready(pairs: Sequence[CoupledBatchPair], batches: Sequence[Sequence[str]], review: Review) -> bool:
     """Whether every target participating in *pairs* (edge endpoints, or whole batches if edge-free) is decided."""
     for pair in pairs:
         files = {p for edge in pair.import_edges for p in edge}
@@ -440,3 +437,12 @@ async def concurrent_summary(
             group.cancel_scope.cancel()
     if raised is not None:
         raise raised
+
+
+def exhausted_code(ledger: BudgetLedger, *, limit: int | None = None) -> ReasonCode | None:
+    """Return wall or tool-budget exhaustion when *ledger* cannot fund another attempt."""
+    if ledger.expired():
+        return ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
+    rem = ledger.remaining_tool_calls
+    avail = rem if limit is None or rem is None else min(rem, limit)
+    return ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION if avail is not None and avail < ledger.start_floor else None

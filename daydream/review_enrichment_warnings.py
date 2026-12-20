@@ -7,9 +7,12 @@ from typing import TYPE_CHECKING
 
 from daydream.evidence.lifecycle import TRACE_EVENT
 from daydream.evidence.recorder import get_current_recorder
+from daydream.redaction import redact_structured_text
 from daydream.review_budget import BUDGET_REASON_CODES
 
 if TYPE_CHECKING:
+    import logging
+
     from daydream.evidence.models import DaydreamPhase
     from daydream.review_budget import StopRecord
 
@@ -37,3 +40,14 @@ def warn_judge(label: str, phase: DaydreamPhase, code: str) -> None:
 
 def unusable_judge_code(stop: StopRecord | None) -> str:
     return "budget_exhausted" if stop is not None and stop.code in BUDGET_REASON_CODES else "no_usable_answer"
+
+
+def log_judge_exception(log: logging.Logger, label: str, exc: BaseException) -> None:
+    log.warning("Review %s judge failed (%s): %s", label, type(exc).__name__, redact_structured_text(str(exc))[:512])
+
+
+def warn_unusable_judge(log: logging.Logger, label: str, phase: DaydreamPhase, stop: StopRecord,
+                        *, failed: bool) -> None:
+    warn_judge(label, phase, "judge_failed" if failed else unusable_judge_code(stop))
+    if not failed:
+        log.warning("Review %s judge returned no usable answer (stop=%s)", label, stop.code)
