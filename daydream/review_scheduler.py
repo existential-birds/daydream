@@ -41,8 +41,8 @@ if TYPE_CHECKING:
     from daydream.review_system1_hooks import System1Hooks
     from daydream.system1_triage import CoupledBatchPair
 
-FANOUT_CEILING = 10
-FINALIZATION_S = cap.FINALIZATION_S
+FANOUT_CEILING, FINALIZATION_S = 10, cap.FINALIZATION_S
+_LANES = {"cross_assignment": cap.SlotPriority.CROSS, "challenge": cap.SlotPriority.CHALLENGE}
 __all__ = ["FINALIZATION_S", "ReviewChange", "ReviewPlan", "Schedule", "Window"]
 
 
@@ -53,9 +53,8 @@ class Schedule:
                  system1: System1Hooks, window: Window) -> None:
         self.review, self.backends, self.settings, self.plan, self.system1 = review, backends, settings, plan, system1
         self.batches = window.batches
-        self._budgets = cap.ScheduleBudgets.carve(
-            started=window.started, deadline=window.deadline, tool_calls=window.tool_calls,
-            batch_count=len(self.batches))
+        self._budgets = cap.ScheduleBudgets.carve(started=window.started, deadline=window.deadline,
+                                                  tool_calls=window.tool_calls, batch_count=len(self.batches))
         section(settings, "limits").update(self._budgets.limits_section)
         self.planned_assignments = len(self.batches) if self._budgets.decompose else min(len(self.batches), 1)
         settings["assignment_policy"] = {
@@ -125,7 +124,8 @@ class Schedule:
         budget = budget if overlap else None
         # Overlap keeps targets=() (HOSTED_PI_SINGLE_BATCH_TOOLS); _run_overlap_recovery handles >16 undecided targets.
         (attempt_id,) = self.review.plan("cross_assignment", [() if overlap else self.review.undecided()])
-        slot = self._gate.priority_slot(self.backends.get("cross_assignment", self.backends["discovery"]))
+        slot = self._gate.priority_slot(self.backends.get("cross_assignment", self.backends["discovery"]),
+                                        priority=cap.SlotPriority.CROSS)
         await self._slot_dispatch(slot, attempt_id, DispatchSpec(inv, b.cross_reserves, budget=budget),
                                   recorder=recorder if overlap else None)
         return True
@@ -177,11 +177,12 @@ class Schedule:
         b, discovery = self._budgets, self.backends["discovery"]
         ordered = self.system1.order([t for batch in self.batches for t in batch], self.review)
         (aid,) = self.review.plan("discovery", [ordered])
-        await self._slot_dispatch(self._gate.priority_slot(discovery), aid, DispatchSpec(b.local, b.local_reserves),
-                                  on_enter=self._discovery_entered.set)
+        await self._slot_dispatch(self._gate.priority_slot(discovery, priority=cap.SlotPriority.DISCOVERY),
+                                  aid, DispatchSpec(b.local, b.local_reserves), on_enter=self._discovery_entered.set)
         if (cap.capacity_stopped(self.review, self._resolved(aid))
                 and (left := [t for t in ordered if t not in self.review.decisions])):
-            await self._slot_dispatch(self._gate.priority_slot(discovery), self.review.plan("discovery", [left])[0],
+            await self._slot_dispatch(self._gate.priority_slot(discovery, priority=cap.SlotPriority.DISCOVERY),
+                                      self.review.plan("discovery", [left])[0],
                                       DispatchSpec(b.local, b.local_reserves, supply=False))
 
     async def _investigate_and_challenge(self, recorder: EvidenceRecorder | None) -> None:
@@ -222,8 +223,7 @@ class Schedule:
                 await self._investigate_and_challenge(recorder)
                 await enrichments.run(summary=summary)
         except asyncio.CancelledError:
-            if not any(entry.stop is not None and entry.stop.code == ReasonCode.INTERRUPTION
-                       for entry in self.review.log):
+            if not any(e.stop is not None and e.stop.code == ReasonCode.INTERRUPTION for e in self.review.log):
                 self.refuse("schedule", b.ledger.stop(ReasonCode.INTERRUPTION))
             raise
         finally:
@@ -296,7 +296,8 @@ class Schedule:
             except UnsupportedHostedPolicy as exc:
                 unsupported.append(exc)
 
-        with (self._gate.priority_batch(backend, len(attempt_ids)) as batch,
+        with (self._gate.priority_batch(backend, len(attempt_ids),
+                                         priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY)) as batch,
               cap.shared_round_tokens(self._round_tokens, kind, attempt_ids)):
             if kind == "discovery":
                 self._discovery_entered.set()
@@ -313,8 +314,8 @@ class Schedule:
                    if kind in {"challenge", "cross_assignment"} else self.backends["discovery"])
         flags = list(supplies) if supplies is not None else [True] * len(attempt_ids)
         if len(attempt_ids) == 1:
-            await self._slot_dispatch(self._gate.priority_slot(backend), attempt_ids[0],
-                                      DispatchSpec(parent, reserves, supply=flags[0]))
+            slot = self._gate.priority_slot(backend, priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY))
+            await self._slot_dispatch(slot, attempt_ids[0], DispatchSpec(parent, reserves, supply=flags[0]))
             return
         dispatches = [replace(spec, supply=flag) for spec, flag in zip(
             cap.plan_round(attempt_ids, kind, self._gate.limit(backend), recorder, parent, reserves),
@@ -421,13 +422,12 @@ class Schedule:
         if recorder is not None:
             # Host callbacks run outside the attempt's task context, so they read this captured recorder.
             attempt.origin = lambda: (recorder.trajectory_id, recorder.active_invocation_id)
-        metadata: JsonObject = {
+        cap.emit_schedule_event(recorder, attempt.kind, "work_dispatch", {
             "attempt_id": attempt.attempt_id, "kind": attempt.kind, "route": route,
             "trajectory_id": None if recorder is None else recorder.trajectory_id, "allocation": budget.limit,
             "wall_remaining_s": cap.round_seconds(budget.remaining_s()),
             "queue_wait_ns": self._queued.pop(attempt.attempt_id, 0), "incremental_admission": incremental,
-            **({} if assignment_id is None else {"assignment_id": assignment_id})}
-        cap.emit_schedule_event(recorder, attempt.kind, "work_dispatch", metadata)
+            **({} if assignment_id is None else {"assignment_id": assignment_id})})
         return incremental
 
     def _settle(self, attempt_id: str, budget: BudgetLedger, stop: StopRecord | None, *, settled: bool,

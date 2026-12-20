@@ -269,7 +269,9 @@ class StreamingChallengePump:
         spec = DispatchSpec(ctx.budget, {"finalization_s": FINALIZATION_S}, budget=worker_budget)
         try:
             await _run_guarded(
-                lambda: self._dispatch(ctx.gate.priority_slot(ctx.backend), attempt_id, spec, self.token),
+                lambda: self._dispatch(
+                    ctx.gate.priority_slot(ctx.backend, priority=cap.SlotPriority.STREAM_CHALLENGE),
+                    attempt_id, spec, self.token),
                 self.unsupported)
         finally:
             self._active.pop(id(worker_budget), None)
