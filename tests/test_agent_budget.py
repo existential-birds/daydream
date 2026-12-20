@@ -809,6 +809,16 @@ def test_carve_pool_validates_limit_and_preserves_uncapped_pool() -> None:
     child_b.release()
     assert (parent.charged, parent.remaining_tool_calls) == (15, 0)
 
+    eq_parent = BudgetLedger("stage:eq", limit=10)
+    eq_a, eq_b = eq_parent.carve_pool("stage:eq/w", 2, minimum=2, limit=2) or []
+    assert (eq_a.limit, eq_a.limit_owner is eq_a, eq_a.remaining_tool_calls) == (2, True, 2)
+    assert (eq_a.charge(), eq_a.charge(), eq_a.charge(), eq_a.admit_start()) == (True, True, False, "exhausted")
+    eq_stop = eq_a.stop(TOOL)
+    assert (eq_stop.bound, eq_stop.limit, eq_stop.spent) == ("stage:eq/w", 2, 2)
+    eq_a.release()
+    eq_b.release()
+    assert (eq_parent.charged, eq_parent.remaining_tool_calls) == (2, 8)
+
 
 async def test_carve_pool_limit_caps_children_and_shares_parent_pool() -> None:
     """Bounded pooled children share a parent without upfront limit locking, release surplus, and attribute bounds."""

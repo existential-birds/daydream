@@ -1231,8 +1231,9 @@ too. For a pooled round (`carve_pool`), each live sibling with `c` net charges p
 `max(1, 2 - c)` starts (dropping `1 -> 0` only while a held terminal start consumed the last
 spendable start, in which case the charge itself holds the slot pending validation): its first
 read consumes its own minimum, further reads draw shared surplus in host admission order, and
-its spendable balance equals the parent balance less all other outstanding reservations without
-storing a fixed child cap. Unused protection is released once when the original assignment and
+its spendable balance equals the parent balance less all other outstanding reservations, unless
+capped by an optional per-sibling `limit` (`>= minimum`, setting `limit_owner` to that child).
+Unused protection is released once when the original assignment and
 any inline continuation finish, fail or are cancelled (including queued cancellation); inline
 one-shot continuations transfer ownership, net charges, reservation and deadline atomically
 before releasing the old attempt. Both dispatch snapshots and `capacity()` report the live
