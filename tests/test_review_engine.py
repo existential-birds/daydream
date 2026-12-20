@@ -1281,26 +1281,27 @@ async def _assert_strict_lane_order() -> None:
 
 
 async def _assert_cancel_wakes_next_lane() -> None:
-    """Cancelling a higher waiter wakes lower waiting lanes even after slot release already fired."""
-    gate, backend = CapacityGate(1), cast("Backend", _CapBackend(1))
+    """Cancelling a higher waiter wakes lower waiting lanes even with no slot release."""
+    gate = CapacityGate(2)
+    narrow, wide = cast("Backend", _CapBackend(1)), cast("Backend", _CapBackend(2))
     held, release_hold = anyio.Event(), anyio.Event()
     cross_started, bg_started, bg_entered = anyio.Event(), anyio.Event(), anyio.Event()
     cross_scope = anyio.CancelScope()
 
     async def holder() -> None:
-        async with gate.priority_slot(backend, priority=SlotPriority.DISCOVERY):
+        async with gate.priority_slot(wide, priority=SlotPriority.DISCOVERY):
             held.set()
             await release_hold.wait()
 
     async def cross_waiter() -> None:
         with cross_scope:
             cross_started.set()
-            async with gate.priority_slot(backend, priority=SlotPriority.CROSS):
+            async with gate.priority_slot(narrow, priority=SlotPriority.CROSS):
                 raise AssertionError("cancelled CROSS waiter must not enter")
 
     async def bg_waiter() -> None:
         bg_started.set()
-        async with gate.priority_slot(backend, priority=SlotPriority.BACKGROUND):
+        async with gate.priority_slot(wide, priority=SlotPriority.BACKGROUND):
             bg_entered.set()
 
     with anyio.fail_after(2):
@@ -1308,14 +1309,15 @@ async def _assert_cancel_wakes_next_lane() -> None:
             group.start_soon(holder)
             await held.wait()
             group.start_soon(cross_waiter)
-            group.start_soon(bg_waiter)
             await cross_started.wait()
+            await anyio.lowlevel.checkpoint()
+            group.start_soon(bg_waiter)
             await bg_started.wait()
             await anyio.lowlevel.checkpoint()
-            release_hold.set()
-            await anyio.lowlevel.checkpoint()
+            assert not bg_entered.is_set()
             cross_scope.cancel()
             await bg_entered.wait()
+            release_hold.set()
 
 
 async def _assert_no_barging_or_narrow_starvation() -> None:

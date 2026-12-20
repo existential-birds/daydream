@@ -367,7 +367,7 @@ class Schedule:
             if preinlined is not None:
                 self._preinlined[attempt.attempt_id] = preinlined
             return False
-        if self._refuse_if_expired(attempt.attempt_id, dispatch):
+        if self._refuse_if_expired(attempt.attempt_id, dispatch, route="one_shot"):
             return True
         budget = dispatch.budget or dispatch.parent.carve(f"committed:{attempt.kind}", limit=dispatch.allocation)
         self._announce(attempt, "one_shot", budget, dispatch)

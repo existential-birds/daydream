@@ -857,7 +857,7 @@ async def _assert_mid_await_expiries(
     assert called == [0, 0]
     rec_os = next(e for e in review.log if isinstance(e, crm.AttemptRecord) and e.attempt_id == aid_os)
     assert rec_os.stop is not None
-    assert rec_os.stop.code == ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
+    assert (rec_os.stop.code, rec_os.route) == (ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "one_shot")
 
     monkeypatch.setattr(review, "check", lambda: fake_clock.advance(40.0))
     (aid_chk,) = review.plan("discovery", [("a.py",)])
