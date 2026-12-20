@@ -14,9 +14,13 @@ import pytest
 from pydantic import ValidationError
 
 from daydream import clock, first_message_context, review_engine, review_stage_inputs
-from daydream.backends import Backend, BackendCapabilities
+from daydream.agent import Completed, Stopped
+from daydream.backends import Backend, BackendCapabilities, create_backend
 from daydream.backends.host_endpoint import McpHostEndpoint
 from daydream.committed_review_model import HostNonBehavioralDecision
+from daydream.evidence.lifecycle import finish_phase_for_stop, phase_scope
+from daydream.evidence.models import DaydreamPhase, DaydreamRunFlow
+from daydream.evidence.recorder import get_current_recorder
 from daydream.findings import MAX_ARTIFACT_BYTES, committed_export_envelope_bytes, committed_finding_export_bytes
 from daydream.git.models import TextSource
 from daydream.git.snapshot import capture_source
@@ -47,14 +51,16 @@ from daydream.review_result import (
     stamp_item_uids,
     validate_terminal_result,
 )
-from daydream.review_scheduler import ReviewChange, ReviewPlan
+from daydream.review_scheduler import ReviewChange, ReviewPlan, Schedule, Window
 from daydream.review_stage_inputs import StageInputs
+from daydream.review_system1_hooks import System1Hooks
 from daydream.run_spec import ModelChoice, ModelPolicy
 from daydream.system1_triage import FastPath
 from daydream.workspace import WorkContext
 from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import commit, git, init_repo, seed_feature_branch, write_and_stage
 from tests.harness.review_result import terminal_result
+from tests.harness.trajectory import make_recorder, observe_text_and_result, read_trajectory
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -1891,3 +1897,100 @@ async def test_enrichments_resolve_summary_charges_spent_calls_on_discard(review
 
     await ok.run(summary=ok_summary)
     assert (review.change_summary, ok_ledger.charged, ok_ledger.remaining_tool_calls) == (built, 2, 3)
+
+
+async def test_scheduler_dispatch_phase_scope_records_stop_outcomes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-raising stops and missing output in Schedule._dispatch_multi emit timed_out/failed, never succeeded."""
+    cases: tuple[tuple[object, str, str], ...] = (
+        (Stopped(StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="d")), "timed_out", "timed_out"),
+        (Stopped(StopRecord(code=ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="d")), "failed", "domain_failure"),
+        (Completed("unsubmitted"), "failed", "domain_failure"),
+    )
+    next_result: list[object] = [None]
+
+    async def fake_run_agent(*_args: Any, **_kwargs: Any) -> object:  # noqa: ANN401
+        return next_result[0]
+
+    monkeypatch.setattr("daydream.agent.run_agent", fake_run_agent)
+    fake = create_backend("claude", model="fake")
+    cfg: dict[str, Any] = {"pipeline": {"reviewer_investigation_budget_s": 120, "reviewer_tool_call_budget": 20},
+                          "strategies": {"discovery": "Find.", "challenge": "Judge."}}
+    async with make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW) as recorder:
+        for index, (result, expected_status, expected_reason) in enumerate(cases):
+            next_result[0] = result
+            (sub := tmp_path / f"case_{index}").mkdir()
+            case_review = _make_review(sub)
+            now = clock.monotonic()
+            schedule = Schedule(
+                case_review, {"discovery": fake, "challenge": fake}, cfg,
+                ReviewPlan(run_id=case_review.run_id, subject=case_review.subject,
+                           change=ReviewChange(sub / "diff.patch", list(case_review.files)), started=now),
+                System1Hooks(None, {}),
+                Window(started=now, deadline=now + 120.0, tool_calls=20, batches=[("api.py", "caller.py")]))
+            before = len(recorder.phase_event_summaries())
+            await schedule.run(recorder)
+            ends = [e for e in recorder.phase_event_summaries()[before:]
+                    if e["event"] == "phase_end" and e.get("metadata") == {"stage": "committed-discovery"}]
+            assert ends
+            assert all((e["status"], e["reason_code"]) == (expected_status, expected_reason) for e in ends)
+
+
+async def test_enrichments_phase_scope_records_stops_and_preserves_fork_aborted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Enrichment judges record stop outcomes on phase_end and preserve fork-aborted semantics."""
+    review = _make_review(tmp_path)
+    review.unfinished = lambda: False  # type: ignore[method-assign]
+    review.investigated = lambda: True  # type: ignore[method-assign]
+    fake = create_backend("claude", model="fake")
+    diff_by_file = {t.file: review.inputs.diffs[t.target_id] for t in review.inputs.targets}
+    results_by_phase: dict[str, object] = {}
+
+    async def fake_run_agent(*_args: object, phase: DaydreamPhase, **_kwargs: object) -> object:
+        if (rec := get_current_recorder()) is not None:
+            async with rec.invocation(phase=phase) as inv:
+                observe_text_and_result(inv, "judge-step")
+        if isinstance(val := results_by_phase[phase.value], BaseException):
+            raise val
+        return val
+
+    monkeypatch.setattr("daydream.agent.run_agent", fake_run_agent)
+    async with make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW) as recorder:
+        async with phase_scope(DaydreamPhase.REVIEW, stage="none-stop") as none_scope:
+            finish_phase_for_stop(none_scope, None)
+        assert recorder.phase_event_summaries()[-1]["status"] == "succeeded"
+
+        for outcome, expected in (
+            (Stopped(StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="r")), ("timed_out", "timed_out")),
+            (Stopped(StopRecord(code=ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="r")), ("failed", "domain_failure")),
+            (Completed("no-submit"), ("failed", "domain_failure")),
+        ):
+            results_by_phase[DaydreamPhase.CHALLENGE.value] = outcome
+            before = len(recorder.phase_event_summaries())
+            await Enrichments(
+                review, {"discovery": fake, "challenge": fake}, {},
+                BudgetLedger("t", deadline=clock.monotonic() + 60.0, limit=20), {}, frozenset({"risk"}),
+                diff_by_file, {}).run()
+            ends = [e for e in recorder.phase_event_summaries()[before:]
+                    if e["event"] == "phase_end" and e.get("metadata") == {"stage": "committed-risk"}]
+            assert [(e["status"], e["reason_code"]) for e in ends] == [expected]
+
+        results_by_phase[DaydreamPhase.CHALLENGE.value] = Stopped(
+            StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="r"))
+        results_by_phase[DaydreamPhase.REVIEW.value] = RuntimeError("fork boom")
+        await Enrichments(
+            review, {"discovery": fake, "challenge": fake}, {},
+            BudgetLedger("t", deadline=clock.monotonic() + 60.0, limit=20), {}, frozenset({"risk", "change_summary"}),
+            diff_by_file, {}).run()
+
+    root = read_trajectory(recorder.path)
+    forks = {s["descriptor"]: read_trajectory(tmp_path / ".daydream" / s["sibling_trajectory_ref"])
+             for s in root["extra"]["subtrajectories"] if "sibling_trajectory_ref" in s}
+    risk_end = next(e for e in forks["committed-risk"]["extra"]["phase_events"] if e["event"] == "phase_end")
+    summary_end = next(e for e in forks["committed-summary"]["extra"]["phase_events"] if e["event"] == "phase_end")
+    assert (risk_end["status"], risk_end["reason_code"]) == ("timed_out", "timed_out")
+    assert (summary_end["status"], summary_end["reason_code"]) == ("failed", "uncaught_exception")
+    assert forks["committed-summary"]["extra"]["partial"] is True
+    assert forks["committed-risk"]["extra"].get("partial") is None

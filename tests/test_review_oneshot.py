@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from daydream import clock
+from daydream.agent import Stopped
 from daydream.backends import AgentRequest, DiagnosticEvent, HostToolOutput, JsonOutput, TurnEndEvent, UsageEvent
 from daydream.backends.openai_compat import (
     ONE_SHOT_MAX_RESPONSE_BYTES,
@@ -35,7 +36,7 @@ from daydream.evidence.steps import step_generation
 from daydream.git.snapshot import capture_source
 from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal, HostToolRejected
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
-from daydream.review_budget import BudgetLedger, ReasonCode
+from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_engine import Review
 from daydream.review_oneshot import (
     OneShotOutcome,
@@ -50,6 +51,7 @@ from daydream.review_result import analyzed_subject
 from daydream.review_stage_inputs import StageInputs
 from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import commit, git, init_repo, seed_feature_branch, write_and_stage
+from tests.harness.trajectory import make_recorder, read_trajectory
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping
@@ -1944,3 +1946,40 @@ async def test_one_shot_evidence_incomplete_fatal_fails_closed_without_escalatin
     assert (outcome.settled, outcome.escalate, outcome.reason) == (False, False, "evidence_incomplete")
     assert outcome.stop is not None
     assert outcome.stop.code == ReasonCode.EVIDENCE_INCOMPLETE
+
+
+async def test_one_shot_phase_scope_records_stop_and_deadline_expired_outcomes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    review, _ = _make_review(tmp_path)
+    cfg = _config(httpx.MockTransport(lambda _req: httpx.Response(500)))
+    cases: tuple[tuple[object, str, str], ...] = (
+        (Stopped(StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="oneshot")), "timed_out", "timed_out"),
+        (Stopped(StopRecord(code=ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="oneshot")),
+         "failed", "domain_failure"),
+        (HostToolFatal("deadline expired", code="deadline_expired", preacceptance=False), "timed_out", "timed_out"),
+        (HostToolFatal("incomplete", code="evidence_incomplete", preacceptance=True), "failed", "uncaught_exception"),
+    )
+    next_result: list[object] = [None]
+
+    async def fake_run_agent(*_args: Any, **_kwargs: Any) -> object:  # noqa: ANN401
+        if isinstance(result := next_result[0], BaseException):
+            raise result
+        return result
+
+    monkeypatch.setattr("daydream.agent.run_agent", fake_run_agent)
+    async with make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW) as recorder:
+        for index, (result, expected_status, expected_reason) in enumerate(cases):
+            next_result[0] = result
+            (attempt_id,) = review.plan("discovery", [("api.py", "caller.py")])
+            await run_one_shot_attempt(
+                cfg, review, review.attempts[attempt_id], instructions="Discover.", prompt="Check.",
+                budget=_budget(), reserves={},
+            )
+            ends = [e for e in recorder.phase_event_summaries() if e["event"] == "phase_end"]
+            assert len(ends) == index + 1
+            assert ends[-1]["status"] == expected_status
+            assert ends[-1]["reason_code"] == expected_reason
+            assert ends[-1]["status"] != "succeeded"
+    persisted = [e for e in read_trajectory(recorder.path)["extra"]["phase_events"] if e["event"] == "phase_end"]
+    assert [(e["status"], e["reason_code"]) for e in persisted] == [(s, r) for _, s, r in cases]
