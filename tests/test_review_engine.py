@@ -758,6 +758,41 @@ def _assert_cause(terminal: TerminalResult, code: ReasonCode | None, *, owner: s
         assert terminal.cause.owner == owner
 
 
+async def _assert_unresolved_and_revised_challenge_stops(tmp_path: Path) -> None:
+    # Challenge UnresolvedVerdict + stop stays unrecovered even though Claim.judged_fresh() returns True on it.
+    unres = _make_review(tmp_path / "unres")
+    (uid3,) = await _discover(unres, _claim(unres))
+    (chal3,) = unres.plan("challenge", claims=[{uid3: 1}])
+    budget3 = BudgetLedger("test", deadline=clock.monotonic() + 60, limit=40)
+    binding3, _ = unres.open(chal3, budget=budget3, reserves=None, incremental=False)
+    async with binding3.attempt(HostToolEndpoint):
+        _submit(binding3, {"verdicts": [_verdict(unres.claims[uid3], "unresolved")], "claims": []})
+    unres.close(chal3)
+    unres.finish(chal3, _stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "committed:challenge"),
+                 settled=False, allocation=None)
+    t3 = _seal_terminal(unres)
+    _assert_cause(t3, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="committed:challenge")
+    assert t3.phases["challenge"].reason_codes == [ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION]
+
+    # Stopped challenge that revises an assigned claim or authors a new claim keeps its stop until settled.
+    rev_chal = _make_review(tmp_path / "rev_chal")
+    (uid4,) = await _discover(rev_chal, _claim(rev_chal))
+    (chal4,) = rev_chal.plan("challenge", claims=[{uid4: 1}])
+    b4, _ = rev_chal.open(chal4, budget=BudgetLedger("c4", deadline=clock.monotonic() + 60, limit=40),
+                          reserves=None, incremental=True)
+    async with b4.attempt(HostToolEndpoint):
+        _tool(b4, "review_admit", {
+            "verdicts": [_verdict(rev_chal.claims[uid4])],
+            "claims": [_claim(rev_chal, uid=uid4, revision=1, grounds="Revised grounds."),
+                       _claim(rev_chal, file="caller.py", title="New defect")]})
+    rev_chal.close(chal4)
+    rev_chal.finish(chal4, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:challenge"),
+                    settled=False, allocation=None)
+    t4 = _seal_terminal(rev_chal)
+    _assert_cause(t4, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="committed:challenge")
+    assert t4.phases["challenge"].reason_codes == [ReasonCode.HOST_WALL_BUDGET_EXHAUSTION]
+
+
 async def test_seal_filters_recovered_stops_and_keeps_unresolved_challenge_stops(tmp_path: Path) -> None:
     """Recovered discovery/challenge stops never pollute reason_codes or cause; UnresolvedVerdict stays unrecovered."""
     # Recovered discovery missing_output + later challenge wall stop -> challenge wall cause, zero missing_output leak.
@@ -790,20 +825,7 @@ async def test_seal_filters_recovered_stops_and_keeps_unresolved_challenge_stops
     _assert_cause(t2, ReasonCode.MISSING_OUTPUT, owner="committed:discovery")
     assert ReasonCode.BACKEND_FAILURE not in t2.reason_codes
 
-    # Challenge UnresolvedVerdict + stop stays unrecovered even though Claim.judged_fresh() returns True on it.
-    unres = _make_review(tmp_path / "unres")
-    (uid3,) = await _discover(unres, _claim(unres))
-    (chal3,) = unres.plan("challenge", claims=[{uid3: 1}])
-    budget3 = BudgetLedger("test", deadline=clock.monotonic() + 60, limit=40)
-    binding3, _ = unres.open(chal3, budget=budget3, reserves=None, incremental=False)
-    async with binding3.attempt(HostToolEndpoint):
-        _submit(binding3, {"verdicts": [_verdict(unres.claims[uid3], "unresolved")], "claims": []})
-    unres.close(chal3)
-    unres.finish(chal3, _stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "committed:challenge"),
-                 settled=False, allocation=None)
-    t3 = _seal_terminal(unres)
-    _assert_cause(t3, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="committed:challenge")
-    assert t3.phases["challenge"].reason_codes == [ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION]
+    await _assert_unresolved_and_revised_challenge_stops(tmp_path)
 
 
 async def test_seal_keeps_unrecovered_incremental_discovery_and_isolates_cross_and_followup_stops(

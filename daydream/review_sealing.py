@@ -40,6 +40,8 @@ def _challenge_attempt_unrecovered(review: Review, entry: crm.AttemptRecord) -> 
     return (
         any((claim := review.claims.get(uid)) is not None and claim.revision == rev and not _claim_settled(claim)
             for uid, rev in entry.claims.items())
+        or any(claim.revised_by == entry.attempt_id and not _claim_settled(claim)
+               for claim in review.claims.values())
         or unrecovered_challenge_attempt(review, entry)
     )
 
