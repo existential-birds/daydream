@@ -93,23 +93,24 @@ def _key(uid: str, revision: int) -> str:
     return f"{uid}@{revision}"
 
 
-def unrecovered_discovery_attempt(review: Review) -> bool:
-    """Whether any stopped/unaccepted discovery or follow-up attempt still owns every decision on its targets."""
-    return any(
-        isinstance(e, AttemptRecord) and e.kind in {"discovery", "follow_up"}
-        and (not e.accepted or e.stop is not None) and bool(e.targets)
-        and all(getattr(review.decisions.get(t), "attempt_id", None) == e.attempt_id for t in e.targets)
-        for e in review.log
-    )
+def unrecovered_discovery_attempt(review: Review, entry: AttemptRecord | None = None) -> bool:
+    """Whether a stopped/unaccepted discovery/follow-up attempt (or any in log) owns every target decision."""
+    if entry is None:
+        return any(isinstance(e, AttemptRecord) and unrecovered_discovery_attempt(review, e) for e in review.log)
+    return (entry.kind in {"discovery", "follow_up"} and (not entry.accepted or entry.stop is not None)
+            and bool(entry.targets)
+            and all(getattr(review.decisions.get(t), "attempt_id", None) == entry.attempt_id for t in entry.targets))
 
 
-def unrecovered_challenge_attempt(review: Review) -> bool:
-    """Whether any unaccepted challenge attempt still owns every settlement of its assigned claims."""
+def unrecovered_challenge_attempt(review: Review, entry: AttemptRecord | None = None) -> bool:
+    """Whether an unaccepted challenge attempt (or any in log) owns every settlement of its assigned claims."""
     # Accepted challenges with post-acceptance teardown stops preserve their terminal verdicts (test_review_completion).
-    return any(isinstance(e, AttemptRecord) and e.kind == "challenge" and not e.accepted and e.claims
-               and all((c := review.claims.get(u)) is not None and c.revision == r and c.disposition != "unresolved"
-                       and any(v.revision == r and v.attempt_id == e.attempt_id and v.verdict != "unresolved"
-                               for v in c.verdicts) for u, r in e.claims.items()) for e in review.log)
+    if entry is None:
+        return any(isinstance(e, AttemptRecord) and unrecovered_challenge_attempt(review, e) for e in review.log)
+    return (entry.kind == "challenge" and not entry.accepted and bool(entry.claims)
+            and all((c := review.claims.get(u)) is not None and c.revision == r and c.disposition != "unresolved"
+                    and any(v.revision == r and v.attempt_id == entry.attempt_id and v.verdict != "unresolved"
+                            for v in c.verdicts) for u, r in entry.claims.items()))
 
 
 class Review(ReviewTables):
@@ -444,7 +445,3 @@ class Review(ReviewTables):
 
     def investigated(self) -> bool:
         return bool(self.executed() & INVESTIGATION_KINDS)
-
-    def phase_stops(self, kinds: Iterable[str]) -> list[StopRecord]:
-        wanted = set(kinds)
-        return [entry.stop for entry in self.log if entry.stop is not None and entry.kind in wanted]

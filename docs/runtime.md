@@ -719,11 +719,20 @@ The sealed result keeps one `AttemptRecord` per dispatch in execution order: `at
 discovery and follow-up dispatches, integer on unpooled dispatches and older records) and, with System 1 or
 one-shot routing (`"one_shot"` / `"one_shot_escalated"`), its `route`. Claims carry `attempt_id`/`revised_by` and verdicts `attempt_id`. A
 refused dispatch or a run-wide host failure (`cleanup`, `source_integrity`) is a
-`HostStop` (`kind`, `stop`, `cleanup_complete`). A phase left unfinished names the stops of
-the attempts of its kinds and of run-wide failures, and challenge also those that left
-investigation unfinished; `evidence_incomplete` marks unfinished work with no stop behind
-it. `cause` is the first stop in execution order when the pipeline did not complete, and
-its code is always one of `reason_codes`. When the reason codes hold
+`HostStop` (`kind`, `stop`, `cleanup_complete`). A phase left unfinished names only unrecovered
+stops of its phase (excluding stops whose targets or claims were subsequently recovered, and
+excluding targetless overlapping `cross_assignment` stops from `discovery`) plus run-wide
+failures, and `challenge` also includes unrecovered upstream investigation stops;
+`evidence_incomplete` marks unfinished work with no stop behind it. When the pipeline did not
+complete, `cause` is chosen by precedence rather than first-in-log: the latest `INTERRUPTION`
+stop (preferring `HostStop` over `AttemptRecord`, and preferring an initiating
+`UnsupportedHostedPolicy` stop over sibling `AttemptRecord` cancellations when no `HostStop`
+interruption exists) when cancelled; else `source_integrity` or
+the latest recorded non-`cleanup` run-wide stop; else the latest budget stop (preferring
+exhausted attempt stops over refused-dispatch host stops) or latest unrecovered phase
+stop; else teardown `cleanup`, or `null` if no recorded or unrecovered stop explains the
+failure. Its code is always one of `reason_codes`, and run-wide stop codes remain in
+`reason_codes` even on `no_diff`. When the reason codes hold
 `host_tool_budget_exhaustion` or `host_wall_budget_exhaustion`, one sentence names the
 `[pipeline]` keys that raise that allowance (`reviewer_tool_call_budget`, or
 `reviewer_investigation_budget_s` with `review_wall_budget_s`) and that the review
