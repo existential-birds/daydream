@@ -270,7 +270,7 @@ def follow_up_groups(
 
 
 def is_incremental(attempt: Attempt, *, supply: bool) -> bool:
-    """Whether *attempt* exceeds one inline batch or lacks supplied targets."""
+    """Whether *attempt* lacks supplied context or exceeds 16 claims/targets."""
     return not supply or len(attempt.claims if attempt.kind == "challenge" else attempt.targets) > 16
 
 

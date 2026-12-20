@@ -47,7 +47,8 @@ def exhausted_code(ledger: BudgetLedger, *, limit: int | None = None) -> ReasonC
         return ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
     rem = ledger.remaining_tool_calls
     avail = limit if rem is None else rem if limit is None else min(rem, limit)
-    return ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION if avail is not None and avail < ledger.start_floor else None
+    floor = max(1, ledger.start_floor)
+    return ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION if avail is not None and avail < floor else None
 
 
 def exhausted_stop(budget: BudgetLedger) -> StopRecord | None:
