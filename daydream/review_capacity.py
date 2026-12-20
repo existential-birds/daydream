@@ -147,7 +147,7 @@ def remaining_calls(ledger: BudgetLedger) -> int:
 
 
 def uncommitted_calls(parent: BudgetLedger, active: Iterable[BudgetLedger]) -> int:
-    """Remaining calls on *parent* minus unspent own limits on *active* ledgers, following transfers."""
+    """Remaining calls on *parent* minus unspent own limits on unpooled *active* ledgers, following transfers."""
     with parent.reserve.lock:
         committed, seen = 0, {id(parent)}
         for budget in active:
