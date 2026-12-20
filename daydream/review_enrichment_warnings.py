@@ -46,8 +46,6 @@ def log_judge_exception(log: logging.Logger, label: str, exc: BaseException) -> 
     log.warning("Review %s judge failed (%s): %s", label, type(exc).__name__, redact_structured_text(str(exc))[:512])
 
 
-def warn_unusable_judge(log: logging.Logger, label: str, phase: DaydreamPhase, stop: StopRecord,
-                        *, failed: bool) -> None:
-    warn_judge(label, phase, "judge_failed" if failed else unusable_judge_code(stop))
-    if not failed:
-        log.warning("Review %s judge returned no usable answer (stop=%s)", label, stop.code)
+def warn_unusable_judge(log: logging.Logger, label: str, phase: DaydreamPhase, stop: StopRecord) -> None:
+    warn_judge(label, phase, unusable_judge_code(stop))
+    log.warning("Review %s judge returned no usable answer (stop=%s)", label, stop.code)

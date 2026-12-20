@@ -694,6 +694,8 @@ def _assert_rationale_formats(review: Review, uid: str) -> None:
         "Low risk: isolated, easily reversible change with narrow behavioral impact (1 file, +4/-1 lines).",
         "Low risk: isolated, easily reversible change with narrow behavioral impact (3 files, +12/-5 lines).",
     )
+    with pytest.raises(ValueError, match="empty"):
+        scored_confidence(5, many, scorer)
 
 
 @pytest.mark.parametrize("outcome", ["complete", "incomplete", "host-only"])

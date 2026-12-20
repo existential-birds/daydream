@@ -135,8 +135,7 @@ class Schedule:
     async def _dispatch_cross(self, ordered_batches: Sequence[Sequence[str]], recorder: EvidenceRecorder | None,
                               *, overlap: bool) -> bool:
         b, inv, s1, r = self._budgets, self._budgets.investigation, self.system1, self.review
-        if s1.cross is None and dp.exhausted_code(inv) is None and await s1.cross_gate(
-                r, ordered_batches, inv, self.settings):
+        if s1.cross is None and await s1.cross_gate(r, ordered_batches, inv, self.settings):
             return True
         if (code := dp.exhausted_code(inv)) is not None:
             if not overlap:

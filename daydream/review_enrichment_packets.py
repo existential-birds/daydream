@@ -46,6 +46,8 @@ def diff_packet(
 
 def scored_confidence(score: int, findings: Sequence[Claim], scorer: em.Scorer) -> em.ScoredConfidence:
     if score == 5:
+        if findings:
+            raise ValueError("score 5 is valid only when findings is empty")
         return em.ScoredConfidence(score=5, rationale="Complete review with no findings.", scorer=scorer)
     counts = Counter[str](finding.payload.severity for finding in findings)
     breakdown = ", ".join(f"{counts[level]} {level}" for level in Severity if counts[level])

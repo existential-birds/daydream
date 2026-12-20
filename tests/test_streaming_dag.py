@@ -24,6 +24,7 @@ from daydream.backends import BackendExecutionInput, create_backend
 from daydream.backends.openai_compat import OneShotConfig
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review import run_committed_review
+from daydream.evidence.recorder import get_current_recorder
 from daydream.host_tool_state import Failed
 from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal
 from daydream.observability import spans as obs_spans
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
 
     from daydream.agent_stream import AgentOutcome
     from daydream.backends import Backend
+    from daydream.evidence.recorder import EvidenceRecorder
     from daydream.review_admission import Attempt
     from daydream.review_capacity import DispatchSpec
     from daydream.review_engine import Review
@@ -867,8 +869,18 @@ async def _assert_tool_exhausted_refusals(
         inv2.charge()
     assert await sched2._dispatch_cross([("a.py",), ("b.py",)], None, overlap=True) is False  # noqa: SLF001
     assert await sched2._dispatch_cross([("a.py",), ("b.py",)], None, overlap=False) is False  # noqa: SLF001
-    assert [(e.kind, e.stop.code) for e in review.log if isinstance(e, crm.HostStop)][-1] == (
-        "cross_assignment", ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION)
+    host_stops = [(e.kind, e.stop.code) for e in review.log if isinstance(e, crm.HostStop)]
+    assert host_stops[-1] == ("cross_assignment", ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION)
+    seen_cross_gate: list[bool] = []
+
+    async def _allow_noop(*_a: object, **_kw: object) -> bool:
+        seen_cross_gate.append(True)
+        return True
+
+    sched2.system1.cross_gate = _allow_noop  # type: ignore[method-assign]
+    assert await sched2._dispatch_cross([("a.py",), ("b.py",)], None, overlap=False) is True  # noqa: SLF001
+    assert seen_cross_gate == [True]
+    assert [(e.kind, e.stop.code) for e in review.log if isinstance(e, crm.HostStop)] == host_stops
     (aid_tool,) = review.plan("discovery", [("b.py",)])
     spent_parent = BudgetLedger("committed:local", deadline=clock.monotonic() + 60.0, limit=0, start_floor=1)
     await sched2._slot_dispatch(sched2._gate.priority_slot(sched2.backends["discovery"]),  # noqa: SLF001
@@ -1052,6 +1064,25 @@ async def _run_discovery_phase_stops(review: Review, sched: Schedule) -> None:
     assert (rec_f.settled, rec_f.stop.code) == (False, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)
 
 
+async def _assert_enrichment_fork_partial(
+    root: Path, review: Review, sched: Schedule, outcomes: list[StopRecord | BaseException | str | None],
+    rec: EvidenceRecorder,
+) -> None:
+    outcomes.append(RuntimeError("boom"))
+    enr_fork = Enrichments(review, sched.backends, {},
+                           BudgetLedger("committed", deadline=clock.monotonic() + 60.0, limit=10),
+                           None, frozenset({"risk"}), sched.diff_by_file, {})
+    assert await enr_fork._judge(enr_fork._risk_judge(), fork=rec) is None  # noqa: SLF001
+    forks = [p for p in root.rglob("*committed-risk*") if p.is_file()]
+    assert len(forks) == 1
+    fork_data = read_trajectory(forks[0])
+    assert fork_data["extra"].get("partial") is True
+    fork_ends = [ev for ev in fork_data["extra"]["phase_events"] if ev["event"] == "phase_end"]
+    assert [(ev.get("metadata", {}).get("stage"), ev["status"], ev["reason_code"]) for ev in fork_ends] == [
+        ("committed-risk", "failed", "domain_failure"),
+    ]
+
+
 async def test_committed_review_phase_scope_records_stop_outcomes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1070,6 +1101,9 @@ async def test_committed_review_phase_scope_records_stop_outcomes(
         ]
 
         async def _fake_run_agent(*_a: object, **kw: object) -> Completed | Stopped:
+            if (cur := get_current_recorder()) is not None and cur.parent is not None:
+                cur.extend_steps([{"step_id": cur.next_step_id(), "timestamp": clock.now_iso(),
+                                   "source": "agent", "message": "partial"}])
             nxt = outcomes.pop(0)
             if isinstance(nxt, BaseException):
                 raise nxt
@@ -1102,6 +1136,7 @@ async def test_committed_review_phase_scope_records_stop_outcomes(
             await sched._dispatch_multi(aid_m, cap.DispatchSpec(led_m, {}))  # noqa: SLF001
             review.claims[uid] = review.claims[uid].model_copy(update={"disposition": "confirmed"})
             await _run_enrichment_phase_stops(review, sched, outcomes)
+            await _assert_enrichment_fork_partial(tmp_path / "rec_phases", review, sched, outcomes, rec)
         ends = [ev for ev in read_trajectory(rec.path)["extra"]["phase_events"] if ev["event"] == "phase_end"]
         assert [(ev.get("metadata", {}).get("stage"), ev["status"], ev["reason_code"]) for ev in ends] == [
             ("committed-discovery", "timed_out", "timed_out"),

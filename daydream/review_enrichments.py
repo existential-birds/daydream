@@ -312,8 +312,8 @@ class Enrichments:
     async def _run_judge_phase[A: StrictModel, T](
         self, judge: _Judge[A, T], backend: Backend, budget: BudgetLedger,
         binding: HostToolBinding, schema: JsonObject,
-    ) -> tuple[StopRecord | None, bool]:
-        token, failed = secrets.token_hex(16), False
+    ) -> StopRecord | None:
+        token, caught = secrets.token_hex(16), None
         async with phase_scope(judge.phase, stage=f"committed-{judge.label}") as phase:
             try:
                 stop = agent.stop_of(await agent.run_agent(
@@ -323,10 +323,11 @@ class Enrichments:
                     review_system_instructions=f"{judge.rubric}\n{judge.framing}.\n{HOST_TOKEN_FRAMING_PREFIX}{token}\n"))
                 stop, _ = settled_phase_stop(budget, binding, stop)
             except Exception as exc:  # noqa: BLE001 -- an enrichment never fails the review
-                _log_judge_exception(logger, judge.label, exc)
-                stop, failed = budget.stopped or budget.fail(exc), True
+                stop, caught = budget.stopped or budget.fail(exc), exc
             finish_phase_for_stop(phase, stop)
-            return stop, failed
+        if caught is not None:
+            raise caught
+        return stop
 
     async def _ask[A: StrictModel, T](self, judge: _Judge[A, T], backend: Backend, *,
                                       budget: BudgetLedger | None = None,
@@ -350,7 +351,7 @@ class Enrichments:
         binding.configure_schema(schema)
         try:
             async with gate, maybe_fork(fork, f"committed-{judge.label}"):
-                stop, failed = await self._run_judge_phase(judge, backend, budget, binding, schema)
+                stop = await self._run_judge_phase(judge, backend, budget, binding, schema)
         except Exception as exc:  # noqa: BLE001 -- gate/fork errors must not fail the review
             _log_judge_exception(logger, judge.label, exc)
             _warn_judge(judge.label, judge.phase, "judge_failed")
@@ -359,8 +360,7 @@ class Enrichments:
             binding.close_authority()
         if stop is None and accepted:
             return accepted[0]
-        _warn_unusable_judge(logger, judge.label, judge.phase, stop or budget.stop(ReasonCode.MISSING_OUTPUT),
-                             failed=failed)
+        _warn_unusable_judge(logger, judge.label, judge.phase, stop or budget.stop(ReasonCode.MISSING_OUTPUT))
         return None
 
 
