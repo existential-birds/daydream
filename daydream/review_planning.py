@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Literal
 import anyio
 from pydantic import JsonValue, TypeAdapter
 
-from daydream import committed_review_model as crm, review_enrichment_models as em
+from daydream import committed_review_model as crm
 from daydream.agent import console
 from daydream.artifacts.storage import operational_worktree_root
 from daydream.backends import BackendExecutionInput, create_backend, pi_hosted
@@ -32,19 +32,13 @@ from daydream.git.repo import GitRepo
 from daydream.git.snapshot import capture_source
 from daydream.non_behavioral import detect_non_behavioral_targets
 from daydream.review_budget import ReasonCode, StopRecord, review_scale_for_diff
-from daydream.review_diagram import UnavailableDiagram
-from daydream.review_engine import (
-    SUBMISSION_MAX_BYTES,
-    Review,
-    unrecovered_challenge_attempt,
-    unrecovered_discovery_attempt,
-)
+from daydream.review_engine import SUBMISSION_MAX_BYTES, Review
 from daydream.review_oneshot import prepare_review_acceleration
 from daydream.review_prior import build_import_graph
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_publish import placement
-from daydream.review_result import PhaseOutcome, TerminalResult
 from daydream.review_scheduler import FINALIZATION_S, ReviewPlan, Schedule, Window
+from daydream.review_sealing import seal
 from daydream.review_sql_locks import migration_lock_context
 from daydream.review_stage_inputs import SourceResolver, StageInputs
 from daydream.review_system1_hooks import triage_skips
@@ -61,7 +55,6 @@ if TYPE_CHECKING:
     from daydream.backends import Backend
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.git.snapshot import IsolatedRepo
-    from daydream.review_diagram import DiagramResult
     from daydream.review_publish.models import PRInfo
     from daydream.review_result import JsonObject
     from daydream.run_session import GitHubTarget
@@ -69,14 +62,15 @@ if TYPE_CHECKING:
     from daydream.workspace import WorkContext
 
 _JSON_OBJECT: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
+__all__ = [
+    "REVIEW_PHASES", "ReviewProgram", "bind_native_context", "bind_optional_fast_backends",
+    "capture_review_workspace", "host_tools_refusal", "pinned_pr", "plan_review",
+    "remove_capture", "review_settings", "seal", "validate_hosted",
+]
 # Each required kind of work and the configuration phase that selects its backend.
 REVIEW_PHASES = (("discovery", "review"), ("challenge", "arbiter"))
 _FAST_PHASES: tuple[tuple[str, str, Literal["review", "arbiter"]], ...] = (
     ("discovery_fast", "review_fast", "review"), ("challenge_fast", "arbiter_fast", "arbiter"))
-UNDECIDED_REASON = "unsubmitted: no admitted decision before this review ended; unfinished"
-_PHASE_KINDS = {"discovery": ("discovery", "follow_up", "cross_assignment"), "cross_assignment": ("cross_assignment",),
-                "challenge": ("challenge",)}
-type Pipeline = Literal["completed", "failed", "cancelled"]
 
 
 def remove_capture(capture: IsolatedRepo) -> None:
@@ -319,131 +313,3 @@ async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dic
     schedule = Schedule(review, backends, settings, replace(plan, prepared=prepared), system1,
                         Window(plan.started, finish - FINALIZATION_S, tool_calls, batches))
     return ReviewProgram(review, schedule, settings, backends, finish, immutable)
-
-
-def _outcome(*, complete: bool, stops: list[StopRecord]) -> PhaseOutcome:
-    return (PhaseOutcome(status="complete") if complete else PhaseOutcome(
-        status="incomplete",
-        reason_codes=sorted({ReasonCode(stop.code) for stop in stops} or {ReasonCode.EVIDENCE_INCOMPLETE})))
-
-
-def _phases(review: Review, *, decomposed: bool, global_stops: list[StopRecord]) -> dict[str, PhaseOutcome]:
-    if not review.targets:
-        return {"no_diff": PhaseOutcome(status="complete", noop=True)}
-    covered = review.unfinished_target_count() == 0
-    phases = {"discovery": _outcome(complete=covered and not unrecovered_discovery_attempt(review) and not global_stops,
-                                    stops=[*review.phase_stops(_PHASE_KINDS["discovery"]), *global_stops]),
-              "cross_assignment": PhaseOutcome(status="complete", noop=True)}
-    if decomposed and review.cross_noop is None:
-        accepted = any(isinstance(e, crm.AttemptRecord) and e.kind == "cross_assignment" and e.accepted
-                       and e.stop is None for e in review.log)
-        phases["cross_assignment"] = _outcome(complete=accepted and not global_stops,
-                                              stops=[*review.phase_stops(("cross_assignment",)), *global_stops])
-    upstream = [stop for name, outcome in phases.items() if outcome.status != "complete"
-                for stop in review.phase_stops(_PHASE_KINDS[name])]
-    settled = all(claim.judged_fresh() or claim.host_judged()
-                  for claim in review.claims.values() if claim.disposition != "unresolved")
-    challenged = "challenge" in review.executed() or all(claim.host_judged() for claim in review.claims.values())
-    phases["challenge"] = _outcome(
-        complete=all(o.status == "complete" for o in phases.values()) and not review.pending()
-        and not unrecovered_challenge_attempt(review) and settled and challenged and not global_stops,
-        stops=[*review.phase_stops(("challenge",)), *upstream, *global_stops])
-    return phases
-
-
-def _close(review: Review) -> list[StopRecord]:
-    """Close every attempt's authority for good, record undecided targets, and return the run-wide stops."""
-    if review.sealed:
-        raise ValueError("Review is already sealed")
-    for attempt in review.attempts.values():
-        if attempt.binding is not None:
-            attempt.binding.close_authority()
-    review.sealed = True
-    for target_id in review.undecided():
-        review.decisions[target_id] = crm.NotReviewedDecision(reason=UNDECIDED_REASON)
-    global_stops = [entry.stop for entry in review.log if isinstance(entry, crm.HostStop) and entry.kind not in
-                    {"discovery", "follow_up", "cross_assignment", "challenge"}]
-    if review.targets and not review.investigated() and not global_stops and any(
-            d.status not in crm.HOST_STATUSES for d in review.decisions.values()):
-        global_stops.append(StopRecord(code=ReasonCode.EVIDENCE_INCOMPLETE, owner="investigation"))
-    return global_stops
-
-
-def seal(review: Review, settings: crm.Settings, *, projection_valid: bool, requested: frozenset[str],
-         immutable_input: JsonObject | None) -> crm.SealedReview:
-    """Called after native contexts and host callbacks have quiesced; current evidence decides completion."""
-    global_stops = _close(review)
-    policy = settings.get("assignment_policy")
-    phases = _phases(review, decomposed=isinstance(policy, dict) and policy.get("decomposed") is True,
-                     global_stops=global_stops)
-    stops = [entry.stop for entry in review.log if entry.stop is not None]
-    pipeline: Pipeline = ("cancelled" if any(stop.code == ReasonCode.INTERRUPTION for stop in stops)
-                          else "failed" if global_stops or any(o.status != "complete" for o in phases.values())
-                          else "completed")
-    terminal = _terminal(review, phases, pipeline, projection_valid=projection_valid,
-                         cause=next(iter(stops), None) if pipeline != "completed" else None)
-    confidence, risk, summary = _enrichments(review, terminal, requested)
-    return crm.SealedReview(
-        run_id=review.run_id, subject=review.subject, planned_work_id=review.planned_work_id(),
-        targets=list(review.inputs.targets), decisions=dict(review.decisions), claims=list(review.claims.values()),
-        findings=review.findings(), attempts=[e for e in review.log if isinstance(e, crm.AttemptRecord)],
-        host_stops=[e for e in review.log if isinstance(e, crm.HostStop)], terminal_result=terminal,
-        confidence=confidence, risk=risk, change_summary=summary, diagram=_diagram(review, terminal, requested),
-        settings=settings, immutable_input=immutable_input)
-
-
-def _terminal(review: Review, phases: dict[str, PhaseOutcome], pipeline: Pipeline, *, projection_valid: bool,
-              cause: StopRecord | None) -> TerminalResult:
-    """Aggregate state and reasons; failed when the projection is invalid or no validated evidence was retained."""
-    decisions = review.decisions.values()
-    usable = (not review.targets or bool(review.claims)
-              or any(d.status == "reviewed" for d in decisions)
-              or all(d.status in crm.HOST_STATUSES for d in decisions))
-    reasons = {reason for outcome in phases.values() for reason in outcome.reason_codes}
-    reasons |= {code for code, hit in ((ReasonCode.MALFORMED_ARTIFACT, not projection_valid),
-                                       (ReasonCode.INTERRUPTION, pipeline == "cancelled"),
-                                       (ReasonCode.COVERAGE_UNKNOWN, not usable)) if hit}
-    if cause is not None:
-        reasons.add(ReasonCode(cause.code))
-    if pipeline == "failed" and not reasons:
-        reasons.add(ReasonCode.UNEXPECTED_ANALYSIS_FAILURE)
-    complete = pipeline == "completed" and not reasons and all(o.status == "complete" for o in phases.values())
-    return TerminalResult(
-        run_id=review.run_id, analyzed_revision=review.subject, pipeline_state=pipeline, reason_codes=sorted(reasons),
-        analysis_state="failed" if not projection_valid or not usable else "complete" if complete else "incomplete",
-        projection_valid=projection_valid, cause=cause, phases=phases,
-        targets={status: sum(d.status == status for d in decisions)
-                 for status in ("reviewed", "not_reviewed", *crm.HOST_STATUSES)})
-
-
-def _enrichments(review: Review, terminal: TerminalResult,
-                 requested: frozenset[str]) -> tuple[em.ConfidenceResult, em.RiskResult, em.ChangeSummaryResult]:
-    """Scorers stand only on complete reviewed coverage; the summary only on an uninterrupted review of changes."""
-    gate: Literal["incomplete_coverage", "nothing_reviewed"] | None = (
-        "incomplete_coverage" if terminal.analysis_state != "complete"
-        else None if review.investigated() else "nothing_reviewed")
-    confidence = (em.UnscoredConfidence(reason=gate) if gate is not None else
-                  review.confidence or em.UnscoredConfidence(reason="scorer_unavailable"))
-    risk = (em.UnratedRisk(reason="not_requested") if "risk" not in requested else em.UnratedRisk(reason=gate)
-            if gate is not None else review.risk or em.UnratedRisk(reason="scorer_unavailable"))
-    return confidence, risk, _summary(review, terminal, requested)
-
-
-def _interrupted(review: Review, terminal: TerminalResult) -> bool:
-    """Cancelled, or its reviewed source failed integrity: no requested generation stands on it."""
-    return terminal.pipeline_state == "cancelled" or any(
-        isinstance(e, crm.HostStop) and e.kind == "source_integrity" for e in review.log)
-
-
-def _summary(review: Review, terminal: TerminalResult, requested: frozenset[str]) -> em.ChangeSummaryResult:
-    if "change_summary" not in requested or _interrupted(review, terminal) or not review.targets:
-        return em.UnavailableChangeSummary(
-            reason="not_requested" if "change_summary" not in requested
-            else "incomplete_review" if _interrupted(review, terminal) else "no_changes")
-    return review.change_summary or em.UnavailableChangeSummary(reason="generation_failed")
-
-
-def _diagram(review: Review, terminal: TerminalResult, requested: frozenset[str]) -> DiagramResult:
-    if "diagram" not in requested or _interrupted(review, terminal):
-        return UnavailableDiagram(reason="not_requested" if "diagram" not in requested else "incomplete_review")
-    return review.diagram or UnavailableDiagram(reason="generation_failed" if review.targets else "not_eligible")

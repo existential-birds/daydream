@@ -287,7 +287,7 @@ layers = [
     # entry points and run dispatch
     "__main__ : cli : runner",
     # flows: deep review, fix loop, committed review, run capture
-    "commands : committed_review : deep : fix : review_planning : run_artifacts : run_record",
+    "commands : committed_review : deep : fix : review_planning : review_sealing : run_artifacts : run_record",
     # review program, agent runner and workspace
     "agent : agent_attempt : bot_setup : review_capacity : review_dispatch_prompt : review_engine : review_enrichments : review_oneshot : review_scheduler : review_streaming : review_system1 : review_system1_hooks : run_context : run_session : workspace",
     # evidence, UI, backends and review models

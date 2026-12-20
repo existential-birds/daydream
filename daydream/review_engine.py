@@ -444,7 +444,3 @@ class Review(ReviewTables):
 
     def investigated(self) -> bool:
         return bool(self.executed() & INVESTIGATION_KINDS)
-
-    def phase_stops(self, kinds: Iterable[str]) -> list[StopRecord]:
-        wanted = set(kinds)
-        return [entry.stop for entry in self.log if entry.stop is not None and entry.kind in wanted]
