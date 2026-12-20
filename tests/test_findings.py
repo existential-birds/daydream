@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 
 from daydream.committed_review_model import (
+    HOST_STATUSES,
     AssignedRef,
     Claim,
     ClaimPayload,
@@ -354,8 +355,7 @@ async def _assert_export_fit_exactness(
                     "pipeline_state": "cancelled", "projection_valid": False, "reason_codes": list(all_reasons),
                     "phases": {n: PhaseOutcome(status="incomplete", reason_codes=list(all_reasons), noop=False)
                                .model_dump(mode="json") for n in ("discovery", "cross_assignment", "challenge")},
-                    "targets": dict.fromkeys(("reviewed", "not_reviewed", "host_binary", "host_non_behavioral",
-                                              "host_unsupported", "host_deferred"), 100),
+                    "targets": dict.fromkeys(("reviewed", "not_reviewed", *HOST_STATUSES), 999_999_999),
                     "cause": StopRecord.model_validate({
                         "code": ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "owner": "d" * 64, "bound": "b" * 64,
                         "limit": 120.0, "spent": 120.0, "attempts": 12,
