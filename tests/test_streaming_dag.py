@@ -1080,3 +1080,67 @@ async def test_cancel_unlogged_unbounded_multi_budget_and_concurrent_summary_fai
         assert secret not in caplog.text
         assert "REDACTED_ENV_VAR" in caplog.text
         assert "x" * 600 not in caplog.text
+
+
+async def test_pre_agent_cancellation_traces_stop_once_and_keeps_oneshot_route(
+    tmp_path: Path, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-agent cancellations emit one daydream.stop event and preserve route='one_shot' across expiries/cancels."""
+    import asyncio  # noqa: PLC0415
+
+    with _temp_review(tmp_path, "pre_agent_cancel", ["a.py", "b.py", "c.py", "d.py"]) as (review, diff_path):
+        sched = _make_schedule(review, diff_path, [("a.py",)], tool_calls=20)
+        traces: list[tuple[str, Mapping[str, object]]] = []
+        monkeypatch.setattr(obs_spans, "record_active_event", lambda name, attrs: traces.append((name, dict(attrs))))
+
+        # 1. Cancelled during _dispatch_multi review.check before agent span exists.
+        monkeypatch.setattr(review, "check", lambda: (_ for _ in ()).throw(asyncio.CancelledError()))
+        (aid_chk,) = review.plan("discovery", [("a.py",)])
+        with pytest.raises(asyncio.CancelledError):
+            await sched._slot_dispatch(sched._gate.priority_slot(sched.backends["discovery"]),  # noqa: SLF001
+                                       aid_chk, cap.DispatchSpec(sched._budgets.local, {}))  # noqa: SLF001
+        monkeypatch.setattr(review, "check", lambda: None)
+
+        # 2. Cancelled during _dispatch_multi _first_message before agent span exists.
+        async def _cancel_first(*_a: object, **_kw: object) -> tuple[str, str]:
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(sched, "_first_message", _cancel_first)
+        (aid_fm,) = review.plan("discovery", [("b.py",)])
+        with pytest.raises(asyncio.CancelledError):
+            await sched._slot_dispatch(sched._gate.priority_slot(sched.backends["discovery"]),  # noqa: SLF001
+                                       aid_fm, cap.DispatchSpec(sched._budgets.local, {}))  # noqa: SLF001
+
+        # 3. Cancelled during _try_one_shot _first_message preserves route="one_shot".
+        object.__setattr__(sched.plan.prepared, "one_shot", OneShotConfig(
+            endpoint_url="https://api.example.com/v1", model="m",
+            transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={}))))
+        (aid_os_c,) = review.plan("discovery", [("c.py",)])
+        with pytest.raises(asyncio.CancelledError):
+            await sched._slot_dispatch(sched._gate.priority_slot(sched.backends["discovery"]),  # noqa: SLF001
+                                       aid_os_c, cap.DispatchSpec(sched._budgets.local, {}))  # noqa: SLF001
+
+        # 4. Expired during _try_one_shot _first_message preserves route="one_shot".
+        async def _expire_first(*_a: object, **_kw: object) -> tuple[str, str]:
+            fake_clock.advance(40.0)
+            return "sys", "usr"
+
+        monkeypatch.setattr(sched, "_first_message", _expire_first)
+        (aid_os_e,) = review.plan("discovery", [("d.py",)])
+        led_os = BudgetLedger("committed:local", deadline=clock.monotonic() + 30.0, limit=10, start_floor=1)
+        assert await sched._try_one_shot(review.attempts[aid_os_e], cap.DispatchSpec(led_os, {})) is True  # noqa: SLF001
+
+        assert [(n, a.get("daydream.stop.code")) for n, a in traces] == [
+            ("daydream.stop", "interruption"),
+            ("daydream.stop", "interruption"),
+            ("daydream.stop", "interruption"),
+            ("daydream.stop", "host_wall_budget_exhaustion"),
+        ]
+        for aid, code, route in (
+            (aid_chk, ReasonCode.INTERRUPTION, None),
+            (aid_fm, ReasonCode.INTERRUPTION, None),
+            (aid_os_c, ReasonCode.INTERRUPTION, "one_shot"),
+            (aid_os_e, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "one_shot"),
+        ):
+            rec = next(e for e in review.log if isinstance(e, crm.AttemptRecord) and e.attempt_id == aid)
+            assert (rec.stop is not None and rec.stop.code, rec.route) == (code, route)

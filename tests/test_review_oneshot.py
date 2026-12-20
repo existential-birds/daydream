@@ -804,6 +804,28 @@ async def _assert_one_shot_exception_phase_fails(
     assert (exc_out.settled, exc_out.escalate, exc_out.stop) == (False, True, None)
 
 
+async def _assert_pre_agent_one_shot_cancel(
+    review: Review, cfg: OneShotConfig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daydream.observability import spans as obs_spans  # noqa: PLC0415
+
+    pre_traces: list[tuple[str, Mapping[str, object]]] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(obs_spans, "record_active_event", lambda name, attrs: pre_traces.append((name, dict(attrs))))
+        mp.setattr(review, "check", lambda: (_ for _ in ()).throw(asyncio.CancelledError()))
+        (pre_cancel_id,) = review.plan("discovery", [("caller.py",)])
+        with pytest.raises(asyncio.CancelledError):
+            await run_one_shot_attempt(
+                cfg, review, review.attempts[pre_cancel_id], instructions="Discover.", prompt="Check.",
+                budget=_budget(), reserves={},
+            )
+    assert [(n, a.get("daydream.stop.code")) for n, a in pre_traces] == [("daydream.stop", "interruption")]
+    rec = review.log[-1]
+    assert isinstance(rec, AttemptRecord)
+    assert rec.stop is not None
+    assert (rec.route, rec.stop.code) == ("one_shot", ReasonCode.INTERRUPTION)
+
+
 async def test_hard_stops_cancellation_and_backend_guards_fail_closed(
     tmp_path: Path, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -854,6 +876,7 @@ async def test_hard_stops_cancellation_and_backend_guards_fail_closed(
         assert isinstance(review.log[-1], AttemptRecord)
         assert review.log[-1].stop is not None
         assert (review.log[-1].stop.code) == ReasonCode.INTERRUPTION
+        await _assert_pre_agent_one_shot_cancel(review, cfg, monkeypatch)
         await _assert_unclean_one_shot_fails_closed(review, cfg, monkeypatch)
         await _assert_one_shot_exception_phase_fails(review, monkeypatch)
         await _assert_tampered_one_shot_fails_closed(review, diff_path, cfg)

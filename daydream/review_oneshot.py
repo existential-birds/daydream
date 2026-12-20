@@ -23,6 +23,7 @@ from daydream.context_fulfillment import FULFILL_WALL_BUDGET_S, fulfill_context_
 from daydream.diff_parser import diff_old_paths
 from daydream.first_message_context import preinlined_claim_blocks
 from daydream.host_tools import HostToolBinding, HostToolFatal
+from daydream.observability.spans import record_stop
 from daydream.repository_paths import path_is_hard_denied
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_precompiled import (
@@ -77,17 +78,11 @@ class PreparedAcceleration:
     one_shot: OneShotConfig | None = None
 
 
-def validate_acceleration(
-    precompiled: Sequence[PrecompiledContextBlock] | None,
-    prior: object,
-    one_shot: object,
-) -> ReviewAcceleration:
+def validate_acceleration(precompiled: Sequence[PrecompiledContextBlock] | None,
+                          prior: object, one_shot: object) -> ReviewAcceleration:
     """Validate all opt-in acceleration inputs before source preparation."""
-    return ReviewAcceleration(
-        precompiled=validate_precompiled_blocks(precompiled),
-        prior=validate_prior_decisions(prior),
-        one_shot=validate_one_shot_config(one_shot),
-    )
+    return ReviewAcceleration(precompiled=validate_precompiled_blocks(precompiled),
+                              prior=validate_prior_decisions(prior), one_shot=validate_one_shot_config(one_shot))
 
 
 def prepare_review_acceleration(  # noqa: PLR0913 -- coordinates frozen precompiled + prior verification once
@@ -226,11 +221,7 @@ def is_one_shot_eligible(
     return False
 
 
-def _hard_stop(
-    stop: StopRecord | None,
-    fatal: HostToolFatal | None,
-    budget: BudgetLedger,
-) -> StopRecord | None:
+def _hard_stop(stop: StopRecord | None, fatal: HostToolFatal | None, budget: BudgetLedger) -> StopRecord | None:
     if stop is not None and stop.code in _HARD_STOP_CODES:
         return stop
     if fatal is not None and (fatal.code in _HARD_FATAL_CODES or not fatal.preacceptance):
@@ -328,6 +319,14 @@ async def _run_one_shot_phase(  # noqa: PLR0913 -- mirrors committed-review disp
     return stop
 
 
+def _pre_agent_stop(budget: BudgetLedger, exc: BaseException, *, entered: bool) -> StopRecord:
+    stop = budget.stopped or (
+        budget.stop(ReasonCode.INTERRUPTION) if isinstance(exc, asyncio.CancelledError) else budget.fail(exc))
+    if not entered:
+        record_stop(stop)
+    return stop
+
+
 async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dispatch boundary
     config: OneShotConfig, review: Review, attempt: Attempt, *, instructions: str, prompt: str,
     budget: BudgetLedger, reserves: Mapping[str, float],
@@ -348,22 +347,24 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
     binding, _ = review.open(attempt.attempt_id, budget=budget, reserves=reserves, incremental=False)
     binding.configure_schema(schema)
     stop: StopRecord | None = None
+    phase_entered = False
     try:
         try:
             await anyio.to_thread.run_sync(review.check)
         except SanctionedInputUnavailable as exc:
             raise binding.fail(HostToolFatal(
                 "Captured review input is unavailable", code="input_unavailable", preacceptance=True)) from exc
+        phase_entered = True
         stop = await _run_one_shot_phase(
             active_backend, review, attempt, instructions=instructions, prompt=prompt,
             budget=budget, schema=schema, binding=binding, recorded_system_prompt=recorded_system_prompt)
-    except asyncio.CancelledError:
-        stop = budget.stopped or budget.stop(ReasonCode.INTERRUPTION)
+    except asyncio.CancelledError as exc:
+        stop = _pre_agent_stop(budget, exc, entered=phase_entered)
         review.close(attempt.attempt_id)
         review.finish(attempt.attempt_id, stop, settled=False, allocation=budget.limit, route="one_shot")
         raise
     except Exception as exc:  # noqa: BLE001 -- preserve fatal host stops from pre-scope input check
-        stop = budget.stopped or budget.fail(exc)
+        stop = _pre_agent_stop(budget, exc, entered=phase_entered)
     finally:
         escalation_reason = active_backend.take_escalation_reason(binding)
         if owned:

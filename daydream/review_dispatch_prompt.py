@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import TYPE_CHECKING
 
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from pydantic import JsonValue
 
     from daydream.host_tool_state import JsonObject
+    from daydream.host_tools import HostToolBinding
     from daydream.review_admission import Attempt
     from daydream.review_capacity import DispatchSpec
     from daydream.review_engine import Review
@@ -67,23 +69,42 @@ def refuse_unstarted(review: Review, attempt_id: str, budget: BudgetLedger, code
     review.finish(attempt_id, stop, settled=False, allocation=budget.limit, route=route)
 
 
-def cancel_unlogged(review: Review, attempt_id: str, dispatch: DispatchSpec) -> None:
+def open_multi_binding(
+    review: Review, attempt_id: str, budget: BudgetLedger, dispatch: DispatchSpec, token: str, *, incremental: bool,
+) -> tuple[HostToolBinding, JsonObject]:
+    """Open *attempt_id* with *budget* and wire its retry_context token prompt."""
+    binding, schema = review.open(attempt_id, budget=budget, reserves=dispatch.reserves, incremental=incremental)
+    binding.retry_context = lambda: (f"\n{token} Admitted by earlier attempts of this work: "
+                                     f"{instruction_json(review.admitted(attempt_id))}\n")
+    return binding, schema
+
+
+def cancel_unlogged(review: Review, attempt_id: str, dispatch: DispatchSpec, *, route: str | None = None) -> None:
     """Record an interruption stop on *attempt_id* if cancellation hit before logging."""
     if not any(isinstance(e, AttemptRecord) and e.attempt_id == attempt_id for e in review.log):
         attempt = review.attempts[attempt_id]
         budget = dispatch.budget or dispatch.parent.carve(f"committed:{attempt.kind}", limit=dispatch.allocation)
-        refuse_unstarted(review, attempt_id, budget, ReasonCode.INTERRUPTION)
+        refuse_unstarted(review, attempt_id, budget, ReasonCode.INTERRUPTION, route=route)
+
+
+def pre_agent_stop(budget: BudgetLedger, exc: BaseException, *, entered: bool) -> StopRecord:
+    """Record a stop for *exc* on *budget* and emit ``daydream.stop`` when *entered* is False."""
+    stop = budget.stopped or (
+        budget.stop(ReasonCode.INTERRUPTION) if isinstance(exc, asyncio.CancelledError) else budget.fail(exc))
+    if not entered:
+        record_stop(stop)
+    return stop
 
 
 def refuse_if_expired(review: Review, attempt_id: str, dispatch: DispatchSpec,
-                      *, on_skip: Callable[[], None] | None = None) -> bool:
+                      *, route: str | None = None, on_skip: Callable[[], None] | None = None) -> bool:
     """Refuse *attempt_id* without starting work if its ledger is wall- or tool-exhausted."""
     limit = None if dispatch.budget is not None else dispatch.allocation
     if (code := exhausted_code(dispatch.budget or dispatch.parent, limit=limit)) is None:
         return False
     attempt = review.attempts[attempt_id]
     budget = dispatch.budget or dispatch.parent.carve(f"committed:{attempt.kind}", limit=dispatch.allocation)
-    refuse_unstarted(review, attempt_id, budget, code)
+    refuse_unstarted(review, attempt_id, budget, code, route=route)
     if on_skip is not None:
         on_skip()
     return True
