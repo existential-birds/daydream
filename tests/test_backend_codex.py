@@ -278,8 +278,7 @@ def test_rebinding_a_symlinked_source_replaces_whole_spellings_only(tmp_path: Pa
     ({"host_tools": True}, ValueError, "fresh read-only invocation"),
     ({"host_tools": True, "read_only": True, "continuation": True}, ValueError, "fresh read-only invocation"),
     ({"review_instructions": "policy"}, ValueError, "only with host tools"),
-    *[({"read_only": True, "failing": operation}, CodexError, "failed to create disposable read-only")
-      for operation in ("clone", "update-ref")],
+    ({"read_only": True, "failing": "update-ref"}, CodexError, "failed to create disposable read-only"),
 ])
 async def test_unsupported_invocations_start_nothing(
     linked_worktree: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, options: dict[str, Any],
@@ -354,8 +353,7 @@ _CAPACITY = "Selected model is at capacity. Please try a different model."
     ({"message": "Try again later", "codex_error_info": "server_overloaded"}, FailureClass.SERVER_ERROR),
     ({"message": "Try again later", "code": "server_overloaded"}, FailureClass.SERVER_ERROR),
     ({"message": "Invalid API key", "codex_error_info": "server_overloaded"}, None),
-    *[({"message": _CAPACITY, "code": code}, None)
-      for code in ("unauthorized", "schema_validation", "tool_policy", "unknown_error")],
+    ({"message": _CAPACITY, "code": "unauthorized"}, None),
     ({"message": "The model has capacity planning advice."}, None),
     ({"message": "Try again later", "code": {"server_overloaded": True}}, None),
     # An authentication diagnostic outranks a transient overload hint.

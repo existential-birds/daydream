@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
 import pytest
@@ -182,11 +182,11 @@ def test_claim_brief_evidence_sides_and_cross_batch_edges() -> None:
     triage_state = tri.build_claim_triage_state(c_new.model_dump(), cited_diff="+x=1")
     assert "evidence_refs" not in triage_state
     pair_state, _ = tri.duplicate_pair_item(c_new, c_fallback)
-    assert isinstance(pair_state, dict)
-    assert (pair_state["claim_a"]["evidence_sides"], pair_state["claim_b"]["evidence_sides"]) == (["new"], ["old"])
+    pair = cast("dict[str, Any]", pair_state)
+    assert (pair["claim_a"]["evidence_sides"], pair["claim_b"]["evidence_sides"]) == (["new"], ["old"])
     empty_state, _ = tri.duplicate_pair_item(c_empty, c_new)
-    assert isinstance(empty_state, dict)
-    assert "evidence_sides" not in empty_state["claim_a"]
+    empty = cast("dict[str, Any]", empty_state)
+    assert "evidence_sides" not in empty["claim_a"]
     # Hunk-split a.py appears in batches 0 and 1; co-located a.py->b.py (both in batch 0 & 1) and self-edge omitted,
     # while true cross-batch edge a.py -> c.py (batch 2) is preserved once per pair without duplicates.
     edges = tri.find_cross_batch_edges(

@@ -78,14 +78,6 @@ class ScriptedBackend:
     def call_count(self) -> int:
         return len(self.calls)
 
-    @property
-    def prompts(self) -> list[str]:
-        return [call["prompt"] for call in self.calls]
-
-    @property
-    def read_only_calls(self) -> list[bool]:
-        return [call["read_only"] for call in self.calls]
-
     capabilities = property(harness_capabilities)
 
     def bind_review_context(self, _original_source: Path) -> dict[str, object]:

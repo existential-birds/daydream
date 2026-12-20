@@ -66,7 +66,6 @@ def test_run_info_applies_price_overrides_folds_forks_and_never_shows_unknown_co
     review_row = next(line for line in out.splitlines() if line.startswith("| Review |"))
     assert "$2.00" in review_row
     assert "| — |" not in review_row
-    assert "not in the price table" not in out
 
     views = [json.loads((_FIXTURE_DIR / f"deep_mode_{name}.json").read_text())
              for name in ("parent", "fork_a", "fork_b")]

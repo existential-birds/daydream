@@ -14,7 +14,6 @@ from unittest.mock import AsyncMock
 from rich.console import Console
 
 import daydream.agent as agent_mod
-from daydream.deep.review_state import DeepRun, ReviewInput
 from daydream.observability.spans import step_scope
 from daydream.repo_config import RepoConfig
 from daydream.review_profile import ResolvedProfile, build_default_profile
@@ -26,6 +25,7 @@ if TYPE_CHECKING:
 
     import pytest
 
+    from daydream.deep.review_state import DeepRun
     from daydream.workspace import WorkContext
 
 PASSING_TEST_COMMAND = f"{sys.executable} -c pass"
@@ -50,14 +50,6 @@ def make_session(work: WorkContext, *, spec: RunSpec | None = None, repo: RepoCo
     return RunSession(spec=spec, repo=repo, work=work, target=target or GitHubTarget(), artifacts=None,
                       profile=ResolvedProfile(build_default_profile(), "default"),
                       backends=BackendPool(ModelPolicy(spec.models, repo)))
-
-
-def make_deep_run(session: RunSession) -> DeepRun:
-    """A loop run over an empty frozen diff in the checkout's ``.daydream/deep``."""
-    (dd := session.work.repo / ".daydream" / "deep").mkdir(parents=True, exist_ok=True)
-    (diff_path := dd.parent / "diff.patch").write_text("")
-    review = ReviewInput(mode="loop", snapshot_diff="", diff_path=diff_path, changed_files=(), dd=dd)
-    return DeepRun(session=session, input=review)
 
 
 def install_review_probe(

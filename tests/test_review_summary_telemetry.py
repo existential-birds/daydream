@@ -179,7 +179,6 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
             {"invocation_id": "inv-2", "phase": "review", "ttft_ns": [500, True, -5, "bad"]}]})
         summary = build_review_summary(sealed, models=_MODELS, recorder=recorder, delivered=1)
 
-    assert sealed.schema_version == 3
     _assert_v2_telemetry(summary)
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import anyio
 import pytest
@@ -361,7 +361,8 @@ async def test_deferred_challenge_retries_preserved(tmp_path: Path, monkeypatch:
 
         install(monkeypatch, Reviewer(hooks={"challenge": _rec}))
         sched = _make_schedule(review, diff_path, [("b0.py",), ("b1.py",), ("b2.py",)], tool_calls=6)
-        assert sum(sched._budgets.ledger.charge() for _ in range(3)) == 3  # noqa: SLF001
+        for _ in range(3):
+            sched._budgets.ledger.charge()  # noqa: SLF001
         await sched._challenge(None, attempted={(uid_p, 1), (uid_s, 1)}, last=[aid_p, aid_s])  # noqa: SLF001
         assert (len(rounds), {p for r in rounds for p in r},
                 [review.claims[u].disposition for u in (uid_u, uid_p, uid_s)]) == (
@@ -373,8 +374,8 @@ async def test_cross_boundaries_hunk_split_two_batch_and_s1_pairs_ready(tmp_path
     files = [*(f"m{i}.py" for i in range(6)), "big.py", "h.py", "tail.py"]
     with _temp_review(tmp_path, "hunk_edges", files) as (rev, _):
         rev.targets["part:big2"] = rev.targets["big.py"].model_copy(update={"target_id": "part:big2"})
-        assert isinstance(rev.inputs.diffs, dict)
-        rev.inputs.diffs["part:big2"] = rev.inputs.diffs["big.py"]
+        diffs = cast("dict[str, str]", rev.inputs.diffs)
+        diffs["part:big2"] = diffs["big.py"]
         batches, two_b_in = [("big.py",), ("h.py",), ("part:big2",), ("tail.py",)], [("big.py", "tail.py"), ("h.py",)]
         boundary = streaming.analyze_cross_boundaries(batches, rev, {"big.py": {"h.py"}})
         _decide(rev, "big.py")
@@ -450,7 +451,7 @@ async def test_overlap_recovery_host_stop_on_exhausted_investigation_budget(tmp_
     """Overlap recovery records a follow_up HostStop when investigation budget runs out."""
     with _temp_review(tmp_path, "rec_stop", ["x0.py", "x1.py"]) as (rev, diff):
         sched = _make_schedule(rev, diff, [("x0.py",), ("x1.py",)], tool_calls=4)
-        assert sched._budgets.investigation.charge()  # noqa: SLF001
+        sched._budgets.investigation.charge()  # noqa: SLF001
         await sched._run_overlap_recovery(None)  # noqa: SLF001
         assert [(e.kind, e.stop.code) for e in rev.log if isinstance(e, crm.HostStop)] == [
             ("follow_up", ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION)]

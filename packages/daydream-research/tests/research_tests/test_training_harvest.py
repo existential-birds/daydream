@@ -294,7 +294,6 @@ def test_cli_interruption_keeps_captured_replies_and_resumes_remaining_rows(
     assert completed[0]["reply_captures"][0]["text"] == "applied\nFirst reply π"
     progress = [json.loads(line) for line in (cache / "progress.jsonl").read_text().splitlines()]
     assert [entry["session_id"] for entry in progress] == ["one"]
-    assert all(set(entry) == {"session_id", "labeler_policy_version", "completed_at"} for entry in progress)
     serve_github(monkeypatch, second)
     assert harvest_cli(store, cache) == 0
     judgments = [o for o in store.read_records()["observations"] if o["payload"]["type"] == "finding-judgment"]

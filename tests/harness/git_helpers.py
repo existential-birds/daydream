@@ -86,13 +86,6 @@ def bare_remote(path: Path) -> Path:
     return path
 
 
-def tracked_source_state(repo: Path) -> dict[str, object]:
-    """Everything a review run must never mutate in the source checkout."""
-    return {"head": git(repo, "rev-parse", "HEAD"), "refs": git(repo, "show-ref"),
-            "index": git(repo, "ls-files", "--stage"), "diff": git(repo, "diff", "--binary", "HEAD"),
-            "bytes": {name: (repo / name).read_bytes() for name in git(repo, "ls-files").splitlines()}}
-
-
 type TreeEntry = tuple[str, int, str | None]
 
 

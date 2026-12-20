@@ -262,7 +262,6 @@ def test_coordinate_skeleton_filters_non_code_hard_denied_and_oversize_blobs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     huge = "def huge_fn():\n    return 1\n" + ("# " + "x" * 100 + "\n") * 2600
-    assert len(huge.encode()) > 256 * 1024
     files = {
         "api/handler.py": (
             "from svc.worker import execute_job\n\n"

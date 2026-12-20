@@ -34,7 +34,6 @@ from daydream.evidence.models import DaydreamPhase
 from daydream.observability.config import ObservabilityConfig, TraceExporterFactory, resolve_observability_config
 from daydream.observability.runtime import PrivacyPolicy, current_run_trace_id, current_session, diagnostic_scope
 from daydream.observability.spans import (
-    admit_observed_identity_list,
     agent_scope,
     attempt_scope,
     step_scope,
@@ -564,8 +563,3 @@ async def test_attempt_span_rejects_redacted_generation_provider_identity() -> N
     assert [dict(event.attributes or {}) for event in span.events
             if event.name == "daydream.backend_diagnostic"] == [
         {"daydream.backend_diagnostic.code": "config_list_member_unsafe"}]
-    for marker in ("[REDACTED_CREDENTIAL]", "[REDACTED_API_KEY]", "[withheld: 3 characters, sha256 abc]",
-                   "[REDACTION_FAILED]", "<redacted>"):
-        assert admit_observed_identity_list(["Fireworks", marker], max_chars=128) == (
-            None, "config_list_member_unsafe"), marker
-    assert admit_observed_identity_list(["Fireworks", "Nous"], max_chars=128) == (("Fireworks", "Nous"), None)

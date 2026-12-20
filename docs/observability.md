@@ -195,8 +195,7 @@ failures never change retry decisions.
 [Span construction](../daydream/observability/spans.py),
 [evidence and billing](../daydream/evidence/), and
 [wire contract tests](../tests/test_observability_otlp_wire.py) own exact fields.
-[Semantic convention fixtures](../tests/fixtures/observability_contract/) pin
-external compatibility. Vendor attributes are added to copies of shared spans.
+Vendor attributes are added to copies of shared spans.
 Transport activity, model progress, tool execution, and semantic coverage remain
 distinct. Never infer provider root causes or missing tools from absent telemetry.
 
