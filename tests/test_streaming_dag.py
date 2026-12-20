@@ -46,10 +46,12 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
     from pathlib import Path
 
+    from daydream.agent_stream import AgentOutcome
     from daydream.backends import Backend
     from daydream.review_admission import Attempt
     from daydream.review_capacity import DispatchSpec
     from daydream.review_engine import Review
+    from daydream.review_oneshot import OneShotOutcome
     from daydream.review_profile import ResolvedProfile
     from daydream.review_result import JsonObject
 
@@ -798,14 +800,21 @@ async def _assert_post_escalation_expiry(
     review: Review, diff_path: Path, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch,
     *, spend_calls: bool = False,
 ) -> None:
-    cfg = OneShotConfig(
-        endpoint_url="https://api.example.com/v1", model="m",
-        transport=httpx.MockTransport(lambda _req: httpx.Response(503, json={"error": "down"})),
-    )
+    from daydream.backends.openai_compat import OneShotHttpBackend  # noqa: PLC0415
+
+    http_calls = [0]
+
+    def _503(_req: httpx.Request) -> httpx.Response:
+        http_calls[0] += 1
+        return httpx.Response(503, json={"error": "down"})
+
+    cfg = OneShotConfig(endpoint_url="https://api.example.com/v1", model="m", api_key="sk-test-secret-123456",
+                        transport=httpx.MockTransport(_503))
     sched = _make_schedule(review, diff_path, [], tool_calls=10)
     object.__setattr__(sched.plan.prepared, "one_shot", cfg)
     seen_scopes, first_msg_ids = list[object](), list[str]()
-    orig_first = sched._first_message  # noqa: SLF001
+    orig_first, orig_run = sched._first_message, agent.run_agent  # noqa: SLF001
+    orig_fallback = review_oneshot.plan_one_shot_fallback
 
     async def _track_first_message(
         attempt: Attempt, token: str, *, supply: bool, incremental: bool,
@@ -815,35 +824,38 @@ async def _assert_post_escalation_expiry(
         return await orig_first(attempt, token, supply=supply, incremental=incremental,
                                 backend=backend, preinlined=preinlined)
 
-    async def _track_run_agent(*_a: object, **kw: object) -> Completed:
+    async def _track_run_agent(bk: Backend, *args: object, **kw: object) -> AgentOutcome | Completed:
         seen_scopes.append(kw.get("review_stage_scope_id"))
+        if isinstance(bk, OneShotHttpBackend):
+            return await orig_run(bk, *args, **kw)  # type: ignore[arg-type]
         return Completed(None, None)
 
-    def _expire_fallback(rev: Review, att: Attempt, _out: object) -> str:
+    def _expire_fallback(rev: Review, att: Attempt, out: OneShotOutcome) -> str | None:
+        cont = orig_fallback(rev, att, out)
+        assert cont is not None
         if spend_calls:
             for _ in range(len(rev.attempts[att.attempt_id].targets or []) + 10):
                 parent_os.charge()
         else:
             fake_clock.advance(31.0)
-        return rev.continue_attempt(att.attempt_id, targets=att.targets)
+        return cont
 
-    monkeypatch.setattr(sched, "_first_message", _track_first_message)
-    monkeypatch.setattr(review_oneshot, "plan_one_shot_fallback", _expire_fallback)
-    monkeypatch.setattr(agent, "run_agent", _track_run_agent)
-    parent_os = BudgetLedger("committed:local", deadline=clock.monotonic() + 30.0, limit=10, start_floor=1)
-    (aid_cont_src,) = review.plan("discovery", [("d.py",)])
-    assert await sched._try_one_shot(review.attempts[aid_cont_src], cap.DispatchSpec(parent_os, {})) is True  # noqa: SLF001
+    with monkeypatch.context() as mp:
+        mp.setattr(sched, "_first_message", _track_first_message)
+        mp.setattr(review_oneshot, "plan_one_shot_fallback", _expire_fallback)
+        mp.setattr(agent, "run_agent", _track_run_agent)
+        parent_os = BudgetLedger("committed:local", deadline=clock.monotonic() + (300.0 if spend_calls else 30.0),
+                                 limit=10, start_floor=1)
+        (aid_cont_src,) = review.plan("discovery", [("d.py",)])
+        assert await sched._try_one_shot(review.attempts[aid_cont_src], cap.DispatchSpec(parent_os, {})) is True  # noqa: SLF001
     cont_id = sched._resolved(aid_cont_src)  # noqa: SLF001
     cont_rec = next(e for e in review.log if isinstance(e, crm.AttemptRecord) and e.attempt_id == cont_id)
     expected_code = ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION if spend_calls else ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
     assert cont_rec.stop is not None
-    assert (cont_rec.stop.code, cont_rec.stop.owner) == (expected_code, "committed:discovery")
-    assert parent_os.stopped is None
-    assert cont_id not in first_msg_ids
-    assert cont_id not in seen_scopes
-    assert cont_id not in sched._round_tokens  # noqa: SLF001
-    assert cont_id not in sched._preinlined  # noqa: SLF001
-    assert cont_id not in sched._queued  # noqa: SLF001
+    assert (http_calls[0] >= 1, cont_rec.stop.code, cont_rec.stop.owner, parent_os.stopped,
+            cont_id in first_msg_ids, cont_id in seen_scopes, cont_id in sched._round_tokens,  # noqa: SLF001
+            cont_id in sched._preinlined, cont_id in sched._queued) == (  # noqa: SLF001
+        True, expected_code, "committed:discovery", None, False, False, False, False, False)
 
 
 async def _assert_tool_exhausted_refusals(
@@ -957,31 +969,32 @@ async def test_expired_ledger_refusals_and_cross_preplan_guard(
             counts[2] += 1
             return Completed(None, None)
 
-        monkeypatch.setattr(sched, "_try_one_shot", _count_one_shot)
-        monkeypatch.setattr(sched, "_first_message", _count_first_message)
-        monkeypatch.setattr(agent, "run_agent", _count_run_agent)
         monkeypatch.setattr(obs_spans, "record_active_event", lambda name, attrs: traces.append((name, dict(attrs))))
         rec = make_recorder(tmp_path / "rec_expired")
         async with rec:
-            parent_local = sched._budgets.local  # noqa: SLF001
-            fake_clock.advance(200.0)
-            assert await sched._dispatch_cross([("a.py",), ("b.py",)], rec, overlap=True) is False  # noqa: SLF001
-            assert not any(isinstance(e, crm.HostStop) for e in review.log)
-            assert await sched._dispatch_cross([("a.py",), ("b.py",)], rec, overlap=False) is False  # noqa: SLF001
-            assert [(e.kind, e.stop.code) for e in review.log if isinstance(e, crm.HostStop)] == [
-                ("cross_assignment", ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)]
-            (aid_pre,) = review.plan("discovery", [("a.py",)])
-            await sched._slot_dispatch(sched._gate.priority_slot(sched.backends["discovery"]),  # noqa: SLF001
-                                       aid_pre, cap.DispatchSpec(parent_local, {}))
-            assert parent_local.stopped is None
-            rec_pre = next(e for e in review.log if isinstance(e, crm.AttemptRecord) and e.attempt_id == aid_pre)
-            assert rec_pre.stop is not None
-            assert (rec_pre.stop.code, rec_pre.stop.owner) == (
-                ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:discovery")
-            await _assert_wait_and_batch_skip_expiry(sched, review, fake_clock)
-            assert counts == [0, 0, 0]
-            assert [(n, a.get("daydream.stop.code")) for n, a in traces] == [
-                ("daydream.stop", "host_wall_budget_exhaustion")] * 4
+            with monkeypatch.context() as mp:
+                mp.setattr(sched, "_try_one_shot", _count_one_shot)
+                mp.setattr(sched, "_first_message", _count_first_message)
+                mp.setattr(agent, "run_agent", _count_run_agent)
+                parent_local = sched._budgets.local  # noqa: SLF001
+                fake_clock.advance(200.0)
+                assert await sched._dispatch_cross([("a.py",), ("b.py",)], rec, overlap=True) is False  # noqa: SLF001
+                assert not any(isinstance(e, crm.HostStop) for e in review.log)
+                assert await sched._dispatch_cross([("a.py",), ("b.py",)], rec, overlap=False) is False  # noqa: SLF001
+                assert [(e.kind, e.stop.code) for e in review.log if isinstance(e, crm.HostStop)] == [
+                    ("cross_assignment", ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)]
+                (aid_pre,) = review.plan("discovery", [("a.py",)])
+                await sched._slot_dispatch(sched._gate.priority_slot(sched.backends["discovery"]),  # noqa: SLF001
+                                           aid_pre, cap.DispatchSpec(parent_local, {}))
+                assert parent_local.stopped is None
+                rec_pre = next(e for e in review.log if isinstance(e, crm.AttemptRecord) and e.attempt_id == aid_pre)
+                assert rec_pre.stop is not None
+                assert (rec_pre.stop.code, rec_pre.stop.owner) == (
+                    ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:discovery")
+                await _assert_wait_and_batch_skip_expiry(sched, review, fake_clock)
+                assert counts == [0, 0, 0]
+                assert [(n, a.get("daydream.stop.code")) for n, a in traces] == [
+                    ("daydream.stop", "host_wall_budget_exhaustion")] * 4
             await _assert_post_escalation_expiry(review, diff_path, fake_clock, monkeypatch)
             await _assert_post_escalation_expiry(review, diff_path, fake_clock, monkeypatch, spend_calls=True)
             assert [(n, a.get("daydream.stop.code")) for n, a in traces[4:]] == [
