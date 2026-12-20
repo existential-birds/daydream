@@ -44,12 +44,7 @@ _ASSIGNMENT_PROFILE_KEYS = (
 
 def exhausted_code(ledger: BudgetLedger, *, limit: int | None = None) -> ReasonCode | None:
     """Return wall or tool-budget exhaustion when *ledger* cannot fund another attempt."""
-    if ledger.expired():
-        return ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
-    rem = ledger.remaining_tool_calls
-    avail = limit if rem is None else rem if limit is None else min(rem, limit)
-    floor = max(1, ledger.start_floor)
-    return ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION if avail is not None and avail < floor else None
+    return ledger.refusal_code(ledger.remaining_tool_calls, limit=limit)
 
 
 def exhausted_stop(budget: BudgetLedger) -> StopRecord | None:

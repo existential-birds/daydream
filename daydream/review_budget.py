@@ -223,7 +223,6 @@ class BudgetLedger:
         while ledger is not None:
             yield ledger
             ledger = ledger.parent
-
     def _set_reserved(self, new_reserved: int) -> None:
         delta = new_reserved - self.reserve.own
         if not delta:
@@ -239,12 +238,10 @@ class BudgetLedger:
         if (spendable := self._spendable()) is not None:
             target = min(target, spendable)
         self._set_reserved(target)
-
     def _spendable(self, *, refund: int = 0) -> int | None:
         amount, own = min(max(0, refund), self.charged), self.reserve.own
         return min((max(0, ledger.limit - (ledger.charged - amount) - (ledger.reserve.subtree - own))
                     for ledger in self._chain() if ledger.limit is not None), default=None)
-
     def _child(self, owner: str, *, limit: int | None, limit_owner: BudgetLedger | None,
                deadline: float | None = None, start_floor: int | None = None) -> BudgetLedger:
         own_deadline = deadline is not None and (self.deadline is None or deadline <= self.deadline)
@@ -320,7 +317,6 @@ class BudgetLedger:
             if sibling.limit is None or cap < sibling.limit:
                 sibling.limit, sibling.limit_owner = cap, sibling
             return self._child(owner, limit=alloc, limit_owner=None)
-
     def cap_remaining(self, max_remaining: int) -> None:
         """Tighten an unpooled ledger's limit so at most *max_remaining* calls remain."""
         with self.reserve.lock:
@@ -331,7 +327,6 @@ class BudgetLedger:
     def remaining_tool_calls(self) -> int | None:
         with self.reserve.lock:
             return self._spendable()
-
     def remaining_after_refund(self, refund: int) -> int | None:
         """Spendable tool calls once *refund* pending charges on this ledger are restored."""
         with self.reserve.lock:
@@ -340,7 +335,12 @@ class BudgetLedger:
         return None if self.deadline is None else max(0.0, self.deadline - clock.monotonic())
     def expired(self) -> bool:
         return self.deadline is not None and clock.monotonic() >= self.deadline
-
+    def refusal_code(self, remaining: int | None, *, limit: int | None = None) -> ReasonCode | None:
+        """Return wall or tool-budget exhaustion when *remaining* (capped by *limit*) is below ``start_floor``."""
+        if self.expired():
+            return ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
+        avail = limit if remaining is None else remaining if limit is None else min(remaining, limit)
+        return ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION if avail is not None and avail < self.start_floor else None
     def admit_start(self, *, terminal: bool = False, protect_last: bool = False) -> ChargeResult:
         """Atomically check spendable balance and charge one start, distinguishing protection from exhaustion."""
         with self.reserve.lock:
@@ -359,7 +359,6 @@ class BudgetLedger:
         with self.reserve.lock:
             self.attempts += 1
             return self.charged
-
     def refund_held_terminal(self) -> bool:
         """Atomically refund a rejected protected last submission once and restore its reservation."""
         with self.reserve.lock:

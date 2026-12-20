@@ -1067,8 +1067,12 @@ async def test_cancel_unlogged_unbounded_multi_budget_and_concurrent_summary_fai
         assert rec_c.stop is not None
         assert (rec_c.stop.code, rec_c.stop.owner) == (ReasonCode.INTERRUPTION, "committed:discovery")
         assert [(n, a.get("daydream.stop.code")) for n, a in traces] == [("daydream.stop", "interruption")]
-        zero_floor = BudgetLedger("committed:local", deadline=clock.monotonic() + 60.0, limit=0)
-        assert dp.exhausted_code(zero_floor) == ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION
+        dl = clock.monotonic() + 60.0
+        assert (
+            dp.exhausted_code(BudgetLedger("committed:local", deadline=dl, limit=0)),
+            dp.exhausted_code(BudgetLedger("committed:local", deadline=dl, limit=0, start_floor=1)),
+            dp.exhausted_code(BudgetLedger("committed:local", deadline=dl, limit=None, start_floor=1), limit=0),
+        ) == (None, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION)
 
         unbounded = BudgetLedger("committed:local", deadline=clock.monotonic() + 60.0, limit=None)
         child = cap.multi_budget(review.attempts[aid_c], "discovery", cap.DispatchSpec(unbounded, {}), sched.system1)

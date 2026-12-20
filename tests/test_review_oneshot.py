@@ -1911,16 +1911,25 @@ async def test_one_shot_escalation_reason_classification(tmp_path: Path) -> None
 async def test_one_shot_attempt_reports_backend_escalation_reason(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from dataclasses import replace  # noqa: PLC0415
+
     from daydream import agent, review_oneshot  # noqa: PLC0415
     from daydream.agent_stream import Completed  # noqa: PLC0415
+    from daydream.review_admission import Attempt  # noqa: PLC0415
 
     assert "supports_one_shot_kind" in review_oneshot.__all__
     review, _ = _make_review(tmp_path)
     (attempt_id,) = review.plan("discovery", [("api.py", "caller.py")])
     no_disc = OneShotConfig(endpoint_url="https://api.example.com/v1", model="m", discovery=False)
+    yes_cfg = _config(httpx.MockTransport(lambda _r: httpx.Response(200)))
     assert review_oneshot.supports_one_shot_kind(no_disc, review.attempts[attempt_id]) is False
-    assert review_oneshot.supports_one_shot_kind(_config(httpx.MockTransport(lambda _r: httpx.Response(200))),
-                                                 review.attempts[attempt_id]) is True
+    assert review_oneshot.supports_one_shot_kind(yes_cfg, review.attempts[attempt_id]) is True
+    chal = Attempt(attempt_id="chal-test", kind="challenge", targets=(), claims={"c1": 1})
+    no_chal = OneShotConfig(endpoint_url="https://api.example.com/v1", model="m", challenge=False)
+    assert review_oneshot.supports_one_shot_kind(yes_cfg, chal) is True
+    assert review_oneshot.supports_one_shot_kind(no_chal, chal) is False
+    assert review_oneshot.supports_one_shot_kind(yes_cfg, replace(chal, claims={})) is False
+    assert review_oneshot.supports_one_shot_kind(yes_cfg, replace(chal, kind="follow_up")) is False
     cfg = _config(httpx.MockTransport(lambda _req: httpx.Response(429, json={"error": "rate limit"})))
     rec = make_recorder(tmp_path / "rec_429_unaccepted")
     async with rec:
