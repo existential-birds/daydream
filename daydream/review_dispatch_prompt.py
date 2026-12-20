@@ -77,10 +77,11 @@ def refuse_unstarted(review: Review, attempt_id: str, budget: BudgetLedger, code
 def cancel_unlogged(review: Review, attempt_id: str, dispatch: DispatchSpec) -> None:
     """Record an interruption stop on *attempt_id* if cancellation hit before logging."""
     if not any(isinstance(e, AttemptRecord) and e.attempt_id == attempt_id for e in review.log):
-        stop = (dispatch.budget or dispatch.parent).stop(ReasonCode.INTERRUPTION)
+        attempt = review.attempts[attempt_id]
+        budget = dispatch.budget or dispatch.parent.carve(f"committed:{attempt.kind}", limit=dispatch.allocation)
+        stop = budget.stop(ReasonCode.INTERRUPTION)
         review.close(attempt_id)
-        alloc = dispatch.budget.limit if dispatch.budget is not None else dispatch.allocation
-        review.finish(attempt_id, stop, settled=False, allocation=alloc)
+        review.finish(attempt_id, stop, settled=False, allocation=budget.limit)
 
 
 def refuse_if_expired(review: Review, attempt_id: str, dispatch: DispatchSpec,

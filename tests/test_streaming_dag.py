@@ -14,6 +14,7 @@ from daydream import (
     clock,
     committed_review_model as crm,
     review_capacity as cap,
+    review_dispatch_prompt as dp,
     review_oneshot,
     review_streaming as streaming,
     system1_triage as s1t,
@@ -853,8 +854,10 @@ async def _assert_mid_await_expiries(
     (aid_os,) = review.plan("discovery", [("d.py",)])
     led_os = BudgetLedger("committed:local", deadline=clock.monotonic() + 30.0, limit=10, start_floor=1)
     assert await sched._try_one_shot(review.attempts[aid_os], cap.DispatchSpec(led_os, {})) is True  # noqa: SLF001
-    assert (called, next(e for e in review.log if isinstance(e, crm.AttemptRecord)
-                          and e.attempt_id == aid_os).stop) is not None
+    assert called == [0, 0]
+    rec_os = next(e for e in review.log if isinstance(e, crm.AttemptRecord) and e.attempt_id == aid_os)
+    assert rec_os.stop is not None
+    assert rec_os.stop.code == ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
 
     monkeypatch.setattr(review, "check", lambda: fake_clock.advance(40.0))
     (aid_chk,) = review.plan("discovery", [("a.py",)])
@@ -942,6 +945,7 @@ async def _run_enrichment_phase_stops(
         StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="committed:risk"),
         StopRecord(code=ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="committed:confidence"),
         None,  # unaccepted enrichment -> MISSING_OUTPUT
+        "unclean_conf",
         HostToolFatal("expired", code="deadline_expired", preacceptance=False),
         RuntimeError("boom"),
     ])
@@ -951,6 +955,9 @@ async def _run_enrichment_phase_stops(
     await enr._judge(enr._risk_judge())  # noqa: SLF001
     await enr._confidence()  # noqa: SLF001
     await enr._judge(enr._risk_judge())  # noqa: SLF001
+    conf_unclean = await enr._confidence()  # noqa: SLF001
+    assert conf_unclean is not None
+    assert conf_unclean.kind == "unscored"
     await enr._judge(enr._risk_judge())  # noqa: SLF001
     await enr._confidence()  # noqa: SLF001
 
@@ -974,10 +981,12 @@ async def test_committed_review_phase_scope_records_stop_outcomes(
             nxt = outcomes.pop(0)
             if isinstance(nxt, BaseException):
                 raise nxt
-            if nxt == "unclean":
+            if nxt in ("unclean", "unclean_conf"):
                 binding = cast("HostToolBinding", kw["host_tools"])
-                payload = {"targets": [{"target_id": "d.py", "status": "reviewed",
-                                        "reason": "Checked.", "evidence_refs": []}], "claims": []}
+                payload: dict[str, object] = (
+                    {"score": 2} if nxt == "unclean_conf" else
+                    {"targets": [{"target_id": "d.py", "status": "reviewed",
+                                  "reason": "Checked.", "evidence_refs": []}], "claims": []})
                 async with binding.attempt(HostToolEndpoint):
                     binding.admit("c1", "structured_output", payload, terminal=True)
                     binding.submit("c1", payload)
@@ -1012,6 +1021,48 @@ async def test_committed_review_phase_scope_records_stop_outcomes(
             ("committed-risk", "timed_out", "timed_out"),
             ("committed-confidence", "failed", "domain_failure"),
             ("committed-risk", "failed", "domain_failure"),
+            ("committed-confidence", "failed", "domain_failure"),
             ("committed-risk", "timed_out", "timed_out"),
             ("committed-confidence", "failed", "domain_failure"),
         ]
+
+
+async def test_cancel_unlogged_unbounded_multi_budget_and_concurrent_summary_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """cancel_unlogged keeps parent clean, unbounded multi_budget skips limit check, and failed summary falls back."""
+    with _temp_review(tmp_path, "round3_guards", ["a.py", "b.py"]) as (review, diff):
+        sched = _make_schedule(review, diff, [("a.py",)], tool_calls=12)
+        parent = BudgetLedger("committed:local", deadline=clock.monotonic() + 60.0, limit=10)
+        (aid_c,) = review.plan("discovery", [("a.py",)])
+        dp.cancel_unlogged(review, aid_c, cap.DispatchSpec(parent, {}))
+        rec_c = next(e for e in review.log if isinstance(e, crm.AttemptRecord) and e.attempt_id == aid_c)
+        assert parent.stopped is None
+        assert rec_c.stop is not None
+        assert (rec_c.stop.code, rec_c.stop.owner) == (ReasonCode.INTERRUPTION, "committed:discovery")
+
+        unbounded = BudgetLedger("committed:local", deadline=clock.monotonic() + 60.0, limit=None)
+        child = cap.multi_budget(review.attempts[aid_c], "discovery", cap.DispatchSpec(unbounded, {}), sched.system1)
+        assert (child.limit, child.remaining_tool_calls) == (None, None)
+
+        secret, gate, bk = "sk-secret123456789", cap.CapacityGate(2), sched.backends["discovery"]
+        ready, entered = anyio.Event(), anyio.Event()
+        ready.set()
+        enr = Enrichments(review, sched.backends, {},
+                          BudgetLedger("committed", deadline=clock.monotonic() + 60.0, limit=10),
+                          None, frozenset({"change_summary"}), sched.diff_by_file, {})
+
+        async def _boom() -> tuple[None, int]:
+            entered.set()
+            raise RuntimeError(f"summary error TOKEN={secret} " + "x" * 900)
+
+        monkeypatch.setattr(enr, "run_summary_isolated", _boom)
+        with caplog.at_level("WARNING", logger="daydream.review_streaming"):
+            async with streaming.concurrent_summary(gate, bk, ready, enr, None, enabled=True) as summary:
+                assert summary is not None
+                await entered.wait()
+                assert await summary() is None
+        assert not gate._active  # noqa: SLF001
+        assert secret not in caplog.text
+        assert "REDACTED_ENV_VAR" in caplog.text
+        assert "x" * 600 not in caplog.text

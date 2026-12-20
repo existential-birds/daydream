@@ -321,8 +321,9 @@ class Enrichments:
                     f"{token} {prompts.instruction_json(judge.packet)}\n", phase=judge.phase, output_schema=schema,
                     read_only=True, persist_session=False, budget=budget, host_tools=binding,
                     review_system_instructions=f"{judge.rubric}\n{judge.framing}.\n{HOST_TOKEN_FRAMING_PREFIX}{token}\n"))
-                settled = stop is None and binding.accepted and binding.native_settled
-                stop = stop or (None if settled else budget.stop(ReasonCode.MISSING_OUTPUT))
+                settled = stop is None and binding.accepted and binding.native_settled and binding.cleanup_complete
+                stop = stop or (None if settled else budget.stop(
+                    ReasonCode.BACKEND_FAILURE if binding.accepted else ReasonCode.MISSING_OUTPUT))
             except Exception as exc:  # noqa: BLE001 -- an enrichment never fails the review
                 _log_judge_exception(logger, judge.label, exc)
                 stop, failed = budget.stopped or budget.fail(exc), True

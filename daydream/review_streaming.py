@@ -20,6 +20,7 @@ from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.evidence.lifecycle import maybe_fork
 from daydream.json_utils import canonical_json
 from daydream.prompt_budget import truncate_utf8_to_budget
+from daydream.redaction import redact_structured_text
 from daydream.review_budget import ReasonCode
 from daydream.review_capacity import FINALIZATION_S, MIN_WORK_CALLS, DispatchSpec
 from daydream.review_engine import LARGEST_TOOL_RESULT_BYTES
@@ -404,18 +405,21 @@ async def _run_background_summary(
     gate: cap.CapacityGate, backend: Backend, ready: anyio.Event, enrichments: Enrichments,
     recorder: EvidenceRecorder | None, pending: _PendingSummary,
 ) -> None:
+    acquired = False
     try:
         with pending.wait_scope:
             await gate.acquire_spare(backend, ready)
-            pending.outcome = (None, 0)
-        if pending.outcome is None:
+            acquired = True
+        if not acquired:
             return
         async with maybe_fork(recorder, "committed-summary"):
             pending.outcome = await enrichments.run_summary_isolated()
     except Exception as exc:  # noqa: BLE001 -- an enrichment never fails the review
-        logger.warning("Concurrent review summary failed (%s): %s", type(exc).__name__, exc)
+        pending.outcome = None
+        logger.warning("Concurrent review summary failed (%s): %s", type(exc).__name__,
+                       redact_structured_text(str(exc))[:512])
     finally:
-        if pending.outcome is not None:
+        if acquired:
             gate.release_spare(backend)
         pending.done.set()
 

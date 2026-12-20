@@ -280,9 +280,10 @@ def multi_budget(attempt: Attempt, route: str, dispatch: DispatchSpec, system1: 
         if route == "challenge_fast":
             budget.cap_remaining(system1.fast_challenge_allocation(remaining_calls(budget), MIN_WORK_CALLS))
         return budget
-    base_alloc = remaining_calls(dispatch.parent) if dispatch.allocation is None else dispatch.allocation
-    limit = (system1.fast_challenge_allocation(base_alloc, MIN_WORK_CALLS)
-             if route == "challenge_fast" else dispatch.allocation)
+    limit = dispatch.allocation
+    if route == "challenge_fast":
+        base = remaining_calls(dispatch.parent) if limit is None else limit
+        limit = system1.fast_challenge_allocation(base, MIN_WORK_CALLS)
     return dispatch.parent.carve(f"committed:{attempt.kind}", limit=limit)
 
 

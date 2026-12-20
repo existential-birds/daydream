@@ -324,7 +324,7 @@ async def _run_one_shot_phase(  # noqa: PLR0913 -- mirrors committed-review disp
             stop = agent.stop_of(outcome)
         except Exception as exc:  # noqa: BLE001 -- preserve fatal host stops or fail open to escalation
             stop = budget.stopped or budget.fail(exc)
-        finish_phase_for_stop(scope, _settled_stop(budget, binding, stop))
+        finish_phase_for_stop(scope, stop or _settled_stop(budget, binding, stop))
     return stop
 
 

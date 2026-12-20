@@ -777,6 +777,28 @@ async def _assert_unclean_one_shot_fails_closed(
         False, ReasonCode.BACKEND_FAILURE)
 
 
+async def _assert_one_shot_exception_phase_fails(
+    review: Review, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daydream import agent  # noqa: PLC0415
+
+    (exc_id,) = review.plan("discovery", [("api.py",)])
+    orig_run = agent.run_agent
+
+    async def _raise_run(*_a: object, **_kw: object) -> object:
+        raise RuntimeError("transient transport error")
+
+    monkeypatch.setattr(agent, "run_agent", _raise_run)
+    try:
+        exc_out = await run_one_shot_attempt(
+            _config(httpx.MockTransport(lambda _req: _chat_response({"targets": [], "claims": []}))),
+            review, review.attempts[exc_id], instructions="Discover.", prompt="Check.",
+            budget=_budget(), reserves={})
+    finally:
+        monkeypatch.setattr(agent, "run_agent", orig_run)
+    assert (exc_out.settled, exc_out.escalate, exc_out.stop) == (False, True, None)
+
+
 async def test_hard_stops_cancellation_and_backend_guards_fail_closed(
     tmp_path: Path, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -828,6 +850,7 @@ async def test_hard_stops_cancellation_and_backend_guards_fail_closed(
         assert review.log[-1].stop is not None
         assert (review.log[-1].stop.code) == ReasonCode.INTERRUPTION
         await _assert_unclean_one_shot_fails_closed(review, cfg, monkeypatch)
+        await _assert_one_shot_exception_phase_fails(review, monkeypatch)
         await _assert_tampered_one_shot_fails_closed(review, diff_path, cfg)
     ends = [(ev["status"], ev["reason_code"])
             for ev in read_trajectory(rec.path)["extra"]["phase_events"] if ev["event"] == "phase_end"]
@@ -836,6 +859,7 @@ async def test_hard_stops_cancellation_and_backend_guards_fail_closed(
         ("failed", "domain_failure"),
         ("timed_out", "timed_out"),
         ("cancelled", "cancelled"),
+        ("failed", "domain_failure"),
         ("failed", "domain_failure"),
         ("failed", "domain_failure"),
     ]
