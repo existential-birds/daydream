@@ -26,9 +26,11 @@ Reuse fitting owners, validators and fixtures; consolidate duplicate logic and
 remove superseded code as part of implementation. Add an abstraction only when it
 simplifies callers or enforces a distinct contract.
 
-Before committing or requesting review, inspect the full base-to-head PR diff,
-including tests, docs and support files. Remove redundant plumbing, repeated setup
-and duplicated prose while preserving independent behavior and failure-path proof.
+Before committing or requesting review, check the
+[issue and pull request sizing policy](CONTRIBUTING.md#issue-and-pull-request-sizing)
+and inspect the full base-to-head PR diff, including tests, docs and support
+files. Remove redundant plumbing, repeated setup and duplicated prose while
+preserving independent behavior and failure-path proof.
 Keep each documented rule in one authoritative home and link to it elsewhere.
 Simplicity is part of completion. PR descriptions should explain final behavior
 and validation, with routine cleanup and implementation history left out of the summary.
