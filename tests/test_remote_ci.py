@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from daydream import remote_ci as rci
+from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.fix.finalize import report_ci
 from daydream.run_spec import FixLoopMode, PinnedPRTarget, PinnedRepo
 from daydream.runner import run
@@ -14,6 +15,7 @@ from tests.harness.git_helpers import bare_remote, git, seed_feature_branch
 from tests.harness.remote_ci import serve_commit_ci, serve_no_ci_policy, virtual_wait
 from tests.harness.specs import make_spec
 from tests.harness.stub_backend import install_stub_backend
+from tests.harness.trajectory import read_trajectory
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -26,6 +28,7 @@ TARGET = rci.RemoteCITarget(base_repository="example/project", base_ref="main", 
                             head_ref="feature/ci", pr_number=42, pr_url="https://github.com/example/project/pull/42",
                             remote="origin", pushed_sha=PUSHED)
 SECRET = "sk-12345678901234567890"
+BUILD = rci.Policy(contexts=(rci.RequiredContext(context="Build"),))
 
 
 def _pull(head: str = PUSHED, /, **overrides: object) -> dict[str, object]:
@@ -88,10 +91,29 @@ def test_observations_keep_the_latest_row_per_identity_and_fail_closed_on_foreig
     assert rci.branch_policy([], None, []) == rci.Policy()
 
 
+@pytest.mark.parametrize(("policy", "poll", "elapsed", "stable", "expected"), [
+    pytest.param(BUILD, _poll(_run("Build", "fail")), 1, 1, "failed", id="required-failure"),
+    pytest.param(BUILD, _poll(_run("Build", "pending")), 119, 9, "pending", id="required-pending"),
+    pytest.param(BUILD, _poll(_run("Build", "pending")), 120, 9, "timed_out", id="pending-at-completion"),
+    pytest.param(BUILD, _poll(), 59, 9, "pending", id="required-not-yet-discovered"),
+    pytest.param(BUILD, _poll(), 60, 9, "missing", id="required-missing-after-discovery"),
+    pytest.param(rci.Policy(), _poll(_run("Advisory")), 1, 1, "pending", id="green-but-unstable"),
+    pytest.param(rci.Policy(), _poll(_run("Advisory")), 1, 2, "passed", id="green-and-stable"),
+    pytest.param(rci.Policy(), _poll(), 60, 2, "no_ci", id="observably-no-ci"),
+    pytest.param(rci.Policy(active_workflows=1), _poll(), 60, 9, "missing", id="active-workflow-never-reported"),
+    pytest.param(rci.Policy(), _poll(head="3" * 40), 60, 9, "missing", id="push-never-became-head"),
+    pytest.param(rci.Policy(), _poll(_run("Advisory"), state="closed"), 1, 9, "superseded", id="closed"),
+    pytest.param(rci.Policy(), _poll(_run("Advisory"),
+                                     base={"ref": "release", "repo": {"full_name": "example/project"}}),
+                 1, 9, "superseded", id="identity-changed"),
+])
+def test_evaluate_classifies_every_terminal_and_waiting_state(
+    policy: rci.Policy, poll: rci.Poll, elapsed: float, stable: int, expected: str,
+) -> None:
+    assert rci.evaluate(TARGET, policy, poll, _timing(elapsed, stable)).status == expected
+
+
 def test_app_pinned_contexts_and_merge_fallback_bind_the_right_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
-    for poll in (_poll(_run("Advisory"), state="closed"),
-                 _poll(_run("Advisory"), base={"ref": "release", "repo": {"full_name": "example/project"}})):
-        assert rci.evaluate(TARGET, rci.Policy(), poll, _timing(1, 9)).status == "superseded"
     pinned = rci.Policy(contexts=(rci.RequiredContext(context="Build", app_id=10),))
     foreign = (_run("Build", app_id=11),
                rci.CIObservation(source="status", context="build", state="pending", raw_state="pending"))
@@ -99,11 +121,18 @@ def test_app_pinned_contexts_and_merge_fallback_bind_the_right_evidence(monkeypa
     assert outcome.evidence is not None
     assert (outcome.status, outcome.evidence.missing, outcome.evidence.advisory) == (
         "missing", ("Build (app 10)",), foreign)
+    unpinned = rci.Policy(contexts=(rci.RequiredContext(context="BUILD"),))
+    assert rci.evaluate(TARGET, unpinned, _poll(*foreign), _timing(60)).status == "pending", "statuses match casefolded"
+    merged = rci.evaluate(TARGET, pinned, _poll(merge=(_run("Build"),), merge_commit_sha=MERGE), _timing(1))
+    head_wins = rci.evaluate(TARGET, pinned, _poll(_run("Build", "fail"), merge=(_run("Build"),),
+                                                   merge_commit_sha=MERGE), _timing(1))
+    assert [(o.status, o.evidence and o.evidence.evidence_sha) for o in (merged, head_wins)] == [
+        ("passed", MERGE), ("failed", PUSHED)]
     printed: list[str] = []
     for name in ("print_info", "print_warning", "print_success"):
         monkeypatch.setattr(f"daydream.fix.finalize.ui.{name}", lambda _c, message: printed.append(message))
     report_ci(outcome)
-    assert printed == ["Remote CI result: missing — required CI was not reported", "Missing CI: Build (app 10)", \
+    assert printed == ["Remote CI result: missing — required CI was not reported", "Missing CI: Build (app 10)",
                        "Advisory not green CI: build"]
 
 
@@ -123,6 +152,9 @@ async def test_wait_contracts(fake_gh: FakeGitHubClient) -> None:
     _serve(fake_gh, [_pull()], [_check(1, "Build")])
     assert (await _wait(published)).status == "passed"
     assert [outcome.status for outcome in published] == ["pending", "passed"]
+    assert [len(fake_gh.calls("GET", f"{BASE}/{path}")) for path in (
+        "rules/branches/main", "branches/main/protection/required_status_checks", "actions/workflows",
+        "pulls/42")] == [1, 1, 1, 2]
     error: dict[str, object] = {"__error__": f"HTTP 500 token={SECRET}"}
     for pull in (error, _pull(state="merged", title=SECRET)):
         published = []
@@ -176,3 +208,7 @@ async def test_runner_remote_ci_cancellation_persists_the_cancelled_verdict(
     verdict_bytes, calls = verdict_path.read_bytes(), len(fake_gh.records)
     await asyncio.sleep(0)
     assert (verdict_path.read_bytes(), len(fake_gh.records)) == (verdict_bytes, calls)
+    trajectory = read_trajectory(project / ".daydream" / "runs" / verdict["session_id"] / RUN_DOCUMENT_NAME)
+    (end,) = (event for event in trajectory["extra"]["phase_events"]
+              if event["phase"] == "remote-ci" and event["event"] == "phase_end")
+    assert (end["status"], end["reason_code"], end["metadata"]["stop_reason"]) == ("cancelled",) * 3

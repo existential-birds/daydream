@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from daydream import target_context, tree_sitter_index as tsi
-from daydream.committed_review_model import FileTarget
+from daydream.committed_review_model import FileTarget, HunkTarget
 from daydream.diff_parser import diff_hunk_lines, diff_old_paths
 from daydream.git.models import GitError
 from daydream.repository_paths import conventional_test_paths, safe_frozen_path
@@ -259,3 +259,88 @@ def test_rename_old_path_and_test_fallback_selection(tmp_path: Path) -> None:
                   "-    return 1\n+    return 9\n")
     other_blocks = target_context.supplied_target_context(tmp_path, [(_target("other.py"), other_diff)], {"other.py"})
     assert _by_ctx(other_blocks, "matching_test_snippet")[0][1].startswith("    def test_renamed_fn_case")
+def test_deletion_anchor_selects_def_after_deleted_decorator_at_line_gt_1(tmp_path: Path) -> None:
+    old_src = "x = 1\n@dec1\n# note\n@dec2\ndef secret_view() -> int:\n    return 1\n"
+    new_src = "x = 1\n# note\n@dec2\ndef secret_view() -> int:\n    return 1\n"
+    caller_src = "def entry() -> int:\n    return secret_view()\n"
+    test_src = ("def test_unrelated() -> None:\n    pass\n"
+                "def test_secret_view() -> None:\n    assert secret_view() == 1\n")
+    _write(tmp_path, "views.py", new_src)
+    _write(tmp_path, "entry.py", caller_src)
+    _write(tmp_path, "tests/test_views.py", test_src)
+    blobs = {("old", "views.py"): old_src, ("new", "views.py"): new_src, ("new", "entry.py"): caller_src,
+             ("new", "tests/test_views.py"): test_src}
+    for diff in (
+        "diff --git a/views.py b/views.py\n--- a/views.py\n+++ b/views.py\n@@ -1,6 +1,5 @@\n x = 1\n"
+        "-@dec1\n # note\n @dec2\n def secret_view() -> int:\n     return 1\n",
+        "diff --git a/views.py b/views.py\n--- a/views.py\n+++ b/views.py\n@@ -2,1 +1,0 @@\n-@dec1\n",
+    ):
+        blocks = _anchor_blocks(tmp_path, "views.py", diff, blobs, find_files=lambda _words, _timeout: ["entry.py"])
+        assert any("@dec2\ndef secret_view" in body for _, body in _by_ctx(blocks, "enclosing_definition"))
+        assert any("@dec1" in body and "def secret_view" in body for _, body in _by_ctx(blocks, "old_definition"))
+        assert any(meta["path"] == "entry.py" for meta, _ in _by_ctx(blocks, "direct_caller"))
+        assert "test_secret_view" in _by_ctx(blocks, "matching_test_snippet")[0][1]
+def test_truncated_large_def_windows_around_hunk_and_dedups_across_hunk_parts(tmp_path: Path) -> None:
+    pad = "\n".join(f"    line_{i} = '{'z' * 80}'" for i in range(1, 220))
+    old_big = f"import os\n\ndef massive() -> int:\n{pad}\n    return 1\n"
+    new_big = f"import os\n\ndef massive() -> int:\n{pad}\n    return 2\n"
+    _write(tmp_path, "big.py", new_big)
+    test_big = "def test_massive() -> None:\n    assert True\n"
+    _write(tmp_path, "tests/test_big.py", test_big)
+    deep_line = 223
+    deep_diff = f"--- a/big.py\n+++ b/big.py\n@@ -{deep_line},1 +{deep_line},1 @@\n-    return 1\n+    return 2\n"
+    blobs = {("old", "big.py"): old_big, ("new", "big.py"): new_big, ("new", "tests/test_big.py"): test_big}
+    blocks = _anchor_blocks(tmp_path, "big.py", deep_diff, blobs)
+    new_def = _by_ctx(blocks, "enclosing_definition")[0]
+    old_def = _by_ctx(blocks, "old_definition")[0]
+    assert "return 2" in new_def[1]
+    assert "return 1" in old_def[1]
+    new_sr = new_def[0]["source_range"]
+    old_sr = old_def[0]["source_range"]
+    assert isinstance(new_sr, dict)
+    assert isinstance(old_sr, dict)
+    assert int(str(new_sr["start"])) <= deep_line <= int(str(new_sr["end"]))
+    assert int(str(old_sr["start"])) <= deep_line <= int(str(old_sr["end"]))
+    p1 = HunkTarget(target_id="part:000001", file="big.py", kind="hunk", hunk_index=0,
+                    old_start=4, old_count=1, new_start=4, new_count=1, source_options=[])
+    p2 = HunkTarget(target_id="part:000002", file="big.py", kind="hunk", hunk_index=1,
+                    old_start=deep_line, old_count=1, new_start=deep_line, new_count=1, source_options=[])
+    d1 = "--- a/big.py\n+++ b/big.py\n@@ -4,1 +4,1 @@\n-    line_1 = 'old'\n+    line_1 = 'new'\n"
+    part_blocks = target_context.supplied_target_context(
+        tmp_path, [(p1, d1), (p2, deep_diff)], {"big.py"}, read_side=_read(blobs))
+    assert len(_by_ctx(part_blocks, "imports")) == 1
+    assert len(_by_ctx(part_blocks, "matching_test_path")) == 1
+    long_sig = f"def long_sig(arg: str = '{'a' * 14000}') -> int:\n    x = 1\n    return 2\n"
+    _write(tmp_path, "longsig.py", long_sig)
+    sig_diff = "--- a/longsig.py\n+++ b/longsig.py\n@@ -2,2 +2,2 @@\n     x = 1\n-    return 1\n+    return 2\n"
+    sig_blocks = target_context.supplied_target_context(tmp_path, [(_target("longsig.py"), sig_diff)], {"longsig.py"})
+    assert any("return 2" in body for _, body in _by_ctx(sig_blocks, "enclosing_definition"))
+def test_multi_hunk_large_def_emits_windows_for_all_hunks_and_special_char_caller_path(tmp_path: Path) -> None:
+    pad = "\n".join(f"    line_{i} = '{'z' * 80}'" for i in range(1, 220))
+    old_src = f"def massive_multi() -> int:\n    early = 1\n{pad}\n    return 10\n"
+    new_src = f"def massive_multi() -> int:\n    early = 2\n{pad}\n    return 20\n"
+    _write(tmp_path, "multi.py", new_src)
+    multi_diff = ("--- a/multi.py\n+++ b/multi.py\n"
+                  "@@ -2,1 +2,1 @@\n-    early = 1\n+    early = 2\n"
+                  "@@ -222,1 +222,1 @@\n-    return 10\n+    return 20\n")
+    blobs = {("old", "multi.py"): old_src, ("new", "multi.py"): new_src}
+    blocks = _anchor_blocks(tmp_path, "multi.py", multi_diff, blobs)
+    new_bodies = "\n".join(body for _, body in _by_ctx(blocks, "enclosing_definition"))
+    old_bodies = "\n".join(body for _, body in _by_ctx(blocks, "old_definition"))
+    assert "early = 2" in new_bodies
+    assert "return 20" in new_bodies
+    assert "early = 1" in old_bodies
+    assert "return 10" in old_bodies
+    caller_rel = "pages/[id].tsx"
+    _write(tmp_path, caller_rel, "export function Page() { return computeTotal(42); }\n")
+    _write(tmp_path, "calc.ts", "export function computeTotal(n: number) { return n + 2; }\n")
+    ts_diff = ("--- a/calc.ts\n+++ b/calc.ts\n@@ -1,1 +1,1 @@\n"
+               "-export function computeTotal(n: number) { return n + 1; }\n"
+               "+export function computeTotal(n: number) { return n + 2; }\n")
+    caller_blocks = target_context.supplied_target_context(
+        tmp_path, [(_target("calc.ts"), ts_diff)], {"calc.ts"},
+        find_files=lambda syms, _timeout: [caller_rel] if "computeTotal" in syms else [])
+    callers = _by_ctx(caller_blocks, "direct_caller")
+    assert len(callers) == 1
+    assert callers[0][0]["path"] == caller_rel
+    assert "computeTotal(42)" in callers[0][1]

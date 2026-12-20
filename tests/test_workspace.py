@@ -28,17 +28,23 @@ async def test_worktree_base_prefers_the_open_pr_base_and_warns_on_the_checked_o
     git(repo, "branch", "develop")
     git(repo, "checkout", "-b", "feature")
     git(repo, "push", "-u", "origin", "feature", "develop")
+    warnings: list[str] = []
+    monkeypatch.setattr("daydream.workspace.print_warning", lambda _console, message: warnings.append(message))
     monkeypatch.setattr(GitRepo, "upstream_ahead_count", lambda _self, branch: 2 if branch == "feature" else 0)
     owner, request = _owner(repo, tmp_path), WorkspaceRequest(branch="feature")
 
     async def base(repository: str | None) -> str:
         async with open_workspace(repo, request, private_owner=owner, repository=repository) as work:
+            assert work.repo != repo
+            assert work.head_sha == git(repo, "rev-parse", "origin/feature")
             return work.base_branch
     fake_gh.set_response("GET", "repos/acme/widgets/pulls", {"__error__": "HTTP 401: Bad credentials"})
     assert await base("acme/widgets") == "main"
     fake_gh.serve_pull("acme/widgets", 3, head=("feature", "0" * 40), base=("develop", "0" * 40))
     assert (await base("acme/widgets"), await base(None), len(fake_gh.records)) == ("develop", "main", 2)
-    for unknown, error in ((WorkspaceRequest(branch="nope"), "branch 'nope' not found"),
+    assert warnings == ["feature is checked out in cwd and is 2 commits behind origin/feature — "
+                        "reviewing origin/feature."] * 3
+    for unknown, error in ((WorkspaceRequest(branch="nope", base="main"), "branch 'nope' not found"),
                            (WorkspaceRequest(base="deadbeef"), "base ref 'deadbeef' not found")):
         with pytest.raises(BranchNotFoundError, match=error):
             async with open_workspace(repo, unknown, private_owner=owner):

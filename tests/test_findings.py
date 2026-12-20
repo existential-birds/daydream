@@ -2,12 +2,15 @@ import copy
 import json
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
 from daydream import findings as fnd
 from daydream.fix.models import ExecutionKey, PackageFacts, TestPassed
+from daydream.git.repo import GitRepo
+from daydream.review_publish.models import PRInfo, ReviewFinding
+from tests.harness.git_helpers import git, seed_feature_branch
 from tests.harness.review_result import finding, findings_artifact, terminal_result
 
 if TYPE_CHECKING:
@@ -68,7 +71,9 @@ def test_untrusted_and_oversized_reads_fail_closed(tmp_path: Path, monkeypatch: 
     assert (loaded.analysis_complete, loaded.coverage_notice, loaded.findings[0].posted_line) == (True, (), 12)
     _reject_load(path, "head_sha", head_sha="d" * 40)
     path.write_text(json.dumps(findings_artifact(terminal_result=terminal_result("incomplete"))))
-    assert _load(path).coverage_notice[0].startswith("Review analysis is incomplete")
+    assert _load(path).coverage_notice == (
+        "Review analysis is incomplete; required coverage was not completed (backend_failure).",
+    )
     earlier = json.dumps(findings_artifact([{**_FINDING, "is_cross_stack": False}], schema_version=2))
     for raw, message in (('{"schema_version": 2', "parse"), ("[" * 2000 + "0" + "]" * 2000, "artifact"),
                          (json.dumps(findings_artifact(run_info="\ud800")), "encoding"), (earlier, "version 2")):
@@ -136,6 +141,7 @@ def test_optional_context_fits_remaining_budget_without_changing_findings(
     path = tmp_path / "fitted.json"
     fnd.write_findings_artifact(path, core | {"review_context": context})
     assert (path.stat().st_size, json.loads(path.read_text()), _load(path).analysis_complete) == (_MAX, core, True)
+    assert context["author_reported"] is not None
     assert "Optional review context omitted" in caplog.text
     warned = core | {"review_warnings": ["challenge: host_wall_budget_exhaustion"]}
     fits = warned | {"run_info": core["run_info"][_size(warned) - _size(core):]}
@@ -144,3 +150,18 @@ def test_optional_context_fits_remaining_budget_without_changing_findings(
     fnd.write_findings_artifact(path, warned | {"review_context": context})
     assert json.loads(path.read_text()) == core
     assert "Optional review context, review warnings omitted" in caplog.text
+def test_build_findings_artifact_selects_rule_schema_for_ordinary_findings(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    head = seed_feature_branch(repo, base={"a.py": "X = 1\n"}, feature={"a.py": "X = 2\n"})
+    base_sha = git(repo, "rev-parse", "main")
+    diff = git(repo, "diff", f"{base_sha}..{head}")
+    pr = PRInfo(7, head, base_sha, "main", "feature", "o", "r", "")
+    plain = ReviewFinding(path="a.py", line=1, title="Plain", body="Body", fingerprint="1" * 64)
+    cited = ReviewFinding(path="a.py", line=1, title="Rule", body="Body", fingerprint="2" * 64, rule_id="rule_1")
+    handoff = fnd.Handoff(terminal_result(head_sha=head), diff)
+    plain_artifact = fnd.build_findings_artifact(GitRepo(repo), pr, [plain], handoff)
+    plain_entries = cast("list[dict[str, Any]]", plain_artifact["findings"])
+    assert (plain_artifact["schema_version"], "rule_id" in plain_entries[0]) == (8, False)
+    rules_artifact = fnd.build_findings_artifact(GitRepo(repo), pr, [cited, plain], handoff)
+    rule_entries = cast("list[dict[str, Any]]", rules_artifact["findings"])
+    assert (rules_artifact["schema_version"], [entry["rule_id"] for entry in rule_entries]) == (10, ["rule_1", None])

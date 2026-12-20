@@ -95,6 +95,7 @@ def _shadow_claim(state: dict[str, Any]) -> dict[str, Any]:
     return _claim_ans(invalid=0.97 if is_nit else 0.04, search=0.05, severity="low" if is_nit else "high")
 def _shadow_cross(state: dict[str, Any]) -> dict[str, Any]:
     assert set(state) == {"batches", "cross_batch_import_edges", "admitted_local_claims"}
+    assert state["batches"][0]["diff_excerpt"]
     return _cross_ans(0.85)
 def _cross_ans(needed: float, injection: float = 0.01) -> dict[str, Any]:
     return {"cross_boundary_needed": _noul(needed), "prompt_injection_attempt": _noul(injection)}
@@ -184,6 +185,7 @@ def test_frozen_renamed_hunk_is_confirmed_by_its_old_side_ref(tmp_path: Path) ->
     (context, _), (guard, _), *replayed = plan_targets(diff, task["changed_files"])
     assert len(replayed) == 2  # The >24 KiB hunk splits into a deletion and an addition target.
     refs = [t.source_options[0].model_dump(mode="json") for t in (guard, context)]
+    assert refs[0]["path"] == "old.py"
     findings = run["findings"]["value"]
     findings["items"][0]["path"] = "new.py"
     findings["candidate_claims"] = [{"file": "new.py", "line": None, "evidence_refs": refs, "survived": True,
@@ -270,14 +272,24 @@ def _assert_shadow_cross_and_injection_cases(dataset: ShadowDataset) -> None:
         ShadowCase(run_id="edged", state={**batch, "batches": []}, positive=False, gateable=False),
         ShadowCase(run_id="neg", state={**batch, "batches": []}, positive=False),
         ShadowCase(run_id="pos", state=batch, positive=True)))
-    anyio.run(run_shadow_calibration, cross_only, _s1_client(_by_question(
+    cross_report = anyio.run(run_shadow_calibration, cross_only, _s1_client(_by_question(
         _shadow_target, _shadow_claim, lambda state: _cross_ans(0.85 if state["batches"] else 0.01))))
-    anyio.run(run_shadow_calibration, dataset, _s1_client(_by_question(
+    # Only the gateable negative is skipped, at the lowest (most conservative) tied threshold.
+    noop = cross_report.cross_assignment_noop
+    assert (noop.recommended_threshold, noop.recommended_gated_fraction) == (0.02, 0.25)
+    # Injection-flagged responses are counted and never gated.
+    injected = anyio.run(run_shadow_calibration, dataset, _s1_client(_by_question(
         lambda _: _target_ans(non_behavioral=0.99, cross_file=0.0, tier="mechanical", risk=0.0, injection=0.95),
         lambda _: _claim_ans(invalid=0.99, search=0.0, severity="low", injection=0.95),
         lambda _: _cross_ans(0.01, injection=0.95))))
-    anyio.run(run_shadow_calibration, dataset, _s1_client(_s1_503, enabled=False))
-    anyio.run(run_shadow_calibration, ShadowDataset(), _s1_client(_shadow_handler))
+    gates = (injected.target_skip, injected.claim_fast_reject, injected.cross_assignment_noop)
+    assert [(g.injection_flagged_cases, g.recommended_threshold) for g in gates] == [(6, None), (4, None), (1, None)]
+    # Disabled-client fallbacks are accounted per gate; an empty dataset reports no metrics.
+    fallback = anyio.run(run_shadow_calibration, dataset, _s1_client(_s1_503, enabled=False))
+    assert (fallback.fallback_calls, fallback.target_skip.fallback_cases, fallback.claim_fast_reject.fallback_cases,
+        fallback.cross_assignment_noop.fallback_cases) == (11, 6, 4, 1)
+    empty = anyio.run(run_shadow_calibration, ShadowDataset(), _s1_client(_shadow_handler))
+    assert (empty.p50_latency_ms, empty.total_cost_usd, empty.target_skip.brier_score) == (None, None, None)
 
 
 def test_shadow_calibration_matches_live_gates_and_recommends_conservatively(
@@ -302,17 +314,21 @@ def test_shadow_calibration_matches_live_gates_and_recommends_conservatively(
         positive = state["path"] == "f5.py"
         return _target_ans(non_behavioral=0.05 if positive else 0.99, cross_file=0.01,
             tier="high_critical" if positive else "mechanical", risk=3.5 if positive else 0.1)
-    anyio.run(run_shadow_calibration, ShadowDataset(
+    chunked = anyio.run(run_shadow_calibration, ShadowDataset(
         targets=tuple(_target_case(i, positive=i == 5) for i in range(6))),
         _s1_client(_by_question(paced_target, _shadow_claim, _shadow_cross), max_concurrency=1,
         batch_timeout_s=10.0, timeout_s=10.0))
+    assert (chunked.target_skip.evaluated_cases, chunked.target_skip.fallback_cases) == (6, 0)
+    assert chunked.target_skip.recommended_threshold == 0.99
+    # Unanswered fallback positives cannot inflate recall; <50% evaluation coverage withholds recommendations.
     partial = ShadowDataset(targets=tuple(_target_case(i, positive=i >= 2, prefix="p") for i in range(6)))
     mechanical = _target_ans(non_behavioral=0.99, cross_file=0.01, tier="mechanical", risk=0.1)
     risky = _target_ans(non_behavioral=0.05, cross_file=0.01, tier="high_critical", risk=3.5)
-    for answered, *_ in (({"p0.py": mechanical, "p1.py": mechanical, "p2.py": mechanical}, 3, 0.0),
+    for answered, evaluated, recall in (({"p0.py": mechanical, "p1.py": mechanical, "p2.py": mechanical}, 3, 0.0),
         ({"p0.py": mechanical, "p2.py": risky}, 2, 1.0)):
         def handler(request: httpx.Request, answered: dict[str, Any] = answered) -> httpx.Response:
             state = _request(request)[1]
             return _s1_response(answered[state["path"]]) if state["path"] in answered else _s1_503()
         gate = anyio.run(run_shadow_calibration, partial, _s1_client(handler)).target_skip
+        assert (gate.evaluated_cases, gate.sweep[-1].recall) == (evaluated, recall)
         assert (gate.recommended_threshold, gate.recommended_gated_fraction) == (None, None)

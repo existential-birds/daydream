@@ -17,6 +17,7 @@ from daydream import (
 from daydream.backends import create_backend
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review import run_committed_review
+from daydream.host_tool_state import Failed
 from daydream.host_tools import HostToolBinding, HostToolFatal
 from daydream.review_budget import BudgetLedger, ReasonCode
 from daydream.review_scheduler import ReviewChange, ReviewPlan, Schedule, Window
@@ -236,7 +237,11 @@ async def test_overlap_recovery_and_single_cross_gate(tmp_path: Path, monkeypatc
         review.close(aid_c)
         sched._unsupplied.update({"f0.py", "f5.py"})  # noqa: SLF001
         review.host_stop("follow_up", led.stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION))
-        rounds, gate_calls = list[tuple[tuple[str, ...], bool]](), [0]
+        gated, rounds, gate_calls = list[object](), list[tuple[tuple[str, ...], bool]](), [0]
+        orig_slot = sched._gate.priority_slot  # noqa: SLF001
+        def _rec_slot(bk: Backend, *, pre_reserved: bool = False) -> AbstractAsyncContextManager[None]:
+            gated.append(bk)
+            return orig_slot(bk, pre_reserved=pre_reserved)
         async def _step(slot: AbstractAsyncContextManager[None], aid: str, dispatch: DispatchSpec,
                         **_kw: object) -> None:
             async with slot:
@@ -250,17 +255,20 @@ async def test_overlap_recovery_and_single_cross_gate(tmp_path: Path, monkeypatc
             gate_calls[0] += 1
             sched.system1.cross = s1t.CrossAssignmentPlan()
             return False
+        monkeypatch.setattr(sched._gate, "priority_slot", _rec_slot)  # noqa: SLF001
         monkeypatch.setattr(sched, "_slot_dispatch", _step)
         monkeypatch.setattr(sched.system1, "cross_gate", _fake_gate)
         monkeypatch.setattr(sched._budgets.investigation, "carve_isolated", lambda *_a, **_kw: None)  # noqa: SLF001
         await sched._run_overlap_recovery(None)  # noqa: SLF001
+        rec_gated = list(gated)
         _decide(review, "f0.py", "manual")
         not_unfin = not review.unfinished()
         review.host_stop("follow_up", led.stop(ReasonCode.INTERRUPTION))
         r1 = await sched._dispatch_cross([("f0.py",), ("f1.py",)], None, overlap=True)  # noqa: SLF001
         r2 = await sched._dispatch_cross([("f0.py",), ("f1.py",)], None, overlap=False)  # noqa: SLF001
-        assert (all(sup and len(t) <= BATCH_MAX_FILES and "f0.py" not in t for t, sup in rounds),
-                not_unfin, review.unfinished(), r1, r2, gate_calls[0]) == (True, True, True, False, True, 1)
+        assert (all(bk is sched.backends["discovery"] for bk in rec_gated),
+                all(sup and len(t) <= BATCH_MAX_FILES and "f0.py" not in t for t, sup in rounds),
+                not_unfin, review.unfinished(), r1, r2, gate_calls[0]) == (True, True, True, True, False, True, 1)
 async def test_overlap_recovery_host_stop_on_exhausted_investigation_budget(tmp_path: Path) -> None:
     with _temp_review(tmp_path, "rec_stop", ["x0.py", "x1.py"]) as (rev, diff):
         sched = _make_schedule(rev, diff, [("x0.py",), ("x1.py",)], calls=4)
@@ -323,3 +331,68 @@ async def test_scheduler_announce_captures_recorder_origin(tmp_path: Path) -> No
 def test_cross_boundary_has_edges() -> None:
     assert (streaming.CrossBoundary((), frozenset({"a.py"})).has_edges,
             streaming.CrossBoundary((), frozenset()).has_edges) == (True, False)
+
+
+async def test_open_attempts_and_pump_min_work_calls(tmp_path: Path) -> None:
+    with _temp_review(tmp_path, "open_pump", ["b0.py", "b1.py", "b2.py"]) as (review, _):
+        (a_prog, a_cap) = review.plan("discovery", [["b0.py"], ["b1.py"]])
+        led = BudgetLedger("loc", limit=20, deadline=clock.monotonic() + 60.0)
+        review.open(a_prog, budget=led, reserves=None, incremental=True)
+        review.open(a_cap, budget=led, reserves=None, incremental=False)
+        review.attempts[a_prog].progress = 1
+        review.attempts[a_cap].bound().state = Failed(HostToolFatal("cap", code="native_capacity"))
+        followed, unsup = set[str](), set[str]()
+        g0 = cap.follow_up_groups(review, System1Hooks(None, {}), followed, unsup)
+        review.close(a_prog)
+        g1 = cap.follow_up_groups(review, System1Hooks(None, {}), followed, unsup)
+        review.close(a_cap)
+        g2 = cap.follow_up_groups(review, System1Hooks(None, {}), followed, unsup)
+
+        await _admit_discovery(review, ["b0.py", "b1.py", "b2.py"], [
+            _claim(t, f"b{i}.py", _ref(review, f"b{i}.py"), desc=(c, tr, co))
+            for i, (t, c, tr, co) in enumerate(_DISTINCT[:3])])
+        allocs, two_started, hold = list[int | None](), anyio.Event(), anyio.Event()
+
+        async def _dispatch(_slot: AbstractAsyncContextManager[None], _aid: str, spec: DispatchSpec, _tok: str) -> None:
+            allocs.append(None if spec.budget is None else spec.budget.limit)
+            if len(allocs) == 2:
+                two_started.set()
+            await hold.wait()
+
+        ctx = streaming.PumpContext(review, [("b0.py",), ("b1.py",), ("b2.py",)], System1Hooks(None, {}), {},
+                                    cap.CapacityGate(4), create_backend("claude", model="fake"),
+                                    BudgetLedger("ch", limit=5, deadline=clock.monotonic() + 30.0), {}, has_fast=False)
+        pump = streaming.StreamingChallengePump(ctx, None, _dispatch)
+
+        async def _stop_after_wave() -> None:
+            with anyio.fail_after(3.0):
+                await two_started.wait()
+            pump.stop(drain=False)
+            hold.set()
+
+        await streaming.run_streaming_stage(review, pump, None, _stop_after_wave)
+        assert (g0, g1, g2, sorted(a for a in allocs if a is not None), len(pump.attempted)) == (
+            [], [(["b0.py"], True)], [(["b1.py"], False)], [2, 3], 2)
+
+
+async def test_challenge_loop_retriages_revised_claims(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with _temp_review(tmp_path, "retriage", ["m0.py", "m1.py"]) as (review, diff):
+        await _admit_discovery(review, ["m1.py"], [_claim("Bug 1", "m1.py", _ref(review, "m1.py"))])
+        uid1, triage_revs, rounds = next(iter(review.claims)), list[int](), [0]
+
+        async def _track_triage(rev: Review, *_args: object) -> None:
+            triage_revs.extend(c.revision for c in rev.pending())
+
+        async def _fake_round(aids: list[str], *_args: object, **_kw: object) -> None:
+            rounds[0] += 1
+            for aid in aids:
+                upd: dict[str, object] = {"revision": 2} if rounds[0] == 1 else {"disposition": "confirmed"}
+                review.claims[uid1] = review.claims[uid1].model_copy(update=upd)
+                review.close(aid)
+                review.finish(aid, None, settled=True, allocation=4)
+
+        sched = _make_schedule(review, diff, [("m0.py",), ("m1.py",)], calls=20)
+        monkeypatch.setattr(sched.system1, "challenge_triage", _track_triage)
+        monkeypatch.setattr(sched, "_round", _fake_round)
+        await sched._challenge(None)  # noqa: SLF001
+        assert triage_revs == [1, 2]

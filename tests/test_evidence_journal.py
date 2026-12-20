@@ -32,6 +32,7 @@ def test_only_a_verified_seal_makes_a_document_complete(tmp_path: Path) -> None:
     contents = read_journal(raw)
     assert (contents.complete, [r.step for r in contents.records[:3] if isinstance(r, StepRecord)] == steps,
             getattr(contents.seal, "record_count", None)) == (True, True, 3)
+    assert all(json.loads(line)["kind"] in {"step", "seal"} for line in raw.splitlines())
     lines = raw.splitlines(keepends=True)
     for damaged, problem in ((b"".join(lines[:2]) + lines[2][:-10], "truncated"),
                              (raw.replace(b'"index":1', b'"index":7', 1), "seal does not match"),

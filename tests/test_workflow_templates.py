@@ -69,13 +69,16 @@ def test_split_bundle_binds_immutable_approval_to_unprivileged_review() -> None:
             {"PR_NUMBER", "COMMENT_CREATED_AT"} <= dispatch["env"].keys(), steps.index(dispatch) < steps.index(ack),
             {"approved_head_sha", "approved_at"} <= workflow_triggers(review)["workflow_dispatch"]["inputs"].keys()
             ) == (True, True, True, True)
+    assert not any(fn in ack.get("if", "") for fn in ("always()", "failure()", "cancelled()"))
+    assert "continue-on-error" not in dispatch
     steps = review["jobs"]["analyze"]["steps"]
     verify, checkout = _assert_verify_gate(steps)
     run_step = _step(steps, run="daydream --review")
     assert ((verify["env"]["APPROVED_HEAD_SHA"], checkout["with"]["ref"], run_step["env"]["APPROVED_HEAD_SHA"]),
             "APPROVED_AT" in verify["env"],
             all(f in run_step["run"] for f in ("--non-interactive", '--pr-number "$PR_NUMBER"',
-                                               '--approved-head-sha "$APPROVED_HEAD_SHA"')),
+                                               '--approved-head-sha "$APPROVED_HEAD_SHA"',
+                                               "--findings-out findings/findings.json", '--base "origin/$BASE_REF"')),
             any("auth.json" in s.get("run", "") for s in steps)) == (
         ("${{ inputs.approved_head_sha }}",) * 3, True, True, False)
 def test_split_bundle_hands_artifacts_to_app_only_posting_even_after_a_late_failure() -> None:
@@ -86,6 +89,7 @@ def test_split_bundle_hands_artifacts_to_app_only_posting_even_after_a_late_fail
     assert (record.get("if"), upload.get("if"), failure_upload.get("if"), steps.index(run_step) < steps.index(upload),
             upload["with"]["path"], failure_upload["with"]["path"], upload["with"]["name"]) == (
         "failure()", "always()", "failure()", True, "findings/", "findings/failure.json", "daydream-findings")
+    assert "failure.json" in record["run"]
     post_steps = post["jobs"]["post"]["steps"]
     download = _step(post_steps, name="Download findings artifact")
     failure_job = post["jobs"]["surface-analyze-failure"]
@@ -95,6 +99,8 @@ def test_split_bundle_hands_artifacts_to_app_only_posting_even_after_a_late_fail
             post.get("permissions", {}))) == (
         "daydream-findings", "daydream-findings-failure", "daydream-findings-failure",
         "${{ github.event.workflow_run.id }}", "${{ github.event.workflow_run.id }}", {"actions": "read"})
+    assert "github-token" in failure_download["with"]
+    assert failure_download.get("continue-on-error") is True
     comment = _step(failure_job["steps"], name="Comment on the PR")["run"]
     failure = _step(post_steps, name="Surface failure on the PR")["run"]
     assert (all(p in comment for p in ("findings/failure.json", ".pr_number // empty", ".message // empty")),

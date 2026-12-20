@@ -11,7 +11,7 @@ from daydream.committed_review import run_committed_review
 from daydream.evidence.models import DaydreamPhase, DaydreamRunFlow
 from daydream.git.models import GitError
 from daydream.review_budget import BudgetLedger
-from daydream.review_diagram import CapturedHead, Grounder, UnavailableDiagram, eligible, render_sequence
+from daydream.review_diagram import CapturedHead, Grounder, SequenceSpec, UnavailableDiagram, eligible, render_sequence
 from daydream.review_diagram_skeleton import extract_coordinate_skeleton, is_local_only_call
 from daydream.review_enrichments import Enrichments
 from daydream.tree_sitter_index import call_sites, index_for_path as real_index_for_path
@@ -23,6 +23,7 @@ from tests.harness.diagram import (
     by_path as _by_path,
     edit as _edit,
     ground as _ground,
+    message as _message,
     tree as _Tree,
     vendor as _vendor,
 )
@@ -202,30 +203,72 @@ def test_coordinate_skeleton_filters_non_code_hard_denied_and_oversize_blobs(
         [6], [7], [])
 def test_coordinate_skeleton_unchanged_callers_caps_and_external_calls_ground() -> None:
     many = "\n".join(f"    execute_job('u{i}')" for i in range(15))
-    files = {"api/handler.py": (
-            "from svc.worker import execute_job\n\ndef local_helper(v: str) -> str:\n    return v\n\n"
+    files = {
+        "api/handler.py": (
+            "from svc.worker import execute_job\n\n"
+            "def local_helper(v: str) -> str:\n    return v\n\n"
             f"def handle_request(payload: str) -> str:\n{many}\n    return local_helper(payload)\n\n"
-            'if __name__ == "__main__":\n    handle_request("cli")\n'), "svc/worker.py": (
+            'if __name__ == "__main__":\n    handle_request("cli")\n'
+        ),
+        "svc/worker.py": (
             "def execute_job(item: str) -> str:\n    n = len(item)\n"
-            "    row = db_client.execute('INSERT', n)\n    return str(row)\n"),
-        "cli/entry.py": "from api.handler import handle_request\ndef run_cli():\n    return handle_request('boot')\n"}
+            "    row = db_client.execute('INSERT', n)\n    return str(row)\n"
+        ),
+        "cli/entry.py": "from api.handler import handle_request\ndef run_cli():\n    return handle_request('boot')\n",
+        "cli/__init__.py": "from api.handler import handle_request\n",
+        "other/shadow.py": "def handle_request():\n    return ''\ndef go():\n    return handle_request()\n",
+        "other/unrelated.py": "from third.mod import handle_request\ndef run(obj):\n    return obj.handle_request()\n",
+    }
     hunks = {"api/handler.py": [(22, 25)], "svc/worker.py": [(1, 4)]}
     grounder = Grounder(_MapTree(files), hunks)
-    result = _by_path(extract_coordinate_skeleton(
+    by_path = _by_path(extract_coordinate_skeleton(
         grounder, ["api/handler.py", "svc/worker.py"], {"api/handler.py": {"svc/worker.py"}}, hunks,
-        find_files=lambda _w: ["cli/entry.py"]))
-    assert "cli/entry.py" in result
-    def _boom(_words: object) -> NoReturn: raise GitError("grep failed")
+        find_files=lambda _w: ["cli/entry.py", "cli/__init__.py", "other/shadow.py", "other/unrelated.py"],
+    ))
+    assert "cli/entry.py" in by_path
+    assert not ({"cli/__init__.py", "other/shadow.py", "other/unrelated.py"} & set(by_path))
+    calls = {c["line"]: c for c in by_path["api/handler.py"]["calls"]}
+    assert (calls[22]["targets"], calls[25]["enclosing"], calls[25]["targets"]) == (
+        ["api/handler.py"], None, ["api/handler.py"])
+    svc_calls = {c["symbol"]: c for c in by_path["svc/worker.py"]["calls"]}
+    assert (svc_calls["execute"]["line"], svc_calls["execute"]["external"], svc_calls["execute"]["targets"]) == (
+        3, True, [])
+    assert not ({"len", "str"} & set(svc_calls))
+
+    spec = SequenceSpec.model_validate({
+        "participants": [
+            {"name": "Client", "kind": "external", "files": []},
+            {"name": "API", "kind": "internal", "files": ["api/handler.py"]},
+            {"name": "Worker", "kind": "internal", "files": ["svc/worker.py"]},
+            {"name": "DB", "kind": "external", "files": []},
+        ],
+        "messages": [
+            _message("Client>API", "handle_request", "api/handler.py:6", "handle_request"),
+            _message("API>Worker", "execute_job", "api/handler.py:7", "execute_job"),
+            _message("Worker>DB", "execute", "svc/worker.py:3", "execute"),
+        ],
+        "blocks": [],
+    })
+    grounding = grounder.ground(spec)
+    assert (grounding.rejected, grounding.omitted, len(grounding.spec.messages)) == ([], [], 3)
+
+    def _boom(_words: object) -> NoReturn:
+        raise GitError("grep failed")
+
     assert extract_coordinate_skeleton(
         grounder, ["api/handler.py", "svc/worker.py"], {"api/handler.py": {"svc/worker.py"}}, hunks,
-        find_files=_boom) is not None
+        find_files=_boom,
+    ) is not None
     grep_calls: list[object] = []
+
     def _record_grep(words: object) -> list[str]:
         grep_calls.append(words)
         return ["cli/entry.py"]
+
     assert extract_coordinate_skeleton(
         grounder, ["api/handler.py", "svc/worker.py"], {"api/handler.py": {"svc/worker.py"}}, hunks,
-        find_files=_record_grep, caller_deadline=clock.monotonic() - 1.0) is not None
+        find_files=_record_grep, caller_deadline=clock.monotonic() - 1.0,
+    ) is not None
     assert grep_calls == []
 def test_is_local_only_call_classifies_self_super_and_collaborator_receivers() -> None:
     def _classify(path: str, src: bytes) -> list[tuple[str, bool]]:
@@ -277,6 +320,9 @@ async def test_diagram_uses_one_shot_http_with_coordinate_skeleton_and_falls_bac
     assert (value["diagram"]["kind"], "P1->>P2: POST /orders" in value["diagram"]["mermaid"], len(http_calls),
             "coordinate_skeleton" in http_calls[0]["messages"][1]["content"],
             "need_more_context" in http_calls[0]["messages"][0]["content"]) == ("sequence", True, 1, True, False)
+    assert set(http_calls[0]["response_format"]["json_schema"]["schema"]["properties"]) == {
+        "participants", "messages", "blocks"}
+    assert not any(call["kind"] == "diagram" for call in reviewer.calls)
     async def _run_fallback(*, expect_skeleton: bool, risk: bool = False,
                             one_shot: OneShotConfig | None = None) -> None:
         rev = Reviewer(hooks={"diagram": lambda *_: GROUNDED})

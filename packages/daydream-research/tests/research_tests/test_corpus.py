@@ -234,7 +234,7 @@ def test_build_refuses_short_task_sha_before_output_and_admits_content_stamps(tm
     assert (identity.base_sha, identity.head_sha) == ("f" * 64, "e" * 40)
 def test_empty_population_with_configured_caps_stays_empty() -> None:
     assert apply_share_caps([], {"repo": 0.5, "profile": 0.5}) == ([], {})
-def test_real_cli_applies_caps_and_pins_matching_report(tmp_path: Path) -> None:
+def test_real_cli_applies_caps_and_pins_matching_report(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     store = seed_projection_store(tmp_path, dispositions=("accepted", "accepted", "rejected"))
     add_projection_run(store, run_id="sess-b", dispositions=("accepted", "accepted"), repo_slug="owner/repo-b")
     add_projection_run(store, run_id="sess-c", dispositions=("accepted", "accepted"), profile="quick-review")
@@ -244,16 +244,24 @@ def test_real_cli_applies_caps_and_pins_matching_report(tmp_path: Path) -> None:
     args = ["build", "--store", str(store.root), "--snapshot-id", config.snapshot_id,
         "--out", str(config.out_dir / "corpus.jsonl"), "--max-repo-share", "0.6", "--max-profile-share", "0.7"]
     assert cli_main([*args, "--dry-run"]) == 0
+    dry_text = capsys.readouterr().out
     assert not config.out_dir.exists()
     assert cli_main(args) == 0
     records = _read_jsonl(config.out_dir / "corpus.jsonl")
     assert [(row["session_id"], row["item_uid"]) for row in records] == [
         ("sess-b", "item:0"), ("sess-a", "item:1"), ("sess-c", "item:1"), ("sess-a", "item:0"), ("sess-d", "item:0")]
+    assert "5 records" in dry_text
     lineage = json.loads((config.out_dir / "lineage.json").read_text())
+    assert lineage["snapshot_id"] == config.snapshot_id
     report = lineage["share_caps"]
-    assert (lineage["exclusions_by_reason"], report["version"], report["configured"]) == ({
-        "non-decisive-adjudication": 0, "share-cap:repo:owner/repo-a": 2, "share-cap:profile:deep-review": 1},
-        2, {"repo": 0.6, "profile": 0.7})
+    assert (report["version"], report["configured"]) == (2, {"repo": 0.6, "profile": 0.7})
+    assert report["applied"] == {
+        "repo": {"owner/repo-a": {"count": 3, "share": 0.6}, "owner/repo-b": {"count": 2, "share": 0.4}},
+        "profile": {"deep-review": {"count": 3, "share": 0.6}, "quick-review": {"count": 2, "share": 0.4}},
+    }
+    assert report["exclusions"] == {"repo:owner/repo-a": 2, "profile:deep-review": 1}
+    assert lineage["exclusions_by_reason"] == {
+        "non-decisive-adjudication": 0, "share-cap:repo:owner/repo-a": 2, "share-cap:profile:deep-review": 1}
     build_frozen_corpus(projection_config(store, tmp_path, out_dir=tmp_path / "direct", max_repo_share=0.6,
         max_profile_share=0.7))
     assert json.loads((tmp_path / "direct" / "lineage.json").read_text())["share_caps"] == report

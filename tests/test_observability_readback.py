@@ -41,10 +41,12 @@ async def test_immutable_budget_truncates_slow_peers(monkeypatch: pytest.MonkeyP
                                          hang=True)) as peer:
         monkeypatch.setenv("HH_API_URL", peer.base_url)
         monkeypatch.setenv("HH_API_KEY", SECRET)
-        result=await _verifier.verify_readback(_RECEIPT,_verifier.load_matrix(FIXTURES/"readback-matrix.json"),0.5)
+        result = await _verifier.verify_readback(
+            _RECEIPT, _verifier.load_matrix(FIXTURES / "readback-matrix.json"), 0.5)
         assert (result["stored_contract_passed"], result["terminal"]) == (False, _verifier.DISPOSITION_TIMEOUT)
         assert controlled.delays == [pytest.approx(0.5)]
-        assert (peer.chunk_sent.wait(10), peer.peer_closed.wait(10)) == (True, True)
+        assert peer.chunk_sent.wait(10), "peer never sent its first chunk"  # set after flush: wait, never race
+        assert peer.peer_closed.wait(10), "peer never observed client closure"
     assert [entry["op"] for entry in result["request_log"]] == ["search"]
     assert all(entry["offset_ms"] < 500 for entry in result["request_log"])
 def test_replay_gate_fixture_hash_mismatch_fails_before_send(

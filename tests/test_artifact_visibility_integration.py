@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from claude_agent_sdk import ClaudeAgentOptions
+    from claude_agent_sdk.types import ResultMessage
     from daydream_improve.state import ImproveState
 
     from daydream.artifacts.session import ArtifactTreeSnapshot
@@ -117,7 +118,7 @@ def _install_improve_strict_boundary(monkeypatch: pytest.MonkeyPatch) -> list[_T
         async def query(self, prompt: str) -> None:
             self.prompt = prompt
             turns.append(_Turn(self.options, prompt, *_scan_cwd(Path(str(self.options.cwd)))))
-        async def receive_response(self) -> AsyncIterator[Any]:
+        async def receive_response(self) -> AsyncIterator[ResultMessage]:
             yield MockResultMessage(total_cost_usd=None, structured_output=_improve_output(self.prompt),
                                     session_id=f"fixture-improve-session-{len(turns)}")
     patch_claude_sdk(monkeypatch, ImproveRouterClient)
@@ -188,7 +189,7 @@ def _blocking_client(state: _Shutdown) -> type:
         async def interrupt(self) -> None: return None
         async def query(self, _prompt: str) -> None:
             state.events.append("late query" if state.disconnecting.is_set() else "query")
-        async def receive_response(self) -> AsyncIterator[Any]:
+        async def receive_response(self) -> AsyncIterator[ResultMessage]:
             state.entered.set()
             try:
                 await state.release.wait()

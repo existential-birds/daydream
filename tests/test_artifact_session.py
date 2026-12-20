@@ -175,7 +175,7 @@ async def test_freeze_checks_prefixes_in_place(repo: Path, capsys: pytest.Captur
         frozen = session.freeze(RunWriteSnapshot("complete", "2026-12-08T00:00:00Z", "run-1", (root, child)))
         assert frozen.trajectories is not None
         assert (frozen.trajectories.documents == (root,),
-                "missing or changed" in capsys.readouterr().err) == (True, True)
+                "child trajectory file is missing or changed" in capsys.readouterr().err) == (True, True)
     async with _session(repo, PrivateOnly(), session_id="run-2") as session:
         route = session.register_trajectory_output(None)
         root = _document(run_document_path(route.run_dir), "run-2", "run-2")

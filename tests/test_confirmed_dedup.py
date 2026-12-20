@@ -7,20 +7,25 @@ from typing import TYPE_CHECKING, Any, Literal
 import httpx
 import pytest
 
-from daydream import clock, review_system1_hooks as hooks, system1_triage as tri
+from daydream import clock, review_system1_hooks as hooks, system1 as s1, system1_triage as tri
+from daydream.committed_review import CommittedReviewRequest, run_committed_review
 from daydream.committed_review_model import HOST_DEDUP_ATTEMPT, Claim, ClaimPayload, ConfirmedVerdict, LineRange
 from daydream.host_tools import HostToolEndpoint, HostToolRejected
 from daydream.review_budget import BudgetLedger
 from daydream.review_dispatch_prompt import compose_first_message
 from daydream.review_engine import ClaimProvenance
 from daydream.review_stage_inputs import BATCH_MAX_BYTES
-from tests.harness.review_helpers import open_review as _open_review
+from daydream.run_spec import ModelChoice, RunSpec
+from tests.harness.git_helpers import git, seed_feature_branch
+from tests.harness.review_agent import Reviewer, install, lookup
+from tests.harness.review_helpers import open_review as _open_review, review_from_repo as _review_from_repo
 from tests.harness.system1 import GUARD_OK as _GUARD_OK, s1_client as _s1_client
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from daydream.committed_review_model import Settings
+    from daydream.host_tools import HostToolBinding
     from daydream.review_engine import Review
 def _add_confirmed(  # noqa: PLR0913 -- explicit test fixture claim fields
     review: Review, idx: int, *, file: str = 'a.py', line: int | None = 2,
@@ -75,7 +80,7 @@ async def test_confirmed_dedup_text_guards_and_admission_invariants(tmp_path: Pa
         auth: dict[str, Any] = {'claim': 'Missing auth check on route.', 'trigger': 'Guest call.', \
          'consequence': 'Leak.'}
         c8 = _add_confirmed(review, 8, line=None, attempt_id='attempt:16', start=1, end=3, **auth)
-        _add_confirmed(review, 9, line=None, attempt_id='attempt:17', start=2, end=4, **auth)
+        c9 = _add_confirmed(review, 9, line=None, attempt_id='attempt:17', start=2, end=4, **auth)
         c10 = _add_confirmed(review, 10, line=None, attempt_id='attempt:18', side='old', start=1, end=3, **auth)
         distinct = [('Incorrect validation.', 'Empty username passed.', 'Bypasses login check.'), \
          ('Incorrect validation.', 'Negative amount passed.', 'Credits balance infinitely.'), \
@@ -86,6 +91,10 @@ async def test_confirmed_dedup_text_guards_and_admission_invariants(tmp_path: Pa
         ledger = BudgetLedger('dedup', limit=4, deadline=clock.monotonic() + 30.0)
         await hooks.System1Hooks(None).dedup_confirmed_claims(review, ledger)
         assert {c.uid for c in review.findings()} == {c2, c3, c4, c5, c6, c7, c8, c10} | kept_extra
+        assert (review.claims[c1].disposition, review.claims[c1].verdicts[-1].attempt_id) == (
+            'duplicate', HOST_DEDUP_ATTEMPT)
+        assert (review.claims[c9].disposition, review.claims[c9].verdicts[-1].attempt_id) == (
+            'duplicate', HOST_DEDUP_ATTEMPT)
         await _assert_admission_invariants(review, ledger, c1, c2)
 async def test_confirmed_dedup_system1_semantic_cap_and_fail_closed(tmp_path: Path) -> None:
     with _open_review(tmp_path, 's1_dedup', {'a.py': 'x = 1\n'}, {'a.py': 'x = 2\n'}) as review:
@@ -182,6 +191,9 @@ async def test_prior_claim_duplicate_pairs_round_robin(tmp_path: Path) -> None:
                   "payload": {"file": "a.py", "line": 10 + i, "claim": f"p{i}", "trigger": "t"}} for i in range(3)]
         await tri.prepare_challenge_triage(client=_s1_client(handler), repo=repo, pending_claims=cur,
                                            diff_by_file=review.inputs.diffs, prior_claims=prior)
+        assert len(seen) == tri.MAX_DUPLICATE_PAIRS
+        assert sum(1 for a, _ in seen if a.startswith("P")) == 8
+        assert sum(1 for a, _ in seen if a.startswith("N")) == 8
         assert {a for a, _ in seen if a.startswith("P")} == {"P0", "P1", "P2"}
 
 
@@ -196,3 +208,204 @@ async def test_system1_confirmed_dedup_skips_without_same_file_pairs(tmp_path: P
         await hooks.System1Hooks(client).dedup_confirmed_claims(
             review, BudgetLedger("dedup", limit=4, deadline=clock.monotonic() + 30.0))
         assert len(review.findings()) == 2
+
+
+async def test_scheduler_runs_confirmed_dedup_after_challenge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Schedule._challenge invokes dedup_confirmed_claims after separate challenge attempts confirm duplicates."""
+    seed_feature_branch(repo := tmp_path / "sched_dedup",
+                        base={"a.py": "def f(x: int) -> int:\n    return x + 1\n"},
+                        feature={"a.py": "def f(x: int) -> int:\n    return x / 0\n"})
+    monkeypatch.setenv("DAYDREAM_SYSTEM1_ENABLED", "1")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setenv("DAYDREAM_SYSTEM1_FAST_ARBITER_MODEL", "pi-fast-chal")
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        q = set(body.get("questions", {}))
+        if "obviously_invalid" in q:
+            fast = body["state"]["title"] == "Fast bug"
+            ans = {"obviously_invalid": {"type": "noul", "noul": 0.05},
+                   "needs_repo_search": {"type": "noul", "noul": 0.05 if fast else 0.85},
+                   "severity": {"type": "choice", "choice": "high"}, **_GUARD_OK}
+        elif "is_duplicate" in q:
+            ans = {"is_duplicate": {"type": "noul", "noul": 0.10}, **_GUARD_OK}
+        else:
+            ans = {"non_behavioral": {"type": "noul", "noul": 0.05},
+                   "cross_file_contract": {"type": "noul", "noul": 0.1},
+                   "risk_tier": {"type": "choice", "choice": "high_critical"},
+                   "defect_risk": {"type": "score", "score": 3.5}, **_GUARD_OK}
+        return httpx.Response(200, json={"model": "s1-test", "answers": ans,
+                                         "usage": {"input_tokens": 10, "output_tokens": 2}})
+
+    orig = s1.System1Client
+    monkeypatch.setattr("daydream.system1.System1Client",
+                        lambda cfg: orig(cfg, transport=httpx.MockTransport(_handler)))
+
+    def _disc(binding: HostToolBinding, value: dict[str, Any], _i: int) -> dict[str, Any]:
+        sid = lookup(binding, "a.py")["source_options"][-1]["source_id"]
+        ref = [{"source_id": sid, "basis": "supplied_diff", "source_range": None}]
+        value["claims"] = [
+            {"uid": "", "revision": 0, "title": title, "payload": {
+                "claim": f"Division by {spacing}zero in f.", "trigger": "Call f(0).",
+                "consequence": "ZeroDivisionError crashes.", "grounds": "Diff.", "file": "a.py", "line": 2,
+                "severity": sev, "evidence_refs": ref}}
+            for title, spacing, sev in (("Fast bug", "", "high"), ("Full bug", "  ", "medium"))]
+        return value
+
+    reviewer = Reviewer(hooks={"discovery": _disc})
+    install(monkeypatch, reviewer)
+    result = await run_committed_review(CommittedReviewRequest(
+        repo, git(repo, "rev-parse", "main"), spec=RunSpec(models=ModelChoice(backend="pi", model="pi-full"))))
+    sealed: dict[str, Any] = result.to_dict()
+    assert (result.complete, len(sealed["findings"])) == (True, 1)
+    by_title = {c["title"]: c for c in sealed["claims"]}
+    assert (by_title["Fast bug"]["disposition"], by_title["Full bug"]["disposition"]) == ("confirmed", "duplicate")
+    assert by_title["Full bug"]["verdicts"][-1]["attempt_id"] == HOST_DEDUP_ATTEMPT
+
+
+async def test_semantic_dedup_range_guard_and_interleaved_cross_wave_pairs(tmp_path: Path) -> None:
+    """Semantic confirmed dedup enforces range overlap, and cross-wave pairs never starve behind intra-wave pairs."""
+    base: dict[str, str | bytes] = {"a.py": "\n".join(f"x_{i} = {i}" for i in range(1, 60)) + "\n"}
+    feature: dict[str, str | bytes] = {
+        "a.py": "x_1 = 99\n" + "\n".join(f"x_{i} = {i}" for i in range(2, 60)) + "\n"}
+    repo = tmp_path / "guards"
+    with _open_review(tmp_path, "guards", base, feature) as review:
+        _add_confirmed(review, 1, line=2, start=1, end=3, attempt_id="challenge:1", claim="Bug at top.")
+        _add_confirmed(review, 2, line=50, start=49, end=51, attempt_id="challenge:2", claim="Bug at bottom.")
+        seen_pairs: list[tuple[str, str]] = []
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content)
+            if "is_duplicate" in body.get("questions", {}):
+                seen_pairs.append((body["state"]["claim_a"]["title"], body["state"]["claim_b"]["title"]))
+                ans: dict[str, Any] = {"is_duplicate": {"type": "noul", "noul": 0.99}, **_GUARD_OK}
+            else:
+                ans = {"obviously_invalid": {"type": "noul", "noul": 0.05},
+                       "needs_repo_search": {"type": "noul", "noul": 0.5},
+                       "severity": {"type": "choice", "choice": "medium"}, **_GUARD_OK}
+            return httpx.Response(200, json={"model": "s1-test", "answers": ans,
+                                             "usage": {"input_tokens": 5, "output_tokens": 2}})
+
+        client = _s1_client(_handler)
+        await hooks.System1Hooks(client=client).dedup_confirmed_claims(review, BudgetLedger("root", limit=10))
+        assert seen_pairs == []
+        assert [c.disposition for c in review.claims.values()] == ["confirmed", "confirmed"]
+
+        # 7 current-wave claims (21 intra combos) + 2 prior claims: cross-wave pairs are interleaved within cap 16.
+        cur = [{"uid": f"n{i}", "revision": 1, "title": f"N{i}",
+                "payload": {"file": "a.py", "line": i, "claim": f"c{i}", "trigger": "t"}} for i in range(7)]
+        prior = [{"uid": f"p{i}", "revision": 1, "title": f"P{i}",
+                  "payload": {"file": "a.py", "line": 100 + i, "claim": f"p{i}", "trigger": "t"}} for i in range(2)]
+        await tri.prepare_challenge_triage(client=client, repo=repo, pending_claims=cur,
+                                           diff_by_file=review.inputs.diffs, prior_claims=prior)
+        assert len(seen_pairs) == tri.MAX_DUPLICATE_PAIRS
+        assert sum(1 for a, _ in seen_pairs if a.startswith("P")) == 8
+        assert sum(1 for a, _ in seen_pairs if a.startswith("N")) == 8
+
+        # Semantic confirmed dedup round-robins keepers so keepers[0] cannot starve later duplicate pairs.
+        review.claims.clear()
+        seen_pairs.clear()
+        for i in range(1, 19):
+            _add_confirmed(review, i, line=2, start=1, end=3, attempt_id=f"challenge:{i}",
+                           claim=f"Alpha{i} mismatch.", trigger=f"Trig{i}.", consequence=f"Cons{i}.")
+        await hooks.System1Hooks(client=client).dedup_confirmed_claims(review, BudgetLedger("root", limit=10))
+        assert len(seen_pairs) == tri.MAX_DUPLICATE_PAIRS
+        assert any(a != "Bug 1" for a, _ in seen_pairs)
+        assert ("Bug 2", "Bug 3") in seen_pairs
+        # Transitive union-find collapses all 17 connected keepers (Bug 1..17) into Bug 1; only Bug 1 and Bug 18 remain.
+        assert sorted(c.title for c in review.findings()) == ["Bug 1", "Bug 18"]
+
+
+async def test_confirmed_dedup_matches_pre_rename_old_side_evidence(tmp_path: Path) -> None:
+    """Renamed files match old-side refs by pre-rename path for both side compatibility and range overlap."""
+    repo = tmp_path / "rename_dedup"
+    seed_feature_branch(
+        repo,
+        base={"old.py": "def f(x: int) -> int:\n    return x + 1\n    # pad\n"},
+        feature={"new.py": "def f(x: int) -> int:\n    return x + 2\n    # pad\n"},
+    )
+    git(repo, "rm", "old.py")
+    git(repo, "commit", "--amend", "--no-edit")
+    review, _ = _review_from_repo(repo, tmp_path / "rename_state")
+    try:
+        opts = review.targets["new.py"].source_options
+        old_ref = next(o for o in opts if o.side == "old").model_copy(
+            update={"source_range": LineRange(start=1, end=2)})
+        new_ref = next(o for o in opts if o.side == "new").model_copy(
+            update={"source_range": LineRange(start=1, end=2)})
+        assert old_ref.path == "old.py"
+        for idx, (aid, refs) in enumerate((("c:1", [old_ref, new_ref]), ("c:2", [old_ref])), start=1):
+            uid = f"{review.run_id}:claim:{idx}"
+            payload = ClaimPayload(file="new.py", line=None, severity="high", claim="Same old-side defect.",
+                                   trigger="Call f.", consequence="Wrong.", grounds="Old.", evidence_refs=[*refs])
+            verdict = ConfirmedVerdict(uid=uid, revision=1, grounds="ok", attempt_id=aid, evidence_refs=[*refs])
+            review.claims[uid] = Claim(uid=uid, item_uid=f"i:{idx}", id=idx, revision=1, title=f"R{idx}",
+                                       payload=payload, disposition="confirmed", attempt_id="d:1", revised_by="d:1",
+                                       verdicts=[verdict])
+        await hooks.System1Hooks(client=None).dedup_confirmed_claims(review, BudgetLedger("root", limit=10))
+        assert [c.title for c in review.findings()] == ["R1"]
+    finally:
+        if review.inputs.captured is not None:
+            review.inputs.captured.close()
+
+
+async def test_bridge_guards_and_prior_round_robin_in_triage_and_dedup(tmp_path: Path) -> None:
+    """Same-attempt bridge cannot merge same-attempt claims, revised bridge drops stale cluster, priors round-robin."""
+    base: dict[str, str | bytes] = {"a.py": "x = 1\n"}
+    with _open_review(tmp_path, "bridges", base, {"a.py": "x = 2\n"}) as review:
+        # 1. A (att:1) and B (att:1) both match bridge C (att:2): C merges into A, B remains confirmed.
+        _add_confirmed(review, 1, attempt_id="att:1", claim="Alpha1.", trigger="T1.", consequence="C1.")
+        _add_confirmed(review, 2, attempt_id="att:1", claim="Beta2.", trigger="T2.", consequence="C2.")
+        _add_confirmed(review, 3, attempt_id="att:2", claim="Gamma3.", trigger="T3.", consequence="C3.")
+        seen: list[tuple[str, str]] = []
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content)
+            if "is_duplicate" in body.get("questions", {}):
+                seen.append((body["state"]["claim_a"]["title"], body["state"]["claim_b"]["title"]))
+                ans: dict[str, Any] = {"is_duplicate": {"type": "noul", "noul": 0.99}, **_GUARD_OK}
+            else:
+                ans = {"obviously_invalid": {"type": "noul", "noul": 0.05},
+                       "needs_repo_search": {"type": "noul", "noul": 0.5},
+                       "severity": {"type": "choice", "choice": "medium"}, **_GUARD_OK}
+            return httpx.Response(200, json={"model": "s1-test", "answers": ans,
+                                             "usage": {"input_tokens": 5, "output_tokens": 2}})
+
+        client = _s1_client(_handler)
+        h = hooks.System1Hooks(client=client)
+        await h.dedup_confirmed_claims(review, BudgetLedger("root", limit=10))
+        assert sorted(c.title for c in review.findings()) == ["Bug 1", "Bug 2"]
+
+        # 1b. Reverse order: higher-ranked C (att:2) ahead of A & B (att:1) absorbs at most one in both text & S1.
+        for use_s1, items in (
+            (False, (("Same defect.", "Shared trigger.", "Shared crash."),) * 3),
+            (True, (("Alpha1.", "T1.", "C1."), ("Beta2.", "T2.", "C2."), ("Gamma3.", "T3.", "C3."))),
+        ):
+            review.claims.clear()
+            for idx, (att, (cl, tr, co)) in enumerate(zip(("att:2", "att:1", "att:1"), items, strict=True), start=1):
+                _add_confirmed(review, idx, attempt_id=att, claim=cl, trigger=tr, consequence=co)
+            await hooks.System1Hooks(client=client if use_s1 else None).dedup_confirmed_claims(
+                review, BudgetLedger("root", limit=10))
+            assert sorted(c.title for c in review.findings()) == ["Bug 1", "Bug 3"]
+
+        # 2. Revised bridge B drops edges (A, B) and (B, C) so A and C are not falsely kept clustered.
+        settings: dict[str, Any] = {}
+        t1 = tri.ClaimTriage(1, 0.05, 0.5, "medium")
+        h.challenge = tri.ChallengeTriagePlan(
+            {"A": t1, "B": t1, "C": t1}, (("A", "B", "C"),), 0.15, (("A", "B"), ("B", "C")),
+        )
+        fresh = tri.ChallengeTriagePlan({"B": tri.ClaimTriage(2, 0.05, 0.5, "medium")}, (), 0.15, ())
+        h._apply_challenge_triage(review, [], fresh, "s1", s1.GateThresholds(), settings)  # noqa: SLF001
+        assert h.challenge.duplicate_clusters == ()
+
+        # 3. Cross-wave pairing round-robins across all prior claims (P0, P1, P2) with 8 new claims.
+        seen.clear()
+        cur = [{"uid": f"n{i}", "revision": 1, "title": f"N{i}",
+                "payload": {"file": "a.py", "line": i, "claim": f"c{i}", "trigger": "t"}} for i in range(8)]
+        prior = [{"uid": f"p{i}", "revision": 1, "title": f"P{i}",
+                  "payload": {"file": "a.py", "line": 10 + i, "claim": f"p{i}", "trigger": "t"}} for i in range(3)]
+        await tri.prepare_challenge_triage(client=client, repo=tmp_path / "bridges", pending_claims=cur,
+                                           diff_by_file=review.inputs.diffs, prior_claims=prior)
+        assert {a for a, _ in seen if a.startswith("P")} == {"P0", "P1", "P2"}

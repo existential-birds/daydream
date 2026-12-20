@@ -114,6 +114,7 @@ def test_offline_queue_retry_download_and_immutable_history(tmp_path: Path, monk
     publisher = api.DatasetUploader(LocalRecordStore(store.root), TEST_REPO, backend=hub)
     (publisher.queue / "runs-staged.jsonl").write_bytes(b"stale shard copy\n")
     result = publisher.upload()
+    assert (result.queued, result.published, result.failed) == (0, 2, 0)
     assert (list(publisher.queue.glob("*.jsonl")), publisher.status(), len(hub.commits)) == ([], result, 1)
     tree = hub.trees[_pinned(result)]
     manifest = json.loads(tree[MANIFEST_PATH])

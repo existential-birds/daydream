@@ -96,6 +96,7 @@ async def test_run_suite_binds_each_outcome_to_its_tree_and_reuse_needs_complete
         True, True, "before", None, True, True, False, False, "[REDACTION_FAILED]", "spawn-failed", True)
     assert (passed.key.head_sha, truncated.reusable_key, failed.outcome) == (
         GitRepo(git_repo).head_sha(), None, "failed")
+    assert "sk-live-suite-secret-9f8e7d" not in failed.output
     assert "[REDACTED" in failed.output
     assert blocked == fm.TestBlocked(command=fm.UnresolvedCommand(reason="spawn-failed", source="cli"), tree_key="t")
 @pytest.mark.parametrize("reviewed_path", ["plain.py", "odd\n$name[1].txt", "native-\udcff.py"])
@@ -117,6 +118,7 @@ def test_footprint_authorizes_git_spelled_reviewed_primary_and_related_paths_onl
                  ("b.py", "c.py", "../escape.py")]
     footprint.widen(git_repo, event)
     footprint.widen(git_repo, event)
+    assert (footprint.policy_revision, "d.py" in footprint.run_allowed_paths) == (2, True)
     audit = json.loads(json.dumps(footprint.audit_payload("run", {})))
     assert (allowed_before, footprint.group_paths(items[:1]), retargets, footprint.policy_revision) == (
         {reviewed_path, "a.py", "b.py", "c.py"}, frozenset({"a.py", "b.py"}), ["b.py", None, None], 2)
@@ -247,6 +249,8 @@ def test_isolation_round_undoes_parent_writes_through_any_path_type_then_imports
             (target / "gone").exists(), outside.read_text(), (target / "App.tsx").read_text()) == (
         True, True, 0o644, "owner source\n", b"private ignored owner bytes\x00", False, False,
         "external owner content\n", "// retained assigned fix\n")
+    assert (target / "owner-link").is_symlink()
+    assert {event.path for event in iso.footprint.events if event.reason.startswith("discarded")} == {"api.py"}
 def _failed(output: str = "1 failed") -> fm.TestFailed:
     key = fm.ExecutionKey(session_id="s", argv=("pytest",), package=_FACTS, tree_key="t", head_sha="h")
     return fm.TestFailed(key=key, output_tree_key="t", outcome="failed", output=output)

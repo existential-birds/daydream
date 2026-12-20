@@ -130,20 +130,50 @@ async def test_http_admission_bounds_reject_before_acceptance(fault: str) -> Non
             assert (body["is_error"], binding.authority_open, binding.calls,
                     ("entire" if fault == "argument-bytes" else "UTF-8") in body["content"][0]) == (True, True, 1, True)
     assert (installed, binding.accepted, binding.cleanup_complete) == ([], False, True)
+async def test_binding_charges_one_ledger_that_only_a_refund_renews() -> None:
+    """Admissions charge the invocation ledger and its parent; only a refund renews calls, never time.
+
+    Invalid terminal calls still spend, a retry's transport cannot renew, over-limit starts are
+    observed but never charged.
+    """
+    parent = BudgetLedger("committed", deadline=110.0, limit=5)
+    ledger = parent.carve("committed:discovery", limit=2)
+    installed: list[Json] = []
+    binding = policy.HostToolBinding(accept=_acceptor(installed), budget=ledger)
+    binding.configure_schema(_SCHEMA)
+    snapshot = ledger.dispatch()
+    async with binding.attempt(policy.HostToolEndpoint):
+        with pytest.raises(policy.HostToolRejected, match="alone"):
+            binding.admit("mixed", policy.NATIVE_SUBMIT, _RESULT, terminal=False)
+        binding.admit("ordinary", "read", {"path": "/source"})
+    assert (ledger.charged, parent.charged, ledger.remaining_tool_calls) == (2, 2, 0)
+    async with binding.attempt(policy.HostToolEndpoint):
+        with pytest.raises(policy.HostToolCallBudgetExceeded, match="allocation exhausted") as exhausted:
+            binding.admit("corrected", policy.NATIVE_SUBMIT, _RESULT, terminal=True)
+        with pytest.raises(policy.HostToolCallBudgetExceeded, match="allocation exhausted") as repeated:
+            binding.submit("corrected", _RESULT)
+        assert repeated.value is exhausted.value
+    assert (binding.calls, ledger.charged, parent.charged, installed) == (3, 2, 2, [])
+    ledger.refund(snapshot)
+    assert (ledger.charged, parent.charged, parent.remaining_tool_calls, binding.deadline) == (0, 0, 5, 110.0)
 async def test_http_operator_grants_are_frozen_and_retries_only_narrow_them() -> None:
-    grants, installed = {"read", policy.NATIVE_SUBMIT}, list[Json]()
+    """Caller mutation or a retry's widened grant cannot authorize an ungranted native start."""
+    grants = {"read", policy.NATIVE_SUBMIT}
+    installed: list[Json] = []
     binding = _binding(installed, allowed_tools=grants)
     grants.add("write")
     async with _endpoint(binding) as client:
         assert (await _ready(client))["ready"]
-        assert (await _post(client, "/admit", {"id": "write", "name": "write"}))["code"] == "permission_denied"
+        rejected = await _post(client, "/admit", {"id": "write", "name": "write"})
+        assert (rejected["outcome"], rejected["code"]) == ("correctable", "permission_denied")
     binding.restrict(allowed_tools=frozenset({policy.NATIVE_SUBMIT}))
     binding.restrict(allowed_tools=frozenset({"read", "write", policy.NATIVE_SUBMIT}))
     async with _endpoint(binding) as client:
         assert (await _ready(client))["ready"]
         assert (await _post(client, "/admit", {"id": "read", "name": "read"}))["code"] == "permission_denied"
+        assert (binding.authority_open, installed) == (True, [])
         _accepted(await _submit(client, "submit", _RESULT))
-    assert (binding.authority_open, installed, binding.rejections) == (False, [_RESULT], 2)
+    assert (installed, binding.calls, binding.rejections, binding.authority_open) == ([_RESULT], 3, 2, False)
 @pytest.mark.parametrize(("arguments", "expected"), [
     ({"verdict": "complete", "findings": False}, '$["findings"]: Input should be a valid list'),
     (_INVALID, "required judgment"), ({"verdict": "\ud800", "findings": []}, "UTF-8"), (42, "JSON object"),
@@ -245,14 +275,16 @@ async def test_oversized_canonical_result_cannot_be_truncated_into_native_succes
     binding.configure_schema(_SCHEMA)
     async with binding.attempt(policy.HostToolEndpoint):
         binding.admit("terminal", policy.NATIVE_SUBMIT, _RESULT, terminal=True)
-        with pytest.raises(policy.HostToolFatal, match="invalid canonical result"):
-            binding.submit("terminal", _RESULT)
+        for _ in range(2):
+            with pytest.raises(policy.HostToolFatal, match="invalid canonical result"):
+                binding.submit("terminal", _RESULT)
         assert (binding.possibly_accepted, binding.accepted, binding.authority_open) == (True, False, False)
     with pytest.raises(policy.HostToolFatal, match="invalid canonical result"):
         async with binding.attempt(policy.HostToolEndpoint):
             pytest.fail("uncertain acceptance must not reopen")
     assert calls == [_RESULT]
 async def test_retired_endpoint_cannot_serve_or_revoke_a_retry() -> None:
+    """A retired attempt's endpoint stops serving, and its late fault cannot revoke the retry."""
     installed: list[Json] = []
     binding = _binding(installed)
     binding.configure_schema(_SCHEMA)
@@ -261,10 +293,12 @@ async def test_retired_endpoint_cannot_serve_or_revoke_a_retry() -> None:
         binding.close_attempt()
         stale = await client.post("/call", json={"id": "stale", "name": policy.NATIVE_SUBMIT, "arguments": _RESULT,
                                                  "terminal": True})
-        assert (stale.status_code, binding.calls, binding.closed, binding.fatal_error) == (404, 0, False, None)
+        assert (stale.status_code, binding.calls) == (404, 0)
+    assert (binding.closed, binding.fatal_error) == (False, None)
     async with _endpoint(binding) as client:
         assert (await _ready(client))["ready"]
         retired.fatal("late fault on the retired endpoint", code="invalid_frame")
+        assert binding.authority_open
         _accepted(await _submit(client, "retry", _RESULT))
     assert (binding.authority_open, installed, binding.calls) == (False, [_RESULT], 1)
 def _lookup_binding(callback: Callable[[Json], object], *, mutating: bool = False,
@@ -302,12 +336,14 @@ async def _reserved(installed: list[Json], *, protected: bool = True) -> AsyncIt
             binding.admit(f"read-{index}", "read" if index else "review_source", None)
         members = [await _post(client, "/admit", {"id": f"member-{name}", "name": name}) for name in ("read", "grep")]
         if protected:
-            assert ([(m["outcome"], m["code"]) for m in members], "reserved for structured_output" in
-                    str(members[0]["error"]), binding.calls, binding.denied_starts, binding.budget.charged) == (
-                [("correctable", "capacity_protected")] * 2, True, 97, 2, 95)
+            assert [(m["outcome"], m["code"]) for m in members] == [("correctable", "capacity_protected")] * 2
+            assert "reserved for structured_output" in str(members[0]["error"])
+            assert (binding.authority_open, binding.calls, binding.denied_starts, binding.budget.charged) == (
+                True, 97, 2, 95)
         else:
-            assert (members[0], members[1]["code"], binding.authority_open, binding.budget.charged) == (
-                {"allowed": True}, "capacity_exhausted", False, 96)
+            assert members[0] == {"allowed": True}
+            assert (members[1]["code"], binding.authority_open, binding.budget.charged) == (
+                "capacity_exhausted", False, 96)
         yield binding, client
 def _pooled_binding(ledger: BudgetLedger, *, reject_once: bool = False) -> policy.HostToolBinding:
     rejected = False
@@ -464,28 +500,34 @@ async def _assert_pooled_exhaustion_and_concurrent_release() -> None:
         p_rel.carve_pool("bad", 2, minimum=0)
     assert p_rel.carve_pool("empty", 0, minimum=2) == []
 async def _assert_async_validate_blocks_concurrent_start() -> None:
+    """Async validate window in McpHostEndpoint.admitted() blocks concurrent starts without charging."""
     loop = asyncio.get_running_loop()
     val_started, release_val = asyncio.Event(), threading.Event()
-    v_led = BudgetLedger("validate-guard", deadline=110.0, limit=4)
+
     def slow_validate() -> None:
         loop.call_soon_threadsafe(val_started.set)
         release_val.wait(timeout=5.0)
+
+    v_led = BudgetLedger("validate-guard", deadline=110.0, limit=4)
     v_bind = policy.HostToolBinding(budget=v_led, accept=lambda v: v, protected_submission=True, validate=slow_validate)
     v_bind.configure_schema(_SCHEMA)
-    async def submit_later(client: httpx.AsyncClient) -> None:
-        assert _accepted(await _submit(client, "sub-v", _RESULT)) == _RESULT
     with anyio.fail_after(5):
-        try:
-            async with _endpoint(v_bind) as client:
-                assert (await _ready(client))["ready"] is True
+        async with _endpoint(v_bind) as client:
+            assert (await _ready(client))["ready"] is True
+
+            async def submit_later() -> None:
+                assert _accepted(await _submit(client, "sub-v", _RESULT)) == _RESULT
+
+            try:
                 async with anyio.create_task_group() as group:
-                    group.start_soon(submit_later, client)
+                    group.start_soon(submit_later)
                     await val_started.wait()
                     blocked = await _post(client, "/admit", {"id": "concurrent-read", "name": "read"})
-                    assert (blocked["outcome"],blocked["code"],v_led.charged)==("correctable","capacity_protected",0)
+                    assert (blocked["outcome"], blocked["code"], v_led.charged) == (
+                        "correctable", "capacity_protected", 0)
                     release_val.set()
-        finally:
-            release_val.set()
+            finally:
+                release_val.set()
     assert v_led.charged == 1
     p_lim = BudgetLedger("committed:local", deadline=110.0, limit=4, start_floor=1)
     la, lb = p_lim.carve_pool("committed:discovery", 2, minimum=2) or []
@@ -505,25 +547,34 @@ async def _assert_async_validate_blocks_concurrent_start() -> None:
     la.release()
     lb.release()
 async def test_http_parallel_batch_cannot_consume_the_protected_submission_start() -> None:
+    """With the last start reserved, batch members are denied without charge and the submission still lands.
+
+    A final submission rejected on the reserved start is refunded and stays correctable; only the
+    accepted submission stays charged, and acceptance then denies later starts without failing.
+    """
     installed: list[Json] = []
     async with _reserved(installed, protected=False):
         pass
     async with _reserved(installed) as (binding, client):
+        assert (binding.capacity()["protected_submission_calls"], binding.capacity()["denied_starts"]) == (1, 2)
         response = await _submit(client, "rejected", _INVALID)
         text = _text(response)
-        extra_response = await _submit(client, "extra-keys", {
+        assert (response["is_error"], "choose complete" in text, "callback-secret" in text) == (True, True, False)
+        extra_payload: Json = {
             "verdict": "complete", "top_secret_canary": 1,
-            "findings": [{"title": "ok", "nested_secret_canary": 1, "n" * 1200: 2}]})
+            "findings": [{"title": "ok", "nested_secret_canary": 1, "n" * 1200: 2}],
+        }
+        extra_response = await _submit(client, "extra-keys", extra_payload)
         extra_text = _text(extra_response)
-        assert (response["is_error"], "choose complete" in text, "callback-secret" in text,
-                extra_response["is_error"], extra_text == 'Invalid structured_output arguments at $["findings"][0]: '
-                'unexpected field; $: unexpected field',
-                all(s not in extra_text for s in ("top_secret_canary", "nested_secret_canary", "n" * 32)),
-                len(extra_text.encode()) <= MAX_REJECTION_BYTES,
-                (binding.budget.remaining_tool_calls, binding.denied_starts, binding.budget.charged)) == (
-            True, True, False, True, True, True, True, (1, 4, 95))
-        assert (_accepted(await _submit(client, "submit", _RESULT)),
-                (binding.budget.charged, binding.budget.remaining_tool_calls)) == (_RESULT, (96, 0))
+        assert extra_response["is_error"] is True
+        assert extra_text == ('Invalid structured_output arguments at '
+                              '$["findings"][0]: unexpected field; $: unexpected field')
+        assert all(secret not in extra_text for secret in ("top_secret_canary", "nested_secret_canary", "n" * 32))
+        assert len(extra_text.encode()) <= MAX_REJECTION_BYTES
+        assert binding.authority_open
+        assert (binding.budget.remaining_tool_calls, binding.denied_starts, binding.budget.charged) == (1, 4, 95)
+        assert _accepted(await _submit(client, "submit", _RESULT)) == _RESULT
+        assert (binding.budget.charged, binding.budget.remaining_tool_calls) == (96, 0)
         extra = await _post(client, "/admit", {"id": "extra", "name": "read"})
         assert (extra["outcome"], extra["code"], binding.accepted) == ("correctable", "authority_closed", True)
     assert (installed, binding.calls, binding.denied_starts) == ([_RESULT], 100, 4)
@@ -535,10 +586,12 @@ async def test_http_parallel_batch_cannot_consume_the_protected_submission_start
     await _assert_async_validate_blocks_concurrent_start()
 @pytest.mark.parametrize("stray", ["uncorrelated", "host-call"])
 async def test_protected_refund_is_only_for_the_final_submissions_own_rejection(stray: str) -> None:
+    """An admission-time refusal charges nothing, but another call's rejection stays fatal and refunds nothing."""
     installed: list[Json] = []
     async with _reserved(installed) as (binding, _):
         with pytest.raises(policy.HostToolRejected, match="Invalid structured_output arguments"):
             binding.admit("unkeyable", policy.NATIVE_SUBMIT, float("nan"), terminal=True)
+        assert (binding.budget.remaining_tool_calls, binding.budget.charged) == (1, 95)
         binding.admit("final", policy.NATIVE_SUBMIT, _INVALID, terminal=True)
         calls: dict[str, Callable[[], object]] = {
             "uncorrelated": lambda: binding.submit("stray", float("nan")),

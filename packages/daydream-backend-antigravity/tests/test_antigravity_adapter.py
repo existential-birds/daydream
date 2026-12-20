@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from pydantic import JsonValue
+_FORMAT = ("--input-format", "stream-json", "--output-format", "stream-json")
 _SCHEMA:dict[str,JsonValue]={"type":"object","properties":{"bug_found":{"type":"boolean"},"line":{"type":"integer"},
     "summary":{"type":"string"}},"required":["bug_found","line","summary"],"additionalProperties":False,}
 _CONVERSATION="00000000-0000-4000-8000-000000000001"
@@ -40,19 +41,133 @@ def _step(index:object,step_type:str,state:str,**fields:object)->str:
         state,"step_type":step_type,**fields}})
 async def _events(backend:AntigravityBackend,cwd:Path,prompt:str,**options:Any)->list[_db.AgentEvent]:  # noqa: ANN401
     return[event async for event in backend.execute(cwd,_db.AgentRequest(prompt,**options))]
-async def test_mutating_turns_pass_native_controls_and_return_schema_output(monkeypatch:pytest.MonkeyPatch,tmp_path:Path
-    ,)->None:
-    structured=fixture_lines("structured_output.jsonl")
-    replay=install_agy(monkeypatch,structured,structured)
-    home=tmp_path/"agy-home"
-    monkeypatch.setenv("DAYDREAM_ANTIGRAVITY_HOME","/ambient-home-must-not-be-read")
-    backend=_backend("gemini-3.8-pro","low",HOME="/operator-home",DAYDREAM_ANTIGRAVITY_HOME=str(home))
-    token=_db.ContinuationToken("antigravity",{"conversation_id":"previous"})
-    events=await _events(backend,tmp_path,"Fix calc.py",output=_db.JsonOutput(_SCHEMA),continuation=token)
-    await _events(backend,tmp_path,"Again",continuation=token,persist_session=False)
-    assert "  - finish\n" in replay.run_files[0][".agents/agents/daydream-edit.md"]
-    result=next(e for e in reversed(events)if isinstance(e,_db.ResultEvent))
-    assert result.structured_output=={"bug_found":True,"line":2,"summary":"add subtracts"}
+async def test_entry_point_builds_the_adapter_with_run_owned_settings() -> None:
+    """Regression: the plugin is unreachable by name, or ignores the run's execution input."""
+    backend = _db.create_backend("antigravity", execution_input=_db.BackendExecutionInput.from_environment(
+        {"DAYDREAM_FANOUT_CONCURRENCY": "3"}, backend="antigravity"))
+    assert isinstance(backend, AntigravityBackend)
+    assert backend.model == "antigravity"
+    assert (backend.capabilities.host_tools, backend.capabilities.fanout_concurrency) == (True, 3)
+    assert "MCP server `daydream`" in (backend.capabilities.search_guidance or "")
+
+
+async def test_recorded_read_only_turn_becomes_events_and_per_step_usage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """The recorded transcript maps to native tool events, streamed text and one usage record per step.
+
+    Regressions: charging the cumulative ``result.usage`` again, inventing a cost, sending the prompt
+    through argv, running the default agent, leaving the per-run directory behind, or waiting for EOF
+    on a stderr pipe a descendant still holds open after the child exits.
+    """
+    replay = install_agy(monkeypatch, _TRANSCRIPT, stderr_held_open=True)
+    events = await _events(_backend(), tmp_path, "Review calc.py", read_only=True)
+
+    version_check, invocation = replay.spawner.argvs
+    assert version_check == ("agy", "--version")
+    assert invocation == ("agy", *_FORMAT, "--add-dir", str(replay.run_dirs[0]), "--agent", "daydream-review")
+    stdin = replay.spawner.procs[1].stdin
+    assert stdin.closed
+    assert stdin.data.endswith(b"\n")
+    assert stdin.data.count(b"\n") == 1
+    assert json.loads(stdin.data) == {"event": "user", "message": {"content": "Review calc.py"}}
+    assert replay.spawner.kwargs[1]["cwd"] == str(tmp_path)
+    assert set(replay.run_files[0]) == {".agents/agents/daydream-review.md", ".agents/hooks.json", "guard-policy.json"}
+    assert not replay.run_dirs[0].exists()
+
+    request = events[0]
+    assert isinstance(request, _db.RequestEvent)
+    assert request.model_name is None
+    assert (request.controls.read_only, request.controls.resumed, request.controls.tool_count,
+            request.controls.native_schema, request.controls.host_tools, request.controls.isolation) == (
+        True, False, 4, False, False, "run_directory")
+    version = next(event for event in events if isinstance(event, _db.DiagnosticEvent))
+    assert (version.code, version.metadata) == (
+        "antigravity_cli_version", {"observed": "1.5.15", "verified": "1.5.15", "newer_than_verified": False})
+
+    descriptor = {"Path": "/agy-home/.gemini/antigravity-cli/mcp/daydream/submit_review.json"}
+    submission = {"Arguments": {"verdict": "bug"}, "ServerName": "daydream", "ToolName": "submit_review"}
+    assert [(event.id, event.name, event.input) for event in events if isinstance(event, _db.ToolStartEvent)] == [
+        ("step-2", "read_file", descriptor), ("step-4", "read_file", {"Path": "/run-root/run/calc.py"}),
+        ("step-6", "read_file", {"Path": "/run-root/ws/calc.py"}), ("step-8", "call_mcp_tool", submission)]
+    assert [(event.id, event.output, event.is_error, event.status)
+            for event in events if isinstance(event, _db.ToolResultEvent)] == [
+        ("step-2", "1 lines, 183 bytes", False, "done"), ("step-4", "file does not exist", True, "error"),
+        ("step-6", "2 lines, 32 bytes", False, "done"), ("step-8", "accepted", False, "done")]
+    # Evidence pairs each generation with its own usage and the tool step it requested: a text-less
+    # response's usage follows the call that opens its turn, and the turn closes after that call's result.
+    order = [f"{type(event).__name__[:-5]}:{event.id if isinstance(event, _db.ToolStartEvent) else event.message_id}"
+             for event in events if isinstance(event, _db.ToolStartEvent | _db.UsageEvent | _db.TurnEndEvent)]
+    assert order == [f"{kind}:step-{step}" for step in (1, 3, 5, 7) for kind, step in (
+        ("ToolStart", step + 1), ("Usage", step), ("TurnEnd", step))] + ["Usage:step-9", "TurnEnd:step-9"]
+    assert [event.duration_ms for event in events if isinstance(event, _db.TurnEndEvent)][-1] == 3227.32
+    # The final message streamed as deltas, so the terminal response is not repeated.
+    assert [event.text for event in events if isinstance(event, _db.TextEvent)] == ["I have", "\n"]
+
+    usages = [event for event in events if isinstance(event, _db.UsageEvent)]
+    # Exactly the recorded cumulative result.usage, charged once per step and never again as a total. agy
+    # reports cache reads apart from input_tokens, so the prompt size is their sum.
+    assert (sum(event.usage.input_tokens or 0 for event in usages),
+            sum(event.usage.output_tokens or 0 for event in usages),
+            sum(event.usage.cached_tokens or 0 for event in usages)) == (11103 + 3197, 311, 3197)
+    assert {(event.scope, event.cost_usd, event.model_name, event.usage.reasoning_tokens) for event in usages} == {
+        ("turn", None, "gemini-3.8-flash-low", 0)}
+
+    result = events[-1]
+    assert isinstance(result, _db.ResultEvent)
+    assert (result.structured_output, result.session_id, result.model_name, result.duration_ms) == (
+        None, _CONVERSATION, "gemini-3.8-flash-low", 14150.832)
+    assert result.continuation == _db.ContinuationToken("antigravity", {"conversation_id": _CONVERSATION})
+
+
+async def test_mutating_turns_pass_native_controls_and_return_schema_output(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A mutating turn resumes, selects model/effort/home and returns agy's schema output.
+
+    Regressions: a dedicated agy home read from process globals or not applied, the version check
+    repeated per invocation, a mutating turn without the permission flag, a schema turn without agy's
+    ``finish`` tool (live, it loops and returns no structured output), or ``persist_session=False``
+    resuming or handing back a continuation.
+    """
+    structured = fixture_lines("structured_output.jsonl")
+    replay = install_agy(monkeypatch, structured, structured)
+    home = tmp_path / "agy-home"
+    monkeypatch.setenv("DAYDREAM_ANTIGRAVITY_HOME", "/ambient-home-must-not-be-read")
+    backend = _backend("gemini-3.8-pro", "low", HOME="/operator-home", DAYDREAM_ANTIGRAVITY_HOME=str(home))
+    token = _db.ContinuationToken("antigravity", {"conversation_id": "previous"})
+
+    events = await _events(backend, tmp_path, "Fix calc.py", output=_db.JsonOutput(_SCHEMA), continuation=token)
+    ephemeral = await _events(backend, tmp_path, "Again", continuation=token, persist_session=False)
+
+    resumed, fresh = replay.invocations
+    assert len(replay.spawner.argvs) == 3  # one version check for the backend instance
+    assert resumed == (
+        "agy", *_FORMAT, "--model", "gemini-3.8-pro", "--effort", "low", "--add-dir", str(replay.run_dirs[0]),
+        "--agent", "daydream-edit", "--json-schema", json.dumps(_SCHEMA, separators=(",", ":")),
+        "--conversation", "previous", "--dangerously-skip-permissions")
+    assert fresh == ("agy", *_FORMAT, "--model", "gemini-3.8-pro", "--effort", "low", "--add-dir",
+                     str(replay.run_dirs[1]), "--agent", "daydream-edit", "--dangerously-skip-permissions")
+    assert [kwargs["env"]["HOME"] for kwargs in replay.spawner.kwargs] == [str(home)] * 3
+    # agy returns schema output through its finish tool, so only the schema turn lists and allows it.
+    for files, listed in zip(replay.run_files, (True, False), strict=True):
+        assert ("  - finish\n" in files[".agents/agents/daydream-edit.md"]) is listed
+        assert ("finish" in json.loads(files["guard-policy.json"])["allowed"]) is listed
+
+    request, result = events[0], events[-1]
+    assert isinstance(request, _db.RequestEvent)
+    assert isinstance(result, _db.ResultEvent)
+    assert (request.session_id, request.controls.resumed, request.reasoning_effort) == ("previous", True, "low")
+    assert result.structured_output == {"bug_found": True, "line": 2, "summary": "add subtracts"}
+    assert result.continuation == _db.ContinuationToken(
+        "antigravity", {"conversation_id": "00000000-0000-4000-8000-000000000002"})
+    # Nothing streamed, so the terminal response is the turn's only text.
+    assert [event.text for event in events if isinstance(event, _db.TextEvent)] == [
+        '{"bug_found":true,"line":2,"summary":"add subtracts"}\n']
+    last = ephemeral[-1]
+    assert isinstance(last, _db.ResultEvent)
+    assert last.continuation is None
+    assert last.structured_output is None
 @pytest.mark.parametrize(("version","refusal"),[("1.5.14","older than the verified floor"),("agy 1.5.15 (stable)",
     "did not report a bare X.Y.Z"),(None,"could not be started"),("1.6.0",None),])
 async def test_version_floor_is_checked_before_the_first_invocation(monkeypatch:pytest.MonkeyPatch,tmp_path:Path,version
@@ -67,6 +182,7 @@ async def test_version_floor_is_checked_before_the_first_invocation(monkeypatch:
         events=await _events(backend,tmp_path,"Review",read_only=True)
         (diagnostic,)=(event for event in events if isinstance(event,_db.DiagnosticEvent))
         assert diagnostic.metadata=={"observed":"1.6.0","verified":"1.5.15","newer_than_verified":True}
+        assert isinstance(events[-1], _db.ResultEvent)
         return
     with pytest.raises(AntigravityError,match=refusal)as raised:
         await _events(backend,tmp_path,"Review",read_only=True)
@@ -88,28 +204,47 @@ async def test_version_floor_is_checked_before_the_first_invocation(monkeypatch:
 async def test_unsuccessful_turns_are_classified_and_cleaned_up(monkeypatch:pytest.MonkeyPatch,tmp_path:Path,script:
     tuple[list[str],int,list[str]|None],expected:tuple[str,bool|None,str],)->None:
     (lines,exit_code,stderr),(category,retryable,message)=script,expected
-    install_agy(monkeypatch,lines,exit_code=exit_code,stderr_lines=stderr)
+    replay = install_agy(monkeypatch, lines, exit_code=exit_code, stderr_lines=stderr)
     with pytest.raises(AntigravityError,match=message)as raised:
         await _events(_backend(),tmp_path,"Review",read_only=True)
     assert(raised.value.category,getattr(raised.value,"retryable",None))==(category,retryable)
+    assert replay.spawner.procs[1].reaped
+    assert not replay.run_dirs[0].exists()
 async def test_a_result_without_stream_close_is_not_retried(monkeypatch:pytest.MonkeyPatch,tmp_path:Path)->None:
-    install_agy(monkeypatch,[_INIT.replace("daydream-review","daydream-edit"),_result(status="SUCCESS")],hang=True)
+    replay = install_agy(
+        monkeypatch, [_INIT.replace("daydream-review", "daydream-edit"), _result(status="SUCCESS")], hang=True)
     stall_when_blocked(monkeypatch)
     with pytest.raises(AntigravityError,match="did not close its output")as raised:
         await _events(_backend(),tmp_path,"Fix calc.py")
     assert(raised.value.category,raised.value.retryable)==("TIMEOUT",False)
+    assert replay.spawner.procs[1].reaped
+    assert not replay.run_dirs[0].exists()
 async def test_shapes_outside_the_recorded_contract_are_reported_not_interpreted(monkeypatch:pytest.MonkeyPatch,tmp_path
     :Path,)->None:
     tool={"name":"list_dir","parameters":{"DirectoryPath":"."}}
-    install_agy(monkeypatch,[_INIT,"","not json",'["event"]','{"event":"notice","notice":{"text":"update available"}}',
-        _step(1,"planning","DONE"),_step(2,"tool","PAUSED",tool_name="list_dir",tool_info=tool),_step(3,"tool","DONE",
-        tool_info={"parameters":{}}),_step("4","tool","DONE",tool_name="list_dir",tool_info=tool),_step(5,
-        "agent_response","DONE",usage={"input_tokens":"many","output_tokens":1}),_step(6,"tool","DONE",tool_name=
-        "list_dir",tool_info=tool,duration_seconds=True),_result(status="SUCCESS",denied_actions=[{"action":"shell",
-        "display_name":"Shell"}]),_step(7,"finish","DONE"),])
+    replay = install_agy(monkeypatch, [
+        _INIT, "", "not json", '["event"]', '{"event":"notice","notice":{"text":"update available"}}',
+        _step(1, "planning", "DONE"), _step(2, "tool", "PAUSED", tool_name="list_dir", tool_info=tool),
+        _step(3, "tool", "DONE", tool_info={"parameters": {}}),
+        _step("4", "tool", "DONE", tool_name="list_dir", tool_info=tool),
+        _step(5, "agent_response", "DONE", usage={"input_tokens": "many", "output_tokens": 1}),
+        _step(6, "tool", "DONE", tool_name="list_dir", tool_info=tool, duration_seconds=True),
+        _result(status="SUCCESS", denied_actions=[{"action": "shell", "display_name": "Shell"}]),
+        _step(7, "finish", "DONE"),
+    ])
     events=await _events(_backend(),tmp_path,"Review",read_only=True)
+    diagnostics = {event.code: event.metadata for event in events if isinstance(event, _db.DiagnosticEvent)}
+    assert diagnostics["antigravity_parser_coverage"] == {"reasons": {
+        "non_json_line": 1, "malformed_event": 1, "unknown_event": 1, "unknown_step_type": 1,
+        "unknown_tool_state": 1, "malformed_step": 2, "malformed_usage": 1, "event_after_result": 1},
+        "unrecognized": ["event:notice", "step_type:planning"]}
+    # Without host tools an agy-side denial is evidence, not a failed turn.
+    assert diagnostics["antigravity_denied_actions"] == {"actions": {"shell": 1}, "total": 1}
     assert[(type(event).__name__,event.id)for event in events if isinstance(event,_db.ToolStartEvent|_db.ToolResultEvent
         )]==[("ToolStartEvent","step-6"),("ToolResultEvent","step-6")]
+    assert not any(isinstance(event, _db.UsageEvent) for event in events)
+    assert isinstance(events[-1], _db.ResultEvent)
+    assert replay.spawner.procs[1].reaped
 async def test_unsupported_requests_start_no_process(monkeypatch:pytest.MonkeyPatch,tmp_path:Path)->None:
     replay=install_agy(monkeypatch,_TRANSCRIPT)
     backend=_backend()
@@ -146,45 +281,103 @@ async def _host_turn(monkeypatch:pytest.MonkeyPatch,tmp_path:Path,binding:HostTo
                 assert not(await session.call_tool("structured_output",submission)).is_error
     replay.spawner.procs[1].finish(lines)
     return replay,events,turn
-async def test_host_tool_turn_settles_on_the_accepted_submission(monkeypatch:pytest.MonkeyPatch,tmp_path:Path,)->None:
-    accepted:list[Any]=[]
-    def accept(value:object)->dict[str,Any]:
+async def test_host_tool_turn_settles_on_the_accepted_submission(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """The host-accepted submission is the result, settled after SUCCESS, EOF, zero exit and cleanup.
+
+    Regressions: the bearer reaching argv, stdin or the child environment; instructions outside the
+    agent file; agy-owned tool starts left uncharged or the host's own call charged twice.
+    """
+    accepted: list[Any] = []
+
+    def accept(value: object) -> dict[str, Any]:
         accepted.append(value)
-        return{"accepted":True}
-    binding=HostToolBinding(deadline=clock.monotonic()+30,accept=accept)
-    lifecycle=LifecycleCollector(attempt=1,started_at=clock.monotonic())
-    bound=lifecycle.bind()
+        return {"accepted": True}
+
+    binding = HostToolBinding(deadline=clock.monotonic() + 30, accept=accept)
+    lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+    bound = lifecycle.bind()
     try:
-        submission={"bug_found":True,"line":2,"summary":"add subtracts"}
-        replay,_,turn=await _host_turn(monkeypatch,tmp_path,binding,_TRANSCRIPT,list_tools=True,submission=submission)
+        submission = {"bug_found": True, "line": 2, "summary": "add subtracts"}
+        replay, events, turn = await _host_turn(
+            monkeypatch, tmp_path, binding, _TRANSCRIPT, list_tools=True, submission=submission)
         await turn
     finally:
         LifecycleCollector.reset(bound)
-    lifecycle.finalize()
-    (argv,)=replay.invocations
-    files,environment=replay.run_files[0],replay.spawner.kwargs[1]["env"]
-    bearer=json.loads(files[".agents/mcp_config.json"])["mcpServers"]["daydream"]["headers"]["Authorization"]
-    token=bearer.removeprefix("Bearer ")
-    exposed=(*argv,*environment.values(),replay.spawner.procs[1].stdin.data.decode(),*(text for name,text in files.items
-        ()if name!=".agents/mcp_config.json"))
+
+    result = events[-1]
+    assert isinstance(result, _db.ResultEvent)
+    assert (result.structured_output, accepted) == ({"accepted": True}, [submission])
+    assert (binding.native_settled, binding.cleanup_complete) == (True, True)
+    # The rejected and accepted host calls and agy's three own reads; the transcript's host call is not charged again.
+    assert (binding.calls, binding.rejections, binding.budget.charged) == (2, 1, 5)
+    snapshot = lifecycle.finalize()
+    assert snapshot is not None
+    assert (snapshot.backend, snapshot.returncode, snapshot.stdout_eof) == ("antigravity", 0, True)
+    assert snapshot.terminal_s is not None
+
+    (argv,) = replay.invocations
+    assert argv == ("agy", *_FORMAT, "--add-dir", str(replay.run_dirs[0]), "--agent", "daydream-review",
+                    "--settings", '{"permissions":{"allow":["mcp(daydream/*)"]}}')
+    files, environment = replay.run_files[0], replay.spawner.kwargs[1]["env"]
+    bearer = json.loads(files[".agents/mcp_config.json"])["mcpServers"]["daydream"]["headers"]["Authorization"]
+    token = bearer.removeprefix("Bearer ")
+    assert token not in ("", bearer)
+    exposed = (*argv, *environment.values(), replay.spawner.procs[1].stdin.data.decode(),
+               *(text for name, text in files.items() if name != ".agents/mcp_config.json"))
     assert not any(token in text for text in exposed)
+    assert "127.0.0.1" in environment["NO_PROXY"].split(",")
+    agent = files[".agents/agents/daydream-review.md"]
+    assert "# System Prompt\n\nHOST POLICY\n\nHost tools are served" in agent
+    assert "  - call_mcp_tool" not in agent
+    request = events[0]
+    assert isinstance(request, _db.RequestEvent)
+    assert request.system_prompt == "HOST POLICY"
+    assert (request.controls.host_tools, request.controls.native_schema) == (True, False)
+    assert not replay.run_dirs[0].exists()
 @pytest.mark.parametrize(("list_tools","fixture","error","message"),[pytest.param(False,"read_only_host_tool.jsonl",
     HostToolFatal,"did not list the host tools",id="not-ready"),pytest.param(True,"denied_mcp_call.jsonl",
     AntigravityError,"denied a host tool call",id="denied-action"),pytest.param(True,"read_only_host_tool.jsonl",
     UnsubmittedTurn,"without an accepted",id="unsubmitted"),])
-async def test_host_tool_turn_without_acceptance_fails(monkeypatch:pytest.MonkeyPatch,tmp_path:Path,*,list_tools:bool,
-    fixture:str,error:type[Exception],message:str,)->None:
-    binding=HostToolBinding(deadline=clock.monotonic()+30,accept=lambda value:value)
-    replay,_,turn=await _host_turn(monkeypatch,tmp_path,binding,fixture_lines(fixture),list_tools=list_tools,
-        submission=None)
-    with pytest.raises(error,match=message):
+async def test_host_tool_turn_without_acceptance_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, list_tools: bool, fixture: str, error: type[Exception],
+    message: str,
+) -> None:
+    """A SUCCESS turn is not a review: unlisted tools, an agy-side MCP denial or no submission each fail.
+
+    Regression: agy exits 0 with ``status: SUCCESS`` when it auto-denies the host call, so trusting the
+    status alone would report an empty review as complete.
+    """
+    binding = HostToolBinding(deadline=clock.monotonic() + 30, accept=lambda value: value)
+    replay, events, turn = await _host_turn(
+        monkeypatch, tmp_path, binding, fixture_lines(fixture), list_tools=list_tools, submission=None)
+    with pytest.raises(error, match=message) as raised:
         await turn
+    assert not binding.native_settled
+    assert not binding.accepted
+    assert getattr(raised.value, "code", None) == ("native_readiness" if error is HostToolFatal else None)
+    # Only the unsubmitted turn reaches its terminal event; the others stop before any result.
+    assert isinstance(events[-1], _db.ResultEvent) is (error is UnsubmittedTurn)
+    assert replay.spawner.procs[1].reaped
     assert not replay.run_dirs[0].exists()
-async def test_cancelling_a_turn_reaps_its_process_and_removes_its_run_directory(monkeypatch:pytest.MonkeyPatch,tmp_path
-    :Path,)->None:
-    replay=install_agy(monkeypatch,[_INIT],hang=True)
-    turn=asyncio.create_task(_events(_backend(),tmp_path,"Review",read_only=True))
+
+
+async def test_cancelling_a_turn_reaps_its_process_and_removes_its_run_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Cancelling one stream terminates only that invocation's process and deletes its private directory.
+
+    Regression: a cancelled attempt leaving agy running or its policy and bearer directory on disk.
+    """
+    replay = install_agy(monkeypatch, [_INIT], hang=True)
+    turn = asyncio.create_task(_events(_backend(), tmp_path, "Review", read_only=True))
     await replay.spawner.wait_for_read(1)
+    assert replay.run_dirs[0].exists()
     turn.cancel()
     with pytest.raises(asyncio.CancelledError):
         await turn
+    process = replay.spawner.procs[1]
+    assert process.terminate_calls == 1
+    assert process.reaped
+    assert not replay.run_dirs[0].exists()

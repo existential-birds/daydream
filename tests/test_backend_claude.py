@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import itertools
 import json
 import shlex
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from claude_agent_sdk.types import ResultMessage
 
 import daydream.backends as _db
 import tests.harness.claude_provider as _hc
@@ -18,14 +20,17 @@ from daydream.backends.claude import ClaudeAgentError, ClaudeBackend
 from daydream.config import TEST_WALL_BUDGET_S
 from daydream.host_tools import HostTool, HostToolBinding, HostToolEndpoint, HostToolFatal
 from daydream.prompts import grounding
+from daydream.retry import RetryPolicy
 from daydream.review_budget import BudgetLedger
 from tests.harness.events import one as _one
+from tests.harness.fake_cli_process import collect
 from tests.harness.fake_clock import FakeClock
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import AsyncIterator, Sequence
 
     from claude_agent_sdk import ClaudeAgentOptions
+    from claude_agent_sdk.types import ModelUsage
     from pydantic import JsonValue
 
     from daydream.backends.host_endpoint import McpHostEndpoint
@@ -39,6 +44,69 @@ def _capturing_backend(monkeypatch:pytest.MonkeyPatch,*,audit_root:Path|None=Non
     return ClaudeBackend(model="opus",audit_root=audit_root,audit_outward_symlinks=audit_outward_symlinks),captured
 async def _run(backend:ClaudeBackend,cwd:Path,request:_db.AgentRequest)->list[_db.AgentEvent]:
     return[event async for event in backend.execute(cwd,request)]
+async def test_execute_early_close_interrupts_and_drains_before_disconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    lifecycle: list[str] = []
+    base = _hc.scripted_client([
+        _hc.MockAssistantMessage(content=[_hc.MockToolUseBlock("tool-1", "Read", {"file_path": "a.py"})]),
+        _hc.MockResultMessage(),
+    ])
+
+    class EarlyCloseClient(base):  # type: ignore[misc,valid-type]
+        async def __aexit__(self, *args: object) -> None:
+            lifecycle.append("disconnect")
+
+        async def interrupt(self) -> None:
+            lifecycle.append("interrupt")
+
+        async def receive_response(self) -> AsyncIterator[object]:
+            async for message in super().receive_response():
+                if isinstance(message, ResultMessage):
+                    lifecycle.append("terminal")
+                yield message
+
+    _hc.patch_claude_sdk(monkeypatch, EarlyCloseClient)
+    backend = ClaudeBackend(model="opus")
+    event_stream = backend.execute(Path("/tmp"), _db.AgentRequest("Review this"))
+    async for event in event_stream:
+        if isinstance(event, _db.ToolStartEvent):
+            break
+    await event_stream.aclose()
+    assert lifecycle == ["interrupt", "terminal", "disconnect"]
+    assert backend._active_clients == set()  # noqa: SLF001 - the shutdown registry must not leak
+
+
+async def test_error_result_raises_instead_of_clean_empty_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A billed SDK error raises after its native terminal and tool evidence; per-model totals keep provider
+    attribution without becoming extra billing."""
+    usage = {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 30}
+    model_usage: dict[str, ModelUsage] = {"provider-model": {
+        "inputTokens": 10, "outputTokens": 5, "cacheReadInputTokens": 20, "cacheCreationInputTokens": 30,
+        "webSearchRequests": 0, "costUSD": 0.02, "contextWindow": 1000, "maxOutputTokens": 100,
+        "canonicalModel": "actual-model", "provider": "bedrock"}}
+    _hc.patch_claude_sdk(monkeypatch, _hc.scripted_client([
+        _hc.MockAssistantMessage(content=[_hc.MockTextBlock("Invalid API key · Fix external API key"),
+                                          _hc.MockToolUseBlock("read", "Read", {"file": "source.py"})],
+                                 model="actual-model", usage=usage),
+        _hc.MockUserMessage(content=[_hc.MockToolResultBlock(
+            "read", [{"type": "text", "text": "structured tool output"}])]),
+        _hc.MockResultMessage(total_cost_usd=0.02, is_error=True, result="Invalid API key · Fix external API key",
+                              session_id="failed-session", usage=usage, duration_ms=120, duration_api_ms=100,
+                              stop_reason="error", model_usage=model_usage),
+    ]))
+    events: list[_db.AgentEvent] = []
+    with pytest.raises(ClaudeAgentError, match="Invalid API key"):
+        await collect(ClaudeBackend(model="opus").execute(Path("/tmp"), _db.AgentRequest("Review this")), events)
+    total = next(e for e in events if isinstance(e, _db.UsageEvent) and e.scope == "total")
+    assert (total.usage.input_tokens, total.usage.output_tokens, total.usage.cached_tokens,
+            total.usage.cache_creation_tokens, total.cost_usd, total.cost_source) == (60, 5, 20, 30, 0.02, "reported")
+    assert total.models is not None
+    assert (total.provider_name, total.models["actual-model"].input_tokens) == ("bedrock", 60)
+    tool_result = next(e for e in events if isinstance(e, _db.ToolResultEvent))
+    assert json.loads(tool_result.output) == [{"type": "text", "text": "structured tool output"}]
+    result = next(e for e in events if isinstance(e, _db.ResultEvent))
+    assert (result.session_id, result.finish_reason, result.continuation, result.duration_ms, result.duration_api_ms,
+            result.model_name, result.provider_name) == ("failed-session", "error", None, 120, 100, "actual-model",
+                                                         "bedrock")
 _CALL_IDS=itertools.count()
 def _is_denied(decision:Payload)->bool:
     return bool(decision.get("hookSpecificOutput",{}).get("permissionDecision")=="deny")
@@ -70,7 +138,9 @@ async def test_audit_root_guard_allows_only_canonical_read_tools(monkeypatch:pyt
     (root/"sub").mkdir()
     (root/"sub"/"loop").symlink_to("..",target_is_directory=True)
     backend,captured=_capturing_backend(monkeypatch,audit_root=root,audit_outward_symlinks=frozenset({outward}))
-    await _run(backend,root,_db.AgentRequest("audit",read_only=True))
+    events = await _run(backend, root, _db.AgentRequest("audit", read_only=True))
+    request = _one(events, _db.RequestEvent)
+    assert (request.controls.isolation, request.controls.persist_session) == ("audit_root", False)
     def grep(**tool_input:object)->Payload:
         return{"tool_name":"Grep","tool_input":{"pattern":"needle",**tool_input}}
     def glob(path:str|None,pattern:str)->Payload:
@@ -106,9 +176,11 @@ async def test_audit_execute_rejects_unsafe_invocation_before_client(monkeypatch
         assert(binding.calls,binding.schema)==(0,None)
     with pytest.raises(ValueError,match="review instructions are served only with host tools"):
         await _run(ordinary,root,_db.AgentRequest("audit",instructions="Assignment"))
-    for name in("codex","pi","antigravity"):
-        with pytest.raises(_db.AuditIsolationError):
-            _db.create_backend(name,audit_root=root)
+    assert "options" not in captured
+    for name in ("codex", "pi", "antigravity"):
+        with pytest.raises(_db.AuditIsolationError) as refused:
+            _db.create_backend(name, audit_root=root)
+        assert (refused.value.backend_name, refused.value.reason) == (name, "unsupported_backend")
     with pytest.raises(ValueError,match=r"Unknown backend: 'invalid'\. Expected one of: .*pi"):
         _db.create_backend("invalid")
     await _run(backend,root,_db.AgentRequest("audit",read_only=True))
@@ -164,7 +236,9 @@ async def test_execute_registers_one_policy_guard_per_profile(monkeypatch:pytest
     reason="read-only guard" if read_only else "dangerous command blocked"
     assert[c for c,allowed in commands if c and not allowed and reason not in(await _decide(options,_bash(c)))[
         "hookSpecificOutput"]["permissionDecisionReason"]]==[]
-    await _decide(options,_bash("git status",run_in_background=True))
+    background = (await _decide(options, _bash("git status", run_in_background=True)))["hookSpecificOutput"]
+    assert ("background command blocked" in background["permissionDecisionReason"],
+            "foreground" in background["permissionDecisionReason"]) == (True, True)
 async def test_sdk_conversation_records_native_tools_usage_and_resumed_request(tmp_path:Path,monkeypatch:pytest.
     MonkeyPatch,)->None:
     target=(tmp_path/"model cwd with spaces").resolve()
@@ -187,19 +261,43 @@ async def test_sdk_conversation_records_native_tools_usage_and_resumed_request(t
         "ANTHROPIC_API_KEY":"run-key","DAYDREAM_FANOUT_CONCURRENCY":"0","DAYDREAM_PI_RETRY_ATTEMPTS":"3"},backend=
         "claude")
     backend=ClaudeBackend(model="opus",reasoning_effort="max",execution_input=execution)
-    identity=backend.bind_review_context(tmp_path)
-    assert identity==ClaudeBackend(model="opus",reasoning_effort="max").bind_review_context(tmp_path/"other")
-    assert identity!=ClaudeBackend(model="sonnet").bind_review_context(tmp_path)
-    with pytest.raises(ValueError,match="does not support reasoning effort"):
-        ClaudeBackend(model="opus",reasoning_effort="minimal")
-    prompt="Inspect the committed source only."
-    first=await _run(backend,target,_db.AgentRequest(prompt,output=_db.JsonOutput({"type":"object"})))
-    first_result=_one(first,_db.ResultEvent)
-    token=first_result.continuation
+    capabilities = backend.capabilities  # a nonpositive fan-out keeps the default
+    assert (capabilities.fanout_concurrency, capabilities.retry, capabilities.host_tools, capabilities.audit_root) == (
+        8, RetryPolicy(3, 2.0, 120.0), True, None)
+    # The selection identity names the model, effort and pinned SDK, never the environment.
+    identity = backend.bind_review_context(tmp_path)
+    assert identity == ClaudeBackend(model="opus", reasoning_effort="max").bind_review_context(tmp_path / "other")
+    assert identity != ClaudeBackend(model="sonnet").bind_review_context(tmp_path)
+    with pytest.raises(ValueError, match="does not support reasoning effort"):
+        ClaudeBackend(model="opus", reasoning_effort="minimal")
+    prompt = "Inspect the committed source only."
+    first = await _run(backend, target, _db.AgentRequest(prompt, output=_db.JsonOutput({"type": "object"})))
+    options = captured["options"]
+    assert (options.env["ANTHROPIC_API_KEY"], options.env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"]) == ("run-key", "1")
+    assert (Path(options.cwd), captured["source"], options.effort, options.permission_mode, options.allowed_tools,
+            options.output_format) == (target, "SOURCE_CANARY\n", "max", "bypassPermissions",
+                                       ["Read", "Write", "Edit", "Bash", "Glob", "Grep"],
+                                       {"type": "json_schema", "schema": {"type": "object"}})
+    assert hashlib.sha256(captured["prompt"].encode()).digest() == hashlib.sha256(prompt.encode()).digest()
+    request = _one(first, _db.RequestEvent)
+    assert (request.controls.native_schema, request.controls.resumed, request.controls.host_tools) == (
+        False, False, False)
+    first_result = _one(first, _db.ResultEvent)
+    token = first_result.continuation
     assert token is not None
-    assert(first_result.structured_output,token.data["session_id"],token.backend)==({"issues":[]},"native-session",
-        "claude")
-    await _resumed_and_foreign(monkeypatch,backend,target,token)
+    assert (first_result.structured_output, token.data["session_id"], token.backend) == (
+        {"issues": []}, "native-session", "claude")
+    assert [event.text for event in first if isinstance(event, _db.TextEvent)] == ["Checking", "Partial"]
+    assert [(event.id, event.name, event.input) for event in first if isinstance(event, _db.ToolStartEvent)] == [
+        ("read", "Read", {"file": "source.py"})]
+    assert [(event.id, event.output, event.is_error) for event in first if isinstance(event, _db.ToolResultEvent)] == [
+        ("read", "file contents", False)]
+    assert [event.message_id for event in first if isinstance(event, _db.TurnEndEvent)] == ["initial", "partial"]
+    # Partial per-message usage emits no turn usage; the terminal total keeps unknown values unknown.
+    (total,) = [event for event in first if isinstance(event, _db.UsageEvent)]
+    assert (total.scope, total.usage.input_tokens, total.usage.output_tokens, total.cost_usd, total.cost_source) == (
+        "total", 100, 50, None, None)
+    await _resumed_and_foreign(monkeypatch, backend, target, token)
 async def _resumed_and_foreign(monkeypatch:pytest.MonkeyPatch,backend:ClaudeBackend,target:Path,token:_db.
     ContinuationToken)->None:
     usage={"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":20,"cache_creation_input_tokens":30}
@@ -208,7 +306,15 @@ async def _resumed_and_foreign(monkeypatch:pytest.MonkeyPatch,backend:ClaudeBack
         model="sdk-model",message_id="billed",usage=usage),_hc.MockResultMessage(total_cost_usd=0.02,session_id=
         "native-session",duration_ms=120,duration_api_ms=100,stop_reason="end_turn",usage=usage)],captured=captured))
     second=await _run(backend,target,_db.AgentRequest("Apply the fix",continuation=token))
-    assert(captured["options"].resume,_one(second,_db.RequestEvent).session_id)==("native-session","native-session")
+    request = _one(second, _db.RequestEvent)
+    assert (request.controls.resumed, request.session_id, captured["options"].resume) == (
+        True, "native-session", "native-session")
+    turn = next(event for event in second if isinstance(event, _db.UsageEvent) and event.scope == "turn")
+    assert (turn.message_id, turn.model_name, turn.usage.input_tokens, turn.usage.output_tokens,
+            turn.usage.cache_creation_tokens) == ("billed", "sdk-model", 60, 5, 30)
+    terminal = _one(second, _db.ResultEvent)
+    assert (terminal.session_id, terminal.finish_reason, terminal.duration_ms, terminal.duration_api_ms) == (
+        "native-session", "end_turn", 120, 100)
     _hc.patch_claude_sdk(monkeypatch,_hc.scripted_client([_hc.MockResultMessage(session_id="sess-9")],captured=captured)
         )
     foreign=_db.ContinuationToken(backend="codex",data={"thread_id":"th-1","session_id":"foreign-session"})
@@ -237,6 +343,8 @@ async def test_policy_hook_charges_only_its_own_attempt_and_fails_closed(tmp_pat
         return built
     read=_read("a.py")
     first,second=invocation(request),invocation(request)
+    assert (set(first.options.allowed_tools), first.options.strict_mcp_config) == (
+        {"Bash", "Glob", "Grep", "Read", "mcp__daydream__structured_output"}, True)
     async with binding.attempt(_Endpoint)as one:
         first.serve(one)  # type: ignore[arg-type]  # the hook reads only HostToolEndpoint state
         assert await _decide(first.options,read)=={}
@@ -249,12 +357,14 @@ async def test_policy_hook_charges_only_its_own_attempt_and_fails_closed(tmp_pat
         second.serve(two)  # type: ignore[arg-type]
         assert(_is_denied(await _decide(first.options,read)),binding.budget.charged,binding.authority_open)==(True,
             charged,True)
+        # Host-served names are admitted by their own MCP call, never twice by the hook.
         assert await _decide(second.options,{"tool_name":"mcp__daydream__structured_output","tool_input":{"verdict":
             "clean"}})=={}
+        assert binding.budget.charged == charged
         binding.admit("final","structured_output",{"verdict":"clean"},terminal=True)
         binding.submit("final",{"verdict":"clean"})
-        assert _is_denied(await _decide(second.options,read))
         binding.close_authority()
+        assert (_is_denied(await _decide(second.options, read)), binding.budget.charged) == (True, charged + 1)
     broken=HostToolBinding(deadline=clock.monotonic()+30,accept=dict)
     broken.configure_schema(_VERDICT)
     third=invocation(_hosted(broken,prompt="x"))
@@ -264,6 +374,8 @@ async def test_policy_hook_charges_only_its_own_attempt_and_fails_closed(tmp_pat
     async with broken.attempt(_Endpoint)as endpoint:
         third.serve(endpoint)  # type: ignore[arg-type]
         assert _is_denied(await _decide(third.options,read))
+        assert broken.fatal_error is not None
+        assert broken.fatal_error.code == "callback_failed"
 def _source_binding(repo:Path,owner:str)->HostToolBinding:
     return HostToolBinding(budget=BudgetLedger(owner,deadline=clock.monotonic()+60,limit=8),accept=lambda value:{"final"
         :value["verdict"]},host_tools={"review_source":HostTool(_LOOKUP,lambda arguments:{"content":(repo/str(arguments[
@@ -304,17 +416,28 @@ async def test_host_tools_through_the_real_cli(tmp_path:Path,monkeypatch:pytest.
     with provider.serving():
         events,_=await asyncio.gather(_run(backend,tmp_path,_hosted(main,instructions="MAIN assignment")),abandon(),
             return_exceptions=True)
-        if route=="failed":
-            assert(isinstance(events,ClaudeAgentError),"400" in str(events))==(True,True)
-            serve=_Invocation.__value__.serve
-            def misregistered(self:_Invocation,endpoint:McpHostEndpoint)->None:
-                serve(self,endpoint)
-                self.options.mcp_servers={"daydream":{"type":"http","url":endpoint.mcp_url,"headers":{"Authorization":
-                    "Bearer wrong"}}}
-            monkeypatch.setattr(_Invocation.__value__,"serve",misregistered)
-            broken=_source_binding(tmp_path,"broken")
-            with pytest.raises(HostToolFatal):
-                await _run(backend,tmp_path,_hosted(broken))
+        if route == "failed":
+            assert (isinstance(events, ClaudeAgentError), "400" in str(events)) == (True, True)
+            serve = _Invocation.__value__.serve
+
+            def misregistered(self: _Invocation, endpoint: McpHostEndpoint) -> None:
+                serve(self, endpoint)
+                self.options.mcp_servers = {"daydream": {"type": "http", "url": endpoint.mcp_url,
+                                                         "headers": {"Authorization": "Bearer wrong"}}}
+
+            monkeypatch.setattr(_Invocation.__value__, "serve", misregistered)
+            before, broken = len(provider.requests), _source_binding(tmp_path, "broken")
+            with pytest.raises(HostToolFatal) as refused:
+                await _run(backend, tmp_path, _hosted(broken))
+            assert (refused.value.code, len(provider.requests), broken.calls) == ("native_readiness", before, 0)
         else:
-            assert[e.structured_output for e in cast("list[_db.AgentEvent]",events)if isinstance(e,_db.ResultEvent)]==[{
-                "final":"concern"}]
+            results = [e.structured_output for e in cast("list[_db.AgentEvent]", events)
+                       if isinstance(e, _db.ResultEvent)]
+            assert results == [{"final": "concern"}]
+    main_requests = [body for body in provider.requests if "MAIN" in json.dumps(body.get("system"))]
+    offered = {item["name"]: item.get("input_schema") for item in main_requests[0]["tools"]}
+    assert (offered["mcp__daydream__review_source"], offered["mcp__daydream__structured_output"]) == (_LOOKUP, _VERDICT)
+    assert "SOURCE_CANARY" in json.dumps(main_requests[1]["messages"][-1])
+    assert (main.accepted_result, main.native_settled, main.cleanup_complete) == (
+        {"final": "concern"}, route == "settled", True)
+    assert (sibling.authority_open, sibling.accepted, sibling.cleanup_complete) == (False, False, True)

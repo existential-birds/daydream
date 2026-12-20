@@ -76,6 +76,7 @@ def test_current_record_reads_reject_orphaned_observations(store: LocalRecordSto
     _raises("unknown_run_reference", store.read_records)
     _raises("unknown_run_reference", lambda: store.record_download_source({"revision": "a" * 40}, **current))
     assert not (store.root / "source.json").exists()
+    assert list((store.root / "snapshots").iterdir()) == []
 def test_download_source_refuses_symlink_without_touching_target(store: LocalRecordStore, tmp_path: Path) -> None:
     outside, source_path = tmp_path / "outside.json", store.root / "source.json"
     outside.write_text("operator data")
@@ -433,6 +434,7 @@ def _emit_fork_turns(inv: AttemptAccumulator, fork_index: int, turns: int) -> No
 def _legacy_pre_dedup_documents(tmp_path: Path, views: list[dict[str, Any]], immutable: dict[str, Any],
     ) -> list[dict[str, Any]]:
     legacy_views: list[dict[str, Any]] = copy.deepcopy(views)
+    assert legacy_views[0].get("parent_trajectory_id") is None
     for cloned in legacy_views[1:]:
         cloned["extra"]["immutable_input"] = immutable
     docs: list[dict[str, Any]] = []

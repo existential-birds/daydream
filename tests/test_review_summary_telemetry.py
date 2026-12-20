@@ -69,28 +69,100 @@ def _emit_phases(recorder: EvidenceRecorder, monkeypatch: pytest.MonkeyPatch, st
             scope = recorder.next_id("phase")
             recorder.emit_phase_event(phase, "phase_start", scope_id=scope)
             recorder.emit_phase_event(phase, "phase_end", scope_id=scope, status=LifecycleStatus.SUCCEEDED)
+def _assert_v2_telemetry(summary: ReviewSummary) -> None:
+    counts = cast("dict[str, Any]", summary.counts)
+    assert summary.schema_version == 2
+    assert summary.result_schema_version == 3
+    assert counts["targets"] == {
+        "planned": 6, "reviewed": 1, "not_reviewed": 1, "host_binary": 1, "host_non_behavioral": 1,
+        "host_cached_unchanged": 1, "system1_skipped": 1}
+    assert counts["claims"] == {"proposed": 4, "confirmed": 1, "rejected": 1, "unresolved": 1, "duplicate": 1}
+    assert counts["assignments"] == 4
+    review, arbiter = summary.phases["review"], summary.phases["arbiter"]
+    assert (review.prompt_tokens, review.cached_tokens, review.completion_tokens, review.reasoning_tokens,
+            review.cache_write_tokens, review.cost_usd) == (100, 10, 40, 7, 5, 0.25)
+    assert (arbiter.prompt_tokens, arbiter.cached_tokens, arbiter.completion_tokens, arbiter.reasoning_tokens,
+            arbiter.cache_write_tokens, arbiter.cost_usd) == (5, 0, 0, 0, 0, 0.5)
+    telemetry = summary.runtime_telemetry
+    assert telemetry.tokens.model_dump() == {
+        "prompt_tokens": 105, "completion_tokens": 40, "cached_tokens": 10, "cache_write_tokens": 5,
+        "reasoning_tokens": 7}
+    assert (telemetry.cost_usd, telemetry.cost_source) == (0.75, "mixed")
+    assert telemetry.timing.total_seconds == 10.5
+    assert (review.wall_seconds, arbiter.wall_seconds) == (2.5, 4.0)
+    assert (telemetry.timing.phases.review, telemetry.timing.phases.arbiter) == (2.5, 4.0)
+    assert telemetry.timing.retry_backoff_seconds == 1.75
+    assert telemetry.timing.ttft_ns.model_dump() == {"median": 250.0, "max": 500.0}
+    assert telemetry.timing.compactions == 1
+    assert telemetry.one_shot.model_dump() == {
+        "attempts": 3, "settled": 1, "escalations": 2, "by_reason": {"http_429": 1, "need_more_context": 1}}
+    assert telemetry.system1.model_dump() == {
+        "calls": 5, "errors": {"http_error": 1, "timeout": 1}, "latency_s": {"median": 0.25, "max": 0.5},
+        "triage_skips": 1, "prefetch": 2, "cross_gate": 1, "challenge_triage": 1}
+    assert telemetry.warnings == {
+        "change_summary": {"judge_failed": 1}, "diagram": {"stage_error": 1}, "system1": {"system1_timeout": 1}}
+    dumped = summary.model_dump(mode="json")
+    assert set(dumped) == {
+        "schema_version", "run_id", "result_schema_version", "daydream_version", "profile", "terminal", "counts",
+        "budget_stops", "retries", "phases", "hosted_phases", "runtime_telemetry"}
+    assert "sk-secret-canary" not in json.dumps(dumped)
+    assert ReviewSummary.model_validate(dumped, strict=False).model_dump(mode="json") == dumped
 async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,) -> None:
+    decisions: dict[str, dict[str, Any]] = {
+        "t1": {"status": "reviewed", "reason": "", "evidence_refs": [], "attempt_id": "attempt:1"},
+        "t2": {"status": "not_reviewed", "reason": "Unfinished.", "attempt_id": None},
+        "t3": {"status": "host_binary", "evidence_refs": []},
+        "t4": {"status": "host_non_behavioral", "category": "documentation", "reason": "Docs only.",
+               "evidence_refs": []},
+        "t5": {"status": "host_cached_unchanged", "prior_run_id": "prior-run", "target_diff_sha256": "1" * 64,
+               "neighborhood_sha256": "2" * 64, "profile_digest": "3" * 64, "evidence_refs": []},
+        "t6": {"status": "system1_skipped", "model": "m", "p_non_behavioral": 0.99, "p_cross_file": 0.01,
+               "threshold": 0.98, "evidence_refs": []},
+    }
     confirmed = _claim("c1", item=1, disposition="confirmed")
-    sealed = _sealed_review(claims=[confirmed], findings=[confirmed], settings={
-        "one_shot": {"attempts": 3, "by_reason": {"need_more_context": 1, "http_429": 1}}})
+    claims = [confirmed, _claim("c2", item=2, disposition="rejected"),
+              _claim("c3", item=3), _claim("c4", item=4, disposition="duplicate")]
+    sealed = _sealed_review(decisions=decisions, claims=claims, findings=[confirmed], settings={
+        "profile_name": "review", "profile_source": "default", "profile_digest": "d" * 64,
+        "assignment_policy": {"planned_assignments": 4},
+        "one_shot": {"attempts": 3, "settled": 1, "escalations": 2,
+                     "by_reason": {"need_more_context": 1, "http_429": 1}},
+    })
     recorder = make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW, session_id="run-1")
     async with recorder:
         recorder.run_started_at, recorder.run_ended_at = "2026-01-01T00:00:00Z", "2026-01-01T00:00:10.500Z"
         recorder.usage.charge(**_REVIEW_CHARGE)
         recorder.usage.charge(**_CHALLENGE_CHARGE)
         _emit_phases(recorder, monkeypatch, ("2026-01-01T00:00:01Z", "2026-01-01T00:00:03.500Z",
-                                            "2026-01-01T00:00:04Z", "2026-01-01T00:00:08Z"))
+                                              "2026-01-01T00:00:04Z", "2026-01-01T00:00:08Z"))
+        _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": 0.5})
+        _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": 1.25})
+        _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": "not-a-number"})
         _event(recorder, DaydreamPhase.REVIEW, "compaction", {"invocation_id": "inv-1"})
-        for metadata in ({"component": "change_summary", "code": "judge_failed"},
-                         {"component": "sk-secret-canary", "code": "raw sk-secret-canary"},
-                         {"component": "diagram", "code": "raw sk-secret-canary"}):
+        for metadata in (
+            {"purpose": "prefetch", "outcome": "decided", "latency_s": 0.2},
+            {"purpose": "prefetch", "outcome": "fallback", "reason": "http_error", "latency_s": 0.1},
+            {"purpose": "cross_gate", "outcome": "decided", "latency_s": 0.5},
+            {"purpose": "challenge_triage", "outcome": "fallback", "reason": "timeout"},
+            {"purpose": "score", "outcome": "decided", "latency_s": 0.3},
+        ):
+            _event(recorder, DaydreamPhase.CHALLENGE, "system1_call", metadata)
+        for metadata in (
+            {"component": "change_summary", "code": "judge_failed"},
+            {"component": "diagram", "code": "stage_error"},
+            {"component": "system1", "code": "system1_timeout"},
+            {"component": "sk-secret-canary", "code": "raw sk-secret-canary"},
+            {"component": "sk-secret-canary", "code": "stage_error"},
+            {"component": "diagram", "code": "raw sk-secret-canary"},
+        ):
             _event(recorder, DaydreamPhase.CHALLENGE, "diagnostic_warning", metadata)
+        recorder.append_summary({"invocation_id": "inv-1", "phase": "review", "ttft_ns": [100, 300, 200]})
+        recorder.append_summary({"trajectory_id": "fork-1", "invocations": [
+            {"invocation_id": "inv-2", "phase": "review", "ttft_ns": [500, True, -5, "bad"]}]})
         summary = build_review_summary(sealed, models=_MODELS, recorder=recorder, delivered=1)
-    telemetry = summary.runtime_telemetry
-    assert (sealed.schema_version, summary.schema_version, telemetry.tokens.prompt_tokens, telemetry.cost_usd,
-            telemetry.cost_source, telemetry.timing.total_seconds, telemetry.timing.compactions,
-            telemetry.warnings) == (3, 2, 105, 0.75, "mixed", 10.5, 1, {"change_summary": {"judge_failed": 1}})
+    assert sealed.schema_version == 3
+    _assert_v2_telemetry(summary)
 def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads() -> None:
     """Only schema v2 and bounded RuntimeTelemetry shapes validate."""
     summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=None, delivered=0)
@@ -124,9 +196,29 @@ async def test_review_summary_reads_root_ledger_with_folded_fork_usage(
                                          "2026-01-01T00:00:03Z", "2026-01-01T00:00:05.250Z"))
         child_summary, root_summary = _summary(fork), _summary(root)
     telemetry = child_summary.runtime_telemetry
-    assert (telemetry.tokens.prompt_tokens, telemetry.cost_usd, telemetry.cost_source,
-            telemetry.timing.phases.review, child_summary.phases["review"].prompt_tokens,
-            root_summary.phases["review"].cost_usd) == (125, 0.85, "mixed", 1.5, 120, 0.35)
+    assert telemetry.tokens.model_dump() == {
+        "prompt_tokens": 125, "completion_tokens": 45, "cached_tokens": 10, "cache_write_tokens": 5,
+        "reasoning_tokens": 7}
+    assert (telemetry.cost_usd, telemetry.cost_source) == (0.85, "mixed")
+    assert (telemetry.timing.phases.review, telemetry.timing.phases.arbiter) == (1.5, 2.25)
+    child_review, child_arbiter = child_summary.phases["review"], child_summary.phases["arbiter"]
+    assert (child_review.prompt_tokens, child_review.completion_tokens, child_review.cached_tokens,
+            child_review.reasoning_tokens, child_review.cache_write_tokens, child_review.cost_usd) == (
+        120, 45, 10, 7, 5, 0.35)
+    assert (child_arbiter.prompt_tokens, child_arbiter.completion_tokens, child_arbiter.cached_tokens,
+            child_arbiter.reasoning_tokens, child_arbiter.cache_write_tokens, child_arbiter.cost_usd) == (
+        5, 0, 0, 0, 0, 0.5)
+    assert (child_review.wall_seconds, child_arbiter.wall_seconds) == (
+        telemetry.timing.phases.review, telemetry.timing.phases.arbiter) == (1.5, 2.25)
+    phase_usage = [phase.model_dump() for phase in (child_review, child_arbiter)]
+    assert {key: sum(usage[key] for usage in phase_usage) for key in (
+        "prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens",
+        "cache_write_tokens")} == telemetry.tokens.model_dump()
+    assert sum(usage["cost_usd"] for usage in phase_usage) == pytest.approx(telemetry.cost_usd)
+    review, arbiter = root_summary.phases["review"], root_summary.phases["arbiter"]
+    assert (review.prompt_tokens, review.completion_tokens, review.cached_tokens, review.reasoning_tokens,
+            review.cache_write_tokens, review.cost_usd) == (120, 45, 10, 7, 5, 0.35)
+    assert (arbiter.prompt_tokens, arbiter.cost_usd) == (5, 0.5)
 @pytest.mark.parametrize("broken", ["recorder", "trace"])
 async def test_warning_and_system1_emission_are_fail_open_when_callbacks_raise(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broken: str,
@@ -164,11 +256,33 @@ async def test_warning_and_system1_emission_are_fail_open_when_callbacks_raise(
 
 
 def test_review_summary_without_recorder_nulls_evidence_values_and_sanitizes_one_shot() -> None:
-    sealed = _sealed_review(settings={"one_shot": {"attempts": True, "settled": -1, "escalations": 2,
-                                                   "by_reason": {"foreign reason": 2, "timeout": -1}}})
-    telemetry = build_review_summary(sealed, models=_MODELS, recorder=None, delivered=0).runtime_telemetry
-    assert (telemetry.cost_usd, telemetry.cost_source, telemetry.warnings, telemetry.one_shot.by_reason,
-            telemetry.one_shot.attempts) == (None, "none", None, {"other": 2}, None)
+    decisions = {"t1": {"status": "system1_skipped", "model": "m", "p_non_behavioral": 0.99, "p_cross_file": 0.01,
+                        "threshold": 0.98, "evidence_refs": []}}
+    sealed = _sealed_review(decisions=decisions, settings={
+        "one_shot": {"attempts": True, "settled": -1, "escalations": 2,
+                     "by_reason": {"foreign reason": 2, "timeout": -1}}})
+    summary = build_review_summary(sealed, models=_MODELS, recorder=None, delivered=0)
+    telemetry = summary.runtime_telemetry
+    assert summary.schema_version == 2
+    assert cast("dict[str, Any]", summary.counts)["targets"]["system1_skipped"] == 1
+    assert telemetry.tokens.model_dump() == dict.fromkeys(
+        ("prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens"))
+    assert (telemetry.cost_usd, telemetry.cost_source) == (None, "none")
+    assert telemetry.timing.model_dump() == {
+        "total_seconds": None, "phases": {"review": None, "arbiter": None}, "retry_backoff_seconds": None,
+        "ttft_ns": {"median": None, "max": None}, "compactions": None}
+    assert telemetry.one_shot.model_dump() == {
+        "attempts": None, "settled": None, "escalations": 2, "by_reason": {"other": 2}}
+    assert telemetry.system1.model_dump() == {
+        "calls": None, "errors": None, "latency_s": {"median": None, "max": None}, "triage_skips": 1,
+        "prefetch": None, "cross_gate": None, "challenge_triage": None}
+    assert telemetry.warnings is None
+    assert all(getattr(summary.phases[name], field) is None for name in ("review", "arbiter") for field in (
+        "prompt_tokens", "cached_tokens", "completion_tokens", "reasoning_tokens", "cache_write_tokens", "cost_usd",
+        "wall_seconds"))
+    unscored = build_review_summary(_sealed_review(), models=_MODELS, recorder=None, delivered=0)
+    assert unscored.runtime_telemetry.one_shot.model_dump() == {
+        "attempts": None, "settled": None, "escalations": None, "by_reason": {}}
 async def test_runtime_telemetry_sanitizes_overflowing_evidence_numbers_and_retry_totals(tmp_path: Path) -> None:
     huge = 10**400
     recorder = make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW)
@@ -190,16 +304,34 @@ async def test_runtime_telemetry_sanitizes_overflowing_evidence_numbers_and_retr
         for _ in range(2):
             _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": 1e308})
         assert _summary(recorder).runtime_telemetry.timing.retry_backoff_seconds is None
+async def test_runtime_telemetry_keeps_finite_medians_for_large_finite_observations(tmp_path: Path) -> None:
+    recorder = make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW)
+    async with recorder:
+        for _ in range(2):
+            _event(recorder, DaydreamPhase.REVIEW, "system1_call",
+                   {"purpose": "prefetch", "outcome": "decided", "latency_s": 1e308})
+        recorder.append_summary({"invocation_id": "inv-large", "phase": "review", "ttft_ns": [1e308, 1e308]})
+        summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=recorder, delivered=0)
+    telemetry = summary.runtime_telemetry
+    assert telemetry.system1.latency_s.model_dump() == {"median": 1e308, "max": 1e308}
+    assert telemetry.timing.ttft_ns.model_dump() == {"median": 1e308, "max": 1e308}
 def test_runtime_telemetry_timing_open_recorder_defaults_and_unparseable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,) -> None:
     recorder = make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW)
     recorder.run_started_at = "2026-01-01T00:00:00Z"
     monkeypatch.setattr(clock, "now_iso", lambda: "2026-01-01T00:00:04.250Z")
-    telemetry = _summary(recorder).runtime_telemetry
-    assert (telemetry.timing.total_seconds, telemetry.timing.retry_backoff_seconds, telemetry.warnings) == (
-        4.25, 0.0, {})
+    summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=recorder, delivered=0)
+    timing = summary.runtime_telemetry.timing
+    assert timing.total_seconds == 4.25
+    assert (timing.retry_backoff_seconds, timing.compactions) == (0.0, 0)
+    assert timing.ttft_ns.model_dump() == {"median": None, "max": None}
+    assert summary.runtime_telemetry.warnings == {}
+    assert summary.runtime_telemetry.system1.model_dump() == {
+        "calls": 0, "errors": {}, "latency_s": {"median": None, "max": None}, "triage_skips": 0,
+        "prefetch": 0, "cross_gate": 0, "challenge_triage": 0}
     recorder.run_ended_at = "not-a-timestamp"
-    assert _summary(recorder).runtime_telemetry.timing.total_seconds is None
+    bad = build_review_summary(_sealed_review(), models=_MODELS, recorder=recorder, delivered=0)
+    assert bad.runtime_telemetry.timing.total_seconds is None
 @pytest.mark.parametrize(("metadata_events", "expected"), [(({"phase": "start"}, {"phase": "end"}), 1),
     (({"phase": "start"}, {"phase": "end", "aborted": False, "willRetry": False}), 1),
     (({"phase": "start"}, {"phase": "end", "aborted": True}), 0),
@@ -214,6 +346,9 @@ async def test_runtime_telemetry_counts_completed_compaction_cycles(
         async with recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:
             for metadata in metadata_events:
                 inv.observe(DiagnosticEvent(code="pi_compaction", message="compaction", metadata=dict(metadata)))
+        compaction_events = [event for event in recorder.phase_event_summaries()
+                             if event.get("event") == "compaction"]
+        assert len(compaction_events) == len(metadata_events)
         summary = _summary(recorder)
     assert summary.runtime_telemetry.timing.compactions == expected
 @pytest.mark.parametrize(("charges", "expected_source", "expected_cost"), [

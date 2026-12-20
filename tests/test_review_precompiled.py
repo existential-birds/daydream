@@ -2,6 +2,7 @@ import hashlib
 from typing import TYPE_CHECKING, cast
 
 import pytest
+from pydantic import ValidationError
 
 from daydream import review_precompiled as rp
 from daydream.committed_review_model import LineRange, Side
@@ -36,8 +37,10 @@ def test_validate_precompiled_blocks_accepts_and_normalizes_valid_inputs() -> No
     assert (len(normalized), [(x.path, x.target_id) for x in (normalized[0], normalized[1], normalized[4])]) == (
         5, [("src/app.py", "src/app.py"), ("src/lib.py", "part:000001"), ("src/app.py", "part:123456")])
     exact_max = rp.validate_precompiled_blocks([_block(label=f"b{i}") for i in range(MAXN)])
+    assert len(exact_max) == MAXN
+    assert rp.PRECOMPILED_CONTEXT_LABEL.endswith(":")
     single = rp.validate_precompiled_block(_block(path="./src/one.py", target_id="part:000007"), index=3)
-    assert (len(exact_max), single.path, single.target_id) == (MAXN, "src/one.py", "part:000007")
+    assert (single.path, single.target_id) == ("src/one.py", "part:000007")
     assert (rp.file_lines(""), rp.file_lines("a\r\nb\n"), rp.file_lines("a\nb")) == ([], ["a", "b"], ["a", "b"])
 @pytest.mark.parametrize("bad_input", ["", "not-a-list", b"", b"bytes", bytearray(b"x"), 42, {"a": 1}, ["not-a-block"]])
 def test_validate_precompiled_blocks_rejects_bad_containers_and_elements(bad_input: object) -> None:
@@ -48,14 +51,17 @@ def test_validate_precompiled_blocks_rejects_bounds_paths_and_control_chars() ->
         with pytest.raises(ValueError, match=match) as exc_info:
             rp.validate_precompiled_blocks([_block(**changes)])  # type: ignore[arg-type]
         return str(exc_info.value)
-    rejected(r"source_range\.end must be >= source_range\.start", span=("new", 5, 3))
-    rejected("", body="a" * (MAXB + 1))
+    with pytest.raises(ValidationError, match=r"source_range\.end must be >= source_range\.start"):
+        _block(span=("new", 5, 3))
+    with pytest.raises(ValidationError):
+        _block(body="a" * (MAXB + 1))
     with pytest.raises(ValueError, match=f"exceeds {rp.PRECOMPILED_CONTEXT_MAX_BLOCKS} blocks"):
         rp.validate_precompiled_blocks([_block() for _ in range(MAXN + 1)])
     rejected(f"exceeds {MAXB} UTF-8 bytes", body="\u00e9" * (MAXB // 2 + 1))
     rejected(f"exceeds {MAXD} UTF-8 bytes", kind="diagnostic", body="d" * (MAXD + 1))
     rejected("NUL", body="ok\x00bad")
-    rejected("", body="bad\ud800surrogate")
+    with pytest.raises(ValidationError):
+        _block(body="bad\ud800surrogate")
     for bad_path in ("../escape.py", "src/../escape.py", "/etc/passwd", "src/a\x1bb.py", "src/$bad.py"):
         assert "\x1b" not in rejected("path", path=bad_path)
     for bad_target in ("../escape.py", "/abs.py", "part:123", "part:1234567", "part:abcdef"):

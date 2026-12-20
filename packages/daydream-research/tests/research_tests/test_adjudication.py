@@ -273,10 +273,11 @@ def test_export_rejects_old_ledger_digest_before_any_write(tmp_path: Path) -> No
     ledger = state / "preview-ledger.json"
     before = ledger.read_bytes()
     append_replies(store)
+    out = tmp_path / "export.jsonl"
     with pytest.raises(AnnotationDriftError) as error:
-        SnapshotLedger(store, snapshot_id(store)).export_rows(state)
+        SnapshotLedger(store, snapshot_id(store)).export(state, out, dry_run=False)
     assert len(error.value.requeued_record_ids) == 1
-    assert ledger.read_bytes() == before
+    assert (ledger.read_bytes(), out.exists()) == (before, False)
 def _session(sid: str, fingerprint: str, disposition: str, digest: str) -> dict[str, object]:
     return {"session_id": sid, "trajectory_id": f"{sid}-traj", "segment_id": f"{sid}-seg", "resolutions": [{
         "fingerprint": fingerprint, "item_uid": fingerprint, "disposition": disposition,

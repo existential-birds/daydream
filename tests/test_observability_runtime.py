@@ -213,9 +213,10 @@ async def test_metadata_policy_omits_all_content_and_exception_strings(
     assert _prefixed(attempt.attributes, "daydream.request.config.") == {"daydream.request.config.read_only": True}
     diagnostics = [dict(event.attributes or {}) for event in attempt.events if event.name.endswith("diagnostic")]
     assert diagnostics == [{"daydream.backend_diagnostic.code": "parser_gap"}]
-    exception = attempt.events[-1].attributes or {}
-    assert (attempt.status.description, exception["exception.type"], "exception.message" in exception) == (
-        "error", "RuntimeError", False)
+    assert attempt.status.description == "error"
+    assert attempt.events[-1].name == "exception"
+    assert (attempt.events[-1].attributes or {})["exception.type"] == "RuntimeError"
+    assert "exception.message" not in (attempt.events[-1].attributes or {})
 @pytest.mark.anyio
 @pytest.mark.parametrize("raw", ["key=%FF", "not-a-pair", "ke%Gy=value", "dup.key=a%2Bone,dup.k%65y=two",
                                  "bad\x01key=value"])
@@ -266,9 +267,13 @@ async def test_run_trace_identity_and_delivery_failures_never_block_the_run(
                     assert current_run_trace_id() is None
             monkeypatch.setattr(TracerProvider, "force_flush", fail_flush)
             run.finish(0)
-    assert (current_run_trace_id() is None, "Trace export failed" in caplog.text, "is incomplete:" in caplog.text,
-            "Trace processor flush failed" in caplog.text) == (True, True, True, True)
+    assert current_run_trace_id() is None
+    assert "Trace export failed; review execution continues" in caplog.text
+    # Exhausted delivery is reported with counts, never mistaken for delivered evidence.
+    assert ("Remote trace delivery to rejecting is incomplete: 0 of 2 spans dropped before export, 2 failed"
+            in caplog.text)
     assert session.delivery == [{"destination": "rejecting", "ended": 2, "dropped": 0, "failed": 2}]
+    assert "Trace processor flush failed" in caplog.text
     assert dict(rejected[0].resource.attributes).items() >= {
         "service.name": "operator-service", "telemetry.sdk.name": "opentelemetry",
         "service.instance.id": "operator-instance", "deployment.api_key": "[REDACTED_CREDENTIAL]"}.items()
@@ -507,4 +512,5 @@ async def test_generation_fallback_and_admitted_provider_span() -> None:
                 assert last_generation(attempt)["ttft_ns"] == 1500
                 attempt.observe(B.TurnEndEvent("m", generation={"upstream_provider": "Fireworks"}))
     [span] = _kind(exporter, "attempt")
-    assert (span.attributes or {}).get("daydream.upstream_provider") == "Fireworks"
+    attrs = dict(span.attributes or {})
+    assert (attrs.get("daydream.ttft_ns"), attrs.get("daydream.upstream_provider")) == (1500, "Fireworks")

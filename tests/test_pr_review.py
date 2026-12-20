@@ -18,10 +18,9 @@ from tests.harness.review_result import pr_info, review_finding as _finding, ter
 
 if TYPE_CHECKING:
     from tests.harness.fake_gh import FakeGitHubClient
-(DEFAULT_RENDERERS, FileComment, InlineComment, NoPullRequest, PostedReview, PRInfo) = (
-    m.DEFAULT_RENDERERS, m.FileComment, m.InlineComment, m.NoPullRequest, m.PostedReview, m.PRInfo)
-PublishFailed, ReviewFinding, ReviewRenderers, SummaryContext, SummaryOnly = (
-    m.PublishFailed, m.ReviewFinding, m.ReviewRenderers, m.SummaryContext, m.SummaryOnly)
+(DEFAULT_RENDERERS, FileComment, InlineComment, NoPullRequest) = (
+    m.DEFAULT_RENDERERS, m.FileComment, m.InlineComment, m.NoPullRequest)
+PublishFailed, ReviewRenderers, SummaryOnly = (m.PublishFailed, m.ReviewRenderers, m.SummaryOnly)
 extract_anchors, parse_finding_markers = m.extract_anchors, m.parse_finding_markers
 LiveTarget, ReviewSubmission, SealedReview = p.LiveTarget, p.ReviewSubmission, p.SealedReview
 publish_sealed_review, review_body = p.publish_sealed_review, p.review_body
@@ -223,8 +222,9 @@ async def test_pinned_publication_revalidates_and_places_the_captured_comparison
         if movement:
             assert (isinstance(result, PublishFailed), written) == (True, [])
         else:
+            assert isinstance(result, m.PostedReview)
             (review,) = written
-            assert (review.payload["commit_id"],[c["path"]for c in review.payload["comments"]])==(head,list(paths))
+            assert (review.payload["commit_id"], [c["path"] for c in review.payload["comments"]]) == (head, list(paths))
         assert (git_repo / "feature.py").read_text() == 'value = "LOCAL_ONLY"\n' * 10
     assert printed.getvalue().count("PR #7: 3 inline, 0 file-level, 0 folded into body") == 1
     fake_gh.serve_pull("o/r", 7, head=("feature", head), base=("main", base), head_repo="o/r")
@@ -253,7 +253,8 @@ def test_pr_diff_falls_back_to_github_only_when_git_cannot_read_the_base(
     fake_gh.set_response("GET", "repos/acme/widgets/pulls/42", {"__error__": "HTTP 502: gh blew up"})
     assert (parse_diff(local)["r/[id].py"].ranges, bool(fake_gh.records),
             placement.pr_diff(git, missing, client=GitHubClient(None))) == ([(1, 5)], False, "")
-    assert fake_gh.records[0].accept == "application/vnd.github.diff"
+    (request,) = fake_gh.records
+    assert request.accept == "application/vnd.github.diff"
 
 
 def test_submit_review_failure_and_report() -> None:

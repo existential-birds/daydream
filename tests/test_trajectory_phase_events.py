@@ -60,11 +60,17 @@ def _assert_api_fix_child(root: dict[str, Any], target: Path) -> list[dict[str, 
     extra = dispatch["extra"]
     assert (extra["dispatch_status"], extra["planned_count"], extra["attempted_count"], extra["completed_count"]) == (
         "succeeded", 2, 2, 2)
+    assert [result["content"] for result in dispatch["observation"]["results"]] == [
+        "Dispatched to fix-api.py", "Dispatched to fix-App.tsx"]
     api_ref, = dispatch["observation"]["results"][0]["subagent_trajectory_ref"]
     api_child = read_trajectory(target / ".daydream" / api_ref["trajectory_path"])
     api_summary, = [summary for summary in root["extra"]["subtrajectories"]
                     if summary.get("dispatch_id") == extra["dispatch_id"] and summary.get("descriptor") == "fix-api.py"]
     api_invocations: list[dict[str, Any]] = api_summary["invocations"]
+    assert {(invocation["phase"], invocation["trajectory_id"]) for invocation in api_invocations} == {
+        ("fix", api_child["trajectory_id"])}
+    assert all(api_child["extra"]["run_started_at"] <= invocation["started_at"] <= invocation["ended_at"]
+               <= api_child["extra"]["run_ended_at"] for invocation in api_invocations)
     assert (Path(api_ref["trajectory_path"]).name.startswith("fix-api-py--"),
             api_child["trajectory_id"], api_child["session_id"], "invocation_id" in api_summary,
             api_summary["trajectory_id"], api_summary["sibling_trajectory_ref"],
@@ -94,16 +100,17 @@ def _assert_host_test_and_verify_scopes(root: dict[str, Any]) -> None:
     test_events = [event for event in events if event["phase"] == "test"]
     assert ([event["event"] for event in host_events] == [event["event"] for event in test_events]
             == ["phase_start", "phase_end"], host_events[0]["scope_id"] == host_events[1]["scope_id"]
-            != test_events[0]["scope_id"], host_events[1]["metadata"]["stop_reason"] == "completed",
+            != test_events[0]["scope_id"], host_events[1]["metadata"]["duration_ms"] >= 0,
+            host_events[1]["metadata"]["stop_reason"] == "completed",
             test_events[0]["timestamp"] <= host_events[0]["timestamp"] <= host_events[1]["timestamp"]
-            <= test_events[1]["timestamp"]) == (True, True, True, True)
+            <= test_events[1]["timestamp"]) == (True, True, True, True, True)
     verify_invocations = [invocation for invocation in root["extra"]["subtrajectories"]
                           if invocation.get("phase") == "verify" and "invocation_id" in invocation]
     verify_events = [event for event in events if event["phase"] == "verify"]
     assert (len(verify_invocations) == 2,
             [event["event"] for event in verify_events] == ["phase_start", "phase_end"] * 2,
-            all(start["scope_id"] == end["scope_id"] and start["timestamp"] <= invocation["started_at"]
-                <= invocation["ended_at"] <= end["timestamp"]
+            all((start["scope_id"], end["status"]) == (end["scope_id"], "succeeded")
+                and start["timestamp"] <= invocation["started_at"] <= invocation["ended_at"] <= end["timestamp"]
                 for start, end, invocation in zip(verify_events[::2], verify_events[1::2], verify_invocations,
                                                   strict=True))) == (True, True, True)
 async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
@@ -130,8 +137,13 @@ async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
                               if line.strip().startswith("File: ")) == "api.py")
     assert api_fixes == {"Fix these 3 issue(s)": 1, "Fix these 1 issue(s)": 3}
     root = root_trajectory(target)
+    commit_end, = [event for event in root["extra"]["phase_events"]
+                   if event["phase"] == "commit" and event["event"] == "phase_end"]
+    assert (commit_end["metadata"]["stop_reason"], commit_end["metadata"]["duration_ms"] >= 0) == ("completed", True)
     fix_summaries = [summary for summary in root["extra"]["subtrajectories"] if summary["phase"] == "fix"]
     assert len(fix_summaries) == 2
+    assert all(summary["descriptor"].startswith("fix-") and summary["started_at"] and summary["ended_at"]
+               and summary["sibling_trajectory_ref"] and "step_ids" not in summary for summary in fix_summaries)
     api_invocations = _assert_api_fix_child(root, target)
     fix_events = [event for event in root["extra"]["phase_events"] if event["phase"] == "fix"]
     assert ([event["event"] for event in fix_events] == ["phase_start", "phase_end"],

@@ -67,7 +67,23 @@ def test_post_findings_approves_only_on_the_flag_and_minimizes_stale_threads(
     assert (cli_main(_post_argv(artifact)), cli_main([*_post_argv(artifact), "--approve-on-clean"])) == (0, 0)
     posts = fake_gh.calls("POST", _REVIEWS)
     assert [p.payload["event"] for p in posts] == ["COMMENT", "APPROVE"]
+    assert all(len(post.payload["comments"]) == 1 for post in posts)
+    assert posts[1].payload["body"].startswith("Actionable comments posted: 1\n\n")
     assert sum("minimizeComment" in call.payload.get("query", "") for call in fake_gh.calls("POST", "graphql")) == 2
+def test_post_findings_matched_blocking_finding_prevents_approval(fake_gh: FakeGitHubClient, tmp_path: Path) -> None:
+    findings = [_finding(title="Retained concern", severity=None),
+                _finding("b" * 64, path="b.py", line=5, title="New nit", severity="low")]
+    artifact = _write_artifact(tmp_path / "f.json", findings)
+    argv = [*_post_argv(artifact), "--approve-on-clean", "--bot-login", "daydream"]
+    fake_gh.serve_prior_threads(fingerprints=["a" * 64], viewer_did_author=True)
+    assert cli_main(argv) == 0
+    (post,) = fake_gh.calls("POST", _REVIEWS)
+    assert post.payload["event"] == "COMMENT"
+    assert [parse_finding_markers(comment["body"]) for comment in post.payload["comments"]] == [["b" * 64]]
+    assert "Retained concern" not in json.dumps(post.payload)
+    fake_gh.serve_prior_threads(fingerprints=["a" * 64, "b" * 64], viewer_did_author=True)
+    assert cli_main(argv) == 0
+    assert len(fake_gh.calls("POST", _REVIEWS)) == 1
 def test_artifact_post_never_acquires_live_trajectory_details(
     fake_gh: FakeGitHubClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -76,13 +92,16 @@ def test_artifact_post_never_acquires_live_trajectory_details(
     document["run_info"] = "Artifact-owned run details"
     document["terminal_result"]["run_id"] = "run```\n<script>"
     artifact.write_text(json.dumps(document))
+    attempts: list[str] = []
     def forbidden(*_args: object, **_kwargs: object) -> None:
+        attempts.append("live acquisition")
         raise AssertionError("artifact posting attempted live trajectory acquisition")
     importlib.import_module("daydream.runner")
     with monkeypatch.context() as patch:
         patch.setattr("daydream.evidence.recorder.CURRENT_RECORDER", SimpleNamespace(get=forbidden))
         patch.setattr("tempfile.TemporaryDirectory", forbidden)
         assert cli_main(_post_argv(artifact)) == 0
+    assert attempts == []
     body = fake_gh.calls("POST", _REVIEWS)[0].payload["body"]
     assert ("Artifact-owned run details" in body, body.count("- **Reviewed commit:**"),
             "Run:\n````text\nrun``` <script>\n````" in body) == (True, 1, True)
@@ -160,5 +179,6 @@ def test_complete_clean_review_supersedes_only_a_current_unfinished_notice(
         return
     superseded = head if case == "same_head" else parent
     (post,) = posts
-    assert (post.payload["event"], post.payload["commit_id"], f"earlier unfinished review notice for `{superseded[:7]}`"
-            in post.payload["body"]) == ("COMMENT", head, True)
+    assert (post.payload["event"], post.payload["commit_id"]) == ("COMMENT", head)
+    assert (f"✅ **Review complete.** No findings in the complete review of `{head[:7]}`; this supersedes the "
+            f"earlier unfinished review notice for `{superseded[:7]}`.") in post.payload["body"]

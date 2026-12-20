@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import json
+import threading
+import weakref
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio
 import httpx
 import pytest
 
@@ -42,7 +46,7 @@ from daydream.evidence.models import DAYDREAM_DIRNAME, DaydreamPhase, DaydreamRu
 from daydream.evidence.recorder import EvidenceRecorder
 from daydream.evidence.steps import step_generation
 from daydream.git.models import GitTimeoutError
-from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal
+from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal, HostToolRejected
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.review_budget import BudgetLedger, ReasonCode
 from daydream.review_oneshot import (
@@ -58,7 +62,11 @@ from daydream.review_stage_inputs import FrozenSourceCache, SourceResolver
 from tests.harness.events import of as _events
 from tests.harness.git_helpers import commit, git, init_repo, seed_feature_branch, write_and_stage
 from tests.harness.review_helpers import review_claim, review_from_repo as _review_from_repo, subject_review
-from tests.harness.system1 import chat_response as _chat_response, mock_one_shot as _mock
+from tests.harness.system1 import (
+    chat_response as _chat_response,
+    mock_one_shot as _mock,
+    one_shot_config as _one_shot_config,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence
@@ -107,6 +115,22 @@ def _make_renamed_review(tmp_path: Path, old_path: str, new_path: str, content: 
     git(repo, "mv", old_path, new_path)
     commit(repo, "rename")
     return _review_from_repo(repo, tmp_path)[0]
+
+
+class _ReusableTransport(httpx.AsyncBaseTransport):
+    def __init__(self, handler: Callable[[httpx.Request], httpx.Response]) -> None:
+        self._handler = handler
+        self.closed = False
+        self.calls = 0
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if self.closed:
+            raise RuntimeError("shared transport was closed")
+        self.calls += 1
+        return self._handler(request)
+
+    async def aclose(self) -> None:
+        self.closed = True
 
 
 class _TrackingStream(httpx.AsyncByteStream):
@@ -363,6 +387,11 @@ async def test_need_more_context_escalation_is_atomic_for_discovery_and_challeng
     "claims": [], "need_more_context": {"reason": "Need caller tests.", "paths": ["tests/test_api.py"],
     "symbols": []}}))
     chal_out = await _attempt(chal_cfg, review, chal_id, instructions="Challenge.", prompt="Verify.")
+    assert (chal_out.settled, chal_out.escalate, chal_out.stop) == (False, True, None)
+    assert chal_out.remaining_claims == {claim.uid: claim.revision}
+    assert review.claims[claim.uid].disposition == "unresolved"
+    assert review.claims[claim.uid].verdicts == []
+    assert review.owners == {}
     _assert_escalated_log(review, accepted=False)
     await _assert_escalation_fallback(review, chal_cfg, chal_id, chal_out)
     settings: Settings = {}
@@ -568,6 +597,7 @@ tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ) -> None:
         turn1, turn2 = seen_bodies[0], seen_bodies[1]
         assert (outcome.settled, outcome.escalate, outcome.stop, type(review.decisions["api.py"]),
                 turn2["messages"][:2] == turn1["messages"]) == (True, False, None, ReviewedDecision, True)
+        assert (len(turn2["messages"]), turn1["reasoning"]) == (4, {"effort": "low"})
         turn2_user = turn2["messages"][3]["content"]
         assert (all(needle in turn2_user for needle in (token, "def compute_fee", "def lookup_rate",
                 "def legacy_rule", '"side":"old"')), all(bad not in turn2_user for bad in
@@ -932,8 +962,8 @@ tmp_path: Path, fake_clock: FakeClock, ) -> None:
     assert backend.take_escalation_reason(binding) == "timeout"
     generation = next(ev for ev in events if isinstance(ev, TurnEndEvent)).generation
     assert (generation is not None, generation["sampling"] if generation else None,
-            "response_status" in (generation or {}), "ttft_ns" in (generation or {})) == (
-        True, {"temperature": 0}, False, False)
+            "response_status" in (generation or {}), "response_headers" in (generation or {}),
+            "ttft_ns" in (generation or {})) == (True, {"temperature": 0}, False, False, False)
     expired = HostToolBinding(accept=lambda value: value, deadline=clock.monotonic() - 1.0)
     expired_backend = OneShotHttpBackend(_mock(lambda _req: _chat_response(_PAYLOAD)))
     try:
@@ -956,3 +986,341 @@ tmp_path: Path, fake_clock: FakeClock, ) -> None:
     assert (exc_info.value.code, expired_backend.take_escalation_reason(expired), wall_exc.value.code,
     wall_backend.take_escalation_reason(wall_binding)) == (
     "deadline_expired", "timeout", "deadline_expired", "timeout")
+
+
+async def test_challenge_one_shot_direct_admission_judges_fresh(tmp_path: Path) -> None:
+    review, _ = _make_review(tmp_path)
+    (disc_id,) = review.plan("discovery", [("api.py", "caller.py")])
+
+    def _shared_handler(req: httpx.Request) -> httpx.Response:
+        schema_props = json.loads(req.content)["response_format"]["json_schema"]["schema"]["properties"]
+        if "verdicts" not in schema_props:
+            return _chat_response({
+                "targets": _reviewed("api.py", "caller.py"),
+                "claims": [_claim_payload(review)],
+                "need_more_context": None,
+            })
+        claim = next(iter(review.claims.values()))
+        return _chat_response({
+            "verdicts": [{
+                "uid": claim.uid,
+                "revision": claim.revision,
+                "verdict": "confirmed",
+                "duplicate_of": None,
+                "grounds": "Verified division by zero in caller.py against api.py.",
+                "evidence_refs": [],
+            }],
+            "claims": [],
+            "need_more_context": None,
+        })
+
+    # Reusing one caller-supplied transport across consecutive attempts on the same OneShotConfig must not close it.
+    transport = _ReusableTransport(_shared_handler)
+    shared_cfg = _one_shot_config(transport, endpoint_url="https://api.example.com/v1/chat/completions")
+    disc_out = await run_one_shot_attempt(
+        shared_cfg, review, review.attempts[disc_id],
+        instructions="Discover.", prompt="Check.", budget=_budget(), reserves={},
+    )
+    assert disc_out.settled is True
+    assert transport.closed is False
+    claim = next(iter(review.claims.values()))
+
+    (chal_id,) = review.plan("challenge", claims=[{claim.uid: claim.revision}])
+    assert chal_id != claim.revised_by
+    chal_out = await run_one_shot_attempt(
+        shared_cfg, review, review.attempts[chal_id],
+        instructions="Challenge.", prompt="Verify claim.", budget=_budget(), reserves={},
+    )
+
+    assert chal_out == OneShotOutcome(settled=True, escalate=False, reason=None, stop=None)
+    assert (transport.closed, transport.calls) == (False, 2)
+    judged = review.claims[claim.uid]
+    assert judged.disposition == "confirmed"
+    assert judged.judged_fresh() is True
+    assert isinstance(review.log[-1], AttemptRecord)
+    assert (review.log[-1].route, review.log[-1].accepted) == ("one_shot", True)
+    await transport.aclose()
+    assert transport.closed is True
+
+
+async def test_partial_submission_escalates_remaining_targets_only(tmp_path: Path) -> None:
+    review, _ = _make_review(tmp_path)
+    (attempt_id,) = review.plan("discovery", [("api.py", "caller.py")])
+    cfg = _mock(lambda _req: _chat_response({
+        "targets": _reviewed("api.py"), "claims": [], "need_more_context": None}))
+    outcome = await _attempt(cfg, review, attempt_id)
+    assert (outcome.settled, outcome.escalate, outcome.reason) == (False, True, "partial_submission")
+    assert outcome.remaining_targets == ("caller.py",)
+    assert isinstance(review.decisions["api.py"], ReviewedDecision)
+    assert "caller.py" not in review.decisions
+    assert review.owners == {}
+
+
+async def test_one_shot_emits_usage_on_fatal_admit_and_records_replaced_system_prompt(tmp_path: Path) -> None:
+    # 1. HostToolFatal raised during binding.submit must still emit the completed turn's UsageEvent.
+    def fatal_accept(_payload: dict[str, Any]) -> dict[str, Any]:
+        raise HostToolFatal("authority closed", code="authority_closed")
+
+    cfg = _mock(lambda _r: _chat_response(
+        _PAYLOAD, usage={"prompt_tokens": 111, "completion_tokens": 22}))
+    backend = OneShotHttpBackend(cfg)
+    binding = _binding(fatal_accept)
+    usages: list[UsageEvent] = []
+
+    async def _drain() -> None:
+        async for ev in backend.execute(
+            tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], binding)),
+        ):
+            if isinstance(ev, UsageEvent):
+                usages.extend([ev])
+
+    try:
+        with pytest.raises(HostToolFatal, match="authority closed"):
+            await _drain()
+    finally:
+        await backend.cancel()
+    assert len(usages) == 1
+    assert (usages[0].usage.input_tokens, usages[0].usage.output_tokens) == (111, 22)
+
+    # 2. Non-need_more_context schema records the transformed system_prompt in RequestEvent and prompt_bytes.
+    sent_bodies: list[dict[str, Any]] = []
+
+    def plain_handler(req: httpx.Request) -> httpx.Response:
+        sent_bodies.append(json.loads(req.content))
+        return _chat_response({"answer": "ok"})
+
+    plain_backend = OneShotHttpBackend(_mock(plain_handler))
+    plain_binding = _binding()
+    raw_instructions = f"Review packet.\n{ONE_SHOT_SEARCH_GUIDANCE}"
+    try:
+        events = [ev async for ev in plain_backend.execute(
+            tmp_path, AgentRequest(
+                "go", instructions=raw_instructions, output=HostToolOutput(_PLAIN_SCHEMA, plain_binding),
+            ),
+        )]
+    finally:
+        await plain_backend.cancel()
+    req_ev = next(ev for ev in events if isinstance(ev, RequestEvent))
+    sent_sys = sent_bodies[0]["messages"][0]["content"]
+    assert req_ev.system_prompt == sent_sys
+    assert "need_more_context" not in (req_ev.system_prompt or "")
+    assert plain_binding.prompt_bytes == len(f"{sent_sys}go".encode())
+
+
+async def test_cancel_during_context_resolution_skips_turn2(tmp_path: Path) -> None:
+    # cancel() racing turn-1 context_resolver must NOT proceed to turn 2 or reopen an HTTP client.
+    resolver_entered = threading.Event()
+    resolver_release = threading.Event()
+    http_calls = 0
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal http_calls
+        http_calls += 1
+        return _chat_response(
+            {
+                "targets": [], "claims": [],
+                "need_more_context": {"reason": "need helper", "paths": ["pkg/h.py"], "symbols": []},
+            },
+            usage={"prompt_tokens": 55, "completion_tokens": 11},
+        )
+
+    def slow_resolver(_need: object, _tok: str, _budget_s: float | None = None) -> str:
+        resolver_entered.set()
+        resolver_release.wait(timeout=5.0)
+        return "fulfilled context"
+
+    backend = OneShotHttpBackend(_mock(handler), context_resolver=slow_resolver)
+    binding = _binding()
+    seen_events: list[Any] = []
+
+    async def _run() -> list[Any]:
+        async for ev in backend.execute(
+            tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], binding)),
+        ):
+            seen_events.extend([ev])
+        return seen_events
+
+    task = asyncio.create_task(_run())
+    try:
+        assert await anyio.to_thread.run_sync(resolver_entered.wait, 5.0)
+        # UsageEvent for completed Turn 1 must already have been emitted BEFORE context resolution finishes.
+        assert any(isinstance(ev, UsageEvent) and ev.usage.input_tokens == 55 for ev in seen_events)
+    finally:
+        await backend.cancel()
+        resolver_release.set()
+        events = await task
+    assert http_calls == 1
+    assert [ev.code for ev in events if isinstance(ev, DiagnosticEvent)] == ["one_shot_escalated"]
+    assert len([ev for ev in events if isinstance(ev, TurnEndEvent)]) == 1
+
+
+@pytest.mark.parametrize(("model", "cost", "expected"), [
+    (_MODEL, None, None),
+    (_MODEL, 0.0042, (0.0042, "reported")),
+    ("unpriced-custom-model", None, None),
+    ("unpriced-custom-model", 0.0042, (0.0042, "reported")),
+], ids=["priced-no-cost", "priced-reported", "unpriced-no-cost", "unpriced-reported"])
+async def test_one_shot_huge_token_counts_are_bounded_without_aborting_submission(
+    tmp_path: Path, model: str, cost: float | None, expected: tuple[float, str] | None,
+) -> None:
+    """Out-of-range token counts become unavailable instead of overflowing priced cost estimation."""
+    huge = 10**400
+    usage: dict[str, object] = {
+        "prompt_tokens": huge, "completion_tokens": huge,
+        "prompt_tokens_details": {"cached_tokens": huge},
+        "completion_tokens_details": {"reasoning_tokens": huge},
+    }
+    if cost is not None:
+        usage["cost"] = cost
+    payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
+    config = OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model=model,
+        transport=httpx.MockTransport(lambda _req: _chat_response(payload, model=model, usage=usage)))
+    events, binding, _ = await _run_backend(tmp_path, config)
+    assert binding.accepted is True
+    usage_events = [event for event in events if isinstance(event, UsageEvent)]
+    if expected is None:
+        assert usage_events == []
+    else:
+        assert len(usage_events) == 1
+        event = usage_events[0]
+        assert (event.cost_usd, event.cost_source) == expected
+        assert (event.usage.input_tokens, event.usage.output_tokens, event.usage.cached_tokens,
+                event.usage.reasoning_tokens) == (None, None, None, None)
+
+
+async def test_one_shot_generation_metadata_redacts_configured_secrets_from_payload_and_headers(
+    tmp_path: Path,
+) -> None:
+    opaque_key, opaque_hdr = "OPAQUE-KEY-98765", "OPAQUE-HDR-43210"
+    payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
+
+    async def _run_case(response: httpx.Response) -> TurnEndEvent:
+        events, _, _ = await _run_backend(tmp_path, _one_shot_config(
+            httpx.MockTransport(lambda _req: response), api_key=opaque_key,
+            headers={"Authorization": f"Bearer {opaque_hdr}"}))
+        return next(ev for ev in events if isinstance(ev, TurnEndEvent))
+
+    headers = {"X-Request-Id": f"req-{opaque_hdr}", "X-Upstream-Provider": f"Routed-{opaque_key}"}
+    cases = [
+        (await _run_case(_chat_response(
+            payload, headers=headers, extra={key: f"Reported-{opaque_key}-{opaque_hdr}"})),
+         "Reported-[REDACTED_CREDENTIAL]-[REDACTED_CREDENTIAL]")
+        for key in ("upstream_provider", "upstreamProvider")
+    ]
+    cases.append((await _run_case(_chat_response(payload, headers=headers)), "Routed-[REDACTED_CREDENTIAL]"))
+    for turn_end, expected_provider in cases:
+        generation = turn_end.generation
+        assert generation is not None
+        assert generation["upstream_provider"] == expected_provider
+        assert generation["response_headers"] == {
+            "x-request-id": "req-[REDACTED_CREDENTIAL]",
+            "x-upstream-provider": "Routed-[REDACTED_CREDENTIAL]",
+        }
+        step = step_generation(turn_end)
+        assert step is not None
+        serialized = json.dumps({"generation": generation, "step": step})
+        assert opaque_key not in serialized
+        assert opaque_hdr not in serialized
+
+
+async def test_one_shot_escalation_reason_classification(tmp_path: Path) -> None:
+    need_payload: dict[str, object] = {
+        "targets": [], "claims": [],
+        "need_more_context": {"reason": "Need more context.", "paths": ["api.py"], "symbols": []},
+    }
+    valid_payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
+    cases: tuple[tuple[str, Callable[[httpx.Request], httpx.Response], str], ...] = (
+        ("need_more_context", lambda _req: _chat_response(need_payload), "need_more_context"),
+        ("http_429", lambda _req: httpx.Response(429, json={"error": "rate"}), "http_429"),
+        ("http_5xx", lambda _req: httpx.Response(503, json={"error": "down"}), "http_5xx"),
+        ("http_400", lambda _req: httpx.Response(400, json={"error": "bad"}), "other"),
+        ("invalid_json", lambda _req: _chat_response("{not valid json"), "invalid_json"),
+        ("schema_error", lambda _req: _chat_response(
+            {"targets": [], "claims": [], "unexpected": True}), "invalid_json"),
+        ("missing_choices", lambda _req: httpx.Response(200, json={"id": "x", "choices": []}), "other"),
+        ("non_json_body", lambda _req: httpx.Response(200, content=b"<html>502</html>"), "invalid_json"),
+        ("http_429_non_json", lambda _req: httpx.Response(429, text="slow down"), "http_429"),
+        ("http_503_non_json", lambda _req: httpx.Response(503, text="unavailable"), "http_5xx"),
+    )
+    for case, handler, expected in cases:
+        _, binding, backend = await _run_backend(tmp_path, _one_shot_config(httpx.MockTransport(handler)))
+        assert backend.take_escalation_reason(binding) == expected, case
+        assert backend.take_escalation_reason(binding) is None, case
+
+    def reject(_payload: dict[str, Any]) -> object:
+        raise HostToolRejected("payload rejected")
+
+    rejecting = _binding(reject)
+    _, binding, backend = await _run_backend(
+        tmp_path, _one_shot_config(httpx.MockTransport(lambda _req: _chat_response(valid_payload))), binding=rejecting)
+    assert backend.take_escalation_reason(binding) == "host_tool_rejected"
+    assert backend.take_escalation_reason(binding) is None
+
+
+async def test_one_shot_need_more_context_resolution_then_turn2_need_keeps_need_reason(tmp_path: Path) -> None:
+    payload: dict[str, object] = {
+        "targets": [], "claims": [],
+        "need_more_context": {"reason": "Need helper.", "paths": ["api.py"], "symbols": []},
+    }
+    calls = 0
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return _chat_response(payload)
+
+    def resolve(_need: object, _token: str, _budget_s: float | None = None) -> str:
+        del _need, _token, _budget_s
+        return "resolved context"
+
+    backend = OneShotHttpBackend(_one_shot_config(httpx.MockTransport(handler)), context_resolver=resolve)
+    binding = _binding()
+    try:
+        events = [ev async for ev in backend.execute(
+            tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], binding)))]
+    finally:
+        await backend.cancel()
+    assert calls == 2
+    assert backend.take_escalation_reason(binding) == "need_more_context"
+    turn_ends = [ev for ev in events if isinstance(ev, TurnEndEvent)]
+    assert len(turn_ends) == 2
+    assert all(ev.generation is not None and ev.generation["sampling"] == {"temperature": 0} for ev in turn_ends)
+
+
+async def test_one_shot_escalation_reason_is_per_binding(tmp_path: Path) -> None:
+    payload: dict[str, object] = {"targets": [], "claims": [], "need_more_context": None}
+    fail = [True]
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="err") if fail[0] else _chat_response(payload)
+
+    cfg = _one_shot_config(httpx.MockTransport(handler))
+    backend = OneShotHttpBackend(cfg)
+    first, second = _binding(), _binding()
+    try:
+        await _run_backend(tmp_path, cfg, binding=first, backend=backend)
+        fail[0] = False
+        events, _, _ = await _run_backend(tmp_path, cfg, binding=second, backend=backend)
+    finally:
+        await backend.cancel()
+    assert backend.take_escalation_reason(second) is None
+    assert backend.take_escalation_reason(first) == "http_5xx"
+    assert events
+
+
+async def test_one_shot_escalation_reason_is_released_when_untaken_binding_is_collected(tmp_path: Path) -> None:
+    cfg = _one_shot_config(httpx.MockTransport(lambda _req: httpx.Response(500, text="err")))
+    backend = OneShotHttpBackend(cfg)
+    binding = _binding()
+    try:
+        await _run_backend(tmp_path, cfg, binding=binding, backend=backend)
+        ref = weakref.ref(binding)
+        del binding
+        gc.collect()
+        assert ref() is None
+        assert not backend._escalation_reasons  # noqa: SLF001 -- weak entries must vanish with the binding
+        new_binding = _binding()
+        assert backend.take_escalation_reason(new_binding) is None
+    finally:
+        await backend.cancel()

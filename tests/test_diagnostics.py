@@ -24,6 +24,7 @@ def test_verbose_diagnostic_preserves_structure_within_privacy_and_size_bounds(
     captured.add_note("operator hint: check disk space")
     out = format_verbose_exception(captured, environ=environ)
     assert "occurred while handling the following" in out
+    assert "KeyError" in out
     assert out.index("implicit-outer") < out.index("implicit-inner")
     assert all(part in out for part in ("operator hint: check disk space", "[REDACTED_CREDENTIAL]"))
     assert all(part not in out for part in (canary, "hidden_local", "svc-ghp-abc", "svc-user", "svc-pa55"))

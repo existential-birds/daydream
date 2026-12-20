@@ -11,7 +11,7 @@ import anyio
 import pytest
 from pydantic import ValidationError
 
-from daydream import first_message_context, review_engine, review_stage_inputs
+from daydream import clock, first_message_context, review_engine, review_stage_inputs
 from daydream.backends import Backend, BackendCapabilities
 from daydream.backends.host_endpoint import McpHostEndpoint
 from daydream.committed_review_model import HostNonBehavioralDecision
@@ -25,7 +25,7 @@ from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord, reason_
 from daydream.review_capacity import CapacityGate
 from daydream.review_engine import Review
 from daydream.review_enrichment_models import BuiltChangeSummary, Scorer, SummaryFile
-from daydream.review_enrichments import scored_confidence
+from daydream.review_enrichments import Enrichments, scored_confidence
 from daydream.review_output import (
     build_review_summary,
     findings_line,
@@ -585,6 +585,7 @@ def _seed_mixed_non_behavioral_repo(repo: Path) -> tuple[str, str]:
     write_and_stage(repo, base)
     (repo / 'exec_script.py').chmod(493)
     (repo / 'docs/executable.md').chmod(493)
+    git(repo, 'update-index', '--chmod=+x', 'exec_script.py')
     git(repo, 'update-index', '--chmod=+x', 'docs/executable.md')
     base_sha = commit(repo, 'base')
     git(repo, 'checkout', '-b', 'feature')
@@ -913,3 +914,46 @@ async def test_capacity_gate_enforces_aggregate_cap_priority_and_cancellation() 
         async with anyio.create_task_group() as group, gate.priority_slot(primary):
             group.start_soon(verify_spare)
             await spare_entered.wait()
+
+
+async def test_enrichments_resolve_summary_charges_spent_calls_on_discard(review: Review) -> None:
+    """Background summary calls are charged onto the enrichment ledger even when the summary is discarded."""
+    built = BuiltChangeSummary(
+        overview="Updates VALUE in api.py.",
+        key_changes=["Sets VALUE to zero in api.py."],
+        files=[SummaryFile(path="api.py", added_lines=1, removed_lines=1, binary=False, description="Changes VALUE.")],
+        total_files=1,
+        generator=Scorer(id="model", model="m"),
+    )
+    ledger = BudgetLedger("test", deadline=clock.monotonic() + 60.0, limit=5)
+    enrichments = Enrichments(review, {}, {}, ledger, {}, frozenset({"change_summary"}), {}, {})
+
+    async def failed_summary() -> tuple[BuiltChangeSummary | None, int]:
+        return None, 2
+
+    await enrichments.run(summary=failed_summary)
+    assert (review.change_summary, ledger.charged, ledger.remaining_tool_calls) == (None, 2, 3)
+
+    async def over_budget_summary() -> tuple[BuiltChangeSummary | None, int]:
+        return built, 4
+
+    await enrichments.run(summary=over_budget_summary)
+    assert (review.change_summary, ledger.charged, ledger.remaining_tool_calls) == (None, 5, 0)
+
+    expired_ledger = BudgetLedger("test", deadline=clock.monotonic(), limit=5)
+    expired = Enrichments(review, {}, {}, expired_ledger, {}, frozenset({"change_summary"}), {}, {})
+
+    async def late_summary() -> tuple[BuiltChangeSummary | None, int]:
+        return built, 1
+
+    await expired.run(summary=late_summary)
+    assert (review.change_summary, expired_ledger.charged, expired_ledger.remaining_tool_calls) == (None, 1, 4)
+
+    ok_ledger = BudgetLedger("test", deadline=clock.monotonic() + 60.0, limit=5)
+    ok = Enrichments(review, {}, {}, ok_ledger, {}, frozenset({"change_summary"}), {}, {})
+
+    async def ok_summary() -> tuple[BuiltChangeSummary | None, int]:
+        return built, 2
+
+    await ok.run(summary=ok_summary)
+    assert (review.change_summary, ok_ledger.charged, ok_ledger.remaining_tool_calls) == (built, 2, 3)

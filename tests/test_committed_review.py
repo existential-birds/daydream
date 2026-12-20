@@ -46,6 +46,7 @@ from daydream.git.repo import GitRepo
 from daydream.hooks import Hooks
 from daydream.host_tools import HostToolBinding, HostToolRejected
 from daydream.observability.config import ObservabilityConfig
+from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
 from daydream.review_dispatch_prompt import VIRTUAL_WORKSPACE_ROOT
 from daydream.review_enrichment_models import FileStat
 from daydream.review_enrichment_packets import (
@@ -600,7 +601,28 @@ tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ) -> None:
         ("review_source", False), ("structured_output", True), ("structured_output", False)]
     assert len({host["token"] for host in rows}) == 3
     for host in rows:
+        registration = {k: v for k, v in host["overrides"].items() if k != "model_reasoning_effort"}
+        assert registration.pop("mcp_servers.daydream.url").startswith("http://127.0.0.1:")
         assert not evidence_holds(repo, host["token"])
+        assert registration == {
+            "mcp_servers.daydream.bearer_token_env_var": "DAYDREAM_HOST_TOOLS_TOKEN",
+            "mcp_servers.daydream.required": True,
+            "mcp_servers.daydream.default_tools_approval_mode": "approve",
+            "shell_environment_policy.set.DAYDREAM_HOST_TOOLS_TOKEN": ""}
+        assert (host["token_exposed"], host["refused"], host["no_proxy"], sorted(host["tools"])) == (
+            False, [403, 403, 405], ["proxied.invalid,127.0.0.1"] * 2, ["review_source", "structured_output"])
+        # Operator guidance and search guidance reach system instructions once (not duplicated into prompt),
+        # with the host token on the final line and no wall-clock countdown in instructions.
+        system, prompt = host["instructions"], host["prompt"]
+        assert (sum(line.startswith(OPERATOR_GUIDANCE_LINE) for line in system.split("\n")), SENTINEL in prompt,
+                system.count(REPOSITORY_SEARCH_GUIDANCE), prompt.count(REPOSITORY_SEARCH_GUIDANCE),
+                "hard wall allowance" in system + prompt, "review_admit" in system + prompt,
+                prompt.count(SUPPLIED)) == (1, False, 1, 0, False, False,
+                                            2 * (assignment_of(prompt)["kind"] == "discovery"))
+        assert system.rstrip("\n").splitlines()[-1].startswith("This dispatch's host token: ")
+        assert assignment_of(prompt)["captured_root"] == "."
+        framing_token = prompt.split(" ", 1)[0]
+        assert f"\n{framing_token} Reviewer dispatch-time snapshot:" in prompt
     value = sealed_of(result)
     assert (result.output_installed, value["terminal_result"]["analysis_state"]) == (True, "complete")
     assert [finding["title"] for finding in value["findings"]] == ["Zero divides the caller"]
@@ -946,6 +968,11 @@ def _assert_run_record(lines: list[bytes], value: dict[str, Any], identity: Immu
             prov["external_trace_id"], envelope["trace_id"]) == (
         "abc123def456", "cloud-wheel", "hosted-att-42", "hosted-job-99", telemetry.trace_id, telemetry.trace_id)
     assert [json.loads(line)["trajectory_id"] for line in lines[1:2]] == [envelope["run_id"]]
+    candidates = envelope["findings"]["value"]["candidate_claims"]
+    assert (sum(c["survived"] for c in candidates), all(c["challenge_verdicts"] for c in candidates)) == (2, True)
+    # Each claim and verdict links to the trajectory of the attempt that produced it.
+    assert all(item["trajectory_id"] == f"{envelope['run_id']}:committed-{item['attempt_id']}"
+               for c in candidates for item in (c, *c["challenge_verdicts"]))
 
 
 def _assert_root_evidence(line: bytes, reviewer: Reviewer, telemetry: RunTelemetryIdentity) -> None:
@@ -975,6 +1002,8 @@ def _materialized_bundle(tmp_path: Path) -> tuple[ImmutableReviewInput, Path, Pa
 
 def _assert_shared_round(calls: list[dict[str, Any]]) -> str:
     assert (len(calls) >= 2, len({call["review_system_instructions"] for call in calls})) == (True, 1)
+    assert calls[0]["review_system_instructions"].rstrip("\n").splitlines()[-1].startswith(
+        "This dispatch's host token: ")
     tokens = {cast("str", call["prompt"]).split(" ", 1)[0] for call in calls}
     assert len(tokens) == 1
     return next(iter(tokens))
@@ -1084,6 +1113,7 @@ tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPo
     result = await run_committed_review(request)
     value = sealed_of(result)
     _assert_decomposed_prompt_hygiene(reviewer, source, complete=mode == "complete")
+    assert not any(b"HOSTED-SENTINEL" in path.read_bytes() for path in output.rglob("*") if path.is_file())
     if mode == "caller-change":
         assert (value["terminal_result"]["analysis_state"], [stop["kind"] for stop in value["host_stops"]],
         value["risk"], value["change_summary"]) == (
@@ -1095,6 +1125,11 @@ tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPo
     all(type(a["allocation"]) is int for a in value["attempts"]
     if a["kind"] not in {"discovery", "follow_up"})) == ("complete", 2, True, True)
     _assert_default_hosted_phases(value, result, operator_policy, reviewer)
+    # Hosted reviews have no reviewer-model fallback for confidence or risk; the summary judge runs on Pi.
+    assert value["confidence"] == {"kind": "unscored", "reason": "scorer_unavailable"}
+    assert value["risk"] == {"kind": "unrated", "reason": "scorer_unavailable"}
+    assert (value["change_summary"]["kind"], reviewer.kinds().count("summary"), _tree_state(parent) == before) == (
+        "built", 1, True)
     lines = (output / "run-record.jsonl").read_bytes().splitlines()
     _assert_run_record(lines, value, identity, TELEMETRY)
     _assert_root_evidence(lines[1], reviewer, TELEMETRY)
