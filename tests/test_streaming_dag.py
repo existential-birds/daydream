@@ -15,7 +15,7 @@ from daydream import (
     review_streaming as streaming,
     system1_triage as s1t,
 )
-from daydream.backends import create_backend
+from daydream.backends import BackendExecutionInput, create_backend
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review import run_committed_review
 from daydream.host_tool_state import Failed
@@ -566,3 +566,179 @@ async def test_challenge_loop_retriages_revised_claims(tmp_path: Path, monkeypat
         monkeypatch.setattr(sched, "_round", _fake_round)
         await sched._challenge(None)  # noqa: SLF001
         assert triage_revs == [1, 2]
+
+
+def _bounded_pump_context(
+    review: Review, files: Sequence[str],
+) -> tuple[cap.CapacityGate, Backend, streaming.PumpContext]:
+    gate = cap.CapacityGate(4)
+    backend = create_backend("claude", model="fake", execution_input=BackendExecutionInput.from_environment(
+        {"DAYDREAM_FANOUT_CONCURRENCY": "2"}, backend="claude"))
+    ctx = streaming.PumpContext(review, [(f,) for f in files], System1Hooks(None, {}), {}, gate, backend,
+                                BudgetLedger("ch", limit=40, deadline=clock.monotonic() + 60.0), {}, has_fast=False)
+    return gate, backend, ctx
+
+
+async def _drive_bounded_wave(
+    pump: streaming.StreamingChallengePump, monkeypatch: pytest.MonkeyPatch,
+    barriers: tuple[anyio.Event, anyio.Event, anyio.Event, anyio.Event, anyio.Event],
+    review: Review,
+) -> None:
+    wave1_full, w1_rel, w1_done, w3_entered, rest_rel = barriers
+    orig_open, orig_stop, budget_checks, stopped_ev = pump._budget_open, pump.stop, [0], anyio.Event()  # noqa: SLF001
+
+    def _count_open() -> bool:
+        budget_checks[0] += 1
+        return orig_open()
+
+    def _track_stop(*, drain: bool = True) -> None:
+        orig_stop(drain=drain)
+        stopped_ev.set()
+
+    monkeypatch.setattr(pump, "_budget_open", _count_open)
+    monkeypatch.setattr(pump, "stop", _track_stop)
+
+    async def _investigate() -> None:
+        await wave1_full.wait()
+        assert (len(pump._active), len(pump.dispatched)) == (2, 2)  # noqa: SLF001
+        checks_before = budget_checks[0]
+        pump.notify()
+        await anyio.lowlevel.checkpoint()
+        assert (budget_checks[0], len(pump.dispatched)) == (checks_before + 1, 2)
+        w1_rel.set()
+        await w1_done.wait()
+        await w3_entered.wait()
+        assert len(pump._active) == 2  # noqa: SLF001
+
+    async def _release_after_stop() -> None:
+        await stopped_ev.wait()
+        await anyio.lowlevel.checkpoint()
+        rest_rel.set()
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(streaming.run_streaming_stage, review, pump, None, _investigate)
+        group.start_soon(_release_after_stop)
+
+
+async def _assert_exhausted_drain_exits(tmp_path: Path) -> None:
+    files = ["x.py", "y.py"]
+    with _temp_review(tmp_path / "exhausted_drain", "exhausted_drain", files) as (review, _):
+        await _admit_discovery(review, files, [
+            _claim(t, f, _ref(review, f), desc=(c, tr, co))
+            for (t, c, tr, co), f in zip(_DISTINCT[:2], files, strict=True)])
+        gate, backend, _ = _bounded_pump_context(review, files)
+        spent = BudgetLedger("ch", limit=2, deadline=clock.monotonic() + 60.0)
+        ctx = streaming.PumpContext(review, [(f,) for f in files], System1Hooks(None, {}), {}, gate, backend,
+                                    spent, {}, has_fast=False)
+        entered, release = anyio.Event(), anyio.Event()
+
+        async def _dispatch(slot: AbstractAsyncContextManager[None], _aid: str, spec: DispatchSpec, _tok: str) -> None:
+            async with slot:
+                assert spec.budget is not None
+                assert (spec.budget.charge(), spec.budget.charge()) == (True, True)
+                entered.set()
+                await release.wait()
+
+        pump = streaming.StreamingChallengePump(ctx, None, _dispatch)
+
+        async def _stop_and_release() -> None:
+            await entered.wait()
+            release.set()
+
+        with anyio.fail_after(3.0):
+            await streaming.run_streaming_stage(review, pump, None, _stop_and_release)
+        assert (len(pump.dispatched), len(pump._active)) == (1, 0)  # noqa: SLF001
+
+
+async def test_streaming_pump_bounds_workers_no_spin_and_drains_on_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """StreamingChallengePump bounds active workers to gate.limit, never busy-spins, and drains after stop."""
+    files = ["a.py", "b.py", "c.py", "d.py", "e.py"]
+    with _temp_review(tmp_path, "pump_bound", files) as (review, _):
+        await _admit_discovery(review, files, [
+            _claim(t, f, _ref(review, f), desc=(c, tr, co))
+            for (t, c, tr, co), f in zip(_DISTINCT, files, strict=True)])
+        gate, backend, ctx = _bounded_pump_context(review, files)
+        assert gate.limit(backend) == 2
+        w1_done, w1_rel, rest_rel = anyio.Event(), anyio.Event(), anyio.Event()
+        wave1_full, w3_entered = anyio.Event(), anyio.Event()
+        active_peaks, entered = list[int](), [0]
+
+        async def _dispatch(slot: AbstractAsyncContextManager[None], _aid: str, _spec: DispatchSpec, _tok: str) -> None:
+            active_peaks.append(len(pump._active))  # noqa: SLF001
+            async with slot:
+                entered[0] += 1
+                if (idx := entered[0]) == 1:
+                    await w1_rel.wait()
+                    w1_done.set()
+                else:
+                    (wave1_full if idx == 2 else w3_entered).set()
+                    await rest_rel.wait()
+
+        pump = streaming.StreamingChallengePump(ctx, None, _dispatch)
+        with anyio.fail_after(5.0):
+            await _drive_bounded_wave(pump, monkeypatch, (wave1_full, w1_rel, w1_done, w3_entered, rest_rel), review)
+        assert (max(active_peaks) <= 2, len(pump.dispatched), len(pump.attempted), len(pump._active)) == (  # noqa: SLF001
+            True, 5, 5, 0)
+    await _assert_exhausted_drain_exits(tmp_path)
+
+
+async def _admit_while_gate_held(
+    ctx: streaming.PumpContext, files: Sequence[str], pump: streaming.StreamingChallengePump,
+    events: tuple[anyio.Event, anyio.Event, anyio.Event, anyio.Event], entered_count: list[int],
+) -> None:
+    queued_two, chal_entered_one, chal_one_rel, chal_done = events
+    both_held, rel_disc_1, rel_disc_2, held_count = anyio.Event(), anyio.Event(), anyio.Event(), [0]
+
+    async def _disc_slot(rel: anyio.Event) -> None:
+        async with ctx.gate.priority_slot(ctx.backend):
+            held_count[0] += 1
+            if held_count[0] == 2:
+                both_held.set()
+            await rel.wait()
+
+    async with anyio.create_task_group() as disc_group:
+        disc_group.start_soon(_disc_slot, rel_disc_1)
+        disc_group.start_soon(_disc_slot, rel_disc_2)
+        await both_held.wait()
+        await _admit_discovery(ctx.review, files, [
+            _claim(t, f, _ref(ctx.review, f), desc=(c, tr, co))
+            for (t, c, tr, co), f in zip(_DISTINCT[:3], files, strict=True)])
+        await queued_two.wait()
+        assert (ctx.gate._active_total, len(pump._active), entered_count[0]) == (2, 2, 0)  # noqa: SLF001
+        rel_disc_1.set()
+        await chal_entered_one.wait()
+        assert (ctx.gate._active_total, entered_count[0]) == (2, 1)  # noqa: SLF001
+        chal_one_rel.set()
+        rel_disc_2.set()
+    await chal_done.wait()
+
+
+async def test_streaming_pump_does_not_stall_when_gate_full_at_admission(tmp_path: Path) -> None:
+    """Pump queues up to gate.limit workers when on_claims_admitted fires with all gate slots held by discovery."""
+    files = ["a.py", "b.py", "c.py"]
+    with _temp_review(tmp_path, "gate_full_admit", files) as (review, _):
+        gate, _backend, ctx = _bounded_pump_context(review, files)
+        queued_two, chal_entered_one, chal_one_rel, chal_done = (
+            anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event())
+        queued_count, entered_count = [0], [0]
+
+        async def _dispatch(slot: AbstractAsyncContextManager[None], _aid: str, _spec: DispatchSpec, _tok: str) -> None:
+            queued_count[0] += 1
+            if queued_count[0] == 2:
+                queued_two.set()
+            async with slot:
+                entered_count[0] += 1
+                if entered_count[0] == 1:
+                    chal_entered_one.set()
+                    await chal_one_rel.wait()
+                if entered_count[0] == 3:
+                    chal_done.set()
+
+        pump = streaming.StreamingChallengePump(ctx, None, _dispatch)
+        with anyio.fail_after(5.0):
+            await streaming.run_streaming_stage(
+                review, pump, None, lambda: _admit_while_gate_held(
+                    ctx, files, pump, (queued_two, chal_entered_one, chal_one_rel, chal_done), entered_count))
+        assert (len(pump.dispatched), len(pump.attempted), gate._active_total) == (3, 3, 0)  # noqa: SLF001

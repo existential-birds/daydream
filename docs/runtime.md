@@ -698,7 +698,10 @@ line, disposition, without their text) with `claims_omitted` counting the rest; 
 more. With one broad assignment the `cross_assignment` phase is a recorded host no-op.
 
 Streaming micro-challenges ([`review_streaming.py`](../daydream/review_streaming.py)) run
-concurrently with investigation on the shared `CapacityGate` and the isolated challenge reserve
+concurrently with investigation on the shared `CapacityGate` (bounding active `StreamingChallengePump`
+workers to `gate.limit(backend)` so `Review.owners` and budgets are never pinned ahead of gate
+capacity, queuing up to that limit into `priority_slot` without waiting for free gate slots) and
+the isolated challenge reserve
 (`T' - I`): as soon as discovery admits unresolved revision-1 claims, the host dispatches
 fresh-context micro-challenges of 1–3 claims (bucketed by batch, keeping System 1 duplicate
 clusters together and sharing one round-1 framing token) while enforcing strict `uid@rev`

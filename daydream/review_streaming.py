@@ -240,7 +240,8 @@ class StreamingChallengePump:
 
     def __init__(self, ctx: PumpContext, recorder: EvidenceRecorder | None, dispatch: SlotDispatch) -> None:
         self._ctx, self._recorder, self._dispatch = ctx, recorder, dispatch
-        self.token, self._drain_on_stop, self._signal = secrets.token_hex(16), True, Signal()
+        self.token, self._drain_on_stop, self._signal, self._worker_done = (
+            secrets.token_hex(16), True, Signal(), Signal())
         self.attempted, self.dispatched = set[tuple[str, int]](), list[str]()
         self.unsupported: list[UnsupportedHostedPolicy] = []
         self._active: dict[int, BudgetLedger] = {}
@@ -252,6 +253,8 @@ class StreamingChallengePump:
     def stop(self, *, drain: bool = True) -> None:
         self._drain_on_stop = self._drain_on_stop and drain
         self._signal.close()
+        if not self._drain_on_stop:
+            self._worker_done.close()
 
     def _ready_pairs(self) -> set[tuple[str, int]]:
         r = self._ctx.review
@@ -262,7 +265,10 @@ class StreamingChallengePump:
         return cap.uncommitted_calls(self._ctx.budget, self._active.values())
 
     def _budget_open(self) -> bool:
-        return not self.unsupported and not self._ctx.budget.expired() and self._uncommitted_calls() >= MIN_WORK_CALLS
+        ctx = self._ctx
+        return (not self.unsupported and not ctx.budget.expired()
+                and len(self._active) < ctx.gate.limit(ctx.backend)
+                and self._uncommitted_calls() >= MIN_WORK_CALLS)
 
     async def _run_worker(self, attempt_id: str, worker_budget: BudgetLedger) -> None:
         ctx = self._ctx
@@ -274,6 +280,7 @@ class StreamingChallengePump:
         finally:
             self._active.pop(id(worker_budget), None)
             worker_budget.release()
+            self._worker_done.notify()
             if self.unsupported:
                 self.stop(drain=False)
                 if self._workers is not None:
@@ -289,7 +296,8 @@ class StreamingChallengePump:
         chunks = chunk_challenge_claims(
             ctx.review, ctx.batches, ctx.system1, has_fast=ctx.has_fast, allowed_pairs=ready)
         uncommitted = self._uncommitted_calls()
-        slots = uncommitted // MIN_WORK_CALLS
+        free_workers = max(0, ctx.gate.limit(ctx.backend) - len(self._active))
+        slots = min(free_workers, uncommitted // MIN_WORK_CALLS)
         if not chunks or self.unsupported or ctx.budget.expired() or slots < 1:
             return
         capped = chunks[:slots]
@@ -307,14 +315,25 @@ class StreamingChallengePump:
             self._active[id(worker_budget)] = worker_budget
             workers.start_soon(self._run_worker, attempt_id, worker_budget)
 
+    async def _drain_until_idle(self, workers: anyio.abc.TaskGroup) -> None:
+        while self._drain_on_stop and not self.unsupported and self._ready_pairs():
+            if self._budget_open():
+                before = len(self.dispatched)
+                await self._drain_wave(workers)
+                if len(self.dispatched) == before and (not self._active or self._budget_open()):
+                    break
+            elif not self._active:
+                break
+            else:
+                await self._worker_done.wait_unless(lambda: not self._active or self._budget_open())
+
     async def run(self) -> None:
         """Pump revision-1 micro-challenges until ``stop()`` and all spawned workers finish."""
         async with anyio.create_task_group() as workers:
             self._workers = workers
             while await self._signal.wait_unless(lambda: bool(self._ready_pairs()) and self._budget_open()):
                 await self._drain_wave(workers)
-            if self._drain_on_stop:
-                await self._drain_wave(workers)
+            await self._drain_until_idle(workers)
         self._workers = None
         if self.unsupported:
             raise self.unsupported[0]
