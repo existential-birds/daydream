@@ -691,8 +691,8 @@ async def _assert_protected_denial_limit() -> None:
             assert perm_err.value.code == "permission_denied"
         with pytest.raises(HostToolCallBudgetExceeded) as perm_over:
             disallowed.admit("perm-33rd", NATIVE_SUBMIT, _RESULT, terminal=True)
-        assert (perm_over.value.code, disallowed.denied_starts, disallowed.consecutive_submission_rejections) == (
-            "capacity_exhausted", policy.PROTECTED_DENIAL_LIMIT + 1, 0)
+        assert (perm_over.value.code, disallowed.denied_starts, disallowed.consecutive_submission_rejections,
+                disallowed.budget.charged) == ("capacity_exhausted", policy.PROTECTED_DENIAL_LIMIT + 1, 0, 1)
 
 
 async def test_http_parallel_batch_cannot_consume_the_protected_submission_start() -> None:

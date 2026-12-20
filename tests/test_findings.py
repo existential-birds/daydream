@@ -364,9 +364,12 @@ async def _assert_export_fit_exactness(
     non_imm = build_findings_artifact(
         captured.git, PRInfo(42, head, base_sha, "", "", "org-name", "repo-name", ""), [],
         Handoff(terminal_result("incomplete", head_sha=head), captured.diff, run_info=render_run_info(None)))
+    non_imm_bytes = len((json.dumps(non_imm, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    non_imm_subj = analyzed_subject("committed", head, base_sha, diff_key)
+    assert committed_export_envelope_bytes("r", non_imm_subj, immutable_input=None, target_count=2) >= non_imm_bytes
     assert committed_export_envelope_bytes(
-        "r", analyzed_subject("committed", head, base_sha, diff_key), immutable_input=None, target_count=2,
-    ) >= len((json.dumps(non_imm, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+        "r", non_imm_subj, immutable_input=None, target_count=2, terminal_result=non_imm["terminal_result"],  # type: ignore[arg-type]
+    ) >= non_imm_bytes
 
 
 async def _assert_over_512kib_review_export(

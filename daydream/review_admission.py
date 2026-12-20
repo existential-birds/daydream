@@ -310,11 +310,19 @@ def _offending_claim(
 ) -> tuple[str, int]:
     new_uids = iter(uid for uid in revised if claims[uid].revision == 1)
     running_over, best_growth, fallback = 0, -1, ("claims[0]", 0)
+    seen = {u: s for u, s in existing_bytes.items() if u not in updates or updates[u] is not None}
+    count = len(seen)
     for index, (submitted, _) in enumerate(batch.claims):
         uid = submitted.uid or next(new_uids)
         label = redact_text(submitted.uid or f"claims[{index}]")[:160]
         size = (updates[uid] if uid in updates else existing_bytes.get(uid, 0)) or 0
-        growth = size - existing_bytes.get(uid, 0)
+        prev_size = seen.get(uid, 0)
+        new_entry = uid not in seen
+        seen[uid] = size
+        new_count = count + int(new_entry)
+        growth = (size - prev_size) + (
+            committed_findings_array_overhead(new_count) - committed_findings_array_overhead(count))
+        count = new_count
         if growth > best_growth:
             best_growth, fallback = growth, (label, size)
         running_over += growth
@@ -344,8 +352,11 @@ class ClaimExportTracker:
         before_bytes = self._envelope + committed_findings_array_overhead(before_count) + self._active_bytes
         after_bytes = self._envelope + committed_findings_array_overhead(before_count + delta_count) + after_active
         if batch.claims and after_bytes > before_bytes and after_bytes > limit:
-            oid, obytes = _offending_claim(batch, claims, revised, self._claims, updates,
-                                           remaining=limit - before_bytes)
+            freed = {uid: self._claims[uid] for uid, size in updates.items() if size is None and uid in self._claims}
+            base_count = before_count - len(freed)
+            base_bytes = self._envelope + committed_findings_array_overhead(base_count) + (
+                self._active_bytes - sum(freed.values()))
+            oid, obytes = _offending_claim(batch, claims, revised, self._claims, updates, remaining=limit - base_bytes)
             guidance = ("submit verdicts with claims=[]" if kind == "challenge" else
                         "shorten optional prose so the claim fits, or mark affected targets not_reviewed "
                         "(never drop a finding to mark a target reviewed)")

@@ -142,8 +142,8 @@ class Review(ReviewTables):
                 self.decisions[target.target_id] = System1SkippedDecision(
                     model=fast.model, p_non_behavioral=fast.probability, p_cross_file=fast.secondary,
                     threshold=fast.threshold, evidence_refs=refs)
-        self.claims, self.closed_attempts = dict[str, Claim](), set[str]()
-        self.attempts, self.log = dict[str, Attempt](), list[AttemptRecord | HostStop]()
+        self.claims, self.closed_attempts, self.attempts, self.log = (
+            dict[str, Claim](), set[str](), dict[str, Attempt](), list[AttemptRecord | HostStop]())
         self.owners, self.calibrated = dict[str, str](), dict[tuple[str, int], str]()
         self.cross_noop: JsonObject | None = None
         self.allowed_tools: frozenset[str] | None = None
@@ -393,8 +393,10 @@ class Review(ReviewTables):
 
     def unfinished(self) -> bool:
         """Whether pending claims, uncovered targets, unrecovered attempts, or non-exempt HostStops remain."""
-        return bool(self.pending() or self.unfinished_target_count()
-                    or unrecovered_discovery_attempt(self) or unrecovered_challenge_attempt(self)
+        cross = [e for e in self.log if isinstance(e, AttemptRecord) and e.kind == "cross_assignment"]
+        return bool(self.pending() or self.unfinished_target_count() or unrecovered_discovery_attempt(self)
+                    or unrecovered_challenge_attempt(self)
+                    or (self.cross_noop is None and cross and not any(e.accepted and e.stop is None for e in cross))
                     or any(isinstance(e, HostStop)
                            and (e.kind != "follow_up" or e.stop.code == ReasonCode.INTERRUPTION) for e in self.log))
 
@@ -422,21 +424,20 @@ class Review(ReviewTables):
             context["retained_conclusions"] = {"claims": summaries, "claims_omitted": len(self.claims) - len(summaries)}
         elif attempt.kind == "challenge":
             others = [c for c in self.pending() if attempt.claims.get(c.uid) != c.revision]
-            summaries = self.summaries(others)
-            context["other_pending"] = {"claims": summaries, "omitted": len(others) - len(summaries)}
+            context["other_pending"] = {"claims": (s := self.summaries(others)), "omitted": len(others) - len(s)}
         return context
 
     def admitted(self, attempt_id: str) -> JsonObject:
         """What earlier tries of one attempt installed, as its retry's first message shows it."""
         attempt = self.attempts[attempt_id]
         return {"undecided_targets": [*[t for t in attempt.targets if t not in self.decisions][:256]],
-                "claims": self.summaries(self.claims[uid] for uid in dict.fromkeys(attempt.admitted_claims)),
+                "claims": self.summaries(self.claims[u] for u in dict.fromkeys(attempt.admitted_claims)),
                 "verdicts": [*sorted(attempt.judged)]}
 
     def planned_work_id(self) -> str:
-        targets = [target.model_dump(mode="json") for target in self.inputs.targets]
-        return hashlib.sha256(canonical_json({"subject": self.subject.model_dump(mode="json"),
-                                              "targets": targets}).encode()).hexdigest()
+        return hashlib.sha256(canonical_json({
+            "subject": self.subject.model_dump(mode="json"),
+            "targets": [t.model_dump(mode="json") for t in self.inputs.targets]}).encode()).hexdigest()
 
     def executed(self) -> set[str]:
         return {entry.kind for entry in self.log if isinstance(entry, AttemptRecord)}

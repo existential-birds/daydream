@@ -70,8 +70,7 @@ class HostToolBinding:
         self.validation_error: Exception | None = None
         self.state: state.BindingState[HostToolFatal] = state.Closed()
         self.native_settled = self.cleanup_complete = self._session_active = self._cleanup_failed = False
-        self._final_charged = False
-        self._accept = accept
+        self._final_charged, self._accept = False, accept
         self.allowed_tools = None if (allowed := options.get("allowed_tools")) is None else frozenset(allowed)
         self.schema: JsonObject | None = None  # set only through configure_schema
         self._admitted: set[str] = set()
@@ -172,6 +171,14 @@ class HostToolBinding:
         return self._exhausted(f"More than {PROTECTED_DENIAL_LIMIT} starts were denied after the remaining tool start "
                                "was reserved for structured_output; no further native calls are authorized")
 
+    def _refund_protected(self, rejection: HostToolRejected) -> HostToolRejected | HostToolFatal:
+        self.rejections -= 1  # _deny_protected counts this denial alongside denied_starts
+        if isinstance(outcome := self._deny_protected(str(rejection)), HostToolRejected):
+            self.budget.refund_held_terminal()
+            return rejection
+        self.budget.clear_held_terminal()
+        return outcome
+
     def _reject(self, rejection: HostToolRejected, *, submission: bool = False) -> HostToolRejected | HostToolFatal:
         self.rejections += 1
         if self.possibly_accepted:
@@ -182,10 +189,7 @@ class HostToolBinding:
             if self.consecutive_submission_rejections >= CONSECUTIVE_SUBMISSION_REJECTION_LIMIT:
                 return self.fail(state.consecutive_rejection_fatal(CONSECUTIVE_SUBMISSION_REJECTION_LIMIT, rejection))
         if self.protected_submission and self._final_charged and self.budget.has_held_last_terminal:
-            self.budget.refund_held_terminal()
-            self.rejections -= 1  # _deny_protected increments rejections alongside denied_starts
-            outcome = self._deny_protected(str(rejection))
-            return rejection if isinstance(outcome, HostToolRejected) else outcome
+            return self._refund_protected(rejection)
         if self._final_charged:
             self.budget.clear_held_terminal()
         if self.budget.remaining_tool_calls != 0:
@@ -411,11 +415,7 @@ class HostToolBinding:
 
 
 class HostToolEndpoint:
-    """One attempt's native callback transport for a binding, served by an adapter.
-
-    Each transport offers ``schemas()`` and becomes ``ready`` once confirmed; a retired endpoint
-    cannot act on, or revoke, a newer attempt of the same binding.
-    """
+    """One attempt's native callback transport; offers ``schemas()`` and retires safely on close."""
 
     def __init__(self, binding: HostToolBinding) -> None:
         self.binding = binding

@@ -461,8 +461,21 @@ async def test_active_claims_export_capacity_allows_verdicts_and_reclaims_reject
     await _challenge(review, [_verdict(review.claims[u3], "confirmed")])
     review.mark_confirmed_duplicate(u3, duplicate_of=u1, grounds="Same root cause.")
     assert review.claims[u3].disposition == "duplicate"
+    monkeypatch.setattr(review_engine, "CLAIMS_MAX_BYTES", MAX_ARTIFACT_BYTES)
     async with _attempt(review, "cross_assignment") as binding:
-        _submit(binding, {"targets": [], "claims": [_claim(review, file="caller.py", claim="OK.")]})
+        a4 = _submit(binding, {"targets": [], "claims": [_claim(review, file="caller.py", claim="Freed " + "k" * 200)]})
+    u4 = a4["admitted"]["claims"][0]["uid"]
+    u4_bytes = committed_finding_export_bytes(review.claims[u4], include_rule_id=False)
+    monkeypatch.setattr(review_engine, "CLAIMS_MAX_BYTES", env_bytes + 6 + c1_bytes + u4_bytes)
+    async with _attempt(review, "challenge", claims={u4: 1}) as cb:
+        with pytest.raises(HostToolRejected) as same_batch_err:
+            _submit(cb, {
+                "verdicts": [_verdict(review.claims[u4], "rejected")],
+                "claims": [_claim(review, file="caller.py", claim="Fits."),
+                           _claim(review, file="caller.py", claim="Overflows " + "z" * 400)],
+            })
+        assert (same_batch_err.value.code, "offending=claims[1]" in str(same_batch_err.value)) == (
+            "claims_capacity_exceeded", True)
     assert len(canonical_json(review.claims[u1].model_dump()).encode()) > c1_bytes  # verdicts excluded from export cap
 
 
@@ -573,6 +586,19 @@ async def test_unrecovered_challenge_attempt_seals_incomplete_and_preserves_reco
     sealed_u = seal(unres, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
     assert (sealed_u.terminal_result.analysis_state, sealed_u.terminal_result.phases["challenge"].status) == (
         "complete", "complete")
+
+
+async def test_unrecovered_cross_assignment_attempt_makes_review_unfinished(tmp_path: Path) -> None:
+    """An unaccepted or stopped cross_assignment attempt marks unfinished until a clean attempt succeeds."""
+    rev = _make_review(tmp_path / "cross-unrec")
+    await _discover(rev)
+    (xa_bad,) = rev.plan("cross_assignment")
+    rev.close(xa_bad)
+    rev.finish(xa_bad, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION), settled=False, allocation=10)
+    assert rev.unfinished() is True
+    async with _attempt(rev, "cross_assignment") as binding:
+        _submit(binding, {"targets": [], "claims": []})
+    assert rev.unfinished() is False
 
 
 def _lookup(nav: Navigator, **selector: str | None) -> dict[str, Any]:
