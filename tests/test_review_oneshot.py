@@ -733,27 +733,36 @@ async def test_partial_submission_escalates_remaining_targets_only(tmp_path: Pat
 
 
 async def _assert_tampered_one_shot_fails_closed(
-    review: Review, diff_path: Path, cfg: OneShotConfig,
+    review: Review, diff_path: Path, cfg: OneShotConfig, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from daydream.observability import spans as obs_spans  # noqa: PLC0415
+
     for tamper in (True, False):
         (drift_id,) = review.plan("discovery", [("api.py",)])
-        if tamper:
-            def _tamper(_req: httpx.Request) -> httpx.Response:
-                diff_path.write_text("tampered\n", encoding="utf-8")
-                return _chat_response({"targets": _reviewed("api.py"), "claims": [], "need_more_context": None})
-            drift_cfg = _config(httpx.MockTransport(_tamper))
-        else:
-            drift_cfg = cfg
-        drift_out = await run_one_shot_attempt(
-            drift_cfg, review, review.attempts[drift_id],
-            instructions="Discover.", prompt="Check.", budget=_budget(), reserves={},
-        )
+        tamper_traces: list[tuple[str, Mapping[str, object]]] = []
+        with monkeypatch.context() as mp:
+            if tamper:
+                def _tamper(_req: httpx.Request) -> httpx.Response:
+                    diff_path.write_text("tampered\n", encoding="utf-8")
+                    return _chat_response({"targets": _reviewed("api.py"), "claims": [], "need_more_context": None})
+                drift_cfg = _config(httpx.MockTransport(_tamper))
+            else:
+                drift_cfg = cfg
+                mp.setattr(obs_spans, "record_active_event",
+                           lambda name, attrs, out=tamper_traces: out.append((name, dict(attrs))))
+            drift_out = await run_one_shot_attempt(
+                drift_cfg, review, review.attempts[drift_id],
+                instructions="Discover.", prompt="Check.", budget=_budget(), reserves={},
+            )
         assert (drift_out.settled, drift_out.escalate) == (False, False)
         assert "api.py" not in review.decisions
         binding = review.attempts[drift_id].binding
         assert binding is not None
         assert binding.fatal_error is not None
         assert binding.fatal_error.code == "input_unavailable"
+        if not tamper:
+            assert [(n, a.get("daydream.stop.code")) for n, a in tamper_traces] == [
+                ("daydream.stop", "backend_failure")]
 
 
 async def _assert_unclean_one_shot_fails_closed(
@@ -893,7 +902,7 @@ async def test_hard_stops_cancellation_and_backend_guards_fail_closed(
         await _assert_pre_agent_one_shot_cancel(review, cfg, monkeypatch)
         await _assert_unclean_one_shot_fails_closed(review, cfg, monkeypatch)
         await _assert_one_shot_exception_phase_fails(review, monkeypatch)
-        await _assert_tampered_one_shot_fails_closed(review, diff_path, cfg)
+        await _assert_tampered_one_shot_fails_closed(review, diff_path, cfg, monkeypatch)
     ends = [(ev["status"], ev["reason_code"])
             for ev in read_trajectory(rec.path)["extra"]["phase_events"] if ev["event"] == "phase_end"]
     assert ends == [

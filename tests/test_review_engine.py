@@ -30,7 +30,7 @@ from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord, reason_
 from daydream.review_capacity import CapacityGate, SlotPriority
 from daydream.review_engine import Review, unrecovered_challenge_attempt, unrecovered_discovery_attempt
 from daydream.review_enrichment_models import BuiltChangeSummary, Scorer, SummaryFile
-from daydream.review_enrichments import Enrichments, scored_confidence
+from daydream.review_enrichments import Enrichments, rated_risk, scored_confidence
 from daydream.review_output import (
     build_review_summary,
     findings_line,
@@ -677,6 +677,25 @@ def _stop(code: ReasonCode, owner: str = "committed:discovery") -> StopRecord:
     return StopRecord(code=code, owner=owner)
 
 
+def _assert_rationale_formats(review: Review, uid: str) -> None:
+    scorer = Scorer(id="model", model="m")
+    one = scored_confidence(3, review.findings(), scorer)
+    base = review.claims[uid]
+    many = [base.model_copy(update={"payload": base.payload.model_copy(update={"severity": s})})
+            for s in ("low", "high", "low")]
+    multi = scored_confidence(3, many, scorer)
+    perfect = scored_confidence(5, (), scorer)
+    r_one = rated_risk("low", (1, 4, 1), scorer)
+    r_many = rated_risk("low", (3, 12, 5), scorer)
+    assert (one.rationale, multi.rationale, perfect.rationale, r_one.rationale, r_many.rationale) == (
+        "Implementation issues: 1 finding to resolve (1 medium).",
+        "Implementation issues: 3 findings to resolve (1 high, 2 low).",
+        "Complete review with no findings.",
+        "Low risk: isolated, easily reversible change with narrow behavioral impact (1 file, +4/-1 lines).",
+        "Low risk: isolated, easily reversible change with narrow behavioral impact (3 files, +12/-5 lines).",
+    )
+
+
 @pytest.mark.parametrize("outcome", ["complete", "incomplete", "host-only"])
 async def test_seal_derives_truthful_coverage_from_typed_evidence(tmp_path: Path, outcome: str) -> None:
     """Sealing names unfinished work by reason code and keeps admitted findings whatever the outcome."""
@@ -686,6 +705,7 @@ async def test_seal_derives_truthful_coverage_from_typed_evidence(tmp_path: Path
     if outcome == "complete":
         await _challenge(review, [_verdict(review.claims[uid])])
         review.confidence = scored_confidence(3, review.findings(), Scorer(id="model", model="m"))
+        _assert_rationale_formats(review, uid)
     elif outcome == "incomplete":
         # The challenge stopped before judging: its claim stays pending, the decided targets stay decided.
         (attempt_id,) = review.plan("challenge", claims=[{uid: 1}])
@@ -1391,7 +1411,23 @@ async def _assert_batch_lane_and_skip() -> None:
             await anyio.lowlevel.checkpoint()
             assert not stream_entered.is_set()
             batch.skip()
+            batch.skip()  # extra skip past zero must stay harmless
             await stream_entered.wait()
+            assert not gate._waiting  # noqa: SLF001
+
+    stream_close_entered = anyio.Event()
+
+    async def run_stream_after_close() -> None:
+        async with gate.priority_slot(wide, priority=SlotPriority.STREAM_CHALLENGE):
+            stream_close_entered.set()
+
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as group:
+            with gate.priority_batch(wide, 2, priority=SlotPriority.DISCOVERY):
+                group.start_soon(run_stream_after_close)
+                await anyio.lowlevel.checkpoint()
+                assert not stream_close_entered.is_set()
+            await stream_close_entered.wait()
 
 
 async def test_capacity_gate_enforces_aggregate_cap_priority_and_cancellation() -> None:

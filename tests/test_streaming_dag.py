@@ -436,14 +436,16 @@ async def _assert_cross_and_challenge(
         chal_sched = _make_schedule(chal_rev, chal_diff, [("c.py",)])
         chal_gated, _ = _install_gate_recorders(monkeypatch, chal_sched._gate)  # noqa: SLF001
 
-        async def _noop(*_a: object, **_kw: object) -> None:
-            return None
+        async def _enter_chal(slot: AbstractAsyncContextManager[None], aid: str, *_a: object, **_kw: object) -> None:
+            async with slot:
+                chal_rev.close(aid)
 
-        monkeypatch.setattr(chal_sched, "_slot_dispatch", _noop)
+        monkeypatch.setattr(chal_sched, "_slot_dispatch", _enter_chal)
         await _admit_discovery(chal_rev, ["c.py"], [_claim("Div0", "c.py", _ref(chal_rev, "c.py"))])
         uid_c = next(iter(chal_rev.claims))
         await chal_sched._round(chal_rev.plan("challenge", claims=[{uid_c: chal_rev.claims[uid_c].revision}]),  # noqa: SLF001
                                 None, chal_sched._budgets.challenge, {})  # noqa: SLF001
+        assert (chal_sched._gate._active_total, chal_sched._gate._waiting) == (0, {})  # noqa: SLF001
     return r1, r2, [(bk is chal_sched.backends["challenge"], p) for bk, p in chal_gated]
 
 
