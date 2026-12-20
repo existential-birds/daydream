@@ -1655,8 +1655,8 @@ async def _assert_batch_close(gate: CapacityGate, wide: Backend) -> None:
                 await started.wait()
                 await anyio.lowlevel.checkpoint()
                 assert not entered.is_set()
-            unentered.close()  # idempotent double close
             await entered.wait()
+            unentered.close()  # idempotent double close
         await gate.acquire_spare(wide, ready)
         gate.release_spare(wide)
 
@@ -1700,14 +1700,15 @@ async def _assert_batch_lane_and_close() -> None:
 
 
 async def _assert_default_batch_lane(gate: CapacityGate, backend: Backend) -> None:
-    """Default priority on priority_batch yields to STREAM_CHALLENGE while blocking acquire_spare."""
+    """Default priority on priority_batch is BACKGROUND (allows BACKGROUND/STREAM_CHALLENGE, blocks acquire_spare)."""
     wide = cast("Backend", _CapBackend(4))
-    stream_done, ready, spare_started, spare_entered = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event()
+    stream_done, bg_done = anyio.Event(), anyio.Event()
+    ready, spare_started, spare_entered = anyio.Event(), anyio.Event(), anyio.Event()
     ready.set()
 
-    async def stream_task() -> None:
-        async with gate.priority_slot(backend, priority=SlotPriority.STREAM_CHALLENGE):
-            stream_done.set()
+    async def enter(lane: SlotPriority, done: anyio.Event) -> None:
+        async with gate.priority_slot(backend, priority=lane):
+            done.set()
 
     async def spare_task() -> None:
         spare_started.set()
@@ -1718,8 +1719,10 @@ async def _assert_default_batch_lane(gate: CapacityGate, backend: Backend) -> No
     with anyio.fail_after(2):
         async with anyio.create_task_group() as group:
             with gate.priority_batch(wide, 1):
-                group.start_soon(stream_task)
+                group.start_soon(enter, SlotPriority.STREAM_CHALLENGE, stream_done)
+                group.start_soon(enter, SlotPriority.BACKGROUND, bg_done)
                 await stream_done.wait()
+                await bg_done.wait()
                 group.start_soon(spare_task)
                 await spare_started.wait()
                 await anyio.lowlevel.checkpoint()

@@ -418,8 +418,9 @@ def _install_gate_recorders(
 
 
 async def _assert_challenge_and_single_lanes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    with _temp_review(tmp_path / "chal_lane", "chal_lane", ["c0.py", "c1.py"]) as (rev, diff):
-        sched = _make_schedule(rev, diff, [("c0.py",), ("c1.py",)])
+    with _temp_review(tmp_path / "chal_lane", "chal_lane", ["c0.py", "c1.py", "d0.py", "d1.py"]) as (rev, diff):
+        sched = _make_schedule(rev, diff, [("c0.py",), ("c1.py",), ("d0.py",), ("d1.py",)])
+        disc_bk = sched.backends["discovery"]
         sched.backends["challenge"] = (chal_bk := create_backend("claude", model="fake-chal"))
         gated, batched = _install_gate_recorders(monkeypatch, sched._gate)  # noqa: SLF001
 
@@ -436,8 +437,12 @@ async def _assert_challenge_and_single_lanes(tmp_path: Path, monkeypatch: pytest
         await sched._round(rev.plan("challenge", claims=[{u0: 1}]), None, sched._budgets.challenge, {})  # noqa: SLF001
         await sched._round(rev.plan("challenge", claims=[{u0: 1}, {u1: 1}]),  # noqa: SLF001
                            None, sched._budgets.challenge, {})  # noqa: SLF001
-        assert (gated, batched) == ([(chal_bk, cap.SlotPriority.CHALLENGE)] * 3,
-                                    [(chal_bk, 2, cap.SlotPriority.CHALLENGE)])
+        await sched._round(rev.plan("discovery", [("d0.py",), ("d1.py",)]),  # noqa: SLF001
+                           None, sched._budgets.local, {})  # noqa: SLF001
+        assert (gated, batched) == (
+            [(chal_bk, cap.SlotPriority.CHALLENGE)] * 3 + [(disc_bk, cap.SlotPriority.DISCOVERY)] * 2,
+            [(chal_bk, 2, cap.SlotPriority.CHALLENGE), (disc_bk, 2, cap.SlotPriority.DISCOVERY)],
+        )
 
     with _temp_review(tmp_path / "single_lane", "single_lane", ["s.py"]) as (rev, diff):
         sched = _make_schedule(rev, diff, [("s.py",)])
