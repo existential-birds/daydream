@@ -760,9 +760,10 @@ def _exercise_non_last_read_and_reset(binding: HostToolBinding) -> None:
             binding.capacity()["consecutive_submission_rejections"],
             binding.consecutive_submission_rejections) == (True, 2, 2, 2)
     binding.admit("ra-ok", "review_admit", None)
-    binding.call("ra-ok", "review_admit", _RESULT)
-    assert (binding.consecutive_submission_rejections,
-            binding.capacity()["consecutive_submission_rejections"]) == (0, 0)
+    ra_ok = binding.call("ra-ok", "review_admit", _RESULT)
+    assert isinstance(ra_ok["capacity"], dict)
+    assert (ra_ok["capacity"]["consecutive_submission_rejections"], binding.consecutive_submission_rejections,
+            binding.capacity()["consecutive_submission_rejections"]) == (0, 0, 0)
 
 
 async def _assert_three_rejections_then_accept(*, protected_last: bool) -> None:

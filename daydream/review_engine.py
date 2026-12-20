@@ -392,7 +392,7 @@ class Review(ReviewTables):
                      if isinstance(entry, AttemptRecord) and entry.attempt_id == attempt_id), None)
 
     def unfinished(self) -> bool:
-        """Whether pending claims, uncovered targets, unrecovered attempts, or non-follow-up stops remain."""
+        """Whether pending claims, uncovered targets, unrecovered attempts, or non-exempt HostStops remain."""
         return bool(self.pending() or self.unfinished_target_count()
                     or unrecovered_discovery_attempt(self) or unrecovered_challenge_attempt(self)
                     or any(isinstance(e, HostStop)

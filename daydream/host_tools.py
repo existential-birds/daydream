@@ -342,11 +342,10 @@ class HostToolBinding:
         self._check_open()
         result = self._invoke(pending, tool.callback, arguments, preacceptance=not tool.mutating,
                               mutating=tool.mutating)
-        bounded = self._bounded(result, {"capacity": self.capacity()}, preacceptance=not tool.mutating,
-                                failure=f"Host {pending} returned an invalid bounded result")
         if tool.mutating:
             self.consecutive_submission_rejections = 0
-        return bounded
+        return self._bounded(result, {"capacity": self.capacity()}, preacceptance=not tool.mutating,
+                             failure=f"Host {pending} returned an invalid bounded result")
 
     def check_native_limits(self, reported: object) -> JsonObject:
         """Record native model/compaction limits and refuse a whole invocation that cannot fit."""
