@@ -27,6 +27,10 @@ estimated savings and confidence are leads, not proof.
   supply it; verify the migration through independent surviving contract tests.
 - Defer candidates whose behavior or migration cost is unresolved. Record a precise
   next step rather than taking a speculative deletion to CI.
+- Keep the boundary with the repository's `test-audit` skill: apply only test updates
+  required by a production refactor, preserve existing behavior and assertions, and
+  hand off test-only simplification or deletion instead of implementing it as sweep
+  savings. Follow `test-audit` for any test edit; do not run a test audit here.
 
 ## Apply a complete simplification
 
@@ -34,8 +38,11 @@ In full-repository mode, net-negative means total insertions < total deletions a
 the committed PR. In PR mode the PR may grow, but each simplification must remove more
 than it adds. Count all replacement code, callers, tests, and support files. No minimum savings;
 prefer the largest well-supported changes that can be finished and verified.
-File moves, whitespace removal, compressed statements, fixture minification, and
-documentation cuts that conceal code growth do not qualify as simplification.
+Net reduction applies to the production/docs simplification; never delete or weaken
+tests to make a sweep qualify, and exclude test-only reduction from sweep sizing.
+Test-only candidates belong to the repository's `test-audit` skill. File moves,
+whitespace removal, compressed statements, fixture minification, and documentation
+cuts that conceal code growth do not qualify as simplification.
 
 New implementation code and helpers are allowed when required for the smaller
 design; new tests must meet AGENTS.md's testing standard. Preserve supported behavior; feature removal is outside
@@ -43,11 +50,12 @@ scope. Migrate callers completely and remove the old path rather than keeping an
 unnecessary compatibility alias. Afterward inspect newly orphaned imports, types,
 parameters, tests, fixtures, schemas, configuration, and dependencies.
 
-Reuse existing test fixtures where appropriate. Parameterize only equivalent
-scenarios. For each deleted test, name the surviving independent assertion and
-failure path, or the proven-dead behavior removed with it. Do not derive expected
-output from the same implementation being tested. Keep explanations of why,
-invariants, security, compatibility, and non-obvious architecture.
+Production refactors should update existing tests only as needed at their owning
+boundary, preserving prior behavior and assertions; follow the repository's
+`test-audit` skill for those test edits. Do not emit test-only simplification or
+deletion changes from this sweep. Do not derive expected output from the same
+implementation being tested. Keep explanations of why, invariants, security,
+compatibility, and non-obvious architecture.
 
 Work one connected change at a time. Leave coherent checkpoints before time runs
 out. A partial batch may ship only if each retained change preserves behavior and
@@ -71,8 +79,10 @@ changed production code/shared helpers. Exclude deleted files.
 
 Run the smallest meaningful affected tests while implementing. When a substantial
 refactor lacks evidence for an important existing behavior, extend an existing test.
-The coordinator follows the skill's verification procedure, including the final
-make check.
+When a production simplification changes tests, apply the repository's `test-audit`
+preservation checks before reporting; a branch-coverage percentage alone is not
+evidence that assertions were preserved. The coordinator follows the skill's
+verification procedure, including the final make check.
 Normal pre-push hooks still run make check; avoid duplicating the entire suite per
 finding. CI remains required for merge.
 
@@ -106,5 +116,6 @@ inaccurate by repair. Take the file breakdown from `git diff --numstat <base>...
 
 Write __APPLY_DIR__/report-__CHUNK_LABEL__.md with applied/deferred/rejected IDs,
 preserved contracts, verification actually run, and actual additions/deletions/net
-against the branch point. Distinguish whole-PR totals from this chunk. Do not claim
-unrun gates or CI passed.
+against the branch point, separating production/docs savings from test migration
+churn and listing test-only handoffs. Distinguish whole-PR totals from this chunk.
+Do not claim unrun gates or CI passed.

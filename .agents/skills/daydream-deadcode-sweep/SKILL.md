@@ -9,6 +9,13 @@ Remove verified code while preserving supported behavior and making the remainin
 code easier to read. Dead-code removal is one technique; a smaller implementation
 of used behavior counts equally.
 
+This skill owns production and documentation simplification. Test-only work —
+test deletion/consolidation, assertion coverage, and test-pruning campaigns —
+belongs to [test-audit](../test-audit/SKILL.md). Keep test updates required by a
+production refactor behavior-preserving and follow test-audit guidance for them;
+do not produce standalone test-deletion findings or count test-only reduction as
+sweep savings.
+
 Any contributor can run this with a coding agent that has read-only subagents, plus
 `git`, `uv` and `make`. If your agent has no subagents, run the scouts in sequence.
 
@@ -24,15 +31,21 @@ Any contributor can run this with a coding agent that has read-only subagents, p
 
 Use PR mode unless a repository-wide sweep was requested. In PR mode, stay out of
 unrelated code: a finding outside the diff is reported only, unless the refactor
-needs it.
+needs it. The size rule applies to production and documentation simplification;
+never delete or weaken tests to satisfy it. Test-only reduction belongs to
+[test-audit](../test-audit/SKILL.md) and does not count toward a sweep's net size.
 
 ## What to look for
 
 Reference counts find unused symbols, which are rare here. Most removable code is
 live: needless layers, defensive branches for impossible states, parallel
-implementations, single-consumer representations, and tests that pin implementation.
-Finding it takes reading whole behaviors, so a symbol scan is never the main
-technique. Tests also count as references; check production callers separately.
+implementations, and single-consumer representations. Finding it takes reading
+whole behaviors, so a symbol scan is never the main technique. Tests also count as
+references; check production callers separately.
+
+When a production simplification uncovers test-only cleanup — implementation-pinning
+tests, duplicate test setup, or unused test coverage — report it as a handoff for
+[test-audit](../test-audit/SKILL.md) rather than implementing it here.
 
 Maintainers decide whether a shipped tool, script, workflow or feature stays. Report
 those candidates as decisions and do not remove them.
@@ -44,8 +57,11 @@ those candidates as decisions and do not remove them.
   failure handling.
 - Prefer fewer concepts and owners. A new helper or dependency must retire more
   complexity than it adds. Count replacement code, imports, callers and tests.
-- No line-count gaming through minification, statement packing, file moves or
-  deleting useful rationale.
+- Keep test migrations required by production changes behavior-preserving. Do not
+  delete tests or weaken assertions as sweep savings; route test-only candidates to
+  [test-audit](../test-audit/SKILL.md).
+- No line-count gaming through minification, statement packing, file moves,
+  deleting useful rationale, or editing tests.
 - Never bypass commit or push hooks, signatures, required checks or the coverage floor.
 
 ## Procedure
@@ -71,26 +87,31 @@ those candidates as decisions and do not remove them.
    An outline, grep or automated scan of a code or test file is not inspection: treat
    that file as `unvisited`, and reassign unvisited, failed or timed-out work. Data
    files, binaries and vendored code need only a recorded reason.
-6. Merge and rank findings by net reduction, confidence and verification effort.
-   [findings.py](scripts/sweep/findings.py) can deduplicate and batch JSONL findings.
-   Record an outcome and reason for each. Treat findings as unverified whatever their
-   confidence: recheck callers yourself with an attribute-aware search, including
-   `module.name` access and string monkeypatch targets, and run the type checker after
-   each change. Follow the [apply contract](scripts/sweep/prompts/apply.md), and finish
-   one connected simplification at a time.
+6. Merge and rank production/doc findings by net reduction, confidence and
+   verification effort; exclude test-only handoffs from sweep findings and net
+   estimates. [findings.py](scripts/sweep/findings.py) can deduplicate and batch
+   JSONL findings. Record an outcome and reason for each. Treat findings as
+   unverified whatever their confidence: recheck callers yourself with an
+   attribute-aware search, including `module.name` access and string monkeypatch
+   targets, and run the type checker after each change. Follow the
+   [apply contract](scripts/sweep/prompts/apply.md), and finish one connected
+   simplification at a time.
 7. Run affected tests, including unchanged consumers, then `make check`. Record
-   real exit codes and skips.
+   real exit codes and skips. For test changes required by a production refactor,
+   apply [test-audit](../test-audit/SKILL.md)'s preservation checks instead of
+   treating a coverage percentage as proof.
 8. Inspect the complete diff. Commit or open a PR only if asked.
 
 ## Report
 
-Report actual additions, deletions and net by production, tests and docs; the
-simplifications applied; verification and its limits; and each deferred finding.
-Count paths by what was actually read, and say how many were read in full. Report
-estimates as estimates and findings as leads, not as a to-do list. Name maintainer
-decisions separately. In full-repository mode, name the subsystems that need a focused
-pass. Distinguish an incomplete scan from a completed sweep. In a PR, put this in
-**Test Plan**.
+Report actual additions, deletions and net by production, tests and docs, keeping
+production/doc sweep savings separate from test migration churn; the simplifications
+applied; verification and its limits; test-only handoffs to test-audit; and each
+deferred finding. Count paths by what was actually read, and say how many were read
+in full. Report estimates as estimates and findings as leads, not as a to-do list.
+Name maintainer decisions separately. In full-repository mode, name the subsystems
+that need a focused pass. Distinguish an incomplete scan from a completed sweep. In
+a PR, put this in **Test Plan**.
 
 ## Maintaining this skill
 
