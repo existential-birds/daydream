@@ -147,7 +147,7 @@ def remaining_calls(ledger: BudgetLedger) -> int:
 
 
 def uncommitted_calls(parent: BudgetLedger, active: Iterable[BudgetLedger]) -> int:
-    """Remaining calls on *parent* minus unspent own limits on *active* ledgers, following transfers."""
+    """Remaining calls on *parent* minus unspent own limits on unpooled *active* ledgers, following transfers."""
     with parent.reserve.lock:
         committed, seen = 0, {id(parent)}
         for budget in active:
@@ -156,7 +156,7 @@ def uncommitted_calls(parent: BudgetLedger, active: Iterable[BudgetLedger]) -> i
                 cur = cur.transferred_to
             if cur.reserve.lock is not parent.reserve.lock:
                 raise ValueError("active ledger must belong to parent reserve tree")
-            if id(cur) not in seen and not cur.reserve.released:
+            if id(cur) not in seen and not cur.reserve.released and not cur.pooled:
                 seen.add(id(cur))
                 committed += max(0, (cur.limit or 0) - cur.charged)
         return max(0, remaining_calls(parent) - committed)

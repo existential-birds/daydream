@@ -42,6 +42,7 @@ from daydream.observability.spans import trace_run
 from daydream.prompt_budget import prepare_sanctioned_inputs
 from daydream.retry import Closed, FailureClass, HalfOpen, Open, RetryPolicy, classify_failure
 from daydream.review_budget import AttemptLifecycle, BudgetLedger, ReasonCode, StopRecord
+from daydream.review_capacity import uncommitted_calls
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_cli_process import (
@@ -789,3 +790,79 @@ async def test_cancelling_one_codex_invocation_leaves_its_shared_backend_sibling
         spawner.procs[1].finish([])
         with anyio.fail_after(5):
             assert (await sibling).output == "sibling done"
+
+
+def test_carve_pool_validates_limit_and_preserves_uncapped_pool() -> None:
+    """carve_pool rejects limit < minimum, preserves limit=None pooling, and attributes parent exhaustion."""
+    parent = BudgetLedger("stage:uncapped", limit=15)
+    with pytest.raises(ValueError, match="limit"):
+        parent.carve_pool("stage:uncapped/bad", 2, minimum=2, limit=1)
+    children = parent.carve_pool("stage:uncapped/w", 2, minimum=1, limit=None)
+    assert children is not None
+    child_a, child_b = children
+    assert (child_a.limit, child_a.limit_owner is parent, child_a.remaining_tool_calls) == (None, True, 14)
+    assert all(child_a.charge() for _ in range(14))
+    assert not child_a.charge()
+    assert child_b.charge()
+    stop = child_a.stop(TOOL)
+    assert (stop.bound, stop.limit, stop.spent) == ("stage:uncapped", 15, 15)
+    child_a.release()
+    child_b.release()
+    assert (parent.charged, parent.remaining_tool_calls) == (15, 0)
+
+    eq_parent = BudgetLedger("stage:eq", limit=10)
+    eq_a, eq_b = eq_parent.carve_pool("stage:eq/w", 2, minimum=2, limit=2) or []
+    assert (eq_a.limit, eq_a.limit_owner is eq_a, eq_a.remaining_tool_calls) == (2, True, 2)
+    assert (eq_a.charge(), eq_a.charge(), eq_a.charge(), eq_a.admit_start()) == (True, True, False, "exhausted")
+    eq_stop = eq_a.stop(TOOL)
+    assert (eq_stop.bound, eq_stop.limit, eq_stop.spent) == ("stage:eq/w", 2, 2)
+    eq_a.release()
+    eq_b.release()
+    assert (eq_parent.charged, eq_parent.remaining_tool_calls) == (2, 8)
+
+
+async def test_carve_pool_limit_caps_children_and_shares_parent_pool() -> None:
+    """Bounded pooled children share a parent without upfront limit locking, release surplus, and attribute bounds."""
+    parent = BudgetLedger("stage:pool40", limit=40)
+    children = parent.carve_pool("stage:pool40/w", 4, minimum=2, limit=12)
+    assert children is not None
+    assert all((c.limit, c.limit_owner is c, c.remaining_tool_calls) == (12, True, 12) for c in children)
+    assert uncommitted_calls(parent, children) == 32
+    step1, step2, step3, done_charging = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event()
+
+    async def worker(idx: int, calls: int, wait_for: anyio.Event | None, signal: anyio.Event | None) -> None:
+        if wait_for is not None:
+            await wait_for.wait()
+        assert all(children[idx].charge() for _ in range(calls))
+        if signal is not None:
+            signal.set()
+            await done_charging.wait()
+        else:
+            assert (children[3].charge(), children[3].admit_start(), children[3].remaining_tool_calls) == (
+                False, "exhausted", 0)
+            children[3].refund(10)
+            assert children[3].remaining_tool_calls == 2
+            assert all(children[3].charge() for _ in range(2))
+            assert (parent.charged, parent.remaining_tool_calls, uncommitted_calls(parent, children)) == (18, 19, 19)
+            done_charging.set()
+        children[idx].release()
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(worker, 0, 2, None, step1)
+            tg.start_soon(worker, 1, 3, step1, step2)
+            tg.start_soon(worker, 2, 1, step2, step3)
+            tg.start_soon(worker, 3, 12, step3, None)
+    cap_stop = children[3].stop(TOOL)
+    assert (cap_stop.bound, cap_stop.limit, cap_stop.spent) == ("stage:pool40/w", 12, 12)
+    assert (parent.charged, parent.remaining_tool_calls, uncommitted_calls(parent, children)) == (18, 22, 22)
+
+    tight = BudgetLedger("stage:tight", limit=9)
+    t0, t1 = tight.carve_pool("stage:tight/w", 2, minimum=2, limit=12) or []
+    assert all(t0.charge() for _ in range(7))
+    assert not t0.charge()
+    assert all(t1.charge() for _ in range(2))
+    tight_stop = t0.stop(TOOL)
+    assert (tight_stop.bound, tight_stop.limit, tight_stop.spent) == ("stage:tight", 9, 9)
+    t0.release()
+    t1.release()

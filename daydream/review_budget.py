@@ -223,7 +223,6 @@ class BudgetLedger:
         while ledger is not None:
             yield ledger
             ledger = ledger.parent
-
     def _set_reserved(self, new_reserved: int) -> None:
         delta = new_reserved - self.reserve.own
         if not delta:
@@ -239,12 +238,10 @@ class BudgetLedger:
         if (spendable := self._spendable()) is not None:
             target = min(target, spendable)
         self._set_reserved(target)
-
     def _spendable(self, *, refund: int = 0) -> int | None:
         amount, own = min(max(0, refund), self.charged), self.reserve.own
         return min((max(0, ledger.limit - (ledger.charged - amount) - (ledger.reserve.subtree - own))
                     for ledger in self._chain() if ledger.limit is not None), default=None)
-
     def _child(self, owner: str, *, limit: int | None, limit_owner: BudgetLedger | None,
                deadline: float | None = None, start_floor: int | None = None) -> BudgetLedger:
         own_deadline = deadline is not None and (self.deadline is None or deadline <= self.deadline)
@@ -284,10 +281,13 @@ class BudgetLedger:
             return self._child(owner, limit=remaining if inherits_limit else limit,
                                limit_owner=self.limit_owner if inherits_limit else None,
                                deadline=deadline, start_floor=start_floor)
-    def carve_pool(self, owner: str, count: int, *, minimum: int) -> list[BudgetLedger] | None:
-        """Atomically reserve *minimum* starts for each of *count* pooled siblings, or return None."""
+    def carve_pool(self, owner: str, count: int, *, minimum: int,
+                   limit: int | None = None) -> list[BudgetLedger] | None:
+        """Atomically reserve *minimum* starts (with optional per-sibling *limit*) for *count* siblings, or None."""
         if minimum < 1:
             raise ValueError("pooled minimum must be at least 1")
+        if limit is not None and limit < minimum:
+            raise ValueError("pooled limit must be at least minimum")
         if self.pooled:
             raise ValueError("cannot carve a nested pool from a pooled sibling")
         if count <= 0:
@@ -298,11 +298,11 @@ class BudgetLedger:
                 return None
             siblings: list[BudgetLedger] = []
             for _ in range(count):
-                child = self._child(owner, limit=None, limit_owner=self.limit_owner)
+                child = self._child(owner, limit=limit, limit_owner=None if limit is not None else self.limit_owner)
                 child.reserve.minimum = child.reserve.own = child.reserve.subtree = minimum
-                for ledger in self._chain():
-                    ledger.reserve.subtree += minimum
                 siblings.append(child)
+            for ledger in self._chain():
+                ledger.reserve.subtree += count * minimum
             return siblings
     def carve_isolated(self, owner: str, sibling: BudgetLedger, *, limit: int, reserve: int) -> BudgetLedger | None:
         """Atomically cap *sibling* and carve a non-overlapping child (keeping *reserve*), or None if tight."""
