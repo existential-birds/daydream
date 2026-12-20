@@ -1251,7 +1251,10 @@ the retry dispatches, because it is a fresh native conversation that must redo t
 lost work; a retry stopped before dispatch refunds nothing. Elapsed time is never refunded. Retries stay bounded by the
 attempt count, the absolute deadline and the outage circuit; a failure after possible
 host acceptance still permits no retry. A Pi, Claude, Codex or Antigravity turn that completes with nothing
-accepted is retried under this rule only as the invocation's first retry, and the outage
+accepted (`UnsubmittedTurn`, classified as `FailureClass.MISSING_OUTPUT` with category
+`MISSING_OUTPUT` rather than stream truncation) is retried under this rule with zero
+backoff (no `retry_backoff` wait) only as the invocation's first retry unless
+`HostToolBinding(..., retry_unsubmitted=False)` disables that retry, while the outage
 circuit records it as a completed turn, never as a failure
 ([Pi](#pi-host-tool-lifetime-and-limits), [Claude](#claude-host-tools),
 [Codex](#codex-host-tools) and [Antigravity host tools](#antigravity-host-tools)).
@@ -1350,9 +1353,10 @@ indeterminate, even when raised as `ValueError`; never infer safe replay from a
 native error flag or missing receipt.
 
 Ordinary transient preacceptance retries follow the [renewal rule](#budget-ledger). A Pi turn
-that settles and exits zero with nothing accepted and no host failure is not a stream
-truncation: as on [Codex](#codex-host-tools), it gets one fresh conversation as the
-invocation's first retry, and `missing_output` if that conversation ends unsubmitted too. A
+that settles and exits zero with nothing accepted and no host failure is classified as
+`MISSING_OUTPUT`, not a stream truncation: as on [Codex](#codex-host-tools), it gets one
+zero-backoff fresh conversation as the invocation's first retry (when `retry_unsubmitted=True`),
+and `missing_output` if it ends unsubmitted without another retry. A
 stream that ends before it settles is still a retryable truncation. Attempt
 closure revokes its endpoint before cleanup; only an unaccepted, nonfatal binding
 with completed cleanup may open another attempt. Explicit capability closure is
@@ -1453,10 +1457,10 @@ under the same platform bound as Codex's; the first message reaches the CLI on s
   sibling call admitted before acceptance is refused without failing the assignment.
 - Settlement: a successful result after acceptance settles; a native error keeps the
   admission and usage and is not retried. A successful result with nothing accepted and
-  no host fatal is a retryable truncation, recovered as on [Codex](#codex-host-tools): one
-  fresh conversation as the invocation's first retry under the
-  [renewal rule](#budget-ledger), and `missing_output` if that conversation ends
-  unsubmitted too. A host fatal interrupts the conversation,
+  no host fatal is classified as `MISSING_OUTPUT` (not a stream truncation), recovered as on
+  [Codex](#codex-host-tools): one zero-backoff fresh conversation as the invocation's first
+  retry under the [renewal rule](#budget-ledger) (when `retry_unsubmitted=True`), and
+  `missing_output` if it ends unsubmitted without another retry. A host fatal interrupts the conversation,
   which is not an instant stop. Every exit, including cancellation, closes the attempt
   before its own client disconnects; consumer closure also interrupts and drains that
   client first. Disconnecting closes the SDK bridge within its 5 s grace, and a retired
@@ -1542,7 +1546,8 @@ refused before any process or server starts, and the disposable read-only checko
   failure keeps the admission and is not retried; Codex reports usage only with a
   completed turn. Authority closes before the process is torn down, and the server is
   released after it. A turn that completes and exits zero with no accepted submission
-  is a retryable truncation. As the invocation's first retry it gets one fresh attempt
+  is classified as `MISSING_OUTPUT` (not a stream truncation). As the invocation's first retry
+  (when `retry_unsubmitted=True`) it gets one zero-backoff fresh attempt
   under the [renewal rule](#budget-ledger): admitted target decisions stay installed and
   the attempt's starts are refunded, and the retry is told what the attempt admitted. It is
   not retried after an earlier retryable provider failure. It is the provider answering, so
@@ -1610,8 +1615,8 @@ environment becomes the child's `HOME`.
   Codex-owned ones are.
 - Settlement: the result is the host-accepted submission. It settles only after a
   terminal `result` with `status: "SUCCESS"`, stdout EOF, an observed zero exit and
-  cleanup; a completed turn with nothing accepted or failed is the same retryable
-  truncation as on Codex. A `denied_actions` entry for an MCP call before acceptance
+  cleanup; a completed turn with nothing accepted or failed is the same `MISSING_OUTPUT`
+  outcome as on Codex. A `denied_actions` entry for an MCP call before acceptance
   fails the turn.
 - Results and usage: without host tools, `--json-schema` supplies the structured result
   through `agy`'s `finish` tool, which the agent's `tools:` list names only for such a
