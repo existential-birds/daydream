@@ -177,7 +177,7 @@ _LIMITS_COMMON = (
     "takes at most one of target_id, path and historical_context. A schema rejection names its first fault; any\n"
     "other names each distinct violation in its batch, how many items broke it and the first three of them. A\n"
     "rejected final structured_output keeps its reserved start: correct it and submit again. The 4th consecutive\n"
-    "rejected submission or 33rd denied start closes the assignment.\n"
+    "rejected submission or 33rd denied non-terminal start closes the assignment.\n"
 )
 
 _INSTRUCTIONS_TAIL = (

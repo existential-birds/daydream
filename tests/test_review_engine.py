@@ -355,8 +355,9 @@ async def test_capacity_authority_and_input_integrity_end_admission(
         monkeypatch.setattr(review_engine, "CLAIMS_MAX_BYTES", 64)
         with pytest.raises(HostToolRejected, match="shared byte capacity") as cap_err:
             _submit(binding, {"targets": _reviewed("api.py"), "claims": [_claim(review)]})
-        assert (cap_err.value.code, len(str(cap_err.value).encode()) <= MAX_REJECTION_BYTES) == (
-            "claims_capacity_exceeded", True)
+        assert (cap_err.value.code, len(str(cap_err.value).encode()) < MAX_REJECTION_BYTES,
+                str(cap_err.value).endswith("never drop a finding to mark a target reviewed)")) == (
+            "claims_capacity_exceeded", True, True)
         monkeypatch.setattr(review_engine, "CLAIMS_MAX_BYTES", MAX_ARTIFACT_BYTES)
         attempt_id = "attempt:1"
     assert (review.owners, review.undecided()) == ({}, ["api.py", "caller.py"])
@@ -399,14 +400,16 @@ async def _assert_capacity_exceeded_guidance(
         with pytest.raises(HostToolRejected) as cross_err:
             _submit(binding, {"targets": [], "claims": [oversized]})
     cross_msg = str(cross_err.value)
-    assert (cross_err.value.code, len(cross_msg.encode()) <= MAX_REJECTION_BYTES) == ("claims_capacity_exceeded", True)
+    assert (cross_err.value.code, len(cross_msg.encode()) < MAX_REJECTION_BYTES,
+            cross_msg.endswith("never drop a finding to mark a target reviewed)")) == (
+        "claims_capacity_exceeded", True, True)
     assert all(tok in cross_msg for tok in (
         f"used={used_two}", f"limit={used_two}", "remaining=0", "over_by=", "claims[0]",
         "shorten optional prose", "not_reviewed", "never drop a finding"))
     async with _attempt(review, "challenge", claims={u1: 1, u2: 1}) as binding:
         with pytest.raises(HostToolRejected) as chal_err:
             _submit(binding, {"verdicts": [_verdict(review.claims[u1])], "claims": [oversized]})
-        assert (chal_err.value.code, "submit verdicts with claims=[]" in str(chal_err.value)) == (
+        assert (chal_err.value.code, str(chal_err.value).endswith("submit verdicts with claims=[]")) == (
             "claims_capacity_exceeded", True)
         with pytest.raises(HostToolRejected) as rev_err:
             _submit(binding, {"verdicts": [], "claims": [{

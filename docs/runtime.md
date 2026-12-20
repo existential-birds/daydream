@@ -194,7 +194,7 @@ last check and the state change, that authority is open and that every decided t
 still undecided and held by this attempt and every judged or revised claim is still at its
 revision; a sibling conflict is a correctable rejection, closure or deadline is fatal. A
 rejected final `structured_output` keeps its reserved start; on the 4th consecutive rejected
-mutating submission (`review_admit` or `structured_output`) or past 32 denied starts the
+mutating submission (`review_admit` or `structured_output`) or past 32 denied non-terminal starts the
 assignment closes and what it did not admit stays unfinished
 ([protected submission](#pi-host-tool-lifetime-and-limits)).
 
