@@ -187,8 +187,7 @@ def analyze_cross_boundaries(batches: Sequence[Sequence[str]], review: Review,
     pairs = tuple(s1t.CoupledBatchPair(a, b, files[a], files[b], tuple(edges_by_pair[(a, b)]), 1.0,
                                        excerpts[a], excerpts[b]) for a, b in ranked)
     edge_files = {p for edges in edges_by_pair.values() for edge in edges for p in edge}
-    boundary_targets = frozenset(t for b in batches for t in b if review.targets[t].file in edge_files)
-    return CrossBoundary(pairs, boundary_targets)
+    return CrossBoundary(pairs, frozenset(t for b in batches for t in b if review.targets[t].file in edge_files))
 
 
 def cross_pairs_ready(pairs: Sequence[CoupledBatchPair], batches: Sequence[Sequence[str]], review: Review) -> bool:
@@ -238,14 +237,6 @@ def recovery_groups(
             *(([t], False) for t in system1.order([t for t in left if t in cap_solo], review))]
 
 
-def diff_by_file(review: Review) -> dict[str, str]:
-    """Aggregate captured target diffs by file path."""
-    by_file: dict[str, str] = {}
-    for target in review.inputs.targets:
-        by_file[target.file] = by_file.get(target.file, "") + review.inputs.diffs[target.target_id]
-    return by_file
-
-
 def settle_attempt(review: Review, attempt_id: str, budget: BudgetLedger, stop: StopRecord | None, *,
                    settled: bool, route: str | None) -> None:
     """Close authority before recording; unsettled or uncleaned native work is a backend failure."""
@@ -276,7 +267,8 @@ class StreamingChallengePump:
 
     def __init__(self, ctx: PumpContext, recorder: EvidenceRecorder | None, dispatch: SlotDispatch) -> None:
         self._ctx, self._recorder, self._dispatch = ctx, recorder, dispatch
-        self.token, self._drain_on_stop, self._signal = secrets.token_hex(16), True, Signal()
+        self.token, self._drain_on_stop, self._signal, self._worker_done = (
+            secrets.token_hex(16), True, Signal(), Signal())
         self.attempted, self.dispatched = set[tuple[str, int]](), list[str]()
         self.unsupported: list[UnsupportedHostedPolicy] = []
         self._active: dict[int, BudgetLedger] = {}
@@ -315,6 +307,7 @@ class StreamingChallengePump:
         finally:
             self._active.pop(id(worker_budget), None)
             worker_budget.release()
+            self._worker_done.notify()
             if self.unsupported:
                 self.stop(drain=False)
                 if self._workers is not None:
@@ -349,14 +342,25 @@ class StreamingChallengePump:
             self._active[id(worker_budget)] = worker_budget
             workers.start_soon(self._run_worker, attempt_id, worker_budget)
 
+    async def _drain_until_idle(self, workers: anyio.abc.TaskGroup) -> None:
+        while self._drain_on_stop and not self.unsupported and self._ready_pairs():
+            if self._budget_open():
+                before = len(self.dispatched)
+                await self._drain_wave(workers)
+                if len(self.dispatched) == before and not self._active:
+                    break
+            elif not self._active:
+                break
+            else:
+                await self._worker_done.wait_unless(lambda: not self._active or self._budget_open())
+
     async def run(self) -> None:
         """Pump revision-1 micro-challenges until ``stop()`` and all spawned workers finish."""
         async with anyio.create_task_group() as workers:
             self._workers = workers
             while await self._signal.wait_unless(lambda: bool(self._ready_pairs()) and self._budget_open()):
                 await self._drain_wave(workers)
-            if self._drain_on_stop:
-                await self._drain_wave(workers)
+            await self._drain_until_idle(workers)
         self._workers = None
         if self.unsupported:
             raise self.unsupported[0]
@@ -437,12 +441,3 @@ async def concurrent_summary(
             group.cancel_scope.cancel()
     if raised is not None:
         raise raised
-
-
-def exhausted_code(ledger: BudgetLedger, *, limit: int | None = None) -> ReasonCode | None:
-    """Return wall or tool-budget exhaustion when *ledger* cannot fund another attempt."""
-    if ledger.expired():
-        return ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
-    rem = ledger.remaining_tool_calls
-    avail = rem if limit is None or rem is None else min(rem, limit)
-    return ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION if avail is not None and avail < ledger.start_floor else None

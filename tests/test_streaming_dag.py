@@ -618,6 +618,34 @@ async def _drive_bounded_pump(
     pump.stop(drain=True)
 
 
+async def _assert_pump_drains_after_stop(tmp_path: Path) -> None:
+    with _temp_review(tmp_path / "drain_stop", "drain_stop", ["x.py", "y.py"]) as (rev, _):
+        await _admit_discovery(rev, ["x.py", "y.py"], [
+            _claim(t, f, _ref(rev, f), desc=(c, tr, co))
+            for (t, c, tr, co), f in zip(_DISTINCT[:2], ["x.py", "y.py"], strict=True)])
+        gate, backend = cap.CapacityGate(1), create_backend("claude", model="fake")
+        w1_entered, w1_release = anyio.Event(), anyio.Event()
+
+        async def _dispatch(slot: AbstractAsyncContextManager[None], _aid: str, _spec: DispatchSpec, _tok: str) -> None:
+            async with slot:
+                if not w1_entered.is_set():
+                    w1_entered.set()
+                    await w1_release.wait()
+
+        ctx = streaming.PumpContext(rev, [("x.py",), ("y.py",)], System1Hooks(None, {}), {}, gate, backend,
+                                    BudgetLedger("ch", limit=20, deadline=clock.monotonic() + 60.0), {}, has_fast=False)
+        pump = streaming.StreamingChallengePump(ctx, None, _dispatch)
+
+        async def _stop_while_full() -> None:
+            await w1_entered.wait()
+            pump.stop(drain=True)
+            w1_release.set()
+
+        with anyio.fail_after(3):
+            await streaming.run_streaming_stage(rev, pump, None, _stop_while_full)
+        assert len(pump.dispatched) == 2
+
+
 async def test_streaming_pump_bounds_active_workers_and_yields_to_cross(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -669,6 +697,7 @@ async def test_streaming_pump_bounds_active_workers_and_yields_to_cross(
                 group.start_soon(streaming.run_streaming_stage, review, pump, None,
                                    lambda: _drive_bounded_pump(pump, gate, backend, sync, (events, budget_checks)))
         assert (max(active_peaks) <= 2, len(pump.dispatched), events[0]) == (True, 5, "CROSS")
+    await _assert_pump_drains_after_stop(tmp_path)
 
 
 async def _assert_wait_and_batch_skip_expiry(
@@ -756,6 +785,9 @@ async def _assert_post_escalation_expiry(
     assert parent_os.stopped is None
     assert cont_id not in first_msg_ids
     assert cont_id not in seen_scopes
+    assert cont_id not in sched._round_tokens  # noqa: SLF001
+    assert cont_id not in sched._preinlined  # noqa: SLF001
+    assert cont_id not in sched._queued  # noqa: SLF001
 
 
 async def _assert_tool_exhausted_refusals(
@@ -777,8 +809,73 @@ async def _assert_tool_exhausted_refusals(
     rec_tool = next(e for e in review.log if isinstance(e, crm.AttemptRecord) and e.attempt_id == aid_tool)
     assert rec_tool.stop is not None
     assert rec_tool.stop.code == ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION
-    assert [(n, a.get("daydream.stop.code")) for n, a in traces[-2:]] == [
-        ("daydream.stop", "host_tool_budget_exhaustion"), ("daydream.stop", "host_tool_budget_exhaustion")]
+    unbounded = BudgetLedger("committed:local", deadline=clock.monotonic() + 60.0, limit=None, start_floor=1)
+    (aid_alloc0,) = review.plan("discovery", [("c.py",)])
+    sched2._round_tokens[aid_alloc0] = "tok-stale"  # noqa: SLF001
+    sched2._preinlined[aid_alloc0] = [({"x": 1}, "blk")]  # noqa: SLF001
+    sched2._queued[aid_alloc0] = 7  # noqa: SLF001
+    await sched2._dispatch_multi(aid_alloc0, cap.DispatchSpec(unbounded, {}, allocation=0))  # noqa: SLF001
+    rec_a0 = next(e for e in review.log if isinstance(e, crm.AttemptRecord) and e.attempt_id == aid_alloc0)
+    assert rec_a0.stop is not None
+    assert rec_a0.stop.code == ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION
+    assert aid_alloc0 not in sched2._round_tokens  # noqa: SLF001
+    assert aid_alloc0 not in sched2._preinlined  # noqa: SLF001
+    assert aid_alloc0 not in sched2._queued  # noqa: SLF001
+    assert [(n, a.get("daydream.stop.code")) for n, a in traces[-3:]] == [
+        ("daydream.stop", "host_tool_budget_exhaustion")] * 3
+
+
+async def _assert_mid_await_expiries(
+    review: Review, diff_path: Path, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sched = _make_schedule(review, diff_path, [("a.py",)], tool_calls=20)
+    object.__setattr__(sched.plan.prepared, "one_shot", OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model="m",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})),
+    ))
+    called = [0, 0]
+
+    async def _expire_preinline(*_a: object) -> tuple[None, bool]:
+        fake_clock.advance(40.0)
+        return None, False
+
+    async def _count_first(*_a: object, **_kw: object) -> tuple[str, str]:
+        called[0] += 1
+        return "sys", "usr"
+
+    async def _count_agent(*_a: object, **_kw: object) -> Completed:
+        called[1] += 1
+        return Completed(None, None)
+
+    monkeypatch.setattr(review_oneshot, "preinlined_for_attempt", _expire_preinline)
+    monkeypatch.setattr(sched, "_first_message", _count_first)
+    monkeypatch.setattr(agent, "run_agent", _count_agent)
+    (aid_os,) = review.plan("discovery", [("d.py",)])
+    led_os = BudgetLedger("committed:local", deadline=clock.monotonic() + 30.0, limit=10, start_floor=1)
+    assert await sched._try_one_shot(review.attempts[aid_os], cap.DispatchSpec(led_os, {})) is True  # noqa: SLF001
+    assert (called, next(e for e in review.log if isinstance(e, crm.AttemptRecord)
+                          and e.attempt_id == aid_os).stop) is not None
+
+    monkeypatch.setattr(review, "check", lambda: fake_clock.advance(40.0))
+    (aid_chk,) = review.plan("discovery", [("a.py",)])
+    led_chk = BudgetLedger("committed:discovery", deadline=clock.monotonic() + 30.0, limit=4, start_floor=1)
+    await sched._dispatch_multi(aid_chk, cap.DispatchSpec(led_chk, {}))  # noqa: SLF001
+    monkeypatch.setattr(review, "check", lambda: None)
+
+    async def _expire_first(*_a: object, **_kw: object) -> tuple[str, str]:
+        fake_clock.advance(40.0)
+        called[0] += 1
+        return "sys", "usr"
+
+    monkeypatch.setattr(sched, "_first_message", _expire_first)
+    (aid_fm,) = review.plan("discovery", [("b.py",)])
+    led_fm = BudgetLedger("committed:discovery", deadline=clock.monotonic() + 30.0, limit=4, start_floor=1)
+    await sched._dispatch_multi(aid_fm, cap.DispatchSpec(led_fm, {}))  # noqa: SLF001
+    assert called == [1, 0]
+    for aid in (aid_os, aid_chk, aid_fm):
+        rec_a = next(e for e in review.log if isinstance(e, crm.AttemptRecord) and e.attempt_id == aid)
+        assert rec_a.stop is not None
+        assert rec_a.stop.code == ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
 
 
 async def test_expired_ledger_refusals_and_cross_preplan_guard(
@@ -832,60 +929,84 @@ async def test_expired_ledger_refusals_and_cross_preplan_guard(
             assert [(n, a.get("daydream.stop.code")) for n, a in traces[4:]] == [
                 ("daydream.stop", "host_wall_budget_exhaustion"), ("daydream.stop", "host_tool_budget_exhaustion")]
             await _assert_tool_exhausted_refusals(review, diff_path, traces)
+            await _assert_mid_await_expiries(review, diff_path, fake_clock, monkeypatch)
         events = read_trajectory(rec.path)["extra"].get("phase_events", [])
         assert not [ev for ev in events if ev["event"] == "phase_end" and ev["status"] == "succeeded"
                     and ev.get("metadata", {}).get("stage") == "committed-discovery"]
+
+
+async def _run_enrichment_phase_stops(
+    review: Review, sched: Schedule, outcomes: list[StopRecord | BaseException | str | None],
+) -> None:
+    outcomes.extend([
+        StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="committed:risk"),
+        StopRecord(code=ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="committed:confidence"),
+        None,  # unaccepted enrichment -> MISSING_OUTPUT
+        HostToolFatal("expired", code="deadline_expired", preacceptance=False),
+        RuntimeError("boom"),
+    ])
+    enr = Enrichments(review, sched.backends, {},
+                      BudgetLedger("committed", deadline=clock.monotonic() + 60.0, limit=10),
+                      None, frozenset({"risk"}), sched.diff_by_file, {})
+    await enr._judge(enr._risk_judge())  # noqa: SLF001
+    await enr._confidence()  # noqa: SLF001
+    await enr._judge(enr._risk_judge())  # noqa: SLF001
+    await enr._judge(enr._risk_judge())  # noqa: SLF001
+    await enr._confidence()  # noqa: SLF001
 
 
 async def test_committed_review_phase_scope_records_stop_outcomes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Stopped, MISSING_OUTPUT, and escaping exceptions emit timed_out / failed phase_end events."""
-    with _temp_review(tmp_path, "phase_stops", ["a.py", "b.py", "c.py"]) as (review, diff_path):
+    with _temp_review(tmp_path, "phase_stops", ["a.py", "b.py", "c.py", "d.py"]) as (review, diff_path):
         await _admit_discovery(review, ["a.py"], [_claim("Bug", "a.py", _ref(review, "a.py"))])
         uid = next(iter(review.claims))
-        sched = _make_schedule(review, diff_path, [("a.py",), ("b.py",), ("c.py",)], tool_calls=20)
-        outcomes: list[StopRecord | BaseException | None] = [
+        sched = _make_schedule(review, diff_path, [("a.py",), ("b.py",), ("c.py",), ("d.py",)], tool_calls=20)
+        outcomes: list[StopRecord | BaseException | str | None] = [
             StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="committed:discovery"),
             StopRecord(code=ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="committed:discovery"),
+            "unclean",
             None,  # unaccepted -> MISSING_OUTPUT
         ]
 
-        async def _fake_run_agent(*_a: object, **_kw: object) -> Completed | Stopped:
+        async def _fake_run_agent(*_a: object, **kw: object) -> Completed | Stopped:
             nxt = outcomes.pop(0)
             if isinstance(nxt, BaseException):
                 raise nxt
+            if nxt == "unclean":
+                binding = cast("HostToolBinding", kw["host_tools"])
+                payload = {"targets": [{"target_id": "d.py", "status": "reviewed",
+                                        "reason": "Checked.", "evidence_refs": []}], "claims": []}
+                async with binding.attempt(HostToolEndpoint):
+                    binding.admit("c1", "structured_output", payload, terminal=True)
+                    binding.submit("c1", payload)
+                    binding.native_settled = True
+                binding.cleanup_complete = False
+                return Completed(None, None)
+            assert not isinstance(nxt, str)
             return Completed(None, None) if nxt is None else Stopped(nxt, None, None)
 
         monkeypatch.setattr(agent, "run_agent", _fake_run_agent)
         rec = make_recorder(tmp_path / "rec_phases")
         async with rec:
-            for tid in ("b.py", "c.py"):
-                (aid,) = review.plan("discovery", [(tid,)])
+            last_aid = ""
+            for tid in ("b.py", "c.py", "d.py"):
+                (last_aid,) = review.plan("discovery", [(tid,)])
                 led = BudgetLedger("committed:discovery", deadline=clock.monotonic() + 60.0, limit=4)
-                await sched._dispatch_multi(aid, cap.DispatchSpec(led, {}))  # noqa: SLF001
+                await sched._dispatch_multi(last_aid, cap.DispatchSpec(led, {}))  # noqa: SLF001
+            rec_u = next(e for e in review.log if isinstance(e, crm.AttemptRecord) and e.attempt_id == last_aid)
+            assert rec_u.stop is not None
+            assert rec_u.stop.code == ReasonCode.BACKEND_FAILURE
             (aid_m,) = review.plan("challenge", claims=[{uid: 1}])
             led_m = BudgetLedger("committed:challenge", deadline=clock.monotonic() + 60.0, limit=4)
             await sched._dispatch_multi(aid_m, cap.DispatchSpec(led_m, {}))  # noqa: SLF001
             review.claims[uid] = review.claims[uid].model_copy(update={"disposition": "confirmed"})
-            outcomes.extend([
-                StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="committed:risk"),
-                StopRecord(code=ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="committed:confidence"),
-                None,  # unaccepted enrichment -> MISSING_OUTPUT
-                HostToolFatal("expired", code="deadline_expired", preacceptance=False),
-                RuntimeError("boom"),
-            ])
-            enr = Enrichments(review, sched.backends, {},
-                              BudgetLedger("committed", deadline=clock.monotonic() + 60.0, limit=10),
-                              None, frozenset({"risk"}), sched.diff_by_file, {})
-            await enr._judge(enr._risk_judge())  # noqa: SLF001
-            await enr._confidence()  # noqa: SLF001
-            await enr._judge(enr._risk_judge())  # noqa: SLF001
-            await enr._judge(enr._risk_judge())  # noqa: SLF001
-            await enr._confidence()  # noqa: SLF001
+            await _run_enrichment_phase_stops(review, sched, outcomes)
         ends = [ev for ev in read_trajectory(rec.path)["extra"]["phase_events"] if ev["event"] == "phase_end"]
         assert [(ev.get("metadata", {}).get("stage"), ev["status"], ev["reason_code"]) for ev in ends] == [
             ("committed-discovery", "timed_out", "timed_out"),
+            ("committed-discovery", "failed", "domain_failure"),
             ("committed-discovery", "failed", "domain_failure"),
             ("committed-challenge", "failed", "domain_failure"),
             ("committed-risk", "timed_out", "timed_out"),

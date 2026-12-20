@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import anyio
 
-from daydream.committed_review_model import AssignedRef, Claim, Settings, section
+from daydream.committed_review_model import AssignedRef, AttemptRecord, Claim, Settings, section
 from daydream.committed_review_prompts import (
     HISTORICAL_PREVIEW_LABEL,
     DispatchPromptOptions,
@@ -16,16 +16,19 @@ from daydream.committed_review_prompts import (
     instruction_json,
 )
 from daydream.first_message_context import historical_context_preview, preinlined_claim_blocks, supplied_target_context
+from daydream.observability.spans import record_stop
+from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_precompiled import PRECOMPILED_CONTEXT_LABEL, VerifiedPrecompiledContext, render_precompiled_blocks
 from daydream.target_context import CALLER_SCAN_WALL_BUDGET_S
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from pydantic import JsonValue
 
     from daydream.host_tool_state import JsonObject
     from daydream.review_admission import Attempt
+    from daydream.review_capacity import DispatchSpec
     from daydream.review_engine import Review
     from daydream.review_system1_hooks import System1Hooks
     from daydream.system1_triage import CoupledBatchPair
@@ -36,6 +39,62 @@ _ASSIGNMENT_PROFILE_KEYS = (
     "profile_name", "profile_digest", "profile_source", "permissions", "limits",
     "navigation", "assignment_policy", "historical_context", "operator_instructions", "repository_rules",
 )
+
+
+def diff_by_file(review: Review) -> dict[str, str]:
+    """Aggregate captured target diffs by file path."""
+    by_file: dict[str, str] = {}
+    for target in review.inputs.targets:
+        by_file[target.file] = by_file.get(target.file, "") + review.inputs.diffs[target.target_id]
+    return by_file
+
+
+def exhausted_code(ledger: BudgetLedger, *, limit: int | None = None) -> ReasonCode | None:
+    """Return wall or tool-budget exhaustion when *ledger* cannot fund another attempt."""
+    if ledger.expired():
+        return ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
+    rem = ledger.remaining_tool_calls
+    avail = limit if rem is None else rem if limit is None else min(rem, limit)
+    return ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION if avail is not None and avail < ledger.start_floor else None
+
+
+def exhausted_stop(budget: BudgetLedger) -> StopRecord | None:
+    """Record and return a stop when *budget* cannot fund another attempt, else None."""
+    if (code := exhausted_code(budget)) is None:
+        return None
+    record_stop(stop := budget.stop(code))
+    return stop
+
+
+def refuse_unstarted(review: Review, attempt_id: str, budget: BudgetLedger, code: ReasonCode,
+                     *, route: str | None = None) -> None:
+    """Record an unstarted refusal stop on the active trace and close/finish *attempt_id*."""
+    record_stop(stop := budget.stop(code))
+    review.close(attempt_id)
+    review.finish(attempt_id, stop, settled=False, allocation=budget.limit, route=route)
+
+
+def cancel_unlogged(review: Review, attempt_id: str, dispatch: DispatchSpec) -> None:
+    """Record an interruption stop on *attempt_id* if cancellation hit before logging."""
+    if not any(isinstance(e, AttemptRecord) and e.attempt_id == attempt_id for e in review.log):
+        stop = (dispatch.budget or dispatch.parent).stop(ReasonCode.INTERRUPTION)
+        review.close(attempt_id)
+        alloc = dispatch.budget.limit if dispatch.budget is not None else dispatch.allocation
+        review.finish(attempt_id, stop, settled=False, allocation=alloc)
+
+
+def refuse_if_expired(review: Review, attempt_id: str, dispatch: DispatchSpec,
+                      *, on_skip: Callable[[], None] | None = None) -> bool:
+    """Refuse *attempt_id* without starting work if its ledger is wall- or tool-exhausted."""
+    limit = None if dispatch.budget is not None else dispatch.allocation
+    if (code := exhausted_code(dispatch.budget or dispatch.parent, limit=limit)) is None:
+        return False
+    attempt = review.attempts[attempt_id]
+    budget = dispatch.budget or dispatch.parent.carve(f"committed:{attempt.kind}", limit=dispatch.allocation)
+    refuse_unstarted(review, attempt_id, budget, code)
+    if on_skip is not None:
+        on_skip()
+    return True
 
 
 def _append_precompiled_blocks(

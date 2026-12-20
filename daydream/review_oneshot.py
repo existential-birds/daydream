@@ -122,9 +122,8 @@ def prepare_review_acceleration(  # noqa: PLR0913 -- coordinates frozen precompi
         settings["migration_lock_diagnostics"] = sum(block.kind == "diagnostic" for block in host_blocks)
     if blocks := (*host_blocks, *acceleration.precompiled):
         verified_precompiled = prepare_precompiled_context(
-            blocks, root=root, subject=subject, captured=inputs.captured,
-            worktree_snapshot=worktree_snapshot, valid_targets={target.target_id for target in inputs.targets},
-        )
+            blocks, root=root, subject=subject, captured=inputs.captured, worktree_snapshot=worktree_snapshot,
+            valid_targets={target.target_id for target in inputs.targets})
         settings["precompiled_context"] = verified_precompiled.descriptor
     return cached, PreparedAcceleration(precompiled=verified_precompiled, one_shot=acceleration.one_shot)
 
@@ -133,6 +132,10 @@ def _extract_claim_pair(entry: object) -> tuple[str, int] | None:
     if isinstance(entry, dict) and isinstance(entry.get("uid"), str) and type(entry.get("revision")) is int:
         return str(entry["uid"]), int(entry["revision"])
     return None
+
+
+def supports_one_shot_kind(config: OneShotConfig, attempt: Attempt) -> bool:
+    return attempt.kind == "discovery" or (attempt.kind == "challenge" and config.challenge and bool(attempt.claims))
 
 
 async def preinlined_for_attempt(
@@ -235,24 +238,25 @@ def _hard_stop(
     return None
 
 
+def _settled_stop(budget: BudgetLedger, binding: HostToolBinding, stop: StopRecord | None) -> StopRecord | None:
+    hard = _hard_stop(stop, binding.fatal_error, budget)
+    if hard is None and binding.accepted and not (binding.native_settled and binding.cleanup_complete):
+        return stop or budget.stop(ReasonCode.BACKEND_FAILURE)
+    return hard
+
+
 def _finalize_attempt(  # noqa: PLR0913 -- one-shot finalization carries ledger, binding and escalation cause
     review: Review, attempt: Attempt, budget: BudgetLedger, binding: HostToolBinding, stop: StopRecord | None, *,
     escalation_reason: str | None = None, keep_ownership: bool = False,
 ) -> OneShotOutcome:
     accepted, native_settled = binding.accepted, binding.native_settled
-    hard = _hard_stop(stop, binding.fatal_error, budget)
-    if hard is None and accepted and not (native_settled and binding.cleanup_complete):
-        hard = stop or budget.stop(ReasonCode.BACKEND_FAILURE)
-    if hard is not None:
+    if (hard := _settled_stop(budget, binding, stop)) is not None:
         review.close(attempt.attempt_id)
         review.finish(attempt.attempt_id, hard, settled=native_settled, allocation=budget.limit, route="one_shot")
         return OneShotOutcome(settled=False, escalate=False, reason=str(hard.code), stop=hard)
     remaining_targets = tuple(target_id for target_id in attempt.targets if target_id not in review.decisions)
-    remaining_claims = {
-        uid: revision
-        for uid, revision in attempt.claims.items()
-        if review.claims[uid].revision == revision and review.claims[uid].disposition == "unresolved"
-    }
+    remaining_claims = {uid: rev for uid, rev in attempt.claims.items()
+                        if review.claims[uid].revision == rev and review.claims[uid].disposition == "unresolved"}
     if accepted and not remaining_targets and not remaining_claims:
         review.close(attempt.attempt_id)
         review.finish(attempt.attempt_id, None, settled=True, allocation=budget.limit, route="one_shot")
@@ -316,12 +320,11 @@ async def _run_one_shot_phase(  # noqa: PLR0913 -- mirrors committed-review disp
                 backend, review.root, prompt, phase=phase, output_schema=schema, read_only=True,
                 persist_session=False, budget=budget, review_system_instructions=instructions,
                 review_stage_scope_id=attempt.attempt_id, host_tools=binding,
-                recorded_system_prompt=recorded_system_prompt,
-            )
+                recorded_system_prompt=recorded_system_prompt)
             stop = agent.stop_of(outcome)
         except Exception as exc:  # noqa: BLE001 -- preserve fatal host stops or fail open to escalation
             stop = budget.stopped or budget.fail(exc)
-        finish_phase_for_stop(scope, stop)
+        finish_phase_for_stop(scope, _settled_stop(budget, binding, stop))
     return stop
 
 
@@ -352,9 +355,8 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
             raise binding.fail(HostToolFatal(
                 "Captured review input is unavailable", code="input_unavailable", preacceptance=True)) from exc
         stop = await _run_one_shot_phase(
-            active_backend, review, attempt, instructions=instructions, prompt=prompt, budget=budget,
-            schema=schema, binding=binding, recorded_system_prompt=recorded_system_prompt,
-        )
+            active_backend, review, attempt, instructions=instructions, prompt=prompt,
+            budget=budget, schema=schema, binding=binding, recorded_system_prompt=recorded_system_prompt)
     except asyncio.CancelledError:
         stop = budget.stopped or budget.stop(ReasonCode.INTERRUPTION)
         review.close(attempt.attempt_id)

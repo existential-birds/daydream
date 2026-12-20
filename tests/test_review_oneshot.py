@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping
     from pathlib import Path
 
+    from daydream.backends import AgentEventStream
     from daydream.host_tool_state import JsonObject
 
 BASE: dict[str, str | bytes] = {
@@ -750,8 +751,34 @@ async def _assert_tampered_one_shot_fails_closed(
         assert binding.fatal_error.code == "input_unavailable"
 
 
+async def _assert_unclean_one_shot_fails_closed(
+    review: Review, cfg: OneShotConfig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (unclean_id,) = review.plan("discovery", [("caller.py",)])
+    payload = {"targets": _reviewed("caller.py"), "claims": [], "need_more_context": None}
+    unclean_backend = create_one_shot_backend(
+        _config(httpx.MockTransport(lambda _req: _chat_response(payload))), review)
+    orig_exec = unclean_backend.execute
+
+    async def _unclean_execute(cwd: Path, request: AgentRequest) -> AgentEventStream:
+        async for ev in orig_exec(cwd, request):
+            yield ev
+        assert isinstance(request.output, HostToolOutput)
+        request.output.binding.cleanup_complete = False
+
+    monkeypatch.setattr(unclean_backend, "execute", _unclean_execute)
+    try:
+        unclean_out = await run_one_shot_attempt(
+            cfg, review, review.attempts[unclean_id], instructions="Discover.", prompt="Check.",
+            budget=_budget(), reserves={}, backend=unclean_backend)
+    finally:
+        await unclean_backend.cancel()
+    assert (unclean_out.settled, unclean_out.stop is not None and unclean_out.stop.code) == (
+        False, ReasonCode.BACKEND_FAILURE)
+
+
 async def test_hard_stops_cancellation_and_backend_guards_fail_closed(
-    tmp_path: Path, fake_clock: FakeClock
+    tmp_path: Path, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     review, diff_path = _make_review(tmp_path)
     cfg = _config(httpx.MockTransport(lambda _req: _chat_response({"targets": [], "claims": []})))
@@ -799,7 +826,8 @@ async def test_hard_stops_cancellation_and_backend_guards_fail_closed(
             )
         assert isinstance(review.log[-1], AttemptRecord)
         assert review.log[-1].stop is not None
-        assert review.log[-1].stop.code == ReasonCode.INTERRUPTION
+        assert (review.log[-1].stop.code) == ReasonCode.INTERRUPTION
+        await _assert_unclean_one_shot_fails_closed(review, cfg, monkeypatch)
         await _assert_tampered_one_shot_fails_closed(review, diff_path, cfg)
     ends = [(ev["status"], ev["reason_code"])
             for ev in read_trajectory(rec.path)["extra"]["phase_events"] if ev["event"] == "phase_end"]
@@ -808,6 +836,7 @@ async def test_hard_stops_cancellation_and_backend_guards_fail_closed(
         ("failed", "domain_failure"),
         ("timed_out", "timed_out"),
         ("cancelled", "cancelled"),
+        ("failed", "domain_failure"),
         ("failed", "domain_failure"),
     ]
     await _assert_post_accept_fatal_fails_closed(tmp_path)
