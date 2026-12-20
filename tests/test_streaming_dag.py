@@ -1044,6 +1044,12 @@ async def test_cancel_unlogged_unbounded_multi_budget_and_concurrent_summary_fai
         unbounded = BudgetLedger("committed:local", deadline=clock.monotonic() + 60.0, limit=None)
         child = cap.multi_budget(review.attempts[aid_c], "discovery", cap.DispatchSpec(unbounded, {}), sched.system1)
         assert (child.limit, child.remaining_tool_calls) == (None, None)
+        fast_child = cap.multi_budget(
+            review.attempts[aid_c], "challenge_fast", cap.DispatchSpec(unbounded, {}), sched.system1)
+        fast_direct = cap.multi_budget(review.attempts[aid_c], "challenge_fast", cap.DispatchSpec(
+            BudgetLedger("committed:challenge", deadline=clock.monotonic() + 60.0, limit=None), {}), sched.system1)
+        assert (fast_child.limit, fast_child.remaining_tool_calls) == (None, None)
+        assert (fast_direct.limit, fast_direct.remaining_tool_calls) == (None, None)
 
         secret, gate, bk = "sk-secret123456789", cap.CapacityGate(2), sched.backends["discovery"]
         ready, entered = anyio.Event(), anyio.Event()

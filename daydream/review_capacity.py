@@ -277,12 +277,11 @@ def is_incremental(attempt: Attempt, *, supply: bool) -> bool:
 def multi_budget(attempt: Attempt, route: str, dispatch: DispatchSpec, system1: System1Hooks) -> BudgetLedger:
     """Carve or cap the child budget ledger for one multi-turn attempt."""
     if (budget := dispatch.budget) is not None:
-        if route == "challenge_fast":
-            budget.cap_remaining(system1.fast_challenge_allocation(remaining_calls(budget), MIN_WORK_CALLS))
+        if route == "challenge_fast" and (calls := budget.remaining_tool_calls) is not None:
+            budget.cap_remaining(system1.fast_challenge_allocation(calls, MIN_WORK_CALLS))
         return budget
-    limit = dispatch.allocation
-    if route == "challenge_fast":
-        base = remaining_calls(dispatch.parent) if limit is None else limit
+    base = dispatch.parent.remaining_tool_calls if (limit := dispatch.allocation) is None else limit
+    if route == "challenge_fast" and base is not None:
         limit = system1.fast_challenge_allocation(base, MIN_WORK_CALLS)
     return dispatch.parent.carve(f"committed:{attempt.kind}", limit=limit)
 
