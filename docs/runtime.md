@@ -725,7 +725,9 @@ excluding targetless overlapping `cross_assignment` stops from `discovery`) plus
 failures, and `challenge` also includes unrecovered upstream investigation stops;
 `evidence_incomplete` marks unfinished work with no stop behind it. When the pipeline did not
 complete, `cause` is chosen by precedence rather than first-in-log: the latest `INTERRUPTION`
-stop (preferring `HostStop` over `AttemptRecord`) when cancelled; else `source_integrity` or
+stop (preferring `HostStop` over `AttemptRecord`, and preferring an initiating
+`UnsupportedHostedPolicy` stop over sibling `AttemptRecord` cancellations when no `HostStop`
+interruption exists) when cancelled; else `source_integrity` or
 the latest recorded non-`cleanup` run-wide stop; else the latest budget stop (preferring
 exhausted attempt stops over refused-dispatch host stops) or latest unrecovered phase
 stop; else teardown `cleanup`, or `null` if no recorded or unrecovered stop explains the

@@ -832,6 +832,17 @@ async def test_seal_keeps_unrecovered_incremental_discovery_and_isolates_cross_a
     assert (t_cross.phases["discovery"].status, t_cross.phases["discovery"].reason_codes,
             t_cross.phases["cross_assignment"].reason_codes) == ("complete", [], [ReasonCode.MALFORMED_OUTPUT])
 
+    # Target-bearing cross_assignment stop attributes to both cross_assignment and discovery when targets remain.
+    cross_t = _make_review(tmp_path / "cross_targets")
+    await _admit_and_stop(cross_t, "discovery", ("api.py",), _stop(ReasonCode.MISSING_OUTPUT, "committed:discovery"),
+                          reviewed=("api.py",))
+    await _admit_and_stop(cross_t, "cross_assignment", ("caller.py",),
+                          _stop(ReasonCode.BACKEND_FAILURE, "committed:cross_assignment"))
+    t_ct = _seal_terminal(cross_t, decomposed=True)
+    _assert_cause(t_ct, ReasonCode.BACKEND_FAILURE, owner="committed:cross_assignment")
+    assert (ReasonCode.BACKEND_FAILURE in t_ct.phases["discovery"].reason_codes,
+            ReasonCode.BACKEND_FAILURE in t_ct.phases["cross_assignment"].reason_codes) == (True, True)
+
     # Recovered HostStop(kind="follow_up") + global_stops does not resurrect follow_up's stop in reason_codes.
     fu = _make_review(tmp_path / "fu")
     await _discover(fu)
@@ -882,6 +893,43 @@ async def test_seal_cleanup_never_masks_real_failures_but_surfaces_when_alone(tm
     assert {ReasonCode.BACKEND_FAILURE, ReasonCode.SYNTHESIS_FAILURE}.issubset(t_ndm.reason_codes)
 
 
+async def _assert_cancellation_causes(tmp_path: Path) -> None:
+    cancel = _make_review(tmp_path / "cancel")
+    (uid_c,) = await _discover(cancel, _claim(cancel))
+    (chal_c,) = cancel.plan("challenge", claims=[{uid_c: 1}])
+    cancel.close(chal_c)
+    cancel.host_stop("schedule", _stop(ReasonCode.INTERRUPTION, "schedule_earlier"))
+    cancel.host_stop("schedule", _stop(ReasonCode.INTERRUPTION, "schedule"))
+    cancel.finish(chal_c, _stop(ReasonCode.INTERRUPTION, "committed:challenge"), settled=False, allocation=None)
+    t_can = _seal_terminal(cancel)
+    assert t_can.pipeline_state == "cancelled"
+    _assert_cause(t_can, ReasonCode.INTERRUPTION, owner="schedule")
+
+    att_cancel = _make_review(tmp_path / "att_cancel")
+    uid_a, uid_b = await _discover(att_cancel, _claim(att_cancel), _claim(att_cancel, file="caller.py"))
+    (chal_a, chal_b) = att_cancel.plan("challenge", claims=[{uid_a: 1}, {uid_b: 1}])
+    att_cancel.close(chal_a)
+    att_cancel.close(chal_b)
+    att_cancel.finish(chal_a, _stop(ReasonCode.INTERRUPTION, "committed:challenge_1"), settled=False, allocation=None)
+    att_cancel.finish(chal_b, _stop(ReasonCode.INTERRUPTION, "committed:challenge_2"), settled=False, allocation=None)
+    t_att = _seal_terminal(att_cancel)
+    assert t_att.pipeline_state == "cancelled"
+    _assert_cause(t_att, ReasonCode.INTERRUPTION, owner="committed:challenge_2")
+
+    unsup = _make_review(tmp_path / "unsup")
+    uid_u, uid_v = await _discover(unsup, _claim(unsup), _claim(unsup, file="caller.py"))
+    (chal_u, chal_v) = unsup.plan("challenge", claims=[{uid_u: 1}, {uid_v: 1}])
+    unsup.close(chal_u)
+    unsup.close(chal_v)
+    unsup.finish(chal_u, StopRecord(code=ReasonCode.BACKEND_FAILURE, owner="committed:challenge_1", error={
+        "type": "UnsupportedHostedPolicy", "failure_class": "FATAL", "category": None, "status": None,
+        "retryable": False}), settled=False, allocation=None)
+    unsup.finish(chal_v, _stop(ReasonCode.INTERRUPTION, "committed:challenge_2"), settled=False, allocation=None)
+    t_unsup = _seal_terminal(unsup)
+    _assert_cause(t_unsup, ReasonCode.BACKEND_FAILURE, owner="committed:challenge_1")
+    assert ReasonCode.INTERRUPTION in t_unsup.reason_codes
+
+
 async def test_seal_picks_latest_wall_or_cancellation_stop_and_none_when_only_recovered_stops(tmp_path: Path) -> None:
     """Two-phase wall stops pick latest; cancellation prefers latest HostStop; recovered-only failure yields None."""
     two_wall = _make_review(tmp_path / "two_wall")
@@ -894,16 +942,7 @@ async def test_seal_picks_latest_wall_or_cancellation_stop_and_none_when_only_re
     _assert_cause(_seal_terminal(two_wall, decomposed=True),
                   ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="committed:cross_assignment")
 
-    cancel = _make_review(tmp_path / "cancel")
-    (uid_c,) = await _discover(cancel, _claim(cancel))
-    (chal_c,) = cancel.plan("challenge", claims=[{uid_c: 1}])
-    cancel.close(chal_c)
-    cancel.host_stop("schedule", _stop(ReasonCode.INTERRUPTION, "schedule_earlier"))
-    cancel.host_stop("schedule", _stop(ReasonCode.INTERRUPTION, "schedule"))
-    cancel.finish(chal_c, _stop(ReasonCode.INTERRUPTION, "committed:challenge"), settled=False, allocation=None)
-    t_can = _seal_terminal(cancel)
-    assert t_can.pipeline_state == "cancelled"
-    _assert_cause(t_can, ReasonCode.INTERRUPTION, owner="schedule")
+    await _assert_cancellation_causes(tmp_path)
 
     rec_only = _make_review(tmp_path / "rec_only")
     await _admit_and_stop(rec_only, "discovery", ("api.py", "caller.py"),

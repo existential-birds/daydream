@@ -26,7 +26,7 @@ def _discovery_attempt_unrecovered(review: Review, entry: crm.AttemptRecord) -> 
     return (
         not entry.targets
         or any((d := review.decisions.get(t)) is None or d.status not in crm.COVERED_STATUSES for t in entry.targets)
-        or all(getattr(review.decisions.get(t), "attempt_id", None) == entry.attempt_id for t in entry.targets)
+        or unrecovered_discovery_attempt(review, entry)
     )
 
 
@@ -36,22 +36,12 @@ def _cross_discovery_unrecovered(review: Review, entry: crm.AttemptRecord) -> bo
     )
 
 
-def _owns_all_challenge_settlements(review: Review, entry: crm.AttemptRecord) -> bool:
-    return not entry.accepted and bool(entry.claims) and all(
-        (claim := review.claims.get(uid)) is not None
-        and claim.revision == rev
-        and claim.disposition != "unresolved"
-        and any(v.revision == rev and v.attempt_id == entry.attempt_id and v.verdict != "unresolved"
-                for v in claim.verdicts)
-        for uid, rev in entry.claims.items()
-    )
-
-
 def _challenge_attempt_unrecovered(review: Review, entry: crm.AttemptRecord) -> bool:
-    if any((claim := review.claims.get(uid)) is not None and claim.revision == rev and not _claim_settled(claim)
-           for uid, rev in entry.claims.items()):
-        return True
-    return _owns_all_challenge_settlements(review, entry)
+    return (
+        any((claim := review.claims.get(uid)) is not None and claim.revision == rev and not _claim_settled(claim)
+            for uid, rev in entry.claims.items())
+        or unrecovered_challenge_attempt(review, entry)
+    )
 
 
 def _host_stop_phases(
@@ -157,10 +147,18 @@ def _close(review: Review) -> list[StopRecord]:
     return global_stops
 
 
-def _cancelled_cause(review: Review) -> StopRecord | None:
+def _is_unsupported_policy(stop: StopRecord) -> bool:
+    return stop.error is not None and stop.error.get("type") == "UnsupportedHostedPolicy"
+
+
+def _cancelled_cause(
+    review: Review, global_stops: list[StopRecord], unrecovered_phase_stops: list[StopRecord],
+) -> StopRecord | None:
     host = [e.stop for e in review.log if isinstance(e, crm.HostStop) and e.stop.code == ReasonCode.INTERRUPTION]
     if host:
         return host[-1]
+    if unsupported := [s for s in (*global_stops, *unrecovered_phase_stops) if _is_unsupported_policy(s)]:
+        return unsupported[-1]
     attempt = [e.stop for e in review.log if isinstance(e, crm.AttemptRecord)
                and e.stop is not None and e.stop.code == ReasonCode.INTERRUPTION]
     return attempt[-1] if attempt else None
@@ -191,7 +189,9 @@ def _select_cause(
 ) -> StopRecord | None:
     if pipeline == "completed":
         return None
-    if pipeline == "cancelled" and (interrupt := _cancelled_cause(review)) is not None:
+    if pipeline == "cancelled" and (
+        interrupt := _cancelled_cause(review, global_stops, unrecovered_phase_stops)
+    ) is not None:
         return interrupt
     if global_cause := _global_cause(review, global_stops, cleanup=False):
         return global_cause
