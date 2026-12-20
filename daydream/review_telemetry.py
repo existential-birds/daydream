@@ -5,6 +5,7 @@ run retained; prompts, source text, exception messages and finding prose never e
 """
 from __future__ import annotations
 
+import asyncio
 import math
 from collections import Counter
 from typing import TYPE_CHECKING, Annotated, Literal
@@ -12,7 +13,9 @@ from typing import TYPE_CHECKING, Annotated, Literal
 from pydantic import Field
 
 from daydream import clock
+from daydream.observability.spans import record_stop
 from daydream.repo_config import StrictModel
+from daydream.review_budget import ReasonCode
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -20,6 +23,7 @@ if TYPE_CHECKING:
     from daydream.committed_review_model import SealedReview
     from daydream.evidence.models import UsageLedger
     from daydream.evidence.recorder import EvidenceRecorder
+    from daydream.review_budget import BudgetLedger, StopRecord
 
 USAGE_KEYS = ("prompt_tokens", "cached_tokens", "completion_tokens", "reasoning_tokens", "cache_write_tokens",
               "cost_usd")
@@ -50,6 +54,15 @@ type _WarningCode = Literal["stage_error", "judge_failed", "no_usable_answer", "
 def bounded_escalation_reason(reason: str | None) -> str:
     """Map an observed escalation cause onto the bounded one-shot reason vocabulary."""
     return reason if reason is not None and reason in _ESCALATION_REASON_SET else "other"
+
+
+def pre_agent_stop(budget: BudgetLedger, exc: BaseException, *, entered: bool) -> StopRecord:
+    """Record a stop for *exc* on *budget* and emit ``daydream.stop`` when *entered* is False."""
+    stop = budget.stopped or (
+        budget.stop(ReasonCode.INTERRUPTION) if isinstance(exc, asyncio.CancelledError) else budget.fail(exc))
+    if not entered:
+        record_stop(stop)
+    return stop
 
 
 class _TelemetryTokens(StrictModel):

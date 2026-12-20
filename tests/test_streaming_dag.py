@@ -949,6 +949,7 @@ async def _run_enrichment_phase_stops(
         StopRecord(code=ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="committed:confidence"),
         None,  # unaccepted enrichment -> MISSING_OUTPUT
         "unclean_conf",
+        "fatal_conf",
         HostToolFatal("expired", code="deadline_expired", preacceptance=False),
         RuntimeError("boom"),
     ])
@@ -961,22 +962,42 @@ async def _run_enrichment_phase_stops(
     conf_unclean = await enr._confidence()  # noqa: SLF001
     assert conf_unclean is not None
     assert conf_unclean.kind == "unscored"
+    conf_fatal = await enr._confidence()  # noqa: SLF001
+    assert conf_fatal is not None
+    assert conf_fatal.kind == "unscored"
     await enr._judge(enr._risk_judge())  # noqa: SLF001
     await enr._confidence()  # noqa: SLF001
+
+
+async def _run_discovery_phase_stops(review: Review, sched: Schedule) -> None:
+    disc_ids: list[str] = []
+    for tid in ("b.py", "c.py", "d.py", "e.py"):
+        (aid_d,) = review.plan("discovery", [(tid,)])
+        disc_ids.append(aid_d)
+        led = BudgetLedger("committed:discovery", deadline=clock.monotonic() + 60.0, limit=4)
+        await sched._dispatch_multi(aid_d, cap.DispatchSpec(led, {}))  # noqa: SLF001
+    rec_u = next(e for e in review.log if isinstance(e, crm.AttemptRecord) and e.attempt_id == disc_ids[2])
+    rec_f = next(e for e in review.log if isinstance(e, crm.AttemptRecord) and e.attempt_id == disc_ids[3])
+    assert rec_u.stop is not None
+    assert rec_u.stop.code == ReasonCode.BACKEND_FAILURE
+    assert rec_f.stop is not None
+    assert (rec_f.settled, rec_f.stop.code) == (False, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)
 
 
 async def test_committed_review_phase_scope_records_stop_outcomes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Stopped, MISSING_OUTPUT, and escaping exceptions emit timed_out / failed phase_end events."""
-    with _temp_review(tmp_path, "phase_stops", ["a.py", "b.py", "c.py", "d.py"]) as (review, diff_path):
+    with _temp_review(tmp_path, "phase_stops", ["a.py", "b.py", "c.py", "d.py", "e.py"]) as (review, diff_path):
         await _admit_discovery(review, ["a.py"], [_claim("Bug", "a.py", _ref(review, "a.py"))])
         uid = next(iter(review.claims))
-        sched = _make_schedule(review, diff_path, [("a.py",), ("b.py",), ("c.py",), ("d.py",)], tool_calls=20)
+        sched = _make_schedule(
+            review, diff_path, [("a.py",), ("b.py",), ("c.py",), ("d.py",), ("e.py",)], tool_calls=20)
         outcomes: list[StopRecord | BaseException | str | None] = [
             StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="committed:discovery"),
             StopRecord(code=ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="committed:discovery"),
             "unclean",
+            "fatal_disc",
             None,  # unaccepted -> MISSING_OUTPUT
         ]
 
@@ -984,17 +1005,22 @@ async def test_committed_review_phase_scope_records_stop_outcomes(
             nxt = outcomes.pop(0)
             if isinstance(nxt, BaseException):
                 raise nxt
-            if nxt in ("unclean", "unclean_conf"):
+            if nxt in ("unclean", "unclean_conf", "fatal_disc", "fatal_conf"):
                 binding = cast("HostToolBinding", kw["host_tools"])
+                is_conf = nxt in ("unclean_conf", "fatal_conf")
+                tid = "e.py" if nxt == "fatal_disc" else "d.py"
                 payload: dict[str, object] = (
-                    {"score": 2} if nxt == "unclean_conf" else
-                    {"targets": [{"target_id": "d.py", "status": "reviewed",
+                    {"score": 2} if is_conf else
+                    {"targets": [{"target_id": tid, "status": "reviewed",
                                   "reason": "Checked.", "evidence_refs": []}], "claims": []})
                 async with binding.attempt(HostToolEndpoint):
                     binding.admit("c1", "structured_output", payload, terminal=True)
                     binding.submit("c1", payload)
                     binding.native_settled = True
-                binding.cleanup_complete = False
+                if nxt in ("unclean", "unclean_conf"):
+                    binding.cleanup_complete = False
+                else:
+                    binding.fail(HostToolFatal("expired", code="deadline_expired", preacceptance=False))
                 return Completed(None, None)
             assert not isinstance(nxt, str)
             return Completed(None, None) if nxt is None else Stopped(nxt, None, None)
@@ -1002,14 +1028,7 @@ async def test_committed_review_phase_scope_records_stop_outcomes(
         monkeypatch.setattr(agent, "run_agent", _fake_run_agent)
         rec = make_recorder(tmp_path / "rec_phases")
         async with rec:
-            last_aid = ""
-            for tid in ("b.py", "c.py", "d.py"):
-                (last_aid,) = review.plan("discovery", [(tid,)])
-                led = BudgetLedger("committed:discovery", deadline=clock.monotonic() + 60.0, limit=4)
-                await sched._dispatch_multi(last_aid, cap.DispatchSpec(led, {}))  # noqa: SLF001
-            rec_u = next(e for e in review.log if isinstance(e, crm.AttemptRecord) and e.attempt_id == last_aid)
-            assert rec_u.stop is not None
-            assert rec_u.stop.code == ReasonCode.BACKEND_FAILURE
+            await _run_discovery_phase_stops(review, sched)
             (aid_m,) = review.plan("challenge", claims=[{uid: 1}])
             led_m = BudgetLedger("committed:challenge", deadline=clock.monotonic() + 60.0, limit=4)
             await sched._dispatch_multi(aid_m, cap.DispatchSpec(led_m, {}))  # noqa: SLF001
@@ -1020,11 +1039,13 @@ async def test_committed_review_phase_scope_records_stop_outcomes(
             ("committed-discovery", "timed_out", "timed_out"),
             ("committed-discovery", "failed", "domain_failure"),
             ("committed-discovery", "failed", "domain_failure"),
+            ("committed-discovery", "timed_out", "timed_out"),
             ("committed-challenge", "failed", "domain_failure"),
             ("committed-risk", "timed_out", "timed_out"),
             ("committed-confidence", "failed", "domain_failure"),
             ("committed-risk", "failed", "domain_failure"),
             ("committed-confidence", "failed", "domain_failure"),
+            ("committed-confidence", "timed_out", "timed_out"),
             ("committed-risk", "timed_out", "timed_out"),
             ("committed-confidence", "failed", "domain_failure"),
         ]

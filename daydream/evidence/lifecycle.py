@@ -39,7 +39,8 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
-    from daydream.review_budget import StopRecord
+    from daydream.host_tools import HostToolBinding
+    from daydream.review_budget import BudgetLedger, StopRecord
 
 _console = ui.create_console()
 #: Records a named event with attributes on the active span; bound by the tracing session.
@@ -112,6 +113,18 @@ def finish_phase_for_stop(phase: PhaseScopeHandle, stop: StopRecord | None) -> N
         phase.finish(LifecycleStatus.TIMED_OUT, LifecycleReasonCode.TIMED_OUT)
     else:
         phase.finish(LifecycleStatus.FAILED, LifecycleReasonCode.DOMAIN_FAILURE)
+
+
+def settled_phase_stop(
+    budget: BudgetLedger, binding: HostToolBinding, stop: StopRecord | None,
+) -> tuple[StopRecord | None, bool]:
+    """Resolve post-run stop and native-settlement state, treating any host fatal as unsettled."""
+    if stop is None and binding.fatal_error is not None:
+        stop = budget.stopped or budget.fail(binding.fatal_error)
+    settled = stop is None and binding.native_settled
+    if stop is None and not (binding.accepted and settled and binding.cleanup_complete):
+        stop = budget.stop(ReasonCode.BACKEND_FAILURE if binding.accepted else ReasonCode.MISSING_OUTPUT)
+    return stop, settled
 
 
 @asynccontextmanager

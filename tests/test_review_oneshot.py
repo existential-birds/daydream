@@ -1917,6 +1917,10 @@ async def test_one_shot_attempt_reports_backend_escalation_reason(
     assert "supports_one_shot_kind" in review_oneshot.__all__
     review, _ = _make_review(tmp_path)
     (attempt_id,) = review.plan("discovery", [("api.py", "caller.py")])
+    no_disc = OneShotConfig(endpoint_url="https://api.example.com/v1", model="m", discovery=False)
+    assert review_oneshot.supports_one_shot_kind(no_disc, review.attempts[attempt_id]) is False
+    assert review_oneshot.supports_one_shot_kind(_config(httpx.MockTransport(lambda _r: httpx.Response(200))),
+                                                 review.attempts[attempt_id]) is True
     cfg = _config(httpx.MockTransport(lambda _req: httpx.Response(429, json={"error": "rate limit"})))
     rec = make_recorder(tmp_path / "rec_429_unaccepted")
     async with rec:

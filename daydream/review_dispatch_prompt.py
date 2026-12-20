@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 from typing import TYPE_CHECKING
 
@@ -85,15 +84,6 @@ def cancel_unlogged(review: Review, attempt_id: str, dispatch: DispatchSpec, *, 
         attempt = review.attempts[attempt_id]
         budget = dispatch.budget or dispatch.parent.carve(f"committed:{attempt.kind}", limit=dispatch.allocation)
         refuse_unstarted(review, attempt_id, budget, ReasonCode.INTERRUPTION, route=route)
-
-
-def pre_agent_stop(budget: BudgetLedger, exc: BaseException, *, entered: bool) -> StopRecord:
-    """Record a stop for *exc* on *budget* and emit ``daydream.stop`` when *entered* is False."""
-    stop = budget.stopped or (
-        budget.stop(ReasonCode.INTERRUPTION) if isinstance(exc, asyncio.CancelledError) else budget.fail(exc))
-    if not entered:
-        record_stop(stop)
-    return stop
 
 
 def refuse_if_expired(review: Review, attempt_id: str, dispatch: DispatchSpec,

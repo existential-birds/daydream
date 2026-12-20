@@ -23,7 +23,6 @@ from daydream.context_fulfillment import FULFILL_WALL_BUDGET_S, fulfill_context_
 from daydream.diff_parser import diff_old_paths
 from daydream.first_message_context import preinlined_claim_blocks
 from daydream.host_tools import HostToolBinding, HostToolFatal
-from daydream.observability.spans import record_stop
 from daydream.repository_paths import path_is_hard_denied
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_precompiled import (
@@ -33,7 +32,7 @@ from daydream.review_precompiled import (
     validate_precompiled_blocks,
 )
 from daydream.review_prior import PriorReviewDecisions, validate_prior_decisions, verify_prior_decisions
-from daydream.review_telemetry import bounded_escalation_reason
+from daydream.review_telemetry import bounded_escalation_reason, pre_agent_stop
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
@@ -130,7 +129,8 @@ def _extract_claim_pair(entry: object) -> tuple[str, int] | None:
 
 
 def supports_one_shot_kind(config: OneShotConfig, attempt: Attempt) -> bool:
-    return attempt.kind == "discovery" or (attempt.kind == "challenge" and config.challenge and bool(attempt.claims))
+    return ((attempt.kind == "discovery" and config.discovery)
+            or (attempt.kind == "challenge" and config.challenge and bool(attempt.claims)))
 
 
 async def preinlined_for_attempt(
@@ -319,14 +319,6 @@ async def _run_one_shot_phase(  # noqa: PLR0913 -- mirrors committed-review disp
     return stop
 
 
-def _pre_agent_stop(budget: BudgetLedger, exc: BaseException, *, entered: bool) -> StopRecord:
-    stop = budget.stopped or (
-        budget.stop(ReasonCode.INTERRUPTION) if isinstance(exc, asyncio.CancelledError) else budget.fail(exc))
-    if not entered:
-        record_stop(stop)
-    return stop
-
-
 async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dispatch boundary
     config: OneShotConfig, review: Review, attempt: Attempt, *, instructions: str, prompt: str,
     budget: BudgetLedger, reserves: Mapping[str, float],
@@ -359,12 +351,12 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
             active_backend, review, attempt, instructions=instructions, prompt=prompt,
             budget=budget, schema=schema, binding=binding, recorded_system_prompt=recorded_system_prompt)
     except asyncio.CancelledError as exc:
-        stop = _pre_agent_stop(budget, exc, entered=phase_entered)
+        stop = pre_agent_stop(budget, exc, entered=phase_entered)
         review.close(attempt.attempt_id)
         review.finish(attempt.attempt_id, stop, settled=False, allocation=budget.limit, route="one_shot")
         raise
     except Exception as exc:  # noqa: BLE001 -- preserve fatal host stops from pre-scope input check
-        stop = _pre_agent_stop(budget, exc, entered=phase_entered)
+        stop = pre_agent_stop(budget, exc, entered=phase_entered)
     finally:
         escalation_reason = active_backend.take_escalation_reason(binding)
         if owned:

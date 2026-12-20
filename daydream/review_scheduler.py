@@ -22,13 +22,14 @@ from daydream import (
 )
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review_model import section
-from daydream.evidence.lifecycle import finish_phase_for_stop, maybe_fork, phase_scope
+from daydream.evidence.lifecycle import finish_phase_for_stop, maybe_fork, phase_scope, settled_phase_stop
 from daydream.evidence.models import DaydreamPhase
 from daydream.observability.spans import record_stop
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_capacity import MIN_WORK_CALLS, DispatchSpec, Reserves, ReviewChange, ReviewPlan, Window
 from daydream.review_enrichments import Enrichments
 from daydream.review_prior import diff_by_file as inputs_diff_by_file
+from daydream.review_telemetry import pre_agent_stop
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -394,9 +395,7 @@ class Schedule:
                     persist_session=False, budget=budget, review_system_instructions=instructions,
                     review_stage_scope_id=attempt.attempt_id, host_tools=binding,
                     recorded_system_prompt=self.plan.guidance.recorded_for(attempt.repository_rules)))
-                settled = stop is None and binding.native_settled
-                stop = stop or (None if binding.accepted and settled and binding.cleanup_complete else budget.stop(
-                    ReasonCode.BACKEND_FAILURE if binding.accepted else ReasonCode.MISSING_OUTPUT))
+                stop, settled = settled_phase_stop(budget, binding, stop)
             except Exception as exc:
                 stop = budget.stopped or budget.fail(exc)
                 if isinstance(exc, UnsupportedHostedPolicy):
@@ -428,10 +427,10 @@ class Schedule:
             stop, settled = await self._run_multi_phase(
                 attempt, backend, budget, binding, (schema, instructions, prompt))
         except asyncio.CancelledError as exc:
-            stop = dp.pre_agent_stop(budget, exc, entered=agent_entered)
+            stop = pre_agent_stop(budget, exc, entered=agent_entered)
             raise
         except Exception as exc:
-            stop = dp.pre_agent_stop(budget, exc, entered=agent_entered)
+            stop = pre_agent_stop(budget, exc, entered=agent_entered)
             if isinstance(exc, UnsupportedHostedPolicy):
                 raise
         finally:
