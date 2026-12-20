@@ -318,7 +318,10 @@ async def _run_one_shot_phase(
             scope.finish(LifecycleStatus.TIMED_OUT, LifecycleReasonCode.TIMED_OUT)
             return budget.stopped or budget.fail(exc)
         stop = agent.stop_of(outcome)
-        finish_phase_for_stop(scope, _hard_stop(stop, binding, budget) or stop)
+        phase_stop = _hard_stop(stop, binding, budget) or stop
+        if phase_stop is None and not binding.accepted:
+            phase_stop = StopRecord(code=ReasonCode.MISSING_OUTPUT, owner=budget.owner)
+        finish_phase_for_stop(scope, phase_stop)
         return stop
 
 
