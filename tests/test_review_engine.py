@@ -1385,6 +1385,7 @@ async def _assert_batch_lane_and_skip() -> None:
             assert not stream_entered.is_set()
             async with batch.slot():
                 assert not stream_entered.is_set()
+            await anyio.lowlevel.checkpoint()
             assert not stream_entered.is_set()
             batch.skip()
             await stream_entered.wait()
