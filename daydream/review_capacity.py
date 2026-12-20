@@ -95,6 +95,7 @@ class DispatchSpec:
 @dataclass(frozen=True)
 class ScheduleBudgets:
     """Cumulative review ledger carved into investigation, local, cross-assignment, and challenge reserves."""
+
     ledger: BudgetLedger
     investigation: BudgetLedger
     local: BudgetLedger
@@ -275,11 +276,13 @@ def shared_round_tokens(round_tokens: dict[str, str], kind: str, attempt_ids: Se
 
 class SlotPriority(IntEnum):
     """Strict total order of CapacityGate priority lanes (lowest integer enters first)."""
+
     CROSS, DISCOVERY, CHALLENGE, STREAM_CHALLENGE, BACKGROUND = range(5)
 
 
 class CapacityGate:
     """Review-wide capacity gate with strict total-order priority lanes over optional background work."""
+
     def __init__(self, ceiling: int) -> None:
         self._ceiling, self._active_total, self._changed = ceiling, 0, anyio.Event()
         self._active: dict[int, tuple[int, int]] = {}
@@ -374,16 +377,11 @@ class CapacityGate:
 
 class PriorityBatch:
     """One fan-out round's pre-reserved priority slots on a ``CapacityGate``."""
+
     def __init__(self, gate: CapacityGate, backend: Backend, count: int,
                  *, priority: int = SlotPriority.BACKGROUND) -> None:
         self._gate, self._backend, self._unentered, self._priority = gate, backend, max(0, count), priority
         gate._reserve_waiting(priority, self._unentered)  # noqa: SLF001 -- owned friend helper of CapacityGate
-
-    def skip(self) -> None:
-        """Release one unentered slot immediately when a task is skipped before waiting."""
-        if self._unentered > 0:
-            self._unentered -= 1
-            self._gate._release_waiting(self._priority, 1)  # noqa: SLF001 -- owned friend helper
 
     @asynccontextmanager
     async def slot(self) -> AsyncIterator[None]:
@@ -401,6 +399,7 @@ class PriorityBatch:
 @dataclass
 class _PendingSummary:
     """State of one concurrent change-summary task joined before sealing."""
+
     outcome: tuple[BuiltChangeSummary | None, int] | None = None
     done: anyio.Event = field(default_factory=anyio.Event)
     wait_scope: anyio.CancelScope = field(default_factory=anyio.CancelScope)

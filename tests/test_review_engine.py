@@ -1661,8 +1661,8 @@ async def _assert_batch_close(gate: CapacityGate, wide: Backend) -> None:
         gate.release_spare(wide)
 
 
-async def _assert_batch_lane_and_skip() -> None:
-    """PriorityBatch(DISCOVERY) blocks strictly lower lanes only; skip(), close(), and exhausted slot() stay safe."""
+async def _assert_batch_lane_and_close() -> None:
+    """PriorityBatch(DISCOVERY) blocks strictly lower lanes until entered/closed; exhausted slot() stays safe."""
     gate, wide = CapacityGate(10), cast("Backend", _CapBackend(4))
     cross_ok, disc_ok = anyio.Event(), anyio.Event()
     stream_started, stream_entered, bg_started, bg_entered = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event()
@@ -1673,7 +1673,7 @@ async def _assert_batch_lane_and_skip() -> None:
         async with gate.priority_slot(wide, priority=lane):
             done.set()
 
-    with anyio.fail_after(2), gate.priority_batch(wide, 3, priority=SlotPriority.DISCOVERY) as batch:
+    with anyio.fail_after(2), gate.priority_batch(wide, 2, priority=SlotPriority.DISCOVERY) as batch:
         async with anyio.create_task_group() as group:
             group.start_soon(enter_slot, SlotPriority.CROSS, cross_ok)
             group.start_soon(enter_slot, SlotPriority.DISCOVERY, disc_ok)
@@ -1690,16 +1690,71 @@ async def _assert_batch_lane_and_skip() -> None:
                 assert not stream_entered.is_set()
             await anyio.lowlevel.checkpoint()
             assert not stream_entered.is_set()
-            batch.skip()
-            await anyio.lowlevel.checkpoint()
-            assert not stream_entered.is_set()
-            batch.skip()
-            batch.skip()  # extra skip past zero must stay harmless
+            async with batch.slot():
+                pass
             await stream_entered.wait()
             await bg_entered.wait()
             async with batch.slot():  # slot() when _unentered == 0 falls back cleanly without leaking counts
                 pass
     await _assert_batch_close(gate, wide)
+
+
+async def _assert_default_batch_lane(gate: CapacityGate, backend: Backend) -> None:
+    """Default priority on priority_batch yields to STREAM_CHALLENGE while blocking acquire_spare."""
+    wide = cast("Backend", _CapBackend(4))
+    stream_done, ready, spare_started, spare_entered = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event()
+    ready.set()
+
+    async def stream_task() -> None:
+        async with gate.priority_slot(backend, priority=SlotPriority.STREAM_CHALLENGE):
+            stream_done.set()
+
+    async def spare_task() -> None:
+        spare_started.set()
+        await gate.acquire_spare(wide, ready)
+        spare_entered.set()
+        gate.release_spare(wide)
+
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as group:
+            with gate.priority_batch(wide, 1):
+                group.start_soon(stream_task)
+                await stream_done.wait()
+                group.start_soon(spare_task)
+                await spare_started.wait()
+                await anyio.lowlevel.checkpoint()
+                assert not spare_entered.is_set()
+            await spare_entered.wait()
+
+
+async def _assert_default_background_lane() -> None:
+    """Default priority on priority_slot is BACKGROUND (yields to STREAM_CHALLENGE)."""
+    gate, backend = CapacityGate(1), cast("Backend", _CapBackend(1))
+    held, release_hold, order = anyio.Event(), anyio.Event(), list[str]()
+
+    async def holder() -> None:
+        async with gate.priority_slot(backend):
+            held.set()
+            await release_hold.wait()
+
+    async def waiter(name: str, started: anyio.Event, lane: SlotPriority | None = None) -> None:
+        started.set()
+        ctx = gate.priority_slot(backend) if lane is None else gate.priority_slot(backend, priority=lane)
+        async with ctx:
+            order.append(name)
+
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as group:
+            group.start_soon(holder)
+            await held.wait()
+            for name, lane in (("DEFAULT", None), ("STREAM_CHALLENGE", SlotPriority.STREAM_CHALLENGE)):
+                started = anyio.Event()
+                group.start_soon(waiter, name, started, lane)
+                await started.wait()
+            await anyio.lowlevel.checkpoint()
+            release_hold.set()
+    assert order == ["STREAM_CHALLENGE", "DEFAULT"]
+    await _assert_default_batch_lane(gate, backend)
 
 
 async def test_capacity_gate_enforces_aggregate_cap_priority_and_cancellation() -> None:
@@ -1716,7 +1771,8 @@ async def test_capacity_gate_enforces_aggregate_cap_priority_and_cancellation() 
     await _assert_strict_lane_order()
     await _assert_cancel_wakes_next_lane()
     await _assert_no_barging_or_narrow_starvation()
-    await _assert_batch_lane_and_skip()
+    await _assert_batch_lane_and_close()
+    await _assert_default_background_lane()
 
 
 def _tracking_event_cls(expected_waiters: int, all_waiters: threading.Event) -> type[threading.Event]:

@@ -125,7 +125,7 @@ class Schedule:
         # Overlap keeps targets=() (HOSTED_PI_SINGLE_BATCH_TOOLS); _run_overlap_recovery handles >16 undecided targets.
         (attempt_id,) = self.review.plan("cross_assignment", [() if overlap else self.review.undecided()])
         slot = self._gate.priority_slot(self.backends.get("cross_assignment", self.backends["discovery"]),
-                                        priority=cap.SlotPriority.CROSS)
+                                        priority=_LANES["cross_assignment"])
         await self._slot_dispatch(slot, attempt_id, DispatchSpec(inv, b.cross_reserves, budget=budget),
                                   recorder=recorder if overlap else None)
         return True
