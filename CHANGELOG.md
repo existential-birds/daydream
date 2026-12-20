@@ -16,8 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Active claims capacity (`Review._install`) now uses incremental O(1) export-exact byte accounting (`committed_export_envelope_bytes` and 4-space-indented `committed_finding_export_bytes`) aligned with `MAX_ARTIFACT_BYTES = 1_048_576`, measuring only `unresolved`/`confirmed` claims without verdicts so `rejected`/`duplicate` verdicts free capacity and non-growing batches (`claims=[]`, verdict-only, or shorter prose) always install, rejecting over-cap additions with actionable `HostToolRejected(code="claims_capacity_exceeded")` ([#2200](https://github.com/existential-birds/daydream/issues/2200)).
 - Discovery target planning splits any diff hunk over 24 KiB (including large newly-added files) into balanced contiguous sub-hunks, packs batches within a fixed 32 KiB cap, isolates test files over 24 KiB from production batches, and orders production batches before test-only batches within each risk tier ([#2184](https://github.com/existential-birds/daydream/issues/2184)).
 - `UsageLedger.usage()` and `FinalizedReview.usage`/headless `ReviewResult.usage` now include observed `reasoning_tokens` and `cache_write_tokens` (absent stays omitted, observed zero stays zero); evidence `final_metrics` keeps Harbor ATIF top-level totals and emits those totals in `final_metrics.extra` alongside folded-fork scope labels, preserving ATIF v1.7 validation ([#2181](https://github.com/existential-birds/daydream/issues/2181)).
+
+### Fixed
+
+- `HostToolBinding` bounds consecutive mutating submission rejections (`structured_output`, `review_admit`) at `CONSECUTIVE_SUBMISSION_REJECTION_LIMIT = 4` (reset on any accepted mutating call) and fails closed with `HostToolFatal(code="evidence_incomplete")` mapped to `ReasonCode.EVIDENCE_INCOMPLETE`, while reserving `PROTECTED_DENIAL_LIMIT = 32` for `_deny_protected()` ([#2200](https://github.com/existential-birds/daydream/issues/2200)).
+- Incremental `discovery`/`follow_up` attempts that admit every target via `review_admit` and then stop or fail unaccepted now stay unfinished (`unrecovered_discovery_attempt`) in `Review.unfinished()` and `_phases()` while preserving admitted claims for challenge ([#2200](https://github.com/existential-birds/daydream/issues/2200)).
 
 ## [0.57.0] - 2026-12-18
 

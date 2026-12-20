@@ -28,7 +28,7 @@ from daydream.host_tools import (
 )
 from daydream.output_schema import strict_model_schema
 from daydream.repo_config import StrictModel
-from daydream.review_budget import BudgetLedger
+from daydream.review_budget import BudgetLedger, ReasonCode, reason_for_exception
 from tests.harness.fake_clock import FakeClock
 
 if TYPE_CHECKING:
@@ -656,8 +656,11 @@ async def _assert_async_validate_blocks_concurrent_start() -> None:
             finally:
                 release_val.set()
     assert v_led.charged == 1
+    await _assert_protected_denial_limit()
 
-    # Past 32 rejected last submissions on a pooled sibling, the 33rd fails closed as capacity_exhausted.
+
+async def _assert_protected_denial_limit() -> None:
+    """Past 32 denied non-terminal reads via _deny_protected, the 33rd fails closed as capacity_exhausted."""
     p_lim = BudgetLedger("committed:local", deadline=110.0, limit=4, start_floor=1)
     la, lb = p_lim.carve_pool("committed:discovery", 2, minimum=2) or []
     always_reject = HostToolBinding(budget=la, accept=lambda _v: (_ for _ in ()).throw(HostToolRejected("bad")),
@@ -666,13 +669,15 @@ async def _assert_async_validate_blocks_concurrent_start() -> None:
     async with always_reject.attempt(HostToolEndpoint):
         always_reject.admit("r1", "read", None)
         for idx in range(policy.PROTECTED_DENIAL_LIMIT):
-            always_reject.admit(f"sub-{idx}", NATIVE_SUBMIT, _RESULT, terminal=True)
-            with pytest.raises(HostToolRejected, match="bad"):
-                always_reject.submit(f"sub-{idx}", _RESULT)
-        always_reject.admit("sub-final", NATIVE_SUBMIT, _RESULT, terminal=True)
+            with pytest.raises(HostToolRejected) as denied_read:
+                always_reject.admit(f"denied-{idx}", "read", None)
+            assert denied_read.value.code == "capacity_protected"
+        always_reject.admit("sub-once", NATIVE_SUBMIT, _RESULT, terminal=True)
+        with pytest.raises(HostToolRejected, match="bad"):
+            always_reject.submit("sub-once", _RESULT)
         with pytest.raises(HostToolCallBudgetExceeded) as over:
-            always_reject.submit("sub-final", _RESULT)
-        assert (over.value.code, la.charged, lb.remaining_tool_calls) == ("capacity_exhausted", 2, 2)
+            always_reject.admit("denied-over", "read", None)
+        assert (over.value.code, la.charged, lb.remaining_tool_calls) == ("capacity_exhausted", 1, 2)
     la.release()
     lb.release()
 
@@ -738,3 +743,80 @@ async def test_protected_refund_is_only_for_the_final_submissions_own_rejection(
             assert all(secret not in message for secret in ("undeclared_secret_canary", "k" * 32))
             assert len(message.encode()) <= MAX_REJECTION_BYTES
         assert binding.budget.charged == 96
+
+
+async def _assert_three_rejections_then_accept(*, protected_last: bool) -> None:
+    installed: list[Json] = []
+
+    def admit_batch(value: Json) -> Json:
+        if value.get("verdict") == "bad":
+            raise HostToolRejected("bad batch")
+        return {"ok": True}
+
+    def accept(value: Json) -> Json:
+        if value == _INVALID:
+            raise HostToolRejected("bad final")
+        installed.append(value)
+        return value
+
+    binding = HostToolBinding(
+        budget=BudgetLedger("reset", deadline=110.0, limit=1 if protected_last else 20),
+        accept=accept, protected_submission=protected_last,
+        host_tools={
+            "review_admit": HostTool(_SCHEMA, admit_batch, mutating=True),
+            "review_source": HostTool(_LOOKUP, lambda _v: (_ for _ in ()).throw(HostToolRejected("bad lookup"))),
+        },
+    )
+    binding.configure_schema(_SCHEMA)
+    async with binding.attempt(HostToolEndpoint):
+        if not protected_last:
+            for idx in range(2):
+                binding.admit(f"ra-bad-{idx}", "review_admit", None)
+                with pytest.raises(HostToolRejected, match="bad batch"):
+                    binding.call(f"ra-bad-{idx}", "review_admit", {"verdict": "bad", "findings": []})
+            binding.admit("rs-bad", "review_source", None)
+            with pytest.raises(HostToolRejected, match="bad lookup"):
+                binding.call("rs-bad", "review_source", {"target_id": "a.py"})
+            assert binding.consecutive_submission_rejections == 2
+            binding.admit("ra-ok", "review_admit", None)
+            binding.call("ra-ok", "review_admit", _RESULT)
+            assert binding.consecutive_submission_rejections == 0
+        for idx in range(3):
+            binding.admit(f"so-bad-{idx}", NATIVE_SUBMIT, _INVALID, terminal=True)
+            with pytest.raises(HostToolRejected, match="bad final"):
+                binding.submit(f"so-bad-{idx}", _INVALID)
+        binding.admit("so-ok", NATIVE_SUBMIT, _RESULT, terminal=True)
+        assert binding.submit("so-ok", _RESULT) == _RESULT
+        assert binding.consecutive_submission_rejections == 0
+    assert installed == [_RESULT]
+
+
+@pytest.mark.parametrize("mode", ["protected-last", "non-last"])
+async def test_consecutive_submission_rejection_limit_bounds_retries_and_resets_on_acceptance(mode: str) -> None:
+    """3 consecutive mutating rejections allow a 4th valid submission; a 4th consecutive rejection fails closed."""
+    assert policy.CONSECUTIVE_SUBMISSION_REJECTION_LIMIT == 4
+    protected_last = mode == "protected-last"
+    await _assert_three_rejections_then_accept(protected_last=protected_last)
+    fail_binding = HostToolBinding(
+        budget=BudgetLedger("fail", deadline=110.0, limit=1 if protected_last else 20),
+        accept=lambda _v: (_ for _ in ()).throw(HostToolRejected("bad final")),
+        protected_submission=protected_last,
+        host_tools={"review_admit": HostTool(
+            _SCHEMA, lambda _v: (_ for _ in ()).throw(HostToolRejected("bad batch")), mutating=True)},
+    )
+    fail_binding.configure_schema(_SCHEMA)
+    async with fail_binding.attempt(HostToolEndpoint):
+        if not protected_last:
+            fail_binding.admit("ra-0", "review_admit", None)
+            with pytest.raises(HostToolRejected, match="bad batch"):
+                fail_binding.call("ra-0", "review_admit", {"verdict": "bad", "findings": []})
+        for idx in range(int(not protected_last), 3):
+            fail_binding.admit(f"so-{idx}", NATIVE_SUBMIT, _INVALID, terminal=True)
+            with pytest.raises(HostToolRejected, match="bad final"):
+                fail_binding.submit(f"so-{idx}", _INVALID)
+        fail_binding.admit("so-4th", NATIVE_SUBMIT, _INVALID, terminal=True)
+        with pytest.raises(HostToolFatal) as fatal:
+            fail_binding.submit("so-4th", _INVALID)
+        assert (fatal.value.code, fatal.value.preacceptance, reason_for_exception(fatal.value),
+                fail_binding.authority_open, fail_binding.possibly_accepted) == (
+            "evidence_incomplete", True, ReasonCode.EVIDENCE_INCOMPLETE, False, False)

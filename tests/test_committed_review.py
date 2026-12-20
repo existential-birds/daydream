@@ -91,7 +91,7 @@ from tests.harness.trajectory import read_trajectory, root_trajectory
 from tests.test_deep_orchestrator import _profile_with_pipeline
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from daydream.committed_review_model import CommittedReviewResult
     from tests.harness.fake_gh import FakeGitHubClient
@@ -153,7 +153,7 @@ def _reject_extra_field(
 
 
 def _summarize_after_rejections(
-    rejections: list[str], monkeypatch: pytest.MonkeyPatch,
+    rejections: list[str],
 ) -> Callable[[HostToolBinding, dict[str, Any], int], dict[str, Any]]:
     def summarize(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
         for bad in (
@@ -166,23 +166,40 @@ def _summarize_after_rejections(
              "files": [{**value["files"][0], "nested_canary": "nested"}, *value["files"][1:]]},
         ):
             rejections.append(_reject_once(binding, f"bad-{len(rejections)}", bad))
-        bounded: tuple[tuple[int, dict[str, Any], Callable[[str], str] | None], ...] = (
-            (50, {**value, "overview": "é" * 601}, None),
-            (64, {**value, "overview": "é" * 601, "key_changes": ["b" * 241]}, None),
-            (69, {**value, "overview": "é" * 601, "key_changes": ["b" * 241]}, None),
-            (69, {**value, "overview": "é" * 601, "key_changes": ["b" * 241]},
-             lambda text: text.replace("overview", "overview-expanded")),
-            (20, {**value, "overview": "é" * 601}, None),
-        )
-        for limit, bad, redactor in bounded:
-            with monkeypatch.context() as mp:
-                mp.setattr(review_enrichments, "MAX_REJECTION_BYTES", limit)
-                if redactor is not None:
-                    mp.setattr(review_enrichments, "redact_structured_text", redactor)
-                rejections.append(_reject_once(binding, f"bad-{len(rejections)}", bad))
         return {**value, "overview": "Sets zero (sk-secret123456789) " + "é" * 569, "key_changes": ["é" * 240],
                 "files": [{**value["files"][0], "description": "é" * 200}, *value["files"][1:]]}
     return summarize
+
+
+async def _collect_bounded_summary_rejections(
+    repo: Path, rejections: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise MAX_REJECTION_BYTES clamping in <=3-rejection batches across fresh Enrichment bindings."""
+    bounded: tuple[tuple[int, dict[str, Any], Callable[[str], str] | None], ...] = (
+        (50, {"overview": "é" * 601, "key_changes": ["k"], "files": []}, None),
+        (64, {"overview": "é" * 601, "key_changes": ["b" * 241], "files": []}, None),
+        (69, {"overview": "é" * 601, "key_changes": ["b" * 241], "files": []}, None),
+        (69, {"overview": "é" * 601, "key_changes": ["b" * 241], "files": []},
+         lambda text: text.replace("overview", "overview-expanded")),
+        (20, {"overview": "é" * 601, "key_changes": ["k"], "files": []}, None),
+    )
+
+    def _run_bounded(batch: Sequence[tuple[int, dict[str, Any], Callable[[str], str] | None]]) -> Reviewer:
+        def hook(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
+            for limit, overrides, redactor in batch:
+                bad = {**value, **overrides, "files": value["files"]}
+                with monkeypatch.context() as mp:
+                    mp.setattr(review_enrichments, "MAX_REJECTION_BYTES", limit)
+                    if redactor is not None:
+                        mp.setattr(review_enrichments, "redact_structured_text", redactor)
+                    rejections.append(_reject_once(binding, f"bounded-{len(rejections)}", bad))
+            return value
+
+        return Reviewer(hooks={"summary": hook})
+
+    for chunk in (bounded[:3], bounded[3:]):
+        install(monkeypatch, _run_bounded(chunk))
+        await run_committed_review(request_for(repo, change_summary=True))
 
 
 def _assert_enrichment_rejections(rejections: list[str], extra_rejections: dict[str, str]) -> None:
@@ -245,7 +262,7 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     extra_rejections: dict[str, str] = {}
     reviewer = Reviewer(hooks={
         "discovery": _exhaust,
-        "summary": _summarize_after_rejections(rejections, monkeypatch),
+        "summary": _summarize_after_rejections(rejections),
         "confidence": _reject_extra_field(extra_rejections, "confidence", "confidence_canary_key"),
         "risk": _reject_extra_field(extra_rejections, "risk", "risk_canary_key"),
     })
@@ -276,7 +293,6 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
             ) == (True, True, True, True, True, True)
     summary_instructions = next(c["review_system_instructions"] for c in reviewer.calls if c["kind"] == "summary")
     assert all(token in summary_instructions for token in ("<= 350", "600", "1-8", "<= 150", "240", "<= 120", "200"))
-    _assert_enrichment_rejections(rejections, extra_rejections)
     # Outputs: the sealed result, its report and the summary the result offers.
     assert json.loads((repo / ".daydream/committed-review.json").read_text()) == value
     summary = json.loads((repo / ".daydream/review-summary.json").read_text())
@@ -284,6 +300,8 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     report = (repo / ".review-output.md").read_text()
     assert all(text in report for text in ("### 1. Zero in api.py", "## Change summary", "Risk: low."))
     _assert_guidance_withheld(reviewer, value, repo)
+    await _collect_bounded_summary_rejections(repo, rejections, monkeypatch)
+    _assert_enrichment_rejections(rejections, extra_rejections)
     discovery = next(call for call in reviewer.calls if call["kind"] == "discovery")
     assert "\u2028" not in discovery["prompt"]  # line separators reach the model only JSON-escaped
     _assert_canonical_captured_root(reviewer.calls, discovery["cwd"])

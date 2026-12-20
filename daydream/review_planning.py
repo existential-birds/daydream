@@ -33,7 +33,7 @@ from daydream.git.snapshot import capture_source
 from daydream.non_behavioral import detect_non_behavioral_targets
 from daydream.review_budget import ReasonCode, StopRecord, review_scale_for_diff
 from daydream.review_diagram import UnavailableDiagram
-from daydream.review_engine import SUBMISSION_MAX_BYTES, Review
+from daydream.review_engine import SUBMISSION_MAX_BYTES, Review, unrecovered_discovery_attempt
 from daydream.review_oneshot import prepare_review_acceleration
 from daydream.review_prior import build_import_graph
 from daydream.review_profile import ResolvedProfile, build_default_profile
@@ -280,20 +280,21 @@ async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dic
     if non_behavioral:
         settings["host_non_behavioral"] = {tid: dec.category for tid, dec in non_behavioral.items()}
     operator, rules = plan.guidance.operator, plan.guidance.repository_rules
-    operator_sha = None if operator is None else str(operator.descriptor["sha256"])
-    rules_sha = None if rules is None else rules.sha256
     host_blocks = await anyio.to_thread.run_sync(migration_lock_context, inputs.targets, SourceResolver(
         plan.subject, work.repo, {}, captured=inputs.captured, worktree_snapshot=change.worktree_snapshot))
     cached, prepared = await anyio.to_thread.run_sync(lambda: prepare_review_acceleration(
         plan.acceleration, inputs=inputs, graph=graph, graph_complete=graph_complete, profile_digest=profile.digest,
-        operator_sha256=operator_sha, repository_rules_sha256=rules_sha, root=work.repo, subject=plan.subject,
+        operator_sha256=None if operator is None else str(operator.descriptor["sha256"]),
+        repository_rules_sha256=None if rules is None else rules.sha256, root=work.repo, subject=plan.subject,
         worktree_snapshot=change.worktree_snapshot, already_decided=non_behavioral.keys(), settings=settings,
         host_blocks=host_blocks))
     system1 = await triage_skips(
         inputs, plan.system1_env, plan.run_id, settings, already_decided=non_behavioral.keys() | cached.keys())
     system1.import_graph, system1.graph_complete = graph, graph_complete
+    immutable: JsonObject | None = None if plan.immutable_input is None else json.loads(plan.immutable_input.json_text)
     review = Review(inputs, plan.run_id, plan.subject, root=work.repo, historical=plan.historical_context,
-                    non_behavioral=non_behavioral, cached=cached, skipped=system1.skipped, repository_rules=rules)
+                    non_behavioral=non_behavioral, cached=cached, skipped=system1.skipped, repository_rules=rules,
+                    immutable_input=immutable)
     review.allowed_tools, review.worktree_snapshot = plan.allowed_tools, change.worktree_snapshot
     undecided = review.undecided()
     batches = inputs.batches(undecided, graph)
@@ -312,7 +313,6 @@ async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dic
         settings["repository_rules"] = dict(rules.descriptor)
     schedule = Schedule(review, backends, settings, replace(plan, prepared=prepared), system1,
                         Window(plan.started, finish - FINALIZATION_S, tool_calls, batches))
-    immutable: JsonObject | None = None if plan.immutable_input is None else json.loads(plan.immutable_input.json_text)
     return ReviewProgram(review, schedule, settings, backends, finish, immutable)
 
 
@@ -327,7 +327,7 @@ def _phases(review: Review, *, decomposed: bool, global_stops: list[StopRecord])
     if not review.targets:
         return {"no_diff": PhaseOutcome(status="complete", noop=True)}
     covered = review.unfinished_target_count() == 0
-    phases = {"discovery": _outcome(complete=covered and not global_stops,
+    phases = {"discovery": _outcome(complete=covered and not unrecovered_discovery_attempt(review) and not global_stops,
                                     stops=[*review.phase_stops(_PHASE_KINDS["discovery"]), *global_stops]),
               "cross_assignment": PhaseOutcome(status="complete", noop=True)}
     if decomposed and review.cross_noop is None:

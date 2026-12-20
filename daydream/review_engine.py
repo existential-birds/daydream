@@ -36,6 +36,7 @@ from daydream.committed_review_model import (
     System1SkippedDecision,
     TargetDecision,
 )
+from daydream.findings import MAX_ARTIFACT_BYTES
 from daydream.first_message_context import Navigator
 from daydream.host_tools import HostTool, HostToolBinding, HostToolFatal, HostToolRejected, NativeCapacityRequirement
 from daydream.json_utils import canonical_json
@@ -44,6 +45,7 @@ from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.review_admission import (
     Attempt,
     Batch,
+    ClaimExportTracker,
     ClaimProvenance,
     ReviewTables,
     apply_claims,
@@ -72,6 +74,7 @@ if TYPE_CHECKING:
 __all__ = [
     "BATCH_OUTPUT_BYTES", "CLAIMS_MAX_BYTES", "LARGEST_TOOL_RESULT_BYTES", "RULE_SCHEMAS", "SCHEMAS",
     "SUBMISSION_MAX_BYTES", "SYSTEM1_REJECTION_PREFIX", "ClaimProvenance", "Review", "hosted_findings_value",
+    "unrecovered_discovery_attempt",
 ]
 
 SCHEMAS = {kind: strict_model_schema(model) for kind, model in (("discovery", DiscoverySubmission),
@@ -79,7 +82,7 @@ SCHEMAS = {kind: strict_model_schema(model) for kind, model in (("discovery", Di
 RULE_SCHEMAS = {kind: strict_model_schema(model) for kind, model in (("discovery", RuleDiscoverySubmission),
                                                                      ("challenge", RuleChallengeSubmission))}
 SUBMISSION_MAX_BYTES = 128 * 1024
-CLAIMS_MAX_BYTES = 512 * 1024
+CLAIMS_MAX_BYTES = MAX_ARTIFACT_BYTES
 LARGEST_TOOL_RESULT_BYTES = 64 * 1024
 BATCH_OUTPUT_BYTES = 32 * 1024
 SYSTEM1_REJECTION_PREFIX = "system1_fast_rejected: "
@@ -88,6 +91,16 @@ _SOURCE_CACHE_MAX_ENTRIES = 128
 
 def _key(uid: str, revision: int) -> str:
     return f"{uid}@{revision}"
+
+
+def unrecovered_discovery_attempt(review: Review) -> bool:
+    """Whether any stopped/unaccepted discovery or follow-up attempt still owns every decision on its targets."""
+    return any(
+        isinstance(e, AttemptRecord) and e.kind in {"discovery", "follow_up"}
+        and (not e.accepted or e.stop is not None) and bool(e.targets)
+        and all(getattr(review.decisions.get(t), "attempt_id", None) == e.attempt_id for t in e.targets)
+        for e in review.log
+    )
 
 
 class Review(ReviewTables):
@@ -99,6 +112,7 @@ class Review(ReviewTables):
         non_behavioral: Mapping[str, HostNonBehavioralDecision] | None = None,
         cached: Mapping[str, HostCachedUnchangedDecision] | None = None,
         skipped: Mapping[str, FastPath] | None = None, repository_rules: RepositoryRules | None = None,
+        immutable_input: JsonObject | None = None,
     ) -> None:
         self.inputs, self.run_id, self.subject, self.root, self.repository_rules = (
             inputs, run_id, subject, root, repository_rules)
@@ -135,6 +149,8 @@ class Review(ReviewTables):
         self._inflight: tuple[threading.Event, list[BaseException]] | None = None
         self._sources = FrozenSourceCache(self.subject, self.root, self.inputs.captured,
                                           max_entries=_SOURCE_CACHE_MAX_ENTRIES)
+        self._export = ClaimExportTracker(run_id, subject, immutable_input=immutable_input,
+                                          include_rule_id=repository_rules is not None, target_count=len(self.targets))
 
     def check(self) -> None:
         """The complete input check, coalescing concurrent worker threads into one flight."""
@@ -225,6 +241,7 @@ class Review(ReviewTables):
         verdict = RejectedVerdict(uid=uid, revision=claim.revision, grounds=grounds, attempt_id=HOST_SYSTEM1_ATTEMPT,
                                   evidence_refs=claim.payload.evidence_refs)
         self.claims[uid] = claim.model_copy(update={"disposition": "rejected", "verdicts": [*claim.verdicts, verdict]})
+        self._export.release(uid)
         return True
 
     def mark_confirmed_duplicate(self, uid: str, *, duplicate_of: str, grounds: str) -> None:
@@ -236,6 +253,7 @@ class Review(ReviewTables):
         verdict = DuplicateVerdict(uid=uid, revision=claim.revision, duplicate_of=duplicate_of, grounds=grounds,
                                    attempt_id=HOST_DEDUP_ATTEMPT, evidence_refs=claim.payload.evidence_refs)
         self.claims[uid] = claim.model_copy(update={"disposition": "duplicate", "verdicts": [*claim.verdicts, verdict]})
+        self._export.release(uid)
 
     def record_cross_noop(self, meta: JsonObject) -> None:
         """Host System 1 verified decoupled batches: cross_assignment is complete without a dispatch."""
@@ -314,8 +332,7 @@ class Review(ReviewTables):
             raise HostToolRejected("targets: decided or released before installation; resubmit without them")
         claims = apply_verdicts(self, batch)
         revised = apply_claims(self, attempt, batch, claims)
-        if sum(len(canonical_json(claim.model_dump()).encode()) for claim in claims.values()) > CLAIMS_MAX_BYTES:
-            raise HostToolRejected("claims: retained claims exceed the shared byte capacity; reduce optional prose")
+        self._export.admit(attempt.kind, batch, claims, revised, limit=CLAIMS_MAX_BYTES)
         self.claims = claims
         self.decisions.update(batch.decisions)
         settled = [uid for uid, verdict in batch.verdicts.items() if verdict.verdict != "unresolved"]
@@ -367,7 +384,7 @@ class Review(ReviewTables):
 
     def unfinished(self) -> bool:
         """Whether sealing cannot call this review complete (non-interruption follow_up budget stops excepted)."""
-        return bool(self.pending() or self.unfinished_target_count()
+        return bool(self.pending() or self.unfinished_target_count() or unrecovered_discovery_attempt(self)
                     or any(isinstance(e, HostStop)
                            and (e.kind != "follow_up" or e.stop.code == ReasonCode.INTERRUPTION) for e in self.log))
 

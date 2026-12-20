@@ -58,6 +58,8 @@ class HostToolFatal(Exception):
         self.category = code.upper()
         if code == "deadline_expired":
             self.reason_code = "host_wall_budget_exhaustion"
+        elif code == "evidence_incomplete":
+            self.reason_code = "evidence_incomplete"
         self.preacceptance = preacceptance
         self.outcome: Literal["fatal", "indeterminate"] = "fatal" if preacceptance else "indeterminate"
 
@@ -106,6 +108,47 @@ def encode_strict(value: object, *, sort_keys: bool = False) -> str:
     except (TypeError, ValueError, RecursionError) as exc:
         raise ValueError("not strict JSON") from exc
     return encoded
+
+
+def arguments_key(arguments: object, *, max_bytes: int) -> str:
+    """Canonical strict JSON key for terminal arguments, raising ``HostToolRejected`` on oversize/non-dict."""
+    try:
+        encoded = encode_strict(arguments, sort_keys=True)
+    except ValueError:
+        raise HostToolRejected(
+            "Invalid structured_output arguments; submit a JSON object with valid UTF-8 text") from None
+    if len(encoded.encode()) > max_bytes:
+        raise HostToolRejected(
+            f"The entire structured_output argument object exceeds {max_bytes} UTF-8 bytes; "
+            "reduce the submitted arguments before retrying")
+    if not isinstance(arguments, dict):
+        raise HostToolRejected("Invalid structured_output arguments; submit a JSON object")
+    return encoded
+
+
+def consecutive_rejection_fatal(limit: int, rejection_error: HostToolRejected) -> HostToolFatal:
+    """Fail closed after *limit* consecutive rejected mutating submissions."""
+    fatal = HostToolFatal(
+        f"{limit} consecutive submissions were rejected; ending attempt with incomplete evidence. "
+        f"Rejected submission: {rejection_error}",
+        code="evidence_incomplete", preacceptance=True,
+    )
+    fatal.__cause__ = rejection_error
+    return fatal
+
+
+def bounded_json_result(value: object, extra: JsonObject, *, max_bytes: int) -> JsonObject | None:
+    """Canonicalize and size-bound a callback result dict, or return ``None`` if invalid/oversized."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        encoded = encode_strict({**value, **extra})
+    except ValueError:
+        return None
+    if len(encoded.encode()) > max_bytes:
+        return None
+    result: JsonObject = json.loads(encoded)
+    return result
 
 
 _MAX_VALIDATION_DETAILS = 4
