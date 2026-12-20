@@ -47,7 +47,7 @@ from daydream.review_enrichment_models import UnavailableChangeSummary, UnratedR
 from daydream.review_planning import seal
 from daydream.review_publish.models import PRInfo, ReviewFinding, render_run_info
 from daydream.review_publish.placement import place_findings
-from daydream.review_result import TerminalResult, analyzed_subject
+from daydream.review_result import PhaseOutcome, TerminalResult, analyzed_subject
 from daydream.review_stage_inputs import StageInputs
 from tests.harness.git_helpers import git, seed_feature_branch
 from tests.harness.review_result import findings_artifact, terminal_result
@@ -347,29 +347,56 @@ async def _assert_export_fit_exactness(
                       for c, p in zip(subset, placements, strict=True))
             )
             assert len(out.read_bytes()) - predicted == 0
+            all_reasons = sorted(ReasonCode)
             incomplete_tr = TerminalResult.model_validate(
                 terminal_result("incomplete", head_sha=head) | {
                     "run_id": "r", "analyzed_revision": subject.model_dump(mode="json"),
-                    "reason_codes": [ReasonCode.HOST_WALL_BUDGET_EXHAUSTION],
-                    "cause": StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="discovery",
-                                        limit=120.0, spent=120.0, elapsed_s=120.0, lines=42).model_dump(mode="json"),
+                    "pipeline_state": "cancelled", "projection_valid": False, "reason_codes": list(all_reasons),
+                    "phases": {n: PhaseOutcome(status="incomplete", reason_codes=list(all_reasons), noop=False)
+                               .model_dump(mode="json") for n in ("discovery", "cross_assignment", "challenge")},
+                    "targets": dict.fromkeys(("reviewed", "not_reviewed", "host_binary", "host_non_behavioral",
+                                              "host_unsupported", "host_deferred"), 100),
+                    "cause": StopRecord.model_validate({
+                        "code": ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "owner": "d" * 64, "bound": "b" * 64,
+                        "limit": 120.0, "spent": 120.0, "attempts": 12,
+                        "error": {"type": "RateLimitError", "failure_class": "NOT_RETRYABLE",
+                                  "category": "RATE_LIMIT", "status": 429, "retryable": False},
+                        "progress": {"idle_s": 120.0, "active_tools": 3},
+                        "expired_stage": "preterminal_stream", "returncode": -9, "stdout_eof": False,
+                        "lines": 42, "elapsed_s": 120.0, "retry_suppressed": "possibly_accepted",
+                    }).model_dump(mode="json"),
                 },
                 strict=False,
             )
             default_env = committed_export_envelope_bytes(
-                "r", subject, immutable_input=immutable, include_rule_id=include_rule_id, target_count=2)
+                "r", subject, immutable_input=immutable, include_rule_id=include_rule_id, target_count=100)
             assert default_env >= committed_export_envelope_bytes(
                 "r", subject, immutable_input=immutable, include_rule_id=include_rule_id,
                 terminal_result=incomplete_tr.model_dump(mode="json"))
-    non_imm = build_findings_artifact(
-        captured.git, PRInfo(42, head, base_sha, "", "", "org-name", "repo-name", ""), [],
-        Handoff(terminal_result("incomplete", head_sha=head), captured.diff, run_info=render_run_info(None)))
-    non_imm_bytes = len((json.dumps(non_imm, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
-    non_imm_subj = analyzed_subject("committed", head, base_sha, diff_key)
-    assert committed_export_envelope_bytes("r", non_imm_subj, immutable_input=None, target_count=2) >= non_imm_bytes
-    assert committed_export_envelope_bytes(
-        "r", non_imm_subj, immutable_input=None, target_count=2, terminal_result=non_imm["terminal_result"],  # type: ignore[arg-type]
-    ) >= non_imm_bytes
+    for include_rules in (False, True):
+        rf = ReviewFinding.from_item({
+            "id": 1, "uid": "r:claim:1", "item_uid": "r:item:1", "source_uids": ["r:claim:1"],
+            "file": "a.py", "line": 8, "description": "D", "rationale": "R", "severity": "high",
+            **({"rule_id": "rule-1"} if include_rules else {}),
+        })
+        assert rf is not None
+        non_imm = build_findings_artifact(
+            captured.git, PRInfo(42, head, base_sha, "", "", "org-name", "repo-name", ""), [rf],
+            Handoff(terminal_result("incomplete", head_sha=head), captured.diff,
+                    run_info=render_run_info(None), include_rule_id=include_rules),
+        )
+        non_imm_bytes = len((json.dumps(non_imm, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+        non_imm_subj = analyzed_subject("committed", head, base_sha, diff_key)
+        bound = committed_export_envelope_bytes(
+            "r", non_imm_subj, immutable_input=None, include_rule_id=include_rules, target_count=2)
+        non_imm_claim = _mk_claim(1, file="a.py", line=8, rule_id="rule-1" if include_rules else None)
+        item_bound = committed_finding_export_bytes(
+            non_imm_claim, include_rule_id=include_rules) + committed_findings_array_overhead(1)
+        assert bound + item_bound >= non_imm_bytes
+        assert committed_export_envelope_bytes(
+            "r", non_imm_subj, immutable_input=None, include_rule_id=include_rules, target_count=2,
+            terminal_result=non_imm["terminal_result"],  # type: ignore[arg-type]
+        ) + item_bound >= non_imm_bytes
 
 
 async def _assert_over_512kib_review_export(
@@ -434,7 +461,8 @@ async def _assert_over_512kib_review_export(
     write_findings_artifact(big_out, build_committed_findings_artifact(
         captured.git, sealed_big, snapshot_diff=captured.diff))
     assert big_out.stat().st_size <= MAX_ARTIFACT_BYTES
-    assert (len(sealed_big.findings), isinstance(sealed_big.decisions["a.py"], ReviewedDecision)) == (72, True)
+    assert (sealed_big.terminal_result.analysis_state, len(sealed_big.findings),
+            isinstance(sealed_big.decisions["a.py"], ReviewedDecision)) == ("complete", 72, True)
 
 
 async def test_committed_export_exact_byte_accounting_and_over_512kib_admission(tmp_path: Path) -> None:

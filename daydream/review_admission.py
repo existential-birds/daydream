@@ -312,12 +312,12 @@ def _offending_claim(
     running_over, best_growth, fallback = 0, -1, ("claims[0]", 0)
     seen = {u: s for u, s in existing_bytes.items() if u not in updates or updates[u] is not None}
     count = len(seen)
-    for index, (submitted, _) in enumerate(batch.claims):
-        uid = submitted.uid or next(new_uids)
-        label = redact_text(submitted.uid or f"claims[{index}]")[:160]
-        size = (updates[uid] if uid in updates else existing_bytes.get(uid, 0)) or 0
-        prev_size = seen.get(uid, 0)
-        new_entry = uid not in seen
+    entries = [(redact_text(sub.uid or f"claims[{index}]")[:160], sub.uid or next(new_uids))
+               for index, (sub, _) in enumerate(batch.claims)]
+    for label, uid in entries:
+        if (size := updates.get(uid, existing_bytes.get(uid))) is None:
+            continue
+        prev_size, new_entry = seen.get(uid, 0), uid not in seen
         seen[uid] = size
         new_count = count + int(new_entry)
         growth = (size - prev_size) + (

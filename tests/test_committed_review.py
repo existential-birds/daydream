@@ -176,18 +176,18 @@ async def _collect_bounded_summary_rejections(
 ) -> None:
     """Exercise MAX_REJECTION_BYTES clamping in <=3-rejection batches across fresh Enrichment bindings."""
     bounded: tuple[tuple[int, dict[str, Any], Callable[[str], str] | None], ...] = (
-        (50, {"overview": "é" * 601, "key_changes": ["k"], "files": []}, None),
-        (64, {"overview": "é" * 601, "key_changes": ["b" * 241], "files": []}, None),
-        (69, {"overview": "é" * 601, "key_changes": ["b" * 241], "files": []}, None),
-        (69, {"overview": "é" * 601, "key_changes": ["b" * 241], "files": []},
+        (50, {"overview": "é" * 601}, None),
+        (64, {"overview": "é" * 601, "key_changes": ["b" * 241]}, None),
+        (69, {"overview": "é" * 601, "key_changes": ["b" * 241]}, None),
+        (69, {"overview": "é" * 601, "key_changes": ["b" * 241]},
          lambda text: text.replace("overview", "overview-expanded")),
-        (20, {"overview": "é" * 601, "key_changes": ["k"], "files": []}, None),
+        (20, {"overview": "é" * 601}, None),
     )
 
     def _run_bounded(batch: Sequence[tuple[int, dict[str, Any], Callable[[str], str] | None]]) -> Reviewer:
         def hook(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
             for limit, overrides, redactor in batch:
-                bad = {**value, **overrides, "files": value["files"]}
+                bad = {**value, **overrides}
                 with monkeypatch.context() as mp:
                     mp.setattr(review_enrichments, "MAX_REJECTION_BYTES", limit)
                     if redactor is not None:

@@ -848,3 +848,14 @@ async def test_consecutive_submission_rejection_limit_bounds_retries_and_resets_
         assert (fatal.value.code, fatal.value.preacceptance, reason_for_exception(fatal.value),
                 fail_binding.authority_open, fail_binding.possibly_accepted) == (
             "evidence_incomplete", True, ReasonCode.EVIDENCE_INCOMPLETE, False, False)
+    malformed = HostToolBinding(budget=BudgetLedger("malformed", deadline=110.0, limit=10), accept=lambda v: v)
+    malformed.configure_schema(_SCHEMA)
+    async with malformed.attempt(HostToolEndpoint):
+        for idx in range(3):
+            with pytest.raises(HostToolRejected):
+                malformed.admit(f"bad-args-{idx}", NATIVE_SUBMIT, ["not-a-dict"], terminal=True)
+        assert malformed.consecutive_submission_rejections == 3
+        with pytest.raises(HostToolFatal) as arg_fatal:
+            malformed.admit("bad-args-3", NATIVE_SUBMIT, {"verdict": "x" * (129 * 1024), "findings": []}, terminal=True)
+        assert (arg_fatal.value.code, arg_fatal.value.preacceptance, reason_for_exception(arg_fatal.value),
+                malformed.authority_open) == ("evidence_incomplete", True, ReasonCode.EVIDENCE_INCOMPLETE, False)
