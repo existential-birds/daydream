@@ -199,7 +199,9 @@ async def _collect_bounded_summary_rejections(
 
     for chunk in (bounded[:3], bounded[3:]):
         install(monkeypatch, _run_bounded(chunk))
-        await run_committed_review(request_for(repo, change_summary=True))
+        res = await run_committed_review(request_for(repo, change_summary=True))
+        assert (res.complete, res.capture_state, sealed_of(res)["change_summary"]["total_files"]) == (
+            True, "complete", 3)
 
 
 def _assert_enrichment_rejections(rejections: list[str], extra_rejections: dict[str, str]) -> None:

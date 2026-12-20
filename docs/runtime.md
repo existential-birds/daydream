@@ -194,7 +194,7 @@ last check and the state change, that authority is open and that every decided t
 still undecided and held by this attempt and every judged or revised claim is still at its
 revision; a sibling conflict is a correctable rejection, closure or deadline is fatal. A
 rejected final `structured_output` keeps its reserved start; on the 4th consecutive rejected
-mutating submission (`review_admit` or `structured_output`) or past 32 denied non-terminal starts the
+mutating submission (`review_admit` or `structured_output`), or on any non-terminal start past 32 denied starts (including refunded final rejections), the
 assignment closes and what it did not admit stays unfinished
 ([protected submission](#pi-host-tool-lifetime-and-limits)).
 
@@ -1374,7 +1374,7 @@ rejection of that protected last submission is refunded, and once: a submission 
 admitted call, or a host tool's call, rejected when no call is left keeps the fatal outcome. Past 32 denied starts (`_deny_protected`) the binding fails closed
 with `capacity_exhausted`, and on the 4th consecutive rejected mutating submission (`structured_output` or `review_admit`, reset on any accepted mutating call) it fails closed with `HostToolFatal(code="evidence_incomplete")` (`ReasonCode.EVIDENCE_INCOMPLETE`); the assignment deadline applies throughout, and a binding
 without a protected start keeps the fatal outcome for a rejection on its last start.
-`capacity()` reports both counts. Pi and Claude deny prospectively at admission,
+`capacity()` reports `remaining_tool_calls`, `denied_starts`, and `consecutive_submission_rejections`. Pi and Claude deny prospectively at admission,
 so a denied start never reduces later reserves. Codex and Antigravity deny their host calls the same way,
 but the tools they run themselves have already run when they are observed
 ([Codex host tools](#codex-host-tools), [Antigravity host tools](#antigravity-host-tools)).

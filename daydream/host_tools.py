@@ -322,6 +322,7 @@ class HostToolBinding:
         """Current host ledger, distinct from any dispatch-time snapshot in instructions."""
         return {"basis": "current host ledger after charging this call; supersedes dispatch-time snapshots",
                 "remaining_tool_calls": self.budget.remaining_tool_calls, "denied_starts": self.denied_starts,
+                "consecutive_submission_rejections": self.consecutive_submission_rejections,
                 "remaining_s": round(max(0.0, self.deadline - clock.monotonic()), 3),
                 "protected": dict(self.reserves), "protected_submission_calls": int(self.protected_submission)}
 
@@ -412,9 +413,8 @@ class HostToolBinding:
 class HostToolEndpoint:
     """One attempt's native callback transport for a binding, served by an adapter.
 
-    Each transport offers exactly ``schemas()`` and becomes ``ready`` only after the
-    native agent confirms its tools before provider work. A retired endpoint cannot
-    act on, or revoke, a newer attempt of the same binding.
+    Each transport offers ``schemas()`` and becomes ``ready`` once confirmed; a retired endpoint
+    cannot act on, or revoke, a newer attempt of the same binding.
     """
 
     def __init__(self, binding: HostToolBinding) -> None:

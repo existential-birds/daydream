@@ -755,11 +755,14 @@ def _exercise_non_last_read_and_reset(binding: HostToolBinding) -> None:
         binding.call("rs-bad", "review_source", {"target_id": "a.py"})
     binding.admit("rs-ok", "review_source", None)
     rs_ok = binding.call("rs-ok", "review_source", {"target_id": "ok.py"})
-    assert isinstance(rs_ok, dict)
-    assert (rs_ok["ok"], binding.consecutive_submission_rejections) == (True, 2)
+    assert isinstance(rs_ok["capacity"], dict)
+    assert (rs_ok["ok"], rs_ok["capacity"]["consecutive_submission_rejections"],
+            binding.capacity()["consecutive_submission_rejections"],
+            binding.consecutive_submission_rejections) == (True, 2, 2, 2)
     binding.admit("ra-ok", "review_admit", None)
     binding.call("ra-ok", "review_admit", _RESULT)
-    assert binding.consecutive_submission_rejections == 0
+    assert (binding.consecutive_submission_rejections,
+            binding.capacity()["consecutive_submission_rejections"]) == (0, 0)
 
 
 async def _assert_three_rejections_then_accept(*, protected_last: bool) -> None:

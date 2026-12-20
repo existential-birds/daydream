@@ -71,7 +71,7 @@ _HARD_STOP_CODES = frozenset({
     ReasonCode.HOST_WALL_BUDGET_EXHAUSTION,
     ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION,
 })
-_HARD_FATAL_CODES = frozenset({"deadline_expired", "input_unavailable", "authority_closed"})
+_HARD_FATAL_CODES = frozenset({"deadline_expired", "input_unavailable", "authority_closed", "evidence_incomplete"})
 
 
 @dataclass(frozen=True)

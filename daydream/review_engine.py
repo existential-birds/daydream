@@ -74,7 +74,7 @@ if TYPE_CHECKING:
 __all__ = [
     "BATCH_OUTPUT_BYTES", "CLAIMS_MAX_BYTES", "LARGEST_TOOL_RESULT_BYTES", "RULE_SCHEMAS", "SCHEMAS",
     "SUBMISSION_MAX_BYTES", "SYSTEM1_REJECTION_PREFIX", "ClaimProvenance", "Review", "hosted_findings_value",
-    "unrecovered_discovery_attempt",
+    "unrecovered_challenge_attempt", "unrecovered_discovery_attempt",
 ]
 
 SCHEMAS = {kind: strict_model_schema(model) for kind, model in (("discovery", DiscoverySubmission),
@@ -105,10 +105,11 @@ def unrecovered_discovery_attempt(review: Review) -> bool:
 
 def unrecovered_challenge_attempt(review: Review) -> bool:
     """Whether any unaccepted challenge attempt still owns every settlement of its assigned claims."""
-    return any(isinstance(e, AttemptRecord) and e.kind == "challenge" and not e.accepted
-               and e.claims and all((c := review.claims.get(u)) is not None and c.revision == r
-               and c.disposition != "unresolved" and any(v.revision == r and v.attempt_id == e.attempt_id
-               for v in c.verdicts) for u, r in e.claims.items()) for e in review.log)
+    # Accepted challenges with post-acceptance teardown stops preserve their terminal verdicts (test_review_completion).
+    return any(isinstance(e, AttemptRecord) and e.kind == "challenge" and not e.accepted and e.claims
+               and all((c := review.claims.get(u)) is not None and c.revision == r and c.disposition != "unresolved"
+                       and any(v.revision == r and v.attempt_id == e.attempt_id and v.verdict != "unresolved"
+                               for v in c.verdicts) for u, r in e.claims.items()) for e in review.log)
 
 
 class Review(ReviewTables):
@@ -391,7 +392,7 @@ class Review(ReviewTables):
                      if isinstance(entry, AttemptRecord) and entry.attempt_id == attempt_id), None)
 
     def unfinished(self) -> bool:
-        """Whether sealing cannot call this review complete (non-interruption follow_up budget stops excepted)."""
+        """Whether pending claims, uncovered targets, unrecovered attempts, or non-follow-up stops remain."""
         return bool(self.pending() or self.unfinished_target_count()
                     or unrecovered_discovery_attempt(self) or unrecovered_challenge_attempt(self)
                     or any(isinstance(e, HostStop)

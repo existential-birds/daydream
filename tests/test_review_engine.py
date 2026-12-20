@@ -472,11 +472,12 @@ async def test_unrecovered_discovery_attempt_seals_incomplete_and_preserves_reco
     rev = _make_review(tmp_path / "unrecovered")
     async with _attempt(rev, "discovery", ("api.py", "caller.py"), incremental=True) as binding:
         _tool(binding, "review_admit", {"targets": _reviewed("api.py", "caller.py"), "claims": [_claim(rev)]})
-        # Simulate attempt stopping before structured_output (accepted=False, stop!=None).
+    # Simulate attempt stopping with stop!=None (both accepted=True and accepted=False before structured_output).
     rev.log[-1] = rev.log[-1].model_copy(
-        update={"accepted": False, "stop": _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)})
+        update={"accepted": True, "stop": _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)})
     assert unrecovered_discovery_attempt(rev) is True
-    assert rev.unfinished() is True
+    rev.log[-1] = rev.log[-1].model_copy(update={"accepted": False})
+    assert (unrecovered_discovery_attempt(rev), rev.unfinished()) == (True, True)
     # Challenge still settles the admitted claim, yet discovery and overall sealing stay incomplete.
     await _challenge(rev, [_verdict(rev.claims["run:claim:1"])])
     sealed = seal(rev, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
@@ -551,6 +552,21 @@ async def test_unrecovered_challenge_attempt_seals_incomplete_and_preserves_reco
     assert (unrecovered_challenge_attempt(rec), rec.unfinished()) == (False, False)
     sealed_good = seal(rec, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
     assert (sealed_good.terminal_result.analysis_state, sealed_good.terminal_result.phases["challenge"].status) == (
+        "complete", "complete")
+
+    unres = _make_review(tmp_path / "chal-unres")
+    (u_id,) = await _discover(unres, _claim(unres, claim="Host rejects later"))
+    (ucid,) = unres.plan("challenge", claims=[{u_id: 1}])
+    ub, _ = unres.open(ucid, budget=BudgetLedger("cu", deadline=clock.monotonic() + 60, limit=10),
+                       reserves=None, incremental=True)
+    async with ub.attempt(HostToolEndpoint):
+        _tool(ub, "review_admit", {"verdicts": [_verdict(unres.claims[u_id], "unresolved")], "claims": []})
+    unres.close(ucid)
+    unres.finish(ucid, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION), settled=False, allocation=10)
+    assert unres.host_reject_claim(u_id, FastPath("skip", 0.9, 0.1, 0.5)) is True
+    assert (unrecovered_challenge_attempt(unres), unres.unfinished()) == (False, False)
+    sealed_u = seal(unres, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
+    assert (sealed_u.terminal_result.analysis_state, sealed_u.terminal_result.phases["challenge"].status) == (
         "complete", "complete")
 
 
