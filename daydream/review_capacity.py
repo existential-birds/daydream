@@ -156,7 +156,7 @@ def uncommitted_calls(parent: BudgetLedger, active: Iterable[BudgetLedger]) -> i
                 cur = cur.transferred_to
             if cur.reserve.lock is not parent.reserve.lock:
                 raise ValueError("active ledger must belong to parent reserve tree")
-            if id(cur) not in seen and not cur.reserve.released:
+            if id(cur) not in seen and not cur.reserve.released and not cur.pooled:
                 seen.add(id(cur))
                 committed += max(0, (cur.limit or 0) - cur.charged)
         return max(0, remaining_calls(parent) - committed)

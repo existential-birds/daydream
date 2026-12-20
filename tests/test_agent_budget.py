@@ -42,6 +42,7 @@ from daydream.observability.spans import trace_run
 from daydream.prompt_budget import prepare_sanctioned_inputs
 from daydream.retry import Closed, FailureClass, HalfOpen, Open, RetryPolicy, classify_failure
 from daydream.review_budget import AttemptLifecycle, BudgetLedger, ReasonCode, StopRecord
+from daydream.review_capacity import uncommitted_calls
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_cli_process import (
@@ -826,6 +827,7 @@ async def test_carve_pool_limit_caps_children_and_shares_parent_pool() -> None:
     children = parent.carve_pool("stage:pool40/w", 4, minimum=2, limit=12)
     assert children is not None
     assert all((c.limit, c.limit_owner is c, c.remaining_tool_calls) == (12, True, 12) for c in children)
+    assert uncommitted_calls(parent, children) == 32
     step1, step2, step3, done_charging = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event()
 
     async def worker(idx: int, calls: int, wait_for: anyio.Event | None, signal: anyio.Event | None) -> None:
@@ -841,7 +843,7 @@ async def test_carve_pool_limit_caps_children_and_shares_parent_pool() -> None:
             children[3].refund(10)
             assert children[3].remaining_tool_calls == 2
             assert all(children[3].charge() for _ in range(2))
-            assert (parent.charged, parent.remaining_tool_calls) == (18, 19)
+            assert (parent.charged, parent.remaining_tool_calls, uncommitted_calls(parent, children)) == (18, 19, 19)
             done_charging.set()
         children[idx].release()
 
@@ -853,7 +855,7 @@ async def test_carve_pool_limit_caps_children_and_shares_parent_pool() -> None:
             tg.start_soon(worker, 3, 12, step3, None)
     cap_stop = children[3].stop(TOOL)
     assert (cap_stop.bound, cap_stop.limit, cap_stop.spent) == ("stage:pool40/w", 12, 12)
-    assert (parent.charged, parent.remaining_tool_calls) == (18, 22)
+    assert (parent.charged, parent.remaining_tool_calls, uncommitted_calls(parent, children)) == (18, 22, 22)
 
     tight = BudgetLedger("stage:tight", limit=9)
     t0, t1 = tight.carve_pool("stage:tight/w", 2, minimum=2, limit=12) or []
