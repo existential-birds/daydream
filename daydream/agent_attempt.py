@@ -49,7 +49,7 @@ from daydream.evidence.lifecycle import TRACE_EVENT
 from daydream.evidence.recorder import get_current_recorder
 from daydream.observability.spans import attempt_scope
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
-from daydream.retry import Closed, HalfOpen, classify_failure, plan_retry_delay, retry_hint
+from daydream.retry import Closed, FailureClass, HalfOpen, RetryDecision, classify_failure, plan_retry_delay, retry_hint
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import bind_attempt_phase, resolve_run_context
 from daydream.ui.stream import AgentDisplay
@@ -339,27 +339,38 @@ class AttemptLadder:
         self.stop = self._record_stop(code)
         await display.aborted(code)
 
-    async def _recover(self, exc: Exception, attempt: int,
-                       display: AgentDisplay) -> Literal["retry", "stop", "raise"]:
-        """Retry, stop on the spent deadline, or raise; a permanent class wins over a transient message."""
-        await display.flush()
+    def _effective_cap(self, exc: Exception, decision: RetryDecision, attempt: int, *, missing_output: bool) -> int:
         host, circuit = self.call.host_tools, self.context.outage_circuit
-        self.last_error = observed_failure(exc, host)
-        decision = classify_failure(exc)
         # A terminal host failure, or a callback that may have installed state, is never replayed.
         normal_cap = min(self.policy.attempts, getattr(exc, "max_retries", self.policy.attempts))
         host_suppression = _host_retry_suppression(host)
         cap = 0 if host_suppression is not None else normal_cap
         if host_suppression is not None and decision.retries_allowed and attempt < normal_cap:
             self.retry_suppressed = host_suppression
-        # A completed turn that only lacks its output is the provider answering, not an outage.
-        completed = getattr(exc, "reason_code", None) == "missing_output"
-        if completed:
+        if missing_output:
+            # A completed turn that only lacks its output is the provider answering, not an outage.
             circuit.record_success()
+            if host is not None and not host.retry_unsubmitted:
+                cap = 0
+        return cap
+
+    async def _recover(self, exc: Exception, attempt: int,
+                       display: AgentDisplay) -> Literal["retry", "stop", "raise"]:
+        """Retry, stop on the spent deadline, or raise; a permanent class wins over a transient message."""
+        await display.flush()
+        self.last_error = observed_failure(exc, self.call.host_tools)
+        decision = classify_failure(exc)
+        missing_output = decision.failure_class is FailureClass.MISSING_OUTPUT
+        cap = self._effective_cap(exc, decision, attempt, missing_output=missing_output)
         if decision.retries_allowed and cap > 0 and self.call.budget.expired():
             return "stop"
-        if not decision.retries_allowed or attempt >= cap or not await self._backoff(exc, attempt, cap, display,
-                                                                                      completed=completed):
+        if not decision.retries_allowed or attempt >= cap:
+            return "raise"
+        if missing_output:
+            await display.retry(f"Backend turn unsubmitted ({type(exc).__name__}), "
+                                f"retrying attempt {attempt + 2}/{cap + 1} with 0.0s backoff...")
+            display.discard()
+        elif not await self._backoff(exc, attempt, cap, display):
             return "raise"
         self.pending_refund += self.call.budget.charged - self.refund_point
         self.retry_class = decision.failure_class.value
@@ -378,12 +389,11 @@ class AttemptLadder:
             with suppress(Exception):  # recording never interrupts retry recovery
                 record("daydream.retry.backoff", {f"daydream.retry.{key}": value for key, value in metadata.items()})
 
-    async def _backoff(self, exc: Exception, attempt: int, cap: int, display: AgentDisplay, *, completed: bool) -> bool:
+    async def _backoff(self, exc: Exception, attempt: int, cap: int, display: AgentDisplay) -> bool:
         """Pass the outage circuit, wait the planned delay, and pass it again; False re-raises."""
         budget, circuit = self.call.budget, self.context.outage_circuit
         allowed, state = circuit.admit_retry(clock.monotonic())
-        opened_here = not (completed or (allowed and isinstance(state, HalfOpen))) and (
-            circuit.record_failure(clock.monotonic()))
+        opened_here = not (allowed and isinstance(state, HalfOpen)) and circuit.record_failure(clock.monotonic())
         if not allowed:
             self.retry_suppressed = "outage_circuit"
             return False

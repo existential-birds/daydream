@@ -75,10 +75,10 @@ class HostToolBinding:
         self.schema: JsonObject | None = None  # set only through configure_schema
         self._admitted: set[str] = set()
         self._pending, self._host_pending = dict[str, str](), dict[str, str]()
-        self.reserves = dict(options.get("reserves") or {})
-        self.native_requirement = options.get("native_requirement")
+        self.reserves, self.native_requirement = dict(options.get("reserves") or {}), options.get("native_requirement")
         self.native_limits: JsonObject | None = None
         self.retry_context: Callable[[], str] | None = None  # admitted work shown on retry first message
+        self.retry_unsubmitted: bool = options.get("retry_unsubmitted", True)
 
     @property
     def deadline(self) -> float:

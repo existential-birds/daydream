@@ -51,8 +51,9 @@ class ReasonCode(StrEnum):
 
 
 BUDGET_REASON_CODES = frozenset({ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION})
-_FAILURE_CODES = {FailureClass.AUTH_CONFIG: ReasonCode.AUTHENTICATION_FAILURE,
-                  FailureClass.SCHEMA: ReasonCode.MALFORMED_OUTPUT, FailureClass.TOOL_POLICY: ReasonCode.POLICY_VETO}
+_FAILURE_CODES = {
+    FailureClass.AUTH_CONFIG: ReasonCode.AUTHENTICATION_FAILURE, FailureClass.SCHEMA: ReasonCode.MALFORMED_OUTPUT,
+    FailureClass.MISSING_OUTPUT: ReasonCode.MISSING_OUTPUT, FailureClass.TOOL_POLICY: ReasonCode.POLICY_VETO}
 
 
 def reason_for_exception(exc: BaseException) -> ReasonCode:
@@ -204,7 +205,6 @@ class BudgetLedger:
         self.deadline_owner = self.limit_owner = self
         self.transferred_to: BudgetLedger | None = None
         self.reserve: _Reserve = _Reserve(threading.RLock() if parent is None else parent.reserve.lock)
-
     def __repr__(self) -> str:
         return f"BudgetLedger({self.owner!r}, deadline={self.deadline}, limit={self.limit}, charged={self.charged})"
 

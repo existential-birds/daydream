@@ -40,7 +40,7 @@ from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal
 from daydream.observability.config import ObservabilityConfig
 from daydream.observability.spans import trace_run
 from daydream.prompt_budget import prepare_sanctioned_inputs
-from daydream.retry import Closed, HalfOpen, Open, RetryPolicy
+from daydream.retry import Closed, FailureClass, HalfOpen, Open, RetryPolicy, classify_failure
 from daydream.review_budget import AttemptLifecycle, BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from tests.harness.backend import ScriptedBackend
@@ -476,21 +476,46 @@ async def test_concurrent_invocations_share_one_run_scoped_circuit(
         assert isinstance(run_context.outage_circuit.state(), Open)
         assert isinstance(RunContext(InteractionPolicy(interactive=False)).outage_circuit.state(), Closed)
         patch_retry_sleep(monkeypatch, fake_clock)
-        # Reviewers that never submit, each retried once, leave the circuit closed; the provider failures that
-        # follow one more unsubmitted turn still get the whole threshold of retries.
+        # Reviewers that never submit, each retried once with zero backoff, leave the circuit closed;
+        # the provider failures that follow one more unsubmitted turn still get the whole threshold of retries.
         unsubmitted = UnsubmittedTurn("no accepted submission")
+        decision = classify_failure(unsubmitted)
+        assert (decision.failure_class, decision.retries_allowed) == (FailureClass.MISSING_OUTPUT, True)
+        await _assert_unsubmitted_zero_backoff(tmp_path, monkeypatch, run_context, unsubmitted)
+        patch_retry_sleep(monkeypatch, fake_clock)
         policy = RetryPolicy(attempts=20, base_delay_s=0.0, max_delay_s=0.0)
-        for _ in range(RETRY_CIRCUIT_FAILURE_THRESHOLD):
-            silent = ScriptedBackend(events=[unsubmitted], model="mock-model", retry_policy=policy)
-            with pytest.raises(UnsubmittedTurn):
-                await run_agent(silent, tmp_path, "go", phase=DaydreamPhase.FIX)
-            assert (silent.call_count, type(run_context.outage_circuit.state())) == (2, Closed)
         flaky = ScriptedBackend(model="mock-model", retry_policy=policy, script=[
             [unsubmitted], *[[_RetryableBackendError("transient")]] * RETRY_CIRCUIT_FAILURE_THRESHOLD,
             [TextEvent(text="recovered")]])
         outcome = await run_agent(flaky, tmp_path, "go", phase=DaydreamPhase.FIX)
         output = outcome.output
     assert (output, flaky.call_count) == ("recovered", RETRY_CIRCUIT_FAILURE_THRESHOLD + 2)
+
+
+async def _assert_unsubmitted_zero_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_context: RunContext, unsubmitted: UnsubmittedTurn,
+) -> None:
+    zero_sleeps: list[float] = []
+
+    async def _spy_sleep(delay: float) -> None:
+        zero_sleeps.append(delay)
+
+    monkeypatch.setattr("daydream.agent_attempt.anyio.sleep", _spy_sleep)
+    unsub_policy = RetryPolicy(attempts=20, base_delay_s=5.0, max_delay_s=10.0)
+    unsub_recorder = make_recorder(tmp_path / "unsub")
+    for idx in range(RETRY_CIRCUIT_FAILURE_THRESHOLD):
+        silent = ScriptedBackend(events=[unsubmitted], model="mock-model", retry_policy=unsub_policy)
+        silent_budget = BudgetLedger("fix")
+        async with unsub_recorder if idx == 0 else contextlib.nullcontext():
+            with pytest.raises(UnsubmittedTurn):
+                await run_agent(silent, tmp_path, "go", phase=DaydreamPhase.FIX, budget=silent_budget)
+        assert silent_budget.stopped is not None
+        assert silent_budget.stopped.error is not None
+        assert (silent.call_count, type(run_context.outage_circuit.state()), silent_budget.stopped.code,
+                silent_budget.stopped.error["category"]) == (2, Closed, ReasonCode.MISSING_OUTPUT, "MISSING_OUTPUT")
+    assert zero_sleeps == []
+    assert not [e for e in read_trajectory(unsub_recorder.path)["extra"]["phase_events"]
+                if e["event"] == "retry_backoff"]
 
 
 async def test_a_granted_half_open_probe_is_never_counted_as_its_own_failed_probe(
@@ -679,6 +704,61 @@ async def test_host_conditions_suppress_retries_with_a_bounded_reason(
     assert stop is not None
     assert (stop.attempts, stop.code, stop.retry_suppressed) == (1, ReasonCode.BACKEND_FAILURE, cause)
     assert stop.to_dict()["retry_suppressed"] == cause
+
+
+async def test_retry_unsubmitted_false_raises_once_with_no_suppression_and_retains_transient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock,
+) -> None:
+    """Fast-route ``retry_unsubmitted=False`` fails out after 1 unsubmitted call while keeping transient retries."""
+    schema: dict[str, JsonValue] = {"type": "object"}
+    ledger = BudgetLedger("stage", deadline=fake_clock.monotonic_value + 60.0, limit=10, start_floor=1)
+    fast_binding = HostToolBinding(budget=ledger, accept=lambda payload: payload, retry_unsubmitted=False)
+    calls = 0
+
+    async def unsubmitted_stream(_cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent]:
+        nonlocal calls
+        calls += 1
+        host = request.host_tools
+        assert host is not None
+        host.configure_schema(schema)
+        async with host.attempt(HostToolEndpoint):
+            yield RequestEvent(prompt="review", controls=RequestControls("pi"), output_schema=schema)
+            raise UnsubmittedTurn("prose only")
+
+    with pytest.raises(UnsubmittedTurn):
+        await run_agent(_host_backend(monkeypatch, unsubmitted_stream, attempts=2), tmp_path, "review",
+                        phase=DaydreamPhase.REVIEW, budget=ledger, output_schema=schema,
+                        host_tools=fast_binding, review_system_instructions="Assignment")
+    stop = ledger.stopped
+    assert stop is not None
+    assert stop.error is not None
+    assert (calls, stop.attempts, stop.code, stop.retry_suppressed,
+            stop.error["category"], "retry_suppressed" in stop.to_dict()) == (
+        1, 1, ReasonCode.MISSING_OUTPUT, None, "MISSING_OUTPUT", False)
+    transient_ledger = BudgetLedger("stage", deadline=fake_clock.monotonic_value + 60.0, limit=10, start_floor=1)
+    transient_binding = HostToolBinding(budget=transient_ledger, accept=lambda payload: payload,
+                                        retry_unsubmitted=False)
+    transient_calls = 0
+
+    async def transient_then_ok(_cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent]:
+        nonlocal transient_calls
+        transient_calls += 1
+        host = request.host_tools
+        assert host is not None
+        host.configure_schema(schema)
+        async with host.attempt(HostToolEndpoint):
+            yield RequestEvent(prompt="review", controls=RequestControls("pi"), output_schema=schema)
+            if transient_calls == 1:
+                raise _RetryableBackendError("transient")
+            host.admit("sub", "structured_output", {"ok": True}, terminal=True)
+            host.submit("sub", {"ok": True})
+            host.native_settled = True
+            yield ResultEvent(structured_output={"ok": True}, continuation=None)
+
+    outcome = await run_agent(_host_backend(monkeypatch, transient_then_ok, attempts=2), tmp_path, "review",
+                            phase=DaydreamPhase.REVIEW, budget=transient_ledger, output_schema=schema,
+                            host_tools=transient_binding, review_system_instructions="Assignment")
+    assert (transient_calls, stop_of(outcome), outcome.output) == (2, None, {"ok": True})
 
 
 async def test_cancelling_one_codex_invocation_leaves_its_shared_backend_sibling_running(

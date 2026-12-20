@@ -762,7 +762,7 @@ async def test_committed_review_completes_through_native_codex_host_tools(
     assert [f["title"] for f in value["findings"]] == ["Zero divides the caller"]
     assert [outcome(e) for e in value["attempts"]] == [("discovery", True, None), ("challenge", True, None)]
     assert result.summary is not None
-    assert result.summary["retries"] == {"total": 1, "by_reason": {"TRANSPORT": 1}}
+    assert result.summary["retries"] == {"total": 1, "by_reason": {"MISSING_OUTPUT": 1}}
     assert {kind: (c["backend"], c["phase"]) for kind, c in value["settings"]["native_contexts"].items()} == {
         "discovery": ("codex", "review"), "challenge": ("codex", "arbiter")}
     assert root_trajectory(repo)["session_id"] == value["run_id"]
