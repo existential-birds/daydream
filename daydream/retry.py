@@ -35,6 +35,7 @@ class FailureClass(StrEnum):
     SERVER_ERROR = "SERVER_ERROR"
     TIMEOUT = "TIMEOUT"
     TRANSPORT = "TRANSPORT"
+    MISSING_OUTPUT = "MISSING_OUTPUT"
     AUTH_CONFIG = "AUTH_CONFIG"
     SCHEMA = "SCHEMA"
     TOOL_POLICY = "TOOL_POLICY"
@@ -45,6 +46,7 @@ class FailureClass(StrEnum):
 _TRANSIENT = {"RATE_LIMIT": FailureClass.RATE_LIMIT, "SERVER_ERROR": FailureClass.SERVER_ERROR,
               "TIMEOUT": FailureClass.TIMEOUT, "TRANSPORT": FailureClass.TRANSPORT,
               "STREAM_DROP": FailureClass.TRANSPORT, "STREAM_TRUNCATION": FailureClass.TRANSPORT}
+_RETRYABLE = frozenset({*_TRANSIENT.values(), FailureClass.MISSING_OUTPUT})
 # A bare "provider" is a generic noun in transient failures too ("provider rate limit").
 _PERMANENT_MESSAGE = re.compile(r"credential|api[ _-]?key|not configured|model not found|schema validation"
                                 r"|additionalproperties|not authenticated", re.IGNORECASE)
@@ -125,9 +127,9 @@ def _failure_class(exc: BaseException) -> FailureClass:
 
 
 def classify_failure(exc: BaseException) -> RetryDecision:
-    """Classify *exc*; only the transient classes may retry."""
+    """Classify *exc*; transient classes and missing output may retry."""
     failure_class = _failure_class(exc)
-    return RetryDecision(failure_class, failure_class in _TRANSIENT.values())
+    return RetryDecision(failure_class, failure_class in _RETRYABLE)
 
 
 def decode_retry_seconds(raw: object) -> float | None:

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict
 from pydantic import JsonValue, ValidationError
 
 from daydream.redaction import redact_structured_text
+from daydream.retry import FailureClass
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence, Set
@@ -74,7 +75,8 @@ class HostToolCallBudgetExceeded(HostToolFatal):
 
 class UnsubmittedTurn(Exception):
     """A completed native turn with nothing accepted or failed: one fresh attempt, then ``missing_output``."""
-    category = "STREAM_TRUNCATION"
+    failure_class = FailureClass.MISSING_OUTPUT
+    category = "MISSING_OUTPUT"
     max_retries = 1
     reason_code = "missing_output"
 
@@ -198,6 +200,7 @@ class BindingOptions(TypedDict, total=False):
     native_requirement: NativeCapacityRequirement | None
     protected_submission: bool
     validate: Callable[[], None] | None
+    retry_unsubmitted: bool
 
 
 def utf8_size(text: str) -> int:

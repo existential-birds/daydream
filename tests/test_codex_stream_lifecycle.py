@@ -236,7 +236,7 @@ async def test_host_tool_outcomes_require_acceptance_and_zero_exit(
         "settled": (accepted, True, True, True, None, [accepted], 1),
         "failed exit": (accepted, False, True, True, "PROCESS_EXIT", [], 1),
         # A callback after revocation changes nothing; the binding may open another attempt.
-        "revoked": (None, False, True, False, "STREAM_TRUNCATION", [None], 0),
+        "revoked": (None, False, True, False, "MISSING_OUTPUT", [None], 0),
         # Codex-owned starts after acceptance stay charged.
         "overrun": ({"final": {"ok": True, "shells": 2}}, False, True, True, "capacity_exhausted", [], 2),
         # Nothing was submitted or charged, and the endpoint's cleanup did not wait for the check.
