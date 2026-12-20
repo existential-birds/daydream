@@ -24,7 +24,7 @@ from daydream.diff_parser import diff_old_paths
 from daydream.first_message_context import preinlined_claim_blocks
 from daydream.host_tools import HostToolBinding, HostToolFatal
 from daydream.repository_paths import path_is_hard_denied
-from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
+from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord, reason_for_exception
 from daydream.review_precompiled import (
     PrecompiledContextBlock,
     VerifiedPrecompiledContext,
@@ -221,10 +221,15 @@ def is_one_shot_eligible(
     return False
 
 
+def _is_hard_fatal(fatal: HostToolFatal | None) -> bool:
+    return fatal is not None and (fatal.code in _HARD_FATAL_CODES or not fatal.preacceptance)
+
+
 def _hard_stop(stop: StopRecord | None, fatal: HostToolFatal | None, budget: BudgetLedger) -> StopRecord | None:
     if stop is not None and stop.code in _HARD_STOP_CODES:
         return stop
-    if fatal is not None and (fatal.code in _HARD_FATAL_CODES or not fatal.preacceptance):
+    if _is_hard_fatal(fatal):
+        assert fatal is not None
         return stop or budget.stopped or budget.fail(fatal)
     return None
 
@@ -355,8 +360,10 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
         review.close(attempt.attempt_id)
         review.finish(attempt.attempt_id, stop, settled=False, allocation=budget.limit, route="one_shot")
         raise
-    except Exception as exc:  # noqa: BLE001 -- preserve fatal host stops from pre-scope input check
-        stop = pre_agent_stop(budget, exc, entered=phase_entered)
+    except Exception as exc:  # noqa: BLE001 -- record stops only when fail-closed or post-phase
+        if (phase_entered or budget.stopped is not None
+                or reason_for_exception(exc) in _HARD_STOP_CODES or _is_hard_fatal(binding.fatal_error)):
+            stop = pre_agent_stop(budget, exc, entered=phase_entered)
     finally:
         escalation_reason = active_backend.take_escalation_reason(binding)
         if owned:

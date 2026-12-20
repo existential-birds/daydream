@@ -810,6 +810,20 @@ async def _assert_pre_agent_one_shot_cancel(
     from daydream.observability import spans as obs_spans  # noqa: PLC0415
 
     pre_traces: list[tuple[str, Mapping[str, object]]] = []
+    pre_budget = _budget()
+    with monkeypatch.context() as mp:
+        mp.setattr(obs_spans, "record_active_event", lambda name, attrs: pre_traces.append((name, dict(attrs))))
+        mp.setattr(review, "check", lambda: (_ for _ in ()).throw(RuntimeError("transient fs hiccup")))
+        (pre_exc_id,) = review.plan("discovery", [("caller.py",)])
+        pre_out = await run_one_shot_attempt(
+            cfg, review, review.attempts[pre_exc_id], instructions="Discover.", prompt="Check.",
+            budget=pre_budget, reserves={},
+        )
+        assert (pre_out.settled, pre_out.escalate, pre_out.reason, pre_out.stop) == (False, True, "other", None)
+        assert (pre_budget.stopped, pre_traces) == (None, [])
+        assert isinstance(review.log[-1], AttemptRecord)
+        assert (review.log[-1].route, review.log[-1].stop) == ("one_shot_escalated", None)
+
     with monkeypatch.context() as mp:
         mp.setattr(obs_spans, "record_active_event", lambda name, attrs: pre_traces.append((name, dict(attrs))))
         mp.setattr(review, "check", lambda: (_ for _ in ()).throw(asyncio.CancelledError()))
