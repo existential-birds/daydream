@@ -313,16 +313,19 @@ def committed_export_envelope_bytes(
     """Exact UTF-8 byte size of the committed ``findings.json`` envelope with ``findings=[]``."""
     version = _artifact_version(immutable=immutable_input is not None, has_rules=include_rule_id)
     prov = validate_immutable_input(immutable_input)["provenance"] if immutable_input is not None else None
-    repo, pr_number, head_sha = ((prov["repository"], prov["pr_number"], prov["head_sha"])
-                                 if prov is not None else ("o/r", 1, subject.head_sha))
-    terminal = (terminal_result if terminal_result is not None
-                else _worst_case_terminal_result(run_id, subject, target_count))
-    artifact: Artifact = {
+    worst_non_imm = prov is None and terminal_result is None
+    repo, pr_number, head_sha = (
+        (prov["repository"], prov["pr_number"], prov["head_sha"]) if prov is not None else
+        ("o" * 127 + "/" + "r" * 128, 999_999_999, subject.head_sha) if worst_non_imm else ("o/r", 1, subject.head_sha))
+    return len(_payload({
         "schema_version": version, "repo": repo, "pr_number": pr_number, "head_sha": head_sha,
-        "terminal_result": terminal, "run_info": f"Committed review {run_id}", "review_warnings": [],
+        "terminal_result": (_worst_case_terminal_result(run_id, subject, target_count)
+                            if terminal_result is None else terminal_result),
+        "run_info": "r" * 2048 if worst_non_imm else f"Committed review {run_id}",
+        "review_warnings": ([f"{n}: {', '.join(sorted(ReasonCode))}" for n in (
+            "challenge", "cross_assignment", "discovery")] if worst_non_imm else []),
         **({"immutable_input": immutable_input} if immutable_input is not None else {}), "findings": [],
-    }
-    return len(_payload(artifact))
+    }))
 
 
 def committed_finding_export_bytes(

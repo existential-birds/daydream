@@ -466,17 +466,37 @@ async def test_active_claims_export_capacity_allows_verdicts_and_reclaims_reject
     assert len(canonical_json(review.claims[u1].model_dump()).encode()) > c1_bytes  # verdicts excluded from export cap
 
 
+async def _assert_follow_up_recovery(tmp_path: Path) -> None:
+    recovered2 = _make_review(tmp_path / "recovered2")
+    (aid_1b,) = recovered2.plan("discovery", [("api.py", "caller.py")])
+    recovered2.close(aid_1b)
+    recovered2.finish(aid_1b, None, settled=False, allocation=10)
+    (aid_2,) = recovered2.plan("follow_up", [("api.py", "caller.py")])
+    budget = BudgetLedger("test", deadline=clock.monotonic() + 60, limit=10)
+    binding2, _ = recovered2.open(aid_2, budget=budget, reserves=None, incremental=False)
+    async with binding2.attempt(HostToolEndpoint):
+        _submit(binding2, {"targets": _reviewed("api.py", "caller.py"), "claims": []})
+    recovered2.close(aid_2)
+    recovered2.finish(aid_2, None, settled=True, allocation=10)
+    assert (unrecovered_discovery_attempt(recovered2), recovered2.unfinished()) == (False, False)
+    sealed_ok = seal(recovered2, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
+    assert (sealed_ok.terminal_result.analysis_state, sealed_ok.terminal_result.phases["discovery"].status) == (
+        "complete", "complete")
+
+
 async def test_unrecovered_discovery_attempt_seals_incomplete_and_preserves_recovery(tmp_path: Path) -> None:
     """An incremental discovery attempt that admits all targets then fails stays incomplete; follow-up recovers."""
     # Case 1: incremental discovery decides all reviewable targets via review_admit, then stops before acceptance.
     rev = _make_review(tmp_path / "unrecovered")
     async with _attempt(rev, "discovery", ("api.py", "caller.py"), incremental=True) as binding:
         _tool(binding, "review_admit", {"targets": _reviewed("api.py", "caller.py"), "claims": [_claim(rev)]})
-    # Simulate attempt stopping with stop!=None (both accepted=True and accepted=False before structured_output).
+    # Simulate attempt stopping with stop!=None and/or accepted=False before structured_output.
     rev.log[-1] = rev.log[-1].model_copy(
         update={"accepted": True, "stop": _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)})
     assert unrecovered_discovery_attempt(rev) is True
-    rev.log[-1] = rev.log[-1].model_copy(update={"accepted": False})
+    rev.log[-1] = rev.log[-1].model_copy(update={"accepted": False, "stop": None})
+    assert unrecovered_discovery_attempt(rev) is True
+    rev.log[-1] = rev.log[-1].model_copy(update={"stop": _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)})
     assert (unrecovered_discovery_attempt(rev), rev.unfinished()) == (True, True)
     # Challenge still settles the admitted claim, yet discovery and overall sealing stay incomplete.
     await _challenge(rev, [_verdict(rev.claims["run:claim:1"])])
@@ -505,22 +525,7 @@ async def test_unrecovered_discovery_attempt_seals_incomplete_and_preserves_reco
     sealed_fu = seal(recovered, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
     assert (sealed_fu.terminal_result.analysis_state, sealed_fu.terminal_result.phases["discovery"].status) == (
         "incomplete", "incomplete")
-
-    recovered2 = _make_review(tmp_path / "recovered2")
-    (aid_1b,) = recovered2.plan("discovery", [("api.py", "caller.py")])
-    recovered2.close(aid_1b)
-    recovered2.finish(aid_1b, None, settled=False, allocation=10)
-    (aid_2,) = recovered2.plan("follow_up", [("api.py", "caller.py")])
-    budget = BudgetLedger("test", deadline=clock.monotonic() + 60, limit=10)
-    binding2, _ = recovered2.open(aid_2, budget=budget, reserves=None, incremental=False)
-    async with binding2.attempt(HostToolEndpoint):
-        _submit(binding2, {"targets": _reviewed("api.py", "caller.py"), "claims": []})
-    recovered2.close(aid_2)
-    recovered2.finish(aid_2, None, settled=True, allocation=10)
-    assert (unrecovered_discovery_attempt(recovered2), recovered2.unfinished()) == (False, False)
-    sealed_ok = seal(recovered2, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
-    assert (sealed_ok.terminal_result.analysis_state, sealed_ok.terminal_result.phases["discovery"].status) == (
-        "complete", "complete")
+    await _assert_follow_up_recovery(tmp_path)
 
 
 async def test_unrecovered_challenge_attempt_seals_incomplete_and_preserves_recovery(tmp_path: Path) -> None:

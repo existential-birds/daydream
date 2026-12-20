@@ -660,7 +660,7 @@ async def _assert_async_validate_blocks_concurrent_start() -> None:
 
 
 async def _assert_protected_denial_limit() -> None:
-    """Past 32 denied non-terminal reads via _deny_protected, the 33rd fails closed as capacity_exhausted."""
+    """Past 32 denied starts (via _deny_protected or refunded protected admissions), the 33rd fails closed."""
     p_lim = BudgetLedger("committed:local", deadline=110.0, limit=4, start_floor=1)
     la, lb = p_lim.carve_pool("committed:discovery", 2, minimum=2) or []
     always_reject = HostToolBinding(budget=la, accept=lambda _v: (_ for _ in ()).throw(HostToolRejected("bad")),
@@ -672,14 +672,27 @@ async def _assert_protected_denial_limit() -> None:
             with pytest.raises(HostToolRejected) as denied_read:
                 always_reject.admit(f"denied-{idx}", "read", None)
             assert denied_read.value.code == "capacity_protected"
-        always_reject.admit("sub-once", NATIVE_SUBMIT, _RESULT, terminal=True)
-        with pytest.raises(HostToolRejected, match="bad"):
-            always_reject.submit("sub-once", _RESULT)
         with pytest.raises(HostToolCallBudgetExceeded) as over:
-            always_reject.admit("denied-over", "read", None)
-        assert (over.value.code, la.charged, lb.remaining_tool_calls) == ("capacity_exhausted", 1, 2)
+            always_reject.admit("denied-33rd", "read", None)
+        assert (over.value.code, always_reject.denied_starts, la.charged, lb.remaining_tool_calls) == (
+            "capacity_exhausted", policy.PROTECTED_DENIAL_LIMIT + 1, 1, 2)
     la.release()
     lb.release()
+
+    disallowed = HostToolBinding(
+        budget=BudgetLedger("perm", deadline=110.0, limit=1),
+        accept=lambda v: v, protected_submission=True, allowed_tools=frozenset(),
+    )
+    disallowed.configure_schema(_SCHEMA)
+    async with disallowed.attempt(HostToolEndpoint):
+        for idx in range(policy.PROTECTED_DENIAL_LIMIT):
+            with pytest.raises(HostToolRejected) as perm_err:
+                disallowed.admit(f"perm-{idx}", NATIVE_SUBMIT, _RESULT, terminal=True)
+            assert perm_err.value.code == "permission_denied"
+        with pytest.raises(HostToolCallBudgetExceeded) as perm_over:
+            disallowed.admit("perm-33rd", NATIVE_SUBMIT, _RESULT, terminal=True)
+        assert (perm_over.value.code, disallowed.denied_starts, disallowed.consecutive_submission_rejections) == (
+            "capacity_exhausted", policy.PROTECTED_DENIAL_LIMIT + 1, 0)
 
 
 async def test_http_parallel_batch_cannot_consume_the_protected_submission_start() -> None:

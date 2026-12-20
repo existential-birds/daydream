@@ -182,9 +182,10 @@ class HostToolBinding:
             if self.consecutive_submission_rejections >= CONSECUTIVE_SUBMISSION_REJECTION_LIMIT:
                 return self.fail(state.consecutive_rejection_fatal(CONSECUTIVE_SUBMISSION_REJECTION_LIMIT, rejection))
         if self.protected_submission and self._final_charged and self.budget.has_held_last_terminal:
-            self.denied_starts += 1
             self.budget.refund_held_terminal()
-            return rejection
+            self.rejections -= 1  # _deny_protected increments rejections alongside denied_starts
+            outcome = self._deny_protected(str(rejection))
+            return rejection if isinstance(outcome, HostToolRejected) else outcome
         if self._final_charged:
             self.budget.clear_held_terminal()
         if self.budget.remaining_tool_calls != 0:

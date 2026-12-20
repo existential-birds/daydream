@@ -40,12 +40,12 @@ from daydream.host_tool_state import HostToolRejected
 from daydream.host_tools import HostToolEndpoint
 from daydream.json_utils import canonical_json
 from daydream.repository_rules import validate_repository_rules
-from daydream.review_budget import BudgetLedger
+from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_diagram import UnavailableDiagram
 from daydream.review_engine import Review
 from daydream.review_enrichment_models import UnavailableChangeSummary, UnratedRisk, UnscoredConfidence
 from daydream.review_planning import seal
-from daydream.review_publish.models import PRInfo, ReviewFinding
+from daydream.review_publish.models import PRInfo, ReviewFinding, render_run_info
 from daydream.review_publish.placement import place_findings
 from daydream.review_result import TerminalResult, analyzed_subject
 from daydream.review_stage_inputs import StageInputs
@@ -334,6 +334,10 @@ async def _assert_export_fit_exactness(
             )
             if count >= 1:
                 assert (placements[0].kind, getattr(placements[0], "posted_line", None)) == ("inline", 5)
+                assert all(
+                    committed_finding_export_bytes(c, include_rule_id=include_rule_id)
+                    >= committed_finding_export_bytes(c, include_rule_id=include_rule_id, placement=p)
+                    for c, p in zip(subset, placements, strict=True))
             predicted = (
                 committed_export_envelope_bytes(
                     "r", subject, immutable_input=immutable, include_rule_id=include_rule_id,
@@ -343,11 +347,26 @@ async def _assert_export_fit_exactness(
                       for c, p in zip(subset, placements, strict=True))
             )
             assert len(out.read_bytes()) - predicted == 0
+            incomplete_tr = TerminalResult.model_validate(
+                terminal_result("incomplete", head_sha=head) | {
+                    "run_id": "r", "analyzed_revision": subject.model_dump(mode="json"),
+                    "reason_codes": [ReasonCode.HOST_WALL_BUDGET_EXHAUSTION],
+                    "cause": StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="discovery",
+                                        limit=120.0, spent=120.0, elapsed_s=120.0, lines=42).model_dump(mode="json"),
+                },
+                strict=False,
+            )
             default_env = committed_export_envelope_bytes(
                 "r", subject, immutable_input=immutable, include_rule_id=include_rule_id, target_count=2)
             assert default_env >= committed_export_envelope_bytes(
                 "r", subject, immutable_input=immutable, include_rule_id=include_rule_id,
-                terminal_result=sealed.terminal_result.model_dump(mode="json"))
+                terminal_result=incomplete_tr.model_dump(mode="json"))
+    non_imm = build_findings_artifact(
+        captured.git, PRInfo(42, head, base_sha, "", "", "org-name", "repo-name", ""), [],
+        Handoff(terminal_result("incomplete", head_sha=head), captured.diff, run_info=render_run_info(None)))
+    assert committed_export_envelope_bytes(
+        "r", analyzed_subject("committed", head, base_sha, diff_key), immutable_input=None, target_count=2,
+    ) >= len((json.dumps(non_imm, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
 
 
 async def _assert_over_512kib_review_export(
