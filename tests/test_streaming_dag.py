@@ -585,6 +585,36 @@ async def test_overlap_recovery_host_stop_on_exhausted_investigation_budget(tmp_
             ("follow_up", ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION)]
 
 
+async def test_dispatch_cross_expired_ledger_refuses_without_planning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock,
+) -> None:
+    """Pre-plan _dispatch_cross returns False on expired overlap and records HostStop on non-overlap."""
+    with _temp_review(tmp_path, "cross_exp", ["x0.py", "x1.py"]) as (rev, diff):
+        sched = _make_schedule(rev, diff, [("x0.py",), ("x1.py",)])
+        planned, gate_calls, orig_plan = list[str](), 0, rev.plan
+
+        def _spy_plan(kind: crm.AttemptKind, groups: Sequence[Sequence[str]] = ((),)) -> list[str]:
+            planned.append(kind)
+            return orig_plan(kind, groups)
+
+        async def _advancing_gate(*_a: object, **_kw: object) -> bool:
+            nonlocal gate_calls
+            gate_calls += 1
+            fake_clock.advance(60.0)
+            return False
+
+        monkeypatch.setattr(rev, "plan", _spy_plan)
+        monkeypatch.setattr(sched.system1, "cross_gate", _advancing_gate)
+        over_during = await sched._dispatch_cross([("x0.py",), ("x1.py",)], None, overlap=True)  # noqa: SLF001
+        over_already = await sched._dispatch_cross([("x0.py",), ("x1.py",)], None, overlap=True)  # noqa: SLF001
+        stops_after_overlap = [e for e in rev.log if isinstance(e, crm.HostStop)]
+        seq = await sched._dispatch_cross([("x0.py",), ("x1.py",)], None, overlap=False)  # noqa: SLF001
+        stops = [(e.kind, e.stop.code, e.stop.owner) for e in rev.log if isinstance(e, crm.HostStop)]
+        assert (over_during, over_already, seq, gate_calls, planned, stops_after_overlap, stops) == (
+            False, False, False, 1, [], [],
+            [("cross_assignment", ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:investigation")])
+
+
 async def test_unsupported_cancel_and_solo_capacity_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """UnsupportedHostedPolicy cancels siblings immediately; solo capacity stops retry once unsupplied."""
     with _temp_review(tmp_path, "unsup", ["a.py", "b.py"]) as (review, _):
