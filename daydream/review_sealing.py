@@ -167,13 +167,23 @@ def _cancelled_cause(review: Review) -> StopRecord | None:
 
 
 def _global_cause(review: Review, global_stops: list[StopRecord], *, cleanup: bool) -> StopRecord | None:
+    recorded_ids = {id(e.stop) for e in review.log if isinstance(e, crm.HostStop)}
     cleanup_ids = {id(e.stop) for e in review.log if isinstance(e, crm.HostStop) and e.kind == "cleanup"}
-    matched = [s for s in global_stops if (id(s) in cleanup_ids or s.owner == "cleanup") is cleanup]
+    matched = [s for s in global_stops
+               if id(s) in recorded_ids and (id(s) in cleanup_ids or s.owner == "cleanup") is cleanup]
     if cleanup or not matched:
         return matched[-1] if matched else None
     integrity_ids = {id(e.stop) for e in review.log if isinstance(e, crm.HostStop) and e.kind == "source_integrity"}
     integrity = [s for s in matched if id(s) in integrity_ids or s.owner == "source_integrity"]
     return integrity[-1] if integrity else matched[-1]
+
+
+def _phase_cause(review: Review, unrecovered_phase_stops: list[StopRecord]) -> StopRecord:
+    if budget := [s for s in unrecovered_phase_stops if s.code in BUDGET_REASON_CODES]:
+        host_ids = {id(e.stop) for e in review.log if isinstance(e, crm.HostStop)}
+        attempt_budget = [s for s in budget if id(s) not in host_ids]
+        return attempt_budget[-1] if attempt_budget else budget[-1]
+    return unrecovered_phase_stops[-1]
 
 
 def _select_cause(
@@ -186,8 +196,7 @@ def _select_cause(
     if global_cause := _global_cause(review, global_stops, cleanup=False):
         return global_cause
     if unrecovered_phase_stops:
-        budget = [s for s in unrecovered_phase_stops if s.code in BUDGET_REASON_CODES]
-        return budget[-1] if budget else unrecovered_phase_stops[-1]
+        return _phase_cause(review, unrecovered_phase_stops)
     return _global_cause(review, global_stops, cleanup=True)
 
 

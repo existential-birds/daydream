@@ -726,8 +726,9 @@ failures, and `challenge` also includes unrecovered upstream investigation stops
 `evidence_incomplete` marks unfinished work with no stop behind it. When the pipeline did not
 complete, `cause` is chosen by precedence rather than first-in-log: the latest `INTERRUPTION`
 stop (preferring `HostStop` over `AttemptRecord`) when cancelled; else `source_integrity` or
-the latest non-`cleanup` run-wide stop; else the latest budget stop or latest unrecovered phase
-stop; else teardown `cleanup`, or `null` if no unrecovered or run-wide stop explains the
+the latest recorded non-`cleanup` run-wide stop; else the latest budget stop (preferring
+exhausted attempt stops over refused-dispatch host stops) or latest unrecovered phase
+stop; else teardown `cleanup`, or `null` if no recorded or unrecovered stop explains the
 failure. Its code is always one of `reason_codes`, and run-wide stop codes remain in
 `reason_codes` even on `no_diff`. When the reason codes hold
 `host_tool_budget_exhaustion` or `host_wall_budget_exhaustion`, one sentence names the

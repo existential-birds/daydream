@@ -914,6 +914,22 @@ async def test_seal_picks_latest_wall_or_cancellation_stop_and_none_when_only_re
     assert (t_ro.pipeline_state, t_ro.cause, t_ro.reason_codes) == (
         "failed", None, [ReasonCode.EVIDENCE_INCOMPLETE])
 
+    # Exhausted challenge attempt stop beats a subsequent refused-dispatch HostStop on the root ledger.
+    spent_chal = _make_review(tmp_path / "spent_chal")
+    (uid_s,) = await _discover(spent_chal, _claim(spent_chal))
+    (chal_s,) = spent_chal.plan("challenge", claims=[{uid_s: 1}])
+    spent_chal.close(chal_s)
+    spent_chal.finish(chal_s, _stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "committed:challenge"),
+                      settled=False, allocation=None)
+    spent_chal.host_stop("challenge", _stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "committed"))
+    _assert_cause(_seal_terminal(spent_chal), ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="committed:challenge")
+
+    # Sealing a review with targets before any dispatch leaves cause=None (no synthetic investigation stop).
+    unstarted = _make_review(tmp_path / "unstarted")
+    t_unstarted = _seal_terminal(unstarted)
+    assert (t_unstarted.pipeline_state, t_unstarted.cause, t_unstarted.reason_codes) == (
+        "failed", None, [ReasonCode.COVERAGE_UNKNOWN, ReasonCode.EVIDENCE_INCOMPLETE])
+
 
 async def test_rendered_report_and_summary_present_every_disposition(review: Review) -> None:
     """The report shows findings, concerns, host decisions, unfinished work and an escaped change summary."""
