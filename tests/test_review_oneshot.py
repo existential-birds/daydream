@@ -50,6 +50,7 @@ from daydream.review_result import analyzed_subject
 from daydream.review_stage_inputs import StageInputs
 from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import commit, git, init_repo, seed_feature_branch, write_and_stage
+from tests.harness.trajectory import make_recorder, read_trajectory
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping
@@ -725,50 +726,9 @@ async def test_partial_submission_escalates_remaining_targets_only(tmp_path: Pat
     assert review.owners == {}
 
 
-async def test_hard_stops_cancellation_and_backend_guards_fail_closed(
-    tmp_path: Path, fake_clock: FakeClock
+async def _assert_tampered_one_shot_fails_closed(
+    review: Review, diff_path: Path, cfg: OneShotConfig,
 ) -> None:
-    review, diff_path = _make_review(tmp_path)
-    cfg = _config(httpx.MockTransport(lambda _req: _chat_response({"targets": [], "claims": []})))
-
-    (expired_id,) = review.plan("discovery", [("api.py",)])
-    expired_out = await run_one_shot_attempt(
-        cfg, review, review.attempts[expired_id],
-        instructions="Discover.", prompt="Check.", budget=_budget(wall_s=0.0), reserves={},
-    )
-    assert (expired_out.settled, expired_out.escalate) == (False, False)
-    assert expired_out.stop is not None
-    assert expired_out.stop.code == ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
-
-    # ReadTimeout right at the wall deadline fails closed as HOST_WALL_BUDGET_EXHAUSTION
-    (timeout_id,) = review.plan("discovery", [("api.py",)])
-
-    def deadline_timeout(req: httpx.Request) -> httpx.Response:
-        fake_clock.advance(10.0)
-        raise httpx.ReadTimeout("deadline hit", request=req)
-
-    timeout_out = await run_one_shot_attempt(
-        _config(httpx.MockTransport(deadline_timeout)),
-        review, review.attempts[timeout_id], instructions="Discover.", prompt="Check.",
-        budget=_budget(wall_s=5.0), reserves={},
-    )
-    assert (timeout_out.settled, timeout_out.escalate) == (False, False)
-    assert timeout_out.stop is not None
-    assert timeout_out.stop.code == ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
-
-    # Cancellation records INTERRUPTION and re-raises
-    (cancel_id,) = review.plan("discovery", [("caller.py",)])
-    with pytest.raises(asyncio.CancelledError):
-        await run_one_shot_attempt(
-            _config(httpx.MockTransport(lambda _req: (_ for _ in ()).throw(asyncio.CancelledError()))),
-            review, review.attempts[cancel_id], instructions="Discover.", prompt="Check.",
-            budget=_budget(), reserves={},
-        )
-    assert isinstance(review.log[-1], AttemptRecord)
-    assert review.log[-1].stop is not None
-    assert review.log[-1].stop.code == ReasonCode.INTERRUPTION
-
-    # Mid-flight and pre-dispatch captured-source drift fail closed with input_unavailable
     for tamper in (True, False):
         (drift_id,) = review.plan("discovery", [("api.py",)])
         if tamper:
@@ -788,6 +748,68 @@ async def test_hard_stops_cancellation_and_backend_guards_fail_closed(
         assert binding is not None
         assert binding.fatal_error is not None
         assert binding.fatal_error.code == "input_unavailable"
+
+
+async def test_hard_stops_cancellation_and_backend_guards_fail_closed(
+    tmp_path: Path, fake_clock: FakeClock
+) -> None:
+    review, diff_path = _make_review(tmp_path)
+    cfg = _config(httpx.MockTransport(lambda _req: _chat_response({"targets": [], "claims": []})))
+    rec = make_recorder(tmp_path / "rec_oneshot_guards")
+    async with rec:
+        (expired_id,) = review.plan("discovery", [("api.py",)])
+        expired_out = await run_one_shot_attempt(
+            cfg, review, review.attempts[expired_id],
+            instructions="Discover.", prompt="Check.", budget=_budget(wall_s=0.0), reserves={},
+        )
+        assert (expired_out.settled, expired_out.escalate) == (False, False)
+        assert expired_out.stop is not None
+        assert expired_out.stop.code == ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
+
+        (tool_id,) = review.plan("discovery", [("api.py",)])
+        tool_out = await run_one_shot_attempt(
+            cfg, review, review.attempts[tool_id],
+            instructions="Discover.", prompt="Check.", budget=_budget(limit=0), reserves={},
+        )
+        assert (tool_out.settled, tool_out.escalate) == (False, False)
+        assert tool_out.stop is not None
+        assert tool_out.stop.code == ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION
+
+        (timeout_id,) = review.plan("discovery", [("api.py",)])
+
+        def deadline_timeout(req: httpx.Request) -> httpx.Response:
+            fake_clock.advance(10.0)
+            raise httpx.ReadTimeout("deadline hit", request=req)
+
+        timeout_out = await run_one_shot_attempt(
+            _config(httpx.MockTransport(deadline_timeout)),
+            review, review.attempts[timeout_id], instructions="Discover.", prompt="Check.",
+            budget=_budget(wall_s=5.0), reserves={},
+        )
+        assert (timeout_out.settled, timeout_out.escalate) == (False, False)
+        assert timeout_out.stop is not None
+        assert timeout_out.stop.code == ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
+
+        (cancel_id,) = review.plan("discovery", [("caller.py",)])
+        with pytest.raises(asyncio.CancelledError):
+            await run_one_shot_attempt(
+                _config(httpx.MockTransport(lambda _req: (_ for _ in ()).throw(asyncio.CancelledError()))),
+                review, review.attempts[cancel_id], instructions="Discover.", prompt="Check.",
+                budget=_budget(), reserves={},
+            )
+        assert isinstance(review.log[-1], AttemptRecord)
+        assert review.log[-1].stop is not None
+        assert review.log[-1].stop.code == ReasonCode.INTERRUPTION
+        await _assert_tampered_one_shot_fails_closed(review, diff_path, cfg)
+    ends = [(ev["status"], ev["reason_code"])
+            for ev in read_trajectory(rec.path)["extra"]["phase_events"] if ev["event"] == "phase_end"]
+    assert ends == [
+        ("timed_out", "timed_out"),
+        ("failed", "domain_failure"),
+        ("timed_out", "timed_out"),
+        ("cancelled", "cancelled"),
+        ("failed", "domain_failure"),
+    ]
     await _assert_post_accept_fatal_fails_closed(tmp_path)
 
 
@@ -1318,13 +1340,17 @@ async def test_followup_deadline_expiry_between_turns_fails_closed(
 
     cfg = _config(httpx.MockTransport(handler))
     backend = OneShotHttpBackend(cfg, context_resolver=resolver)
+    rec = make_recorder(tmp_path / "rec_deadline_expired")
     try:
-        outcome = await run_one_shot_attempt(
-            cfg, review, review.attempts[attempt_id], instructions="Discover.", prompt="Check.",
-            budget=_budget(wall_s=60.0), reserves={}, backend=backend,
-        )
+        async with rec:
+            outcome = await run_one_shot_attempt(
+                cfg, review, review.attempts[attempt_id], instructions="Discover.", prompt="Check.",
+                budget=_budget(wall_s=60.0), reserves={}, backend=backend,
+            )
     finally:
         await backend.cancel()
+    ends = [ev for ev in read_trajectory(rec.path)["extra"]["phase_events"] if ev["event"] == "phase_end"]
+    assert [(ev["status"], ev["reason_code"]) for ev in ends] == [("timed_out", "timed_out")]
     assert resolver_calls == []
     assert (outcome.settled, outcome.escalate, outcome.reason) == (
         False, False, "host_wall_budget_exhaustion")

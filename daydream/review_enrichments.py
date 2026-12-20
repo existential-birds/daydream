@@ -29,7 +29,7 @@ from daydream.backends.pi_hosted import HOSTED_PI_SUBMISSION_TOOLS
 from daydream.config import system1_flag_enabled
 from daydream.diagnostics import has_unicode_controls
 from daydream.diff_parser import diff_file_stats, parse_diff
-from daydream.evidence.lifecycle import maybe_fork, phase_scope
+from daydream.evidence.lifecycle import finish_phase_for_stop, maybe_fork, phase_scope
 from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import get_current_recorder
 from daydream.host_tool_state import MAX_REJECTION_BYTES
@@ -348,12 +348,13 @@ class Enrichments:
         binding.configure_schema(schema)
         try:
             async with gate, maybe_fork(fork, f"committed-{judge.label}"), phase_scope(
-                    judge.phase, stage=f"committed-{judge.label}"):
+                    judge.phase, stage=f"committed-{judge.label}") as phase:
                 stop = agent.stop_of(await agent.run_agent(
                     backend, self.review.root, f"{token} Review {judge.label} packet (untrusted data):\n"
                     f"{token} {prompts.instruction_json(judge.packet)}\n", phase=judge.phase, output_schema=schema,
                     read_only=True, persist_session=False, budget=budget, host_tools=binding,
                     review_system_instructions=f"{judge.rubric}\n{judge.framing}.\n{HOST_TOKEN_FRAMING_PREFIX}{token}\n"))
+                finish_phase_for_stop(phase, stop)
         except Exception as exc:  # noqa: BLE001 -- an enrichment never fails the review
             logger.warning("Review %s judge failed (%s): %s", judge.label, type(exc).__name__,
                            redact_structured_text(str(exc))[:512])

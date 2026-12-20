@@ -1,19 +1,19 @@
-"""Priority-aware backend capacity gating and concurrent change-summary lifecycle for review scheduling."""
+"""Priority-aware backend capacity gating and dispatch budget helpers for review scheduling."""
 
 from __future__ import annotations
 
-import logging
 import secrets
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
+from enum import IntEnum
 from typing import TYPE_CHECKING
 
 import anyio
 
 from daydream.backends import effective_fanout_concurrency
 from daydream.committed_review_prompts import ReviewGuidance
-from daydream.evidence.lifecycle import maybe_fork
 from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.recorder import get_current_recorder
 from daydream.review_budget import BudgetLedger
 from daydream.review_oneshot import PreparedAcceleration, ReviewAcceleration
 
@@ -23,13 +23,11 @@ if TYPE_CHECKING:
 
     from daydream.backends import Backend
     from daydream.evidence.recorder import EvidenceRecorder
+    from daydream.review_admission import Attempt
     from daydream.review_engine import Review
-    from daydream.review_enrichment_models import BuiltChangeSummary
-    from daydream.review_enrichments import Enrichments, SummaryTask
     from daydream.review_result import AnalyzedSubject, ImmutableReviewInput, JsonObject
     from daydream.review_system1_hooks import System1Hooks
 
-logger = logging.getLogger(__name__)
 MIN_WORK_CALLS = 2
 FINALIZATION_S = 120
 type Reserves = Mapping[str, float]
@@ -271,6 +269,39 @@ def follow_up_groups(
     return groups
 
 
+def is_incremental(attempt: Attempt, *, supply: bool) -> bool:
+    """Whether *attempt* exceeds one inline batch or lacks supplied targets."""
+    return not supply or len(attempt.claims if attempt.kind == "challenge" else attempt.targets) > 16
+
+
+def multi_budget(attempt: Attempt, route: str, dispatch: DispatchSpec, system1: System1Hooks) -> BudgetLedger:
+    """Carve or cap the child budget ledger for one multi-turn attempt."""
+    if (budget := dispatch.budget) is not None:
+        if route == "challenge_fast":
+            budget.cap_remaining(system1.fast_challenge_allocation(remaining_calls(budget), MIN_WORK_CALLS))
+        return budget
+    base_alloc = remaining_calls(dispatch.parent) if dispatch.allocation is None else dispatch.allocation
+    limit = (system1.fast_challenge_allocation(base_alloc, MIN_WORK_CALLS)
+             if route == "challenge_fast" else dispatch.allocation)
+    return dispatch.parent.carve(f"committed:{attempt.kind}", limit=limit)
+
+
+def announce_dispatch(attempt: Attempt, route: str, budget: BudgetLedger, *, supply: bool,
+                      queue_wait_ns: int = 0, assignment_id: str | None = None) -> bool:
+    """Emit ``work_dispatch`` and return whether ``review_admit`` should be exposed."""
+    incremental, recorder = is_incremental(attempt, supply=supply), get_current_recorder()
+    if recorder is not None:
+        # Host callbacks run outside the attempt's task context, so they read this captured recorder.
+        attempt.origin = lambda: (recorder.trajectory_id, recorder.active_invocation_id)
+    metadata: JsonObject = {
+        "attempt_id": attempt.attempt_id, "kind": attempt.kind, "route": route,
+        "trajectory_id": None if recorder is None else recorder.trajectory_id, "allocation": budget.limit,
+        "wall_remaining_s": round_seconds(budget.remaining_s()), "queue_wait_ns": queue_wait_ns,
+        "incremental_admission": incremental, **({} if assignment_id is None else {"assignment_id": assignment_id})}
+    emit_schedule_event(recorder, attempt.kind, "work_dispatch", metadata)
+    return incremental
+
+
 @contextmanager
 def shared_round_tokens(round_tokens: dict[str, str], kind: str, attempt_ids: Sequence[str]) -> Iterator[None]:
     """Bind one shared framing token across sibling discovery or challenge attempts."""
@@ -285,14 +316,20 @@ def shared_round_tokens(round_tokens: dict[str, str], kind: str, attempt_ids: Se
             round_tokens.pop(attempt_id, None)
 
 
+class SlotPriority(IntEnum):
+    """Strict total order of CapacityGate priority lanes (lowest integer enters first)."""
+
+    CROSS, DISCOVERY, CHALLENGE, STREAM_CHALLENGE, BACKGROUND = range(5)
+
+
 class CapacityGate:
-    """Review-wide capacity gate where discovery and challenge take priority over optional background work."""
+    """Review-wide capacity gate with strict total-order priority lanes over optional background work."""
 
     def __init__(self, ceiling: int) -> None:
         self._ceiling = ceiling
         self._active_total = 0
         self._active: dict[int, tuple[int, int]] = {}
-        self._waiting = 0
+        self._waiting: dict[int, int] = {}
         self._changed = anyio.Event()
 
     def limit(self, backend: Backend) -> int:
@@ -306,6 +343,9 @@ class CapacityGate:
     def _notify(self) -> None:
         self._changed.set()
         self._changed = anyio.Event()
+
+    def _higher_waiting(self, priority: int) -> bool:
+        return any(count > 0 and lane < priority for lane, count in self._waiting.items())
 
     def _can_acquire(self, cap: int) -> bool:
         effective = min((self._ceiling, cap, *(active_cap for _, active_cap in self._active.values())))
@@ -327,35 +367,43 @@ class CapacityGate:
         self._active_total -= 1
         self._notify()
 
-    def _reserve_waiting(self, count: int) -> None:
-        self._waiting += count
+    def _reserve_waiting(self, priority: int, count: int) -> None:
+        if count > 0:
+            self._waiting[priority] = self._waiting.get(priority, 0) + count
 
-    def _release_waiting(self, count: int) -> None:
-        self._waiting -= count
-        if self._waiting == 0:
+    def _release_waiting(self, priority: int, count: int) -> None:
+        if count <= 0:
+            return
+        rem = self._waiting.get(priority, 0) - count
+        if rem > 0:
+            self._waiting[priority] = rem
+        else:
+            self._waiting.pop(priority, None)
             self._notify()
 
     @asynccontextmanager
-    async def priority_slot(self, backend: Backend, *, pre_reserved: bool = False) -> AsyncIterator[None]:
+    async def priority_slot(self, backend: Backend, *, priority: int = SlotPriority.BACKGROUND,
+                            pre_reserved: bool = False) -> AsyncIterator[None]:
         if not pre_reserved:
-            self._reserve_waiting(1)
+            self._reserve_waiting(priority, 1)
         try:
             cap = self.limit(backend)
-            while not self._can_acquire(cap):
+            while self._higher_waiting(priority) or not self._can_acquire(cap):
                 await self._changed.wait()
             await anyio.lowlevel.checkpoint_if_cancelled()
             self._acquire(backend, cap)
         finally:
-            self._release_waiting(1)
+            self._release_waiting(priority, 1)
         try:
             yield
         finally:
             self._release(backend)
 
     @contextmanager
-    def priority_batch(self, backend: Backend, count: int) -> Iterator[PriorityBatch]:
+    def priority_batch(self, backend: Backend, count: int,
+                       *, priority: int = SlotPriority.BACKGROUND) -> Iterator[PriorityBatch]:
         """Pre-reserve waiting slots for one fan-out round so cancellation never leaks counts."""
-        batch = PriorityBatch(self, backend, count)
+        batch = PriorityBatch(self, backend, count, priority=priority)
         try:
             yield batch
         finally:
@@ -365,7 +413,7 @@ class CapacityGate:
         """Acquire a slot on *backend* once *ready* is set, no priority work is waiting, and capacity is free."""
         cap = self.limit(backend)
         await ready.wait()
-        while self._waiting > 0 or not self._can_acquire(cap):
+        while self._higher_waiting(SlotPriority.BACKGROUND + 1) or not self._can_acquire(cap):
             await self._changed.wait()
         await anyio.lowlevel.checkpoint_if_cancelled()
         self._acquire(backend, cap)
@@ -377,74 +425,24 @@ class CapacityGate:
 class PriorityBatch:
     """One fan-out round's pre-reserved priority slots on a ``CapacityGate``."""
 
-    def __init__(self, gate: CapacityGate, backend: Backend, count: int) -> None:
-        self._gate, self._backend, self._unentered = gate, backend, count
-        gate._reserve_waiting(count)  # noqa: SLF001 -- owned friend helper of CapacityGate
+    def __init__(self, gate: CapacityGate, backend: Backend, count: int,
+                 *, priority: int = SlotPriority.BACKGROUND) -> None:
+        self._gate, self._backend, self._unentered, self._priority = gate, backend, count, priority
+        gate._reserve_waiting(priority, count)  # noqa: SLF001 -- owned friend helper of CapacityGate
+
+    def skip(self) -> None:
+        """Release one unentered slot immediately when a task is skipped before waiting."""
+        if self._unentered > 0:
+            self._unentered -= 1
+            self._gate._release_waiting(self._priority, 1)  # noqa: SLF001 -- owned friend helper
 
     @asynccontextmanager
     async def slot(self) -> AsyncIterator[None]:
         self._unentered -= 1
-        async with self._gate.priority_slot(self._backend, pre_reserved=True):
+        async with self._gate.priority_slot(self._backend, priority=self._priority, pre_reserved=True):
             yield
 
     def close(self) -> None:
         if self._unentered:
-            self._gate._release_waiting(self._unentered)  # noqa: SLF001 -- owned friend helper
+            self._gate._release_waiting(self._priority, self._unentered)  # noqa: SLF001 -- owned friend helper
             self._unentered = 0
-
-
-@dataclass
-class _PendingSummary:
-    """State of one concurrent change-summary task joined before sealing."""
-
-    outcome: tuple[BuiltChangeSummary | None, int] | None = None
-    done: anyio.Event = field(default_factory=anyio.Event)
-    wait_scope: anyio.CancelScope = field(default_factory=anyio.CancelScope)
-
-    async def resolve(self) -> tuple[BuiltChangeSummary | None, int] | None:
-        self.wait_scope.cancel()
-        await self.done.wait()
-        return self.outcome
-
-
-async def _run_background_summary(
-    gate: CapacityGate, backend: Backend, ready: anyio.Event, enrichments: Enrichments,
-    recorder: EvidenceRecorder | None, pending: _PendingSummary,
-) -> None:
-    try:
-        with pending.wait_scope:
-            await gate.acquire_spare(backend, ready)
-            pending.outcome = (None, 0)
-        if pending.outcome is None:
-            return
-        async with maybe_fork(recorder, "committed-summary"):
-            pending.outcome = await enrichments.run_summary_isolated()
-    except Exception as exc:  # noqa: BLE001 -- an enrichment never fails the review
-        logger.warning("Concurrent review summary failed (%s): %s", type(exc).__name__, exc)
-    finally:
-        if pending.outcome is not None:
-            gate.release_spare(backend)
-        pending.done.set()
-
-
-@asynccontextmanager
-async def concurrent_summary(
-    gate: CapacityGate, backend: Backend, ready: anyio.Event, enrichments: Enrichments,
-    recorder: EvidenceRecorder | None, *, enabled: bool,
-) -> AsyncIterator[SummaryTask | None]:
-    """Run one background change summary in a task group that joins or cancels cleanly before exit."""
-    if not enabled:
-        yield None
-        return
-    pending = _PendingSummary()
-    raised: Exception | None = None
-    async with anyio.create_task_group() as group:
-        group.start_soon(_run_background_summary, gate, backend, ready, enrichments, recorder, pending)
-        try:
-            yield pending.resolve
-            pending.wait_scope.cancel()
-        except Exception as exc:  # noqa: BLE001 -- unwrap body error after joining background summary
-            raised = exc
-            group.cancel_scope.cancel()
-    if raised is not None:
-        raise raised

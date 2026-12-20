@@ -6,8 +6,10 @@ micro-challenges and relying on ``Review.owners`` so no ``(uid, rev)`` is ever d
 """
 from __future__ import annotations
 
+import logging
 import secrets
-from dataclasses import dataclass
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -15,23 +17,28 @@ import anyio
 
 from daydream import review_capacity as cap
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
+from daydream.evidence.lifecycle import maybe_fork
 from daydream.json_utils import canonical_json
 from daydream.prompt_budget import truncate_utf8_to_budget
+from daydream.review_budget import ReasonCode
 from daydream.review_capacity import FINALIZATION_S, MIN_WORK_CALLS, DispatchSpec
 from daydream.review_engine import LARGEST_TOOL_RESULT_BYTES
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
 
     from daydream.backends import Backend
     from daydream.committed_review_model import Claim, Settings
     from daydream.evidence.recorder import EvidenceRecorder
-    from daydream.review_budget import BudgetLedger
+    from daydream.review_budget import BudgetLedger, StopRecord
     from daydream.review_engine import Review
+    from daydream.review_enrichment_models import BuiltChangeSummary
+    from daydream.review_enrichments import Enrichments, SummaryTask
     from daydream.review_system1_hooks import System1Hooks
     from daydream.system1_triage import CoupledBatchPair
 
+logger = logging.getLogger(__name__)
 MICRO_CHALLENGE_MAX_CLAIMS, STREAM_CHALLENGE_CALL_CAP = 3, 12
 
 type SlotDispatch = Callable[[AbstractAsyncContextManager[None], str, DispatchSpec, str], Awaitable[None]]
@@ -220,6 +227,38 @@ async def run_with_overlapping_cross(
     return started
 
 
+def recovery_groups(
+    review: Review, system1: System1Hooks, unsupplied: set[str],
+) -> list[tuple[list[str], bool]]:
+    """Collect follow-up batches and solo capacity-stopped targets for overlap recovery."""
+    latest = {t: a for a in review.attempts.values() if a.attempt_id in review.closed_attempts
+              and a.kind in {"discovery", "follow_up"} for t in a.targets}
+    cap_solo = {t for t, a in latest.items() if len(a.targets) == 1 and cap.capacity_stopped(review, a.attempt_id)}
+    left = [t for t in review.undecided() if not (t in unsupplied and t in cap_solo)]
+    sup = system1.order_batches(review.inputs.batches([t for t in left if t not in cap_solo], system1.import_graph),
+                                review)
+    return [*((batch, True) for batch in sup),
+            *(([t], False) for t in system1.order([t for t in left if t in cap_solo], review))]
+
+
+def diff_by_file(review: Review) -> dict[str, str]:
+    """Aggregate captured target diffs by file path."""
+    by_file: dict[str, str] = {}
+    for target in review.inputs.targets:
+        by_file[target.file] = by_file.get(target.file, "") + review.inputs.diffs[target.target_id]
+    return by_file
+
+
+def settle_attempt(review: Review, attempt_id: str, budget: BudgetLedger, stop: StopRecord | None, *,
+                   settled: bool, route: str | None) -> None:
+    """Close authority before recording; unsettled or uncleaned native work is a backend failure."""
+    review.close(attempt_id)
+    binding = review.attempts[attempt_id].binding
+    if stop is None and not (settled and binding is not None and binding.cleanup_complete):
+        stop = budget.stop(ReasonCode.BACKEND_FAILURE)
+    review.finish(attempt_id, stop, settled=settled, allocation=budget.limit, route=route)
+
+
 @dataclass(frozen=True)
 class PumpContext:
     """Immutable collaborators for one review's streaming challenge pump."""
@@ -262,14 +301,19 @@ class StreamingChallengePump:
         return cap.uncommitted_calls(self._ctx.budget, self._active.values())
 
     def _budget_open(self) -> bool:
-        return not self.unsupported and not self._ctx.budget.expired() and self._uncommitted_calls() >= MIN_WORK_CALLS
+        ctx = self._ctx
+        return (not self.unsupported and not ctx.budget.expired()
+                and len(self._active) < ctx.gate.limit(ctx.backend)
+                and self._uncommitted_calls() >= MIN_WORK_CALLS)
 
     async def _run_worker(self, attempt_id: str, worker_budget: BudgetLedger) -> None:
         ctx = self._ctx
         spec = DispatchSpec(ctx.budget, {"finalization_s": FINALIZATION_S}, budget=worker_budget)
         try:
             await _run_guarded(
-                lambda: self._dispatch(ctx.gate.priority_slot(ctx.backend), attempt_id, spec, self.token),
+                lambda: self._dispatch(
+                    ctx.gate.priority_slot(ctx.backend, priority=cap.SlotPriority.STREAM_CHALLENGE),
+                    attempt_id, spec, self.token),
                 self.unsupported)
         finally:
             self._active.pop(id(worker_budget), None)
@@ -289,7 +333,8 @@ class StreamingChallengePump:
         chunks = chunk_challenge_claims(
             ctx.review, ctx.batches, ctx.system1, has_fast=ctx.has_fast, allowed_pairs=ready)
         uncommitted = self._uncommitted_calls()
-        slots = uncommitted // MIN_WORK_CALLS
+        free_workers = max(0, ctx.gate.limit(ctx.backend) - len(self._active))
+        slots = min(free_workers, uncommitted // MIN_WORK_CALLS)
         if not chunks or self.unsupported or ctx.budget.expired() or slots < 1:
             return
         capped = chunks[:slots]
@@ -338,3 +383,60 @@ async def run_streaming_stage(
         review.on_decisions_admitted = None
     if unsupported:
         raise unsupported[0]
+
+
+@dataclass
+class _PendingSummary:
+    """State of one concurrent change-summary task joined before sealing."""
+
+    outcome: tuple[BuiltChangeSummary | None, int] | None = None
+    done: anyio.Event = field(default_factory=anyio.Event)
+    wait_scope: anyio.CancelScope = field(default_factory=anyio.CancelScope)
+
+    async def resolve(self) -> tuple[BuiltChangeSummary | None, int] | None:
+        self.wait_scope.cancel()
+        await self.done.wait()
+        return self.outcome
+
+
+async def _run_background_summary(
+    gate: cap.CapacityGate, backend: Backend, ready: anyio.Event, enrichments: Enrichments,
+    recorder: EvidenceRecorder | None, pending: _PendingSummary,
+) -> None:
+    try:
+        with pending.wait_scope:
+            await gate.acquire_spare(backend, ready)
+            pending.outcome = (None, 0)
+        if pending.outcome is None:
+            return
+        async with maybe_fork(recorder, "committed-summary"):
+            pending.outcome = await enrichments.run_summary_isolated()
+    except Exception as exc:  # noqa: BLE001 -- an enrichment never fails the review
+        logger.warning("Concurrent review summary failed (%s): %s", type(exc).__name__, exc)
+    finally:
+        if pending.outcome is not None:
+            gate.release_spare(backend)
+        pending.done.set()
+
+
+@asynccontextmanager
+async def concurrent_summary(
+    gate: cap.CapacityGate, backend: Backend, ready: anyio.Event, enrichments: Enrichments,
+    recorder: EvidenceRecorder | None, *, enabled: bool,
+) -> AsyncIterator[SummaryTask | None]:
+    """Run one background change summary in a task group that joins or cancels cleanly before exit."""
+    if not enabled:
+        yield None
+        return
+    pending = _PendingSummary()
+    raised: Exception | None = None
+    async with anyio.create_task_group() as group:
+        group.start_soon(_run_background_summary, gate, backend, ready, enrichments, recorder, pending)
+        try:
+            yield pending.resolve
+            pending.wait_scope.cancel()
+        except Exception as exc:  # noqa: BLE001 -- unwrap body error after joining background summary
+            raised = exc
+            group.cancel_scope.cancel()
+    if raised is not None:
+        raise raised

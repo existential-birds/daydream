@@ -31,12 +31,15 @@ from daydream.evidence.models import (
 from daydream.evidence.recorder import EvidenceRecorder, get_current_recorder
 from daydream.json_utils import canonical_json
 from daydream.redaction import redact, redact_structured_text
+from daydream.review_budget import ReasonCode
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence
     from pathlib import Path
 
     from pydantic import JsonValue
+
+    from daydream.review_budget import StopRecord
 
 _console = ui.create_console()
 #: Records a named event with attributes on the active span; bound by the tracing session.
@@ -99,6 +102,16 @@ class PhaseScopeHandle(_Terminal):
 
     scope_id: str = ""
     stop_reason: str = "completed"
+
+
+def finish_phase_for_stop(phase: PhaseScopeHandle, stop: StopRecord | None) -> None:
+    """Record terminal phase status inside ``phase_scope`` when an unraised stop ended the attempt."""
+    if stop is None:
+        return
+    if stop.code == ReasonCode.HOST_WALL_BUDGET_EXHAUSTION:
+        phase.finish(LifecycleStatus.TIMED_OUT, LifecycleReasonCode.TIMED_OUT)
+    else:
+        phase.finish(LifecycleStatus.FAILED, LifecycleReasonCode.DOMAIN_FAILURE)
 
 
 @asynccontextmanager

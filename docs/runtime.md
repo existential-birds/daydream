@@ -576,8 +576,12 @@ production batch starts at `t=0`. Otherwise one discovery attempt holds every ta
 only host-decided targets plans no attempt. No setting selects another rule; a profile
 that still sets `[pipeline] assignment_policy` is refused before any review work. Split
 attempts, streaming micro-challenges, and optional background enrichments share one review-wide `CapacityGate` bounded by
-`effective_fanout_concurrency(10, backend)` across active backends so priority work always
-precedes background work and aggregate concurrency stays within the active fan-out envelope
+`effective_fanout_concurrency(10, backend)` across active backends with strict total-order priority lanes
+(`SlotPriority`: `CROSS` < `DISCOVERY` < `CHALLENGE` < `STREAM_CHALLENGE` < `BACKGROUND` < spare background summaries;
+unentered `PriorityBatch` reservations block only strictly lower lanes and skipped/expired tasks release their
+reservation immediately, while expired ledgers are refused before one-shot setup, prompt composition, or `run_agent`
+without mutating shared parent stop state and `phase_scope` records `timed_out`/`failed` on stops) so priority work
+always precedes lower-priority work and aggregate concurrency stays within the active fan-out envelope
 (by default ten at a time on Pi, eight on Claude and Codex and two on Antigravity;
 `DAYDREAM_FANOUT_CONCURRENCY` sets a hint up to ten), each in a forked trajectory.
 `settings.assignment_policy` records `name` (`broad`), `decomposed`,
@@ -698,8 +702,9 @@ line, disposition, without their text) with `claims_omitted` counting the rest; 
 more. With one broad assignment the `cross_assignment` phase is a recorded host no-op.
 
 Streaming micro-challenges ([`review_streaming.py`](../daydream/review_streaming.py)) run
-concurrently with investigation on the shared `CapacityGate` and the isolated challenge reserve
-(`T' - I`): as soon as discovery admits unresolved revision-1 claims, the host dispatches
+concurrently with investigation on the shared `CapacityGate` (`STREAM_CHALLENGE` lane, bounding active streaming
+workers to `gate.limit(backend)` so `Review.owners` and budgets are never pinned ahead of required work) and the
+isolated challenge reserve (`T' - I`): as soon as discovery admits unresolved revision-1 claims, the host dispatches
 fresh-context micro-challenges of 1–3 claims (bucketed by batch, keeping System 1 duplicate
 clusters together and sharing one round-1 framing token) while enforcing strict `uid@rev`
 ownership locking via `Review.owners` so no `(uid, rev)` is ever double-challenged. After
