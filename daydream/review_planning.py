@@ -33,7 +33,12 @@ from daydream.git.snapshot import capture_source
 from daydream.non_behavioral import detect_non_behavioral_targets
 from daydream.review_budget import ReasonCode, StopRecord, review_scale_for_diff
 from daydream.review_diagram import UnavailableDiagram
-from daydream.review_engine import SUBMISSION_MAX_BYTES, Review, unrecovered_discovery_attempt
+from daydream.review_engine import (
+    SUBMISSION_MAX_BYTES,
+    Review,
+    unrecovered_challenge_attempt,
+    unrecovered_discovery_attempt,
+)
 from daydream.review_oneshot import prepare_review_acceleration
 from daydream.review_prior import build_import_graph
 from daydream.review_profile import ResolvedProfile, build_default_profile
@@ -317,10 +322,9 @@ async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dic
 
 
 def _outcome(*, complete: bool, stops: list[StopRecord]) -> PhaseOutcome:
-    if complete:
-        return PhaseOutcome(status="complete")
-    codes = {ReasonCode(stop.code) for stop in stops} or {ReasonCode.EVIDENCE_INCOMPLETE}
-    return PhaseOutcome(status="incomplete", reason_codes=sorted(codes))
+    return (PhaseOutcome(status="complete") if complete else PhaseOutcome(
+        status="incomplete",
+        reason_codes=sorted({ReasonCode(stop.code) for stop in stops} or {ReasonCode.EVIDENCE_INCOMPLETE})))
 
 
 def _phases(review: Review, *, decomposed: bool, global_stops: list[StopRecord]) -> dict[str, PhaseOutcome]:
@@ -342,7 +346,7 @@ def _phases(review: Review, *, decomposed: bool, global_stops: list[StopRecord])
     challenged = "challenge" in review.executed() or all(claim.host_judged() for claim in review.claims.values())
     phases["challenge"] = _outcome(
         complete=all(o.status == "complete" for o in phases.values()) and not review.pending()
-        and settled and challenged and not global_stops,
+        and not unrecovered_challenge_attempt(review) and settled and challenged and not global_stops,
         stops=[*review.phase_stops(("challenge",)), *upstream, *global_stops])
     return phases
 
@@ -418,12 +422,10 @@ def _enrichments(review: Review, terminal: TerminalResult,
     gate: Literal["incomplete_coverage", "nothing_reviewed"] | None = (
         "incomplete_coverage" if terminal.analysis_state != "complete"
         else None if review.investigated() else "nothing_reviewed")
-    confidence = review.confidence or em.UnscoredConfidence(reason="scorer_unavailable")
-    risk = review.risk or em.UnratedRisk(reason="scorer_unavailable")
-    if gate is not None:
-        confidence, risk = em.UnscoredConfidence(reason=gate), em.UnratedRisk(reason=gate)
-    if "risk" not in requested:
-        risk = em.UnratedRisk(reason="not_requested")
+    confidence = (em.UnscoredConfidence(reason=gate) if gate is not None else
+                  review.confidence or em.UnscoredConfidence(reason="scorer_unavailable"))
+    risk = (em.UnratedRisk(reason="not_requested") if "risk" not in requested else em.UnratedRisk(reason=gate)
+            if gate is not None else review.risk or em.UnratedRisk(reason="scorer_unavailable"))
     return confidence, risk, _summary(review, terminal, requested)
 
 
@@ -434,17 +436,14 @@ def _interrupted(review: Review, terminal: TerminalResult) -> bool:
 
 
 def _summary(review: Review, terminal: TerminalResult, requested: frozenset[str]) -> em.ChangeSummaryResult:
-    reason: Literal["not_requested", "incomplete_review", "no_changes"] | None = (
-        "not_requested" if "change_summary" not in requested else "incomplete_review" if _interrupted(review, terminal)
-        else None if review.targets else "no_changes")
-    if reason is not None:
-        return em.UnavailableChangeSummary(reason=reason)
+    if "change_summary" not in requested or _interrupted(review, terminal) or not review.targets:
+        return em.UnavailableChangeSummary(
+            reason="not_requested" if "change_summary" not in requested
+            else "incomplete_review" if _interrupted(review, terminal) else "no_changes")
     return review.change_summary or em.UnavailableChangeSummary(reason="generation_failed")
 
 
 def _diagram(review: Review, terminal: TerminalResult, requested: frozenset[str]) -> DiagramResult:
-    if "diagram" not in requested:
-        return UnavailableDiagram(reason="not_requested")
-    if _interrupted(review, terminal):
-        return UnavailableDiagram(reason="incomplete_review")
+    if "diagram" not in requested or _interrupted(review, terminal):
+        return UnavailableDiagram(reason="not_requested" if "diagram" not in requested else "incomplete_review")
     return review.diagram or UnavailableDiagram(reason="generation_failed" if review.targets else "not_eligible")

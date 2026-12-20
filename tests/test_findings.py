@@ -36,6 +36,7 @@ from daydream.findings import (
 from daydream.fix.models import ExecutionKey, PackageFacts, TestPassed
 from daydream.git.repo import GitRepo
 from daydream.git.snapshot import capture_source
+from daydream.host_tool_state import HostToolRejected
 from daydream.host_tools import HostToolEndpoint
 from daydream.json_utils import canonical_json
 from daydream.repository_rules import validate_repository_rules
@@ -342,6 +343,11 @@ async def _assert_export_fit_exactness(
                       for c, p in zip(subset, placements, strict=True))
             )
             assert len(out.read_bytes()) - predicted == 0
+            default_env = committed_export_envelope_bytes(
+                "r", subject, immutable_input=immutable, include_rule_id=include_rule_id, target_count=2)
+            assert default_env >= committed_export_envelope_bytes(
+                "r", subject, immutable_input=immutable, include_rule_id=include_rule_id,
+                terminal_result=sealed.terminal_result.model_dump(mode="json"))
 
 
 async def _assert_over_512kib_review_export(
@@ -349,47 +355,56 @@ async def _assert_over_512kib_review_export(
 ) -> None:
     diff_path = tmp_path / "diff.patch"
     diff_path.write_text(captured.diff)
-    inputs = StageInputs.capture(diff_path, captured.files, captured)
-    rules = validate_repository_rules([{"id": "r-1", "statement": "Check.", "scope": ["*.py"]}])
+    review = Review(StageInputs.capture(diff_path, captured.files, captured), "run-big",
+                    analyzed_subject("immutable", head, base_sha, diff_key), root=captured.root,
+                    repository_rules=(rules := validate_repository_rules(
+                        [{"id": "r-1", "statement": "Check.", "scope": ["*.py"]}])),
+                    immutable_input=immutable)
     assert rules is not None
-    subject = analyzed_subject("immutable", head, base_sha, diff_key)
-    review = Review(inputs, "run-big", subject, root=captured.root, repository_rules=rules, immutable_input=immutable)
     (disc_id,) = review.plan("discovery", [("a.py", "b.py")])
     binding, _ = review.open(
         disc_id, budget=BudgetLedger("b", deadline=1e12, limit=20), reserves=None, incremental=True)
     src_a = next(o.source_id for o in review.targets["a.py"].source_options if o.side == "new")
+
+    def _big_claim(tag: str) -> dict[str, Any]:
+        return {
+            "uid": "", "revision": 0, "title": tag,
+            "payload": {
+                "claim": f"{tag} " + "x" * 3500, "trigger": "T " + "y" * 3500,
+                "consequence": "C " + "z" * 3500, "grounds": "G " + "w" * 3500,
+                "file": "a.py", "line": 8, "severity": "medium", "rule_id": "r-1",
+                "evidence_refs": [{"source_id": src_a, "basis": "supplied_diff", "source_range": None}],
+            },
+        }
+
     async with binding.attempt(HostToolEndpoint):
-        for batch_idx in range(4):
-            claims_batch = [{
-                "uid": "", "revision": 0, "title": f"Big claim {batch_idx}-{k}",
-                "payload": {
-                    "claim": f"Issue {batch_idx}-{k} " + "x" * 700, "trigger": "T " + "y" * 700,
-                    "consequence": "C " + "z" * 700, "grounds": "G " + "w" * 700,
-                    "file": "a.py", "line": 8, "severity": "medium", "rule_id": "r-1",
-                    "evidence_refs": [{"source_id": src_a, "basis": "supplied_diff", "source_range": None}],
-                },
-            } for k in range(40)]
-            if batch_idx < 3:
-                binding.admit(f"ra-{batch_idx}", "review_admit", None)
-                binding.call(f"ra-{batch_idx}", "review_admit", {"targets": [], "claims": claims_batch})
-            else:
-                payload = {"targets": [{"target_id": t, "status": "reviewed", "reason": "", "evidence_refs": []}
-                                       for t in ("a.py", "b.py")], "claims": claims_batch}
-                binding.admit("so-disc", "structured_output", payload, terminal=True)
-                binding.submit("so-disc", payload)
+        for batch_idx in range(9):
+            binding.admit(f"ra-{batch_idx}", "review_admit", None)
+            binding.call(f"ra-{batch_idx}", "review_admit", {
+                "targets": [], "claims": [_big_claim(f"Big claim {batch_idx}-{k}") for k in range(8)]})
+        binding.admit("fill-over", "review_admit", None)
+        with pytest.raises(HostToolRejected) as cap_err:
+            binding.call("fill-over", "review_admit", {"targets": [], "claims": [_big_claim("Over cap")]})
+        assert cap_err.value.code == "claims_capacity_exceeded"
+        payload: dict[str, Any] = {
+            "targets": [{"target_id": t, "status": "reviewed", "reason": "", "evidence_refs": []}
+                        for t in ("a.py", "b.py")],
+            "claims": [],
+        }
+        binding.admit("so-disc", "structured_output", payload, terminal=True)
+        binding.submit("so-disc", payload)
     review.close(disc_id)
     review.finish(disc_id, None, settled=True, allocation=20)
-    for chunk_start in range(0, len(review.claims), 80):
-        uids = list(review.claims)[chunk_start:chunk_start + 80]
-        (cid,) = review.plan("challenge", claims=[dict.fromkeys(uids, 1)])
-        cb, _ = review.open(cid, budget=BudgetLedger("c", deadline=1e12, limit=10), reserves=None, incremental=False)
-        async with cb.attempt(HostToolEndpoint):
-            verdicts: list[dict[str, Any]] = [{"uid": u, "revision": 1, "verdict": "confirmed", "duplicate_of": None,
-                                               "grounds": "Confirmed.", "evidence_refs": []} for u in uids]
-            cb.admit(f"c-{chunk_start}", "structured_output", {"verdicts": verdicts, "claims": []}, terminal=True)
-            cb.submit(f"c-{chunk_start}", {"verdicts": verdicts, "claims": []})
-        review.close(cid)
-        review.finish(cid, None, settled=True, allocation=10)
+    uids = list(review.claims)
+    (cid,) = review.plan("challenge", claims=[dict.fromkeys(uids, 1)])
+    cb, _ = review.open(cid, budget=BudgetLedger("c", deadline=1e12, limit=10), reserves=None, incremental=False)
+    async with cb.attempt(HostToolEndpoint):
+        verdicts: list[dict[str, Any]] = [{"uid": u, "revision": 1, "verdict": "confirmed", "duplicate_of": None,
+                                           "grounds": "Confirmed.", "evidence_refs": []} for u in uids]
+        cb.admit("c-all", "structured_output", {"verdicts": verdicts, "claims": []}, terminal=True)
+        cb.submit("c-all", {"verdicts": verdicts, "claims": []})
+    review.close(cid)
+    review.finish(cid, None, settled=True, allocation=10)
     assert sum(len(canonical_json(c.model_dump()).encode()) for c in review.claims.values()) > 512 * 1024
     sealed_big = seal(review, {"repository_rules": dict(rules.descriptor)}, projection_valid=True,
                       requested=frozenset(), immutable_input=immutable)
@@ -397,7 +412,7 @@ async def _assert_over_512kib_review_export(
     write_findings_artifact(big_out, build_committed_findings_artifact(
         captured.git, sealed_big, snapshot_diff=captured.diff))
     assert big_out.stat().st_size <= MAX_ARTIFACT_BYTES
-    assert (len(sealed_big.findings), isinstance(sealed_big.decisions["a.py"], ReviewedDecision)) == (160, True)
+    assert (len(sealed_big.findings), isinstance(sealed_big.decisions["a.py"], ReviewedDecision)) == (72, True)
 
 
 async def test_committed_export_exact_byte_accounting_and_over_512kib_admission(tmp_path: Path) -> None:

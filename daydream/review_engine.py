@@ -103,6 +103,14 @@ def unrecovered_discovery_attempt(review: Review) -> bool:
     )
 
 
+def unrecovered_challenge_attempt(review: Review) -> bool:
+    """Whether any unaccepted challenge attempt still owns every settlement of its assigned claims."""
+    return any(isinstance(e, AttemptRecord) and e.kind == "challenge" and not e.accepted
+               and e.claims and all((c := review.claims.get(u)) is not None and c.revision == r
+               and c.disposition != "unresolved" and any(v.revision == r and v.attempt_id == e.attempt_id
+               for v in c.verdicts) for u, r in e.claims.items()) for e in review.log)
+
+
 class Review(ReviewTables):
     """Planned targets, decisions, claims and attempts of one review; see the module docstring."""
 
@@ -384,7 +392,8 @@ class Review(ReviewTables):
 
     def unfinished(self) -> bool:
         """Whether sealing cannot call this review complete (non-interruption follow_up budget stops excepted)."""
-        return bool(self.pending() or self.unfinished_target_count() or unrecovered_discovery_attempt(self)
+        return bool(self.pending() or self.unfinished_target_count()
+                    or unrecovered_discovery_attempt(self) or unrecovered_challenge_attempt(self)
                     or any(isinstance(e, HostStop)
                            and (e.kind != "follow_up" or e.stop.code == ReasonCode.INTERRUPTION) for e in self.log))
 
@@ -409,8 +418,7 @@ class Review(ReviewTables):
                                "targets": {"total": len(attempt.targets), "ids": list(attempt.targets[:256])}}
         if attempt.kind == "cross_assignment":
             summaries = self.summaries(self.claims.values())
-            context["retained_conclusions"] = {"claims": summaries,
-                                               "claims_omitted": len(self.claims) - len(summaries)}
+            context["retained_conclusions"] = {"claims": summaries, "claims_omitted": len(self.claims) - len(summaries)}
         elif attempt.kind == "challenge":
             others = [c for c in self.pending() if attempt.claims.get(c.uid) != c.revision]
             summaries = self.summaries(others)
@@ -425,9 +433,9 @@ class Review(ReviewTables):
                 "verdicts": [*sorted(attempt.judged)]}
 
     def planned_work_id(self) -> str:
-        identity = {"subject": self.subject.model_dump(mode="json"),
-                    "targets": [target.model_dump(mode="json") for target in self.inputs.targets]}
-        return hashlib.sha256(canonical_json(identity).encode()).hexdigest()
+        targets = [target.model_dump(mode="json") for target in self.inputs.targets]
+        return hashlib.sha256(canonical_json({"subject": self.subject.model_dump(mode="json"),
+                                              "targets": targets}).encode()).hexdigest()
 
     def executed(self) -> set[str]:
         return {entry.kind for entry in self.log if isinstance(entry, AttemptRecord)}

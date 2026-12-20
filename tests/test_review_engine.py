@@ -28,7 +28,7 @@ from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.repo_config import RepoConfig
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord, reason_for_exception
 from daydream.review_capacity import CapacityGate
-from daydream.review_engine import Review, unrecovered_discovery_attempt
+from daydream.review_engine import Review, unrecovered_challenge_attempt, unrecovered_discovery_attempt
 from daydream.review_enrichment_models import BuiltChangeSummary, Scorer, SummaryFile
 from daydream.review_enrichments import Enrichments, scored_confidence
 from daydream.review_output import (
@@ -408,6 +408,12 @@ async def _assert_capacity_exceeded_guidance(
             _submit(binding, {"verdicts": [_verdict(review.claims[u1])], "claims": [oversized]})
         assert (chal_err.value.code, "submit verdicts with claims=[]" in str(chal_err.value)) == (
             "claims_capacity_exceeded", True)
+        with pytest.raises(HostToolRejected) as rev_err:
+            _submit(binding, {"verdicts": [], "claims": [{
+                **_claim(review, uid=u2, revision=1, file="caller.py", claim="Longer revision " + "d" * 700),
+            }]})
+        assert (rev_err.value.code, f"offending={u2}" in str(rev_err.value), "over_by=" in str(rev_err.value)) == (
+            "claims_capacity_exceeded", True, True)
         _submit(binding, {
             "verdicts": [_verdict(review.claims[u1], "confirmed")],
             "claims": [_claim(review, uid=u2, revision=1, file="caller.py", claim="Short.")],
@@ -480,19 +486,68 @@ async def test_unrecovered_discovery_attempt_seals_incomplete_and_preserves_reco
     (aid_1,) = recovered.plan("discovery", [("api.py", "caller.py")])
     recovered.close(aid_1)
     recovered.finish(aid_1, None, settled=False, allocation=10)
-    # Also ensure an attempt listing a host-decided target (HostBinaryDecision has no attempt_id) is safe.
-    recovered.log[-1] = recovered.log[-1].model_copy(update={"targets": ["api.py", "caller.py", "logo.bin"]})
+    # Also ensure an attempt listing a host-decided target (HostBinaryDecision has no attempt_id) is evaluated first.
+    recovered.log[-1] = recovered.log[-1].model_copy(update={"targets": ["logo.bin", "api.py", "caller.py"]})
     assert unrecovered_discovery_attempt(recovered) is False
-    (aid_2,) = recovered.plan("follow_up", [("api.py", "caller.py")])
+    # Case 3: unrecovered follow_up attempt that admits remaining targets then stops unaccepted seals incomplete.
+    (aid_bad_fu,) = recovered.plan("follow_up", [("api.py", "caller.py")])
+    b_fu, _ = recovered.open(aid_bad_fu, budget=BudgetLedger("fu", deadline=clock.monotonic() + 60, limit=10),
+                             reserves=None, incremental=True)
+    async with b_fu.attempt(HostToolEndpoint):
+        _tool(b_fu, "review_admit", {"targets": _reviewed("api.py", "caller.py"), "claims": []})
+    recovered.close(aid_bad_fu)
+    recovered.finish(aid_bad_fu, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION), settled=False, allocation=10)
+    assert (unrecovered_discovery_attempt(recovered), recovered.unfinished()) == (True, True)
+    sealed_fu = seal(recovered, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
+    assert (sealed_fu.terminal_result.analysis_state, sealed_fu.terminal_result.phases["discovery"].status) == (
+        "incomplete", "incomplete")
+
+    recovered2 = _make_review(tmp_path / "recovered2")
+    (aid_1b,) = recovered2.plan("discovery", [("api.py", "caller.py")])
+    recovered2.close(aid_1b)
+    recovered2.finish(aid_1b, None, settled=False, allocation=10)
+    (aid_2,) = recovered2.plan("follow_up", [("api.py", "caller.py")])
     budget = BudgetLedger("test", deadline=clock.monotonic() + 60, limit=10)
-    binding2, _ = recovered.open(aid_2, budget=budget, reserves=None, incremental=False)
+    binding2, _ = recovered2.open(aid_2, budget=budget, reserves=None, incremental=False)
     async with binding2.attempt(HostToolEndpoint):
         _submit(binding2, {"targets": _reviewed("api.py", "caller.py"), "claims": []})
-    recovered.close(aid_2)
-    recovered.finish(aid_2, None, settled=True, allocation=10)
-    assert (unrecovered_discovery_attempt(recovered), recovered.unfinished()) == (False, False)
-    sealed_ok = seal(recovered, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
+    recovered2.close(aid_2)
+    recovered2.finish(aid_2, None, settled=True, allocation=10)
+    assert (unrecovered_discovery_attempt(recovered2), recovered2.unfinished()) == (False, False)
+    sealed_ok = seal(recovered2, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
     assert (sealed_ok.terminal_result.analysis_state, sealed_ok.terminal_result.phases["discovery"].status) == (
+        "complete", "complete")
+
+
+async def test_unrecovered_challenge_attempt_seals_incomplete_and_preserves_recovery(tmp_path: Path) -> None:
+    """An incremental challenge that admits all verdicts then stops unaccepted seals incomplete; retry recovers."""
+    rev = _make_review(tmp_path / "chal-unrec")
+    uids = await _discover(rev, _claim(rev, claim="First"), _claim(rev, file="caller.py", claim="Second"))
+    (cid_1,) = rev.plan("challenge", claims=[dict.fromkeys(uids, 1)])
+    b1, _ = rev.open(cid_1, budget=BudgetLedger("c1", deadline=clock.monotonic() + 60, limit=10),
+                     reserves=None, incremental=True)
+    async with b1.attempt(HostToolEndpoint):
+        _tool(b1, "review_admit", {"verdicts": [_verdict(rev.claims[u]) for u in uids], "claims": []})
+    rev.close(cid_1)
+    rev.finish(cid_1, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION), settled=True, allocation=10)
+    assert (unrecovered_challenge_attempt(rev), rev.unfinished()) == (True, True)
+    sealed_bad = seal(rev, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
+    assert (sealed_bad.terminal_result.analysis_state, sealed_bad.terminal_result.phases["challenge"].status) == (
+        "incomplete", "incomplete")
+
+    rec = _make_review(tmp_path / "chal-rec")
+    ruids = await _discover(rec, _claim(rec, claim="First"), _claim(rec, file="caller.py", claim="Second"))
+    (rcid_1,) = rec.plan("challenge", claims=[dict.fromkeys(ruids, 1)])
+    rb1, _ = rec.open(rcid_1, budget=BudgetLedger("c1", deadline=clock.monotonic() + 60, limit=10),
+                      reserves=None, incremental=True)
+    async with rb1.attempt(HostToolEndpoint):
+        _tool(rb1, "review_admit", {"verdicts": [_verdict(rec.claims[ruids[0]])], "claims": []})
+    rec.close(rcid_1)
+    rec.finish(rcid_1, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION), settled=False, allocation=10)
+    await _challenge(rec, [_verdict(rec.claims[ruids[1]])])
+    assert (unrecovered_challenge_attempt(rec), rec.unfinished()) == (False, False)
+    sealed_good = seal(rec, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
+    assert (sealed_good.terminal_result.analysis_state, sealed_good.terminal_result.phases["challenge"].status) == (
         "complete", "complete")
 
 

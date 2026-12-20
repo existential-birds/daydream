@@ -193,8 +193,8 @@ the batch, names its first fault only. Installation rechecks, with no await betw
 last check and the state change, that authority is open and that every decided target is
 still undecided and held by this attempt and every judged or revised claim is still at its
 revision; a sibling conflict is a correctable rejection, closure or deadline is fatal. A
-rejected final `structured_output` keeps its reserved start; past 4 consecutive rejected
-mutating submissions (`review_admit` or `structured_output`) or 32 denied starts the
+rejected final `structured_output` keeps its reserved start; on the 4th consecutive rejected
+mutating submission (`review_admit` or `structured_output`) or past 32 denied starts the
 assignment closes and what it did not admit stays unfinished
 ([protected submission](#pi-host-tool-lifetime-and-limits)).
 
@@ -1372,7 +1372,7 @@ restored once, the rejection stays correctable and it counts as one more denied 
 invalid submissions (charged with more than one spendable start) stay charged. Only the
 rejection of that protected last submission is refunded, and once: a submission that matches no
 admitted call, or a host tool's call, rejected when no call is left keeps the fatal outcome. Past 32 denied starts (`_deny_protected`) the binding fails closed
-with `capacity_exhausted`, and past 4 consecutive rejected mutating submissions (`structured_output` or `review_admit`, reset on any accepted mutating call) it fails closed with `HostToolFatal(code="evidence_incomplete")` (`ReasonCode.EVIDENCE_INCOMPLETE`); the assignment deadline applies throughout, and a binding
+with `capacity_exhausted`, and on the 4th consecutive rejected mutating submission (`structured_output` or `review_admit`, reset on any accepted mutating call) it fails closed with `HostToolFatal(code="evidence_incomplete")` (`ReasonCode.EVIDENCE_INCOMPLETE`); the assignment deadline applies throughout, and a binding
 without a protected start keeps the fatal outcome for a rejection on its last start.
 `capacity()` reports both counts. Pi and Claude deny prospectively at admission,
 so a denied start never reduces later reserves. Codex and Antigravity deny their host calls the same way,

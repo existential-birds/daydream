@@ -291,14 +291,14 @@ def _worst_case_terminal_result(run_id: str, subject: AnalyzedSubject, target_co
               for name in ("discovery", "cross_assignment", "challenge")}
     cause = StopRecord.model_validate({
         "code": ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "owner": "x" * 128, "bound": "x" * 128,
-        "limit": 999999.999, "spent": 999999.999, "attempts": 999999,
+        "limit": 1.2345678901234567e+100, "spent": 1.2345678901234567e+100, "attempts": 999_999_999_999,
         "error": {"type": "E" * 128, "failure_class": "NOT_RETRYABLE", "category": "C" * 64,
                   "status": 599, "retryable": False},
-        "progress": {"idle_s": 99999.999, "active_tools": 999999}, "expired_stage": "preterminal_stream",
-        "returncode": -2147483648, "stdout_eof": False, "lines": 999999999, "elapsed_s": 999999.999,
-        "retry_suppressed": "possibly_accepted",
+        "progress": {"idle_s": 1.2345678901234567e+100, "active_tools": 999_999_999_999},
+        "expired_stage": "preterminal_stream", "returncode": -2147483648, "stdout_eof": False,
+        "lines": 999_999_999_999, "elapsed_s": 1.2345678901234567e+100, "retry_suppressed": "possibly_accepted",
     })
-    count = max(target_count, 9999)
+    count = max(target_count, 999_999_999)
     return TerminalResult(
         run_id=run_id, analyzed_revision=subject, analysis_state="incomplete", pipeline_state="cancelled",
         reason_codes=list(all_reasons), projection_valid=False, cause=cause, phases=phases,

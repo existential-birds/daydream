@@ -745,6 +745,23 @@ async def test_protected_refund_is_only_for_the_final_submissions_own_rejection(
         assert binding.budget.charged == 96
 
 
+def _exercise_non_last_read_and_reset(binding: HostToolBinding) -> None:
+    for idx in range(2):
+        binding.admit(f"ra-bad-{idx}", "review_admit", None)
+        with pytest.raises(HostToolRejected, match="bad batch"):
+            binding.call(f"ra-bad-{idx}", "review_admit", {"verdict": "bad", "findings": []})
+    binding.admit("rs-bad", "review_source", None)
+    with pytest.raises(HostToolRejected, match="bad lookup"):
+        binding.call("rs-bad", "review_source", {"target_id": "a.py"})
+    binding.admit("rs-ok", "review_source", None)
+    rs_ok = binding.call("rs-ok", "review_source", {"target_id": "ok.py"})
+    assert isinstance(rs_ok, dict)
+    assert (rs_ok["ok"], binding.consecutive_submission_rejections) == (True, 2)
+    binding.admit("ra-ok", "review_admit", None)
+    binding.call("ra-ok", "review_admit", _RESULT)
+    assert binding.consecutive_submission_rejections == 0
+
+
 async def _assert_three_rejections_then_accept(*, protected_last: bool) -> None:
     installed: list[Json] = []
 
@@ -764,23 +781,17 @@ async def _assert_three_rejections_then_accept(*, protected_last: bool) -> None:
         accept=accept, protected_submission=protected_last,
         host_tools={
             "review_admit": HostTool(_SCHEMA, admit_batch, mutating=True),
-            "review_source": HostTool(_LOOKUP, lambda _v: (_ for _ in ()).throw(HostToolRejected("bad lookup"))),
+            "review_source": HostTool(
+                _LOOKUP,
+                lambda v: {"ok": True} if v.get("target_id") == "ok.py" else (_ for _ in ()).throw(
+                    HostToolRejected("bad lookup")),
+            ),
         },
     )
     binding.configure_schema(_SCHEMA)
     async with binding.attempt(HostToolEndpoint):
         if not protected_last:
-            for idx in range(2):
-                binding.admit(f"ra-bad-{idx}", "review_admit", None)
-                with pytest.raises(HostToolRejected, match="bad batch"):
-                    binding.call(f"ra-bad-{idx}", "review_admit", {"verdict": "bad", "findings": []})
-            binding.admit("rs-bad", "review_source", None)
-            with pytest.raises(HostToolRejected, match="bad lookup"):
-                binding.call("rs-bad", "review_source", {"target_id": "a.py"})
-            assert binding.consecutive_submission_rejections == 2
-            binding.admit("ra-ok", "review_admit", None)
-            binding.call("ra-ok", "review_admit", _RESULT)
-            assert binding.consecutive_submission_rejections == 0
+            _exercise_non_last_read_and_reset(binding)
         for idx in range(3):
             binding.admit(f"so-bad-{idx}", NATIVE_SUBMIT, _INVALID, terminal=True)
             with pytest.raises(HostToolRejected, match="bad final"):
