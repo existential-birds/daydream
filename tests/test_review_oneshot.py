@@ -1923,3 +1923,24 @@ async def test_one_shot_escalation_reason_is_released_when_untaken_binding_is_co
         assert backend.take_escalation_reason(new_binding) is None
     finally:
         await backend.cancel()
+
+
+async def test_one_shot_evidence_incomplete_fatal_fails_closed_without_escalating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    review, _ = _make_review(tmp_path)
+    (attempt_id,) = review.plan("discovery", [("api.py", "caller.py")])
+
+    async def fail_run_agent(*_args: Any, host_tools: HostToolBinding, **_kwargs: Any) -> object:  # noqa: ANN401
+        raise host_tools.fail(HostToolFatal(
+            "4 consecutive rejected submissions", code="evidence_incomplete", preacceptance=True))
+
+    monkeypatch.setattr("daydream.agent.run_agent", fail_run_agent)
+    cfg = _config(httpx.MockTransport(lambda _req: httpx.Response(500)))
+    outcome = await run_one_shot_attempt(
+        cfg, review, review.attempts[attempt_id], instructions="Discover.", prompt="Check.",
+        budget=_budget(), reserves={},
+    )
+    assert (outcome.settled, outcome.escalate, outcome.reason) == (False, False, "evidence_incomplete")
+    assert outcome.stop is not None
+    assert outcome.stop.code == ReasonCode.EVIDENCE_INCOMPLETE

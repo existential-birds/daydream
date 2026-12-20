@@ -36,9 +36,13 @@ if TYPE_CHECKING:
 MAX_FRAME_BYTES, MAX_ARGUMENT_BYTES, MAX_RESULT_BYTES = 256 * 1024, 128 * 1024, 128 * 1024
 SETUP_TIMEOUT_S, CLEANUP_TIMEOUT_S = 5.0, 2.0
 NATIVE_SUBMIT, PROTECTED_DENIAL_LIMIT = "structured_output", 32  # denials before failing closed
+CONSECUTIVE_SUBMISSION_REJECTION_LIMIT = 4
 
-__all__ = ["NATIVE_SUBMIT", "_MAX_REJECTION_BYTES", "HostTool", "HostToolBinding", "HostToolCallBudgetExceeded",
-           "HostToolEndpoint", "HostToolFatal", "HostToolRejected", "NativeCapacityRequirement", "UnsubmittedTurn"]
+__all__ = [
+    "CONSECUTIVE_SUBMISSION_REJECTION_LIMIT", "NATIVE_SUBMIT", "_MAX_REJECTION_BYTES", "HostTool", "HostToolBinding",
+    "HostToolCallBudgetExceeded", "HostToolEndpoint", "HostToolFatal", "HostToolRejected", "NativeCapacityRequirement",
+    "UnsubmittedTurn",
+]
 
 
 class HostToolBinding:
@@ -59,14 +63,14 @@ class HostToolBinding:
         self.host_tools = dict(options.get("host_tools") or {})
         if NATIVE_SUBMIT in self.host_tools:
             raise ValueError("the terminal submission tool cannot be a nonterminal host tool")
-        self.calls = self.rejections = self.denied_starts = self.prompt_bytes = self._submitting = 0
+        self.calls = self.rejections = self.denied_starts = self.prompt_bytes = 0
+        self._submitting = self.consecutive_submission_rejections = 0
         self.protected_submission = options.get("protected_submission", False)
         self.validate, self.validated = options.get("validate"), False
         self.validation_error: Exception | None = None
         self.state: state.BindingState[HostToolFatal] = state.Closed()
         self.native_settled = self.cleanup_complete = self._session_active = self._cleanup_failed = False
-        self._final_charged = False
-        self._accept = accept
+        self._final_charged, self._accept = False, accept
         self.allowed_tools = None if (allowed := options.get("allowed_tools")) is None else frozenset(allowed)
         self.schema: JsonObject | None = None  # set only through configure_schema
         self._admitted: set[str] = set()
@@ -167,43 +171,43 @@ class HostToolBinding:
         return self._exhausted(f"More than {PROTECTED_DENIAL_LIMIT} starts were denied after the remaining tool start "
                                "was reserved for structured_output; no further native calls are authorized")
 
-    def _reject(self, rejection: HostToolRejected) -> HostToolRejected | HostToolFatal:
+    def _refund_protected(self, rejection: HostToolRejected) -> HostToolRejected | HostToolFatal:
+        self.rejections -= 1  # _deny_protected counts this denial alongside denied_starts
+        if isinstance(outcome := self._deny_protected(str(rejection)), HostToolRejected):
+            self.budget.refund_held_terminal()
+            return rejection
+        self.budget.clear_held_terminal()
+        return outcome
+
+    def _reject(self, rejection: HostToolRejected, *, submission: bool = False) -> HostToolRejected | HostToolFatal:
         self.rejections += 1
         if self.possibly_accepted:
             return self.fail(HostToolFatal("Host callback could not confirm a new submission after terminal acceptance",
                                            code="native_correlation", preacceptance=False))
+        if submission:
+            self.consecutive_submission_rejections += 1
+            if self.consecutive_submission_rejections >= CONSECUTIVE_SUBMISSION_REJECTION_LIMIT:
+                return self.fail(state.consecutive_rejection_fatal(CONSECUTIVE_SUBMISSION_REJECTION_LIMIT, rejection))
         if self.protected_submission and self._final_charged and self.budget.has_held_last_terminal:
-            self.denied_starts += 1
-            if self.denied_starts <= PROTECTED_DENIAL_LIMIT:
-                self.budget.refund_held_terminal()
-                return rejection
-        else:
-            if self._final_charged:
-                self.budget.clear_held_terminal()
-            if self.budget.remaining_tool_calls != 0:
-                return rejection
-        fatal = self._exhausted(f"Tool-call allocation exhausted; no calls remain for correction. "
-                                f"Rejected submission: {rejection}")
+            return self._refund_protected(rejection)
+        if self._final_charged:
+            self.budget.clear_held_terminal()
+        if self.budget.remaining_tool_calls != 0:
+            return rejection
+        fatal = self._exhausted(
+            f"Tool-call allocation exhausted; no calls remain for correction. Rejected submission: {rejection}")
         fatal.__cause__ = rejection
         return fatal
 
     def _arguments_key(self, arguments: object) -> str:
         try:
-            encoded = state.encode_strict(arguments, sort_keys=True)
-        except ValueError:
-            raise self._reject(HostToolRejected("Invalid structured_output arguments; submit a JSON object "
-                                                "with valid UTF-8 text")) from None
-        if len(encoded.encode()) > MAX_ARGUMENT_BYTES:
-            raise self._reject(HostToolRejected(
-                f"The entire structured_output argument object exceeds {MAX_ARGUMENT_BYTES} UTF-8 bytes; "
-                "reduce the submitted arguments before retrying"))
-        if not isinstance(arguments, dict):
-            raise self._reject(HostToolRejected("Invalid structured_output arguments; submit a JSON object"))
-        return encoded
+            return state.arguments_key(arguments, max_bytes=MAX_ARGUMENT_BYTES)
+        except HostToolRejected as exc:
+            raise self._reject(exc, submission=True) from None
 
     def _identity(self, call_id: object, name: object) -> tuple[str, str]:
-        if (not isinstance(call_id, str) or not isinstance(name, str) or not 0 < state.utf8_size(call_id) <= 512
-                or not 0 < len(name) <= 256):
+        if (not isinstance(call_id, str) or not isinstance(name, str)
+                or not 0 < state.utf8_size(call_id) <= 512 or not 0 < len(name) <= 256):
             raise self._fatal("Invalid native tool identity or name prevents host correlation",
                               code="native_correlation")
         if call_id in self._admitted:
@@ -249,7 +253,8 @@ class HostToolBinding:
             self._host_pending[call_id] = name
         elif name == NATIVE_SUBMIT:
             if not terminal:
-                raise self._reject(HostToolRejected("Submit structured_output alone in a completed native generation"))
+                raise self._reject(HostToolRejected("Submit structured_output alone in a completed native generation"),
+                                   submission=True)
             self._pending[call_id] = self._arguments_key(arguments)
 
     def observe_start(self, call_id: object, name: object) -> None:
@@ -264,13 +269,13 @@ class HostToolBinding:
                 self.admit(call_id, name, None)
 
     def _invoke(self, name: str, callback: Callable[[JsonObject], object], arguments: JsonObject, *,
-                preacceptance: bool) -> object:
+                preacceptance: bool, mutating: bool = False) -> object:
         """Run one callback: a correction reopens authority; anything uncertain prohibits replay."""
         try:
             return callback(arguments)
         except (HostToolRejected, ValidationError) as exc:
             self.state = state.refused(self.state)
-            raise self._reject(state.rejection(name, exc)) from exc
+            raise self._reject(state.rejection(name, exc), submission=mutating) from exc
         except HostToolFatal as exc:
             if exc.preacceptance:
                 self.state = state.refused(self.state)
@@ -284,13 +289,8 @@ class HostToolBinding:
             raise
 
     def _bounded(self, value: object, extra: JsonObject, *, failure: str, preacceptance: bool) -> JsonObject:
-        encoded = None
-        if isinstance(value, dict):
-            with suppress(ValueError):
-                encoded = state.encode_strict({**value, **extra})
-        if encoded is None or len(encoded.encode()) > MAX_RESULT_BYTES:
+        if (result := state.bounded_json_result(value, extra, max_bytes=MAX_RESULT_BYTES)) is None:
             raise self.fail(HostToolFatal(failure, code="invalid_result", preacceptance=preacceptance))
-        result: JsonObject = json.loads(encoded)
         return result
 
     def submit(self, call_id: object, arguments: object) -> JsonObject:
@@ -314,9 +314,10 @@ class HostToolBinding:
         # callback preflights before changing state, and uncertain failures prohibit replay.
         self._check_open()
         self.state = state.Accepting()
-        result = self._invoke(NATIVE_SUBMIT, self._accept, arguments, preacceptance=False)
+        result = self._invoke(NATIVE_SUBMIT, self._accept, arguments, preacceptance=False, mutating=True)
         admitted = self._bounded(result, {}, failure="Host acceptance returned an invalid canonical result",
                                  preacceptance=False)
+        self.consecutive_submission_rejections = 0
         self.state = state.Accepted(admitted, (call_id, key))
         self.budget.clear_held_terminal()
         self._pending.clear()
@@ -325,10 +326,10 @@ class HostToolBinding:
     def capacity(self) -> JsonObject:
         """Current host ledger, distinct from any dispatch-time snapshot in instructions."""
         return {"basis": "current host ledger after charging this call; supersedes dispatch-time snapshots",
-                "remaining_tool_calls": self.budget.remaining_tool_calls,
+                "remaining_tool_calls": self.budget.remaining_tool_calls, "denied_starts": self.denied_starts,
+                "consecutive_submission_rejections": self.consecutive_submission_rejections,
                 "remaining_s": round(max(0.0, self.deadline - clock.monotonic()), 3),
-                "protected": dict(self.reserves), "protected_submission_calls": int(self.protected_submission),
-                "denied_starts": self.denied_starts}
+                "protected": dict(self.reserves), "protected_submission_calls": int(self.protected_submission)}
 
     def call(self, call_id: object, name: object, arguments: object) -> JsonObject:
         """Serve one charged nonterminal host tool exactly once for its admitted start."""
@@ -341,9 +342,13 @@ class HostToolBinding:
             raise self._fatal("Host tool call has no matching unused admitted start", code="native_correlation")
         tool = self.host_tools[pending]
         if not isinstance(arguments, dict):
-            raise self._reject(HostToolRejected(f"Invalid {pending} arguments; submit a JSON object"))
+            raise self._reject(
+                HostToolRejected(f"Invalid {pending} arguments; submit a JSON object"), submission=tool.mutating)
         self._check_open()
-        result = self._invoke(pending, tool.callback, arguments, preacceptance=not tool.mutating)
+        result = self._invoke(pending, tool.callback, arguments, preacceptance=not tool.mutating,
+                              mutating=tool.mutating)
+        if tool.mutating:
+            self.consecutive_submission_rejections = 0
         return self._bounded(result, {"capacity": self.capacity()}, preacceptance=not tool.mutating,
                              failure=f"Host {pending} returned an invalid bounded result")
 
@@ -410,12 +415,7 @@ class HostToolBinding:
 
 
 class HostToolEndpoint:
-    """One attempt's native callback transport for a binding, served by an adapter.
-
-    Each transport offers exactly ``schemas()`` and becomes ``ready`` only after the
-    native agent confirms its tools before provider work. A retired endpoint cannot
-    act on, or revoke, a newer attempt of the same binding.
-    """
+    """One attempt's native callback transport; offers ``schemas()`` and retires safely on close."""
 
     def __init__(self, binding: HostToolBinding) -> None:
         self.binding = binding

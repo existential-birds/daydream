@@ -193,8 +193,9 @@ the batch, names its first fault only. Installation rechecks, with no await betw
 last check and the state change, that authority is open and that every decided target is
 still undecided and held by this attempt and every judged or revised claim is still at its
 revision; a sibling conflict is a correctable rejection, closure or deadline is fatal. A
-rejected final `structured_output` keeps its reserved start; past 32 denied starts and
-such rejections the assignment closes and what it did not admit stays unfinished
+rejected final `structured_output` keeps its reserved start; on the 4th consecutive rejected
+mutating submission (`review_admit` or `structured_output`) or past 32 denied starts (including refunded final rejections), the
+assignment closes and what it did not admit stays unfinished
 ([protected submission](#pi-host-tool-lifetime-and-limits)).
 
 Every `evidence_refs` array holds at most four selectors. An assigned selector copies a
@@ -237,9 +238,12 @@ are `confirmed`, `rejected`, `unresolved`, or `duplicate` with `duplicate_of` na
 another retained claim that is not itself recorded as a duplicate of the judged one. The
 sealed `findings`, which the report, the outcome line, the findings export, posting,
 approval and severity counts read, are exactly the confirmed claims; `claims` keep every
-claim with its disposition and verdicts. Retained claims share 512 KiB of canonical JSON:
-installation refuses, correctably, a batch past it. Missing or failed challenge is
-unfinished work.
+claim with its disposition and verdicts. Active unresolved and confirmed claims share the 1 MiB (`MAX_ARTIFACT_BYTES`) findings export
+byte capacity (`findings.json` 4-space-indented serialization, excluding verdicts, with
+`rejected`/`duplicate` dispositions freeing capacity): installation refuses, correctably
+(`claims_capacity_exceeded`), a growing batch past it, while verdict-only and non-growing
+batches always pass. Missing or failed challenge, or an unrecovered discovery/follow-up
+attempt whose targets remain under that attempt, is unfinished work.
 
 Each attempt holds disjoint undecided targets or pending claim revisions. Closing an
 attempt releases what it left unfinished for later work; sealing closes every attempt's
@@ -1367,10 +1371,10 @@ content, keeps the start: the charge is refunded and its pooled reservation is a
 restored once, the rejection stays correctable and it counts as one more denied start; ordinary
 invalid submissions (charged with more than one spendable start) stay charged. Only the
 rejection of that protected last submission is refunded, and once: a submission that matches no
-admitted call, or a host tool's call, rejected when no call is left keeps the fatal outcome. Past 32 denied starts the binding fails closed
-with `capacity_exhausted`, and the assignment deadline applies throughout; a binding
+admitted call, or a host tool's call, rejected when no call is left keeps the fatal outcome. Past 32 denied starts (`_deny_protected`) the binding fails closed
+with `capacity_exhausted`, and on the 4th consecutive rejected mutating submission (`structured_output` or `review_admit`, reset on any accepted mutating call) it fails closed with `HostToolFatal(code="evidence_incomplete")` (`ReasonCode.EVIDENCE_INCOMPLETE`); the assignment deadline applies throughout, and a binding
 without a protected start keeps the fatal outcome for a rejection on its last start.
-`capacity()` reports both counts. Pi and Claude deny prospectively at admission,
+`capacity()` reports `remaining_tool_calls`, `denied_starts`, and `consecutive_submission_rejections`. Pi and Claude deny prospectively at admission,
 so a denied start never reduces later reserves. Codex and Antigravity deny their host calls the same way,
 but the tools they run themselves have already run when they are observed
 ([Codex host tools](#codex-host-tools), [Antigravity host tools](#antigravity-host-tools)).

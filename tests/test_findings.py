@@ -1,12 +1,23 @@
 """Strict current findings envelopes, atomic writes, and production Phase A exports."""
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
+from daydream.committed_review_model import (
+    HOST_STATUSES,
+    AssignedRef,
+    Claim,
+    ClaimPayload,
+    ConfirmedVerdict,
+    LineRange,
+    ReviewedDecision,
+    SealedReview,
+)
 from daydream.findings import (
     FINDINGS_SCHEMA_VERSION,
     IMMUTABLE_FINDINGS_SCHEMA_VERSION,
@@ -15,13 +26,30 @@ from daydream.findings import (
     RULES_FINDINGS_SCHEMA_VERSION,
     FindingsValidationError,
     Handoff,
+    build_committed_findings_artifact,
     build_findings_artifact,
+    committed_export_envelope_bytes,
+    committed_finding_export_bytes,
+    committed_findings_array_overhead,
     load_findings_artifact,
     write_findings_artifact,
 )
 from daydream.fix.models import ExecutionKey, PackageFacts, TestPassed
 from daydream.git.repo import GitRepo
-from daydream.review_publish.models import PRInfo, ReviewFinding
+from daydream.git.snapshot import capture_source
+from daydream.host_tool_state import HostToolRejected
+from daydream.host_tools import HostToolEndpoint
+from daydream.json_utils import canonical_json
+from daydream.repository_rules import validate_repository_rules
+from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
+from daydream.review_diagram import UnavailableDiagram
+from daydream.review_engine import Review
+from daydream.review_enrichment_models import UnavailableChangeSummary, UnratedRisk, UnscoredConfidence
+from daydream.review_planning import seal
+from daydream.review_publish.models import PRInfo, ReviewFinding, render_run_info
+from daydream.review_publish.placement import place_findings
+from daydream.review_result import PhaseOutcome, TerminalResult, analyzed_subject
+from daydream.review_stage_inputs import StageInputs
 from tests.harness.git_helpers import git, seed_feature_branch
 from tests.harness.review_result import findings_artifact, terminal_result
 
@@ -253,3 +281,209 @@ def test_rule_id_schemas_and_earlier_schema_versions_load_cleanly(tmp_path: Path
     rules_artifact = build_findings_artifact(GitRepo(repo), pr, [cited_f, plain], handoff)
     rule_entries = cast("list[dict[str, Any]]", rules_artifact["findings"])
     assert (rules_artifact["schema_version"], [entry["rule_id"] for entry in rule_entries]) == (10, ["rule_1", None])
+
+
+async def _assert_export_fit_exactness(
+    tmp_path: Path, captured: Any, head: str, base_sha: str, diff_key: str, immutable: dict[str, Any],  # noqa: ANN401
+) -> None:
+    subject = analyzed_subject("immutable", head, base_sha, diff_key)
+
+    def _mk_claim(idx: int, *, file: str, line: int | None, rule_id: str | None) -> Claim:
+        rng = LineRange(start=1, end=8) if file == "a.py" else LineRange(start=1, end=1)
+        ref = AssignedRef(source_id="source:1", target_id=file, path=file, side="new", source_range=rng)
+        return Claim(
+            uid=f"r:claim:{idx}", item_uid=f"r:item:{idx}", id=idx, revision=1, title=f"Finding {idx}",
+            payload=ClaimPayload(
+                claim=f"Uses helper_0 on {file}.", trigger="Called.", consequence="Fails.",
+                grounds="Confirmed.", file=file, line=line, severity="high", evidence_refs=[ref], rule_id=rule_id),
+            disposition="confirmed", attempt_id="a1", revised_by="a1",
+            verdicts=[ConfirmedVerdict(uid=f"r:claim:{idx}", revision=1, grounds="Ok.", evidence_refs=[ref],
+                                       attempt_id="a2")],
+        )
+
+    for include_rule_id in (False, True):
+        claims = [_mk_claim(1, file="a.py", line=2, rule_id="r-1" if include_rule_id else None),
+                  _mk_claim(2, file="b.py", line=None, rule_id=None)]
+        settings: dict[str, Any] = {"repository_rules": {"count": 1}} if include_rule_id else {}
+        for count in (0, 1, 2):
+            subset = claims[:count]
+            sealed = SealedReview(
+                run_id="r", subject=subject, planned_work_id="0" * 64, targets=[], decisions={}, claims=subset,
+                findings=subset, attempts=[], host_stops=[],
+                terminal_result=TerminalResult.model_validate(terminal_result("complete", head_sha=head) | {
+                    "run_id": "r", "analyzed_revision": subject.model_dump(mode="json")}),
+                confidence=UnscoredConfidence(reason="scorer_unavailable"),
+                risk=UnratedRisk(reason="not_requested"),
+                change_summary=UnavailableChangeSummary(reason="not_requested"),
+                diagram=UnavailableDiagram(reason="not_requested"),
+                settings=settings, immutable_input=immutable,
+            )
+            out = tmp_path / f"findings-{include_rule_id}-{count}.json"
+            write_findings_artifact(out, build_committed_findings_artifact(
+                captured.git, sealed, snapshot_diff=captured.diff))
+            placements = place_findings(
+                captured.git, head,
+                [f for c in subset if (f := ReviewFinding.from_item({
+                    "id": c.id, "uid": c.uid, "item_uid": c.item_uid, "source_uids": [c.uid],
+                    "file": c.payload.file, "line": c.payload.line, "description": c.title,
+                    "rationale": f"{c.payload.claim}\n\n**Trigger:** {c.payload.trigger}\n\n"
+                                 f"**Consequence:** {c.payload.consequence}\n\n"
+                                 f"**Supporting grounds:** {c.payload.grounds}",
+                    "severity": c.payload.severity, **({"rule_id": c.rule_id} if c.rule_id else {}),
+                }))],
+                diff=captured.diff,
+            )
+            if count >= 1:
+                assert (placements[0].kind, getattr(placements[0], "posted_line", None)) == ("inline", 5)
+                assert all(
+                    committed_finding_export_bytes(c, include_rule_id=include_rule_id)
+                    >= committed_finding_export_bytes(c, include_rule_id=include_rule_id, placement=p)
+                    for c, p in zip(subset, placements, strict=True))
+            predicted = (
+                committed_export_envelope_bytes(
+                    "r", subject, immutable_input=immutable, include_rule_id=include_rule_id,
+                    terminal_result=sealed.terminal_result.model_dump(mode="json"))
+                + committed_findings_array_overhead(len(placements))
+                + sum(committed_finding_export_bytes(c, include_rule_id=include_rule_id, placement=p)
+                      for c, p in zip(subset, placements, strict=True))
+            )
+            assert len(out.read_bytes()) - predicted == 0
+            all_reasons = sorted(ReasonCode)
+            incomplete_tr = TerminalResult.model_validate(
+                terminal_result("incomplete", head_sha=head) | {
+                    "run_id": "r", "analyzed_revision": subject.model_dump(mode="json"),
+                    "pipeline_state": "cancelled", "projection_valid": False, "reason_codes": list(all_reasons),
+                    "phases": {n: PhaseOutcome(status="incomplete", reason_codes=list(all_reasons), noop=False)
+                               .model_dump(mode="json") for n in ("discovery", "cross_assignment", "challenge")},
+                    "targets": dict.fromkeys(("reviewed", "not_reviewed", *HOST_STATUSES), 999_999_999),
+                    "cause": StopRecord.model_validate({
+                        "code": ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "owner": "d" * 64, "bound": "b" * 64,
+                        "limit": 120.0, "spent": 120.0, "attempts": 12,
+                        "error": {"type": "RateLimitError", "failure_class": "NOT_RETRYABLE",
+                                  "category": "RATE_LIMIT", "status": 429, "retryable": False},
+                        "progress": {"idle_s": 120.0, "active_tools": 3},
+                        "expired_stage": "preterminal_stream", "returncode": -9, "stdout_eof": False,
+                        "lines": 42, "elapsed_s": 120.0, "retry_suppressed": "possibly_accepted",
+                    }).model_dump(mode="json"),
+                },
+                strict=False,
+            )
+            default_env = committed_export_envelope_bytes(
+                "r", subject, immutable_input=immutable, include_rule_id=include_rule_id, target_count=100)
+            assert default_env >= committed_export_envelope_bytes(
+                "r", subject, immutable_input=immutable, include_rule_id=include_rule_id,
+                terminal_result=incomplete_tr.model_dump(mode="json"))
+    for include_rules in (False, True):
+        rf = ReviewFinding.from_item({
+            "id": 1, "uid": "r:claim:1", "item_uid": "r:item:1", "source_uids": ["r:claim:1"],
+            "file": "a.py", "line": 8, "description": "D", "rationale": "R", "severity": "high",
+            **({"rule_id": "rule-1"} if include_rules else {}),
+        })
+        assert rf is not None
+        non_imm = build_findings_artifact(
+            captured.git, PRInfo(42, head, base_sha, "", "", "org-name", "repo-name", ""), [rf],
+            Handoff(terminal_result("incomplete", head_sha=head), captured.diff,
+                    run_info=render_run_info(None), include_rule_id=include_rules),
+        )
+        non_imm_bytes = len((json.dumps(non_imm, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+        non_imm_subj = analyzed_subject("committed", head, base_sha, diff_key)
+        bound = committed_export_envelope_bytes(
+            "r", non_imm_subj, immutable_input=None, include_rule_id=include_rules, target_count=2)
+        non_imm_claim = _mk_claim(1, file="a.py", line=8, rule_id="rule-1" if include_rules else None)
+        item_bound = committed_finding_export_bytes(
+            non_imm_claim, include_rule_id=include_rules) + committed_findings_array_overhead(1)
+        assert bound + item_bound >= non_imm_bytes
+        assert committed_export_envelope_bytes(
+            "r", non_imm_subj, immutable_input=None, include_rule_id=include_rules, target_count=2,
+            terminal_result=non_imm["terminal_result"],  # type: ignore[arg-type]
+        ) + item_bound >= non_imm_bytes
+
+
+async def _assert_over_512kib_review_export(
+    tmp_path: Path, captured: Any, head: str, base_sha: str, diff_key: str, immutable: dict[str, Any],  # noqa: ANN401
+) -> None:
+    diff_path = tmp_path / "diff.patch"
+    diff_path.write_text(captured.diff)
+    review = Review(StageInputs.capture(diff_path, captured.files, captured), "run-big",
+                    analyzed_subject("immutable", head, base_sha, diff_key), root=captured.root,
+                    repository_rules=(rules := validate_repository_rules(
+                        [{"id": "r-1", "statement": "Check.", "scope": ["*.py"]}])),
+                    immutable_input=immutable)
+    assert rules is not None
+    (disc_id,) = review.plan("discovery", [("a.py", "b.py")])
+    binding, _ = review.open(
+        disc_id, budget=BudgetLedger("b", deadline=1e12, limit=20), reserves=None, incremental=True)
+    src_a = next(o.source_id for o in review.targets["a.py"].source_options if o.side == "new")
+
+    def _big_claim(tag: str) -> dict[str, Any]:
+        return {
+            "uid": "", "revision": 0, "title": tag,
+            "payload": {
+                "claim": f"{tag} " + "x" * 3500, "trigger": "T " + "y" * 3500,
+                "consequence": "C " + "z" * 3500, "grounds": "G " + "w" * 3500,
+                "file": "a.py", "line": 8, "severity": "medium", "rule_id": "r-1",
+                "evidence_refs": [{"source_id": src_a, "basis": "supplied_diff", "source_range": None}],
+            },
+        }
+
+    async with binding.attempt(HostToolEndpoint):
+        for batch_idx in range(9):
+            binding.admit(f"ra-{batch_idx}", "review_admit", None)
+            binding.call(f"ra-{batch_idx}", "review_admit", {
+                "targets": [], "claims": [_big_claim(f"Big claim {batch_idx}-{k}") for k in range(8)]})
+        binding.admit("fill-over", "review_admit", None)
+        with pytest.raises(HostToolRejected) as cap_err:
+            binding.call("fill-over", "review_admit", {"targets": [], "claims": [_big_claim("Over cap")]})
+        assert cap_err.value.code == "claims_capacity_exceeded"
+        payload: dict[str, Any] = {
+            "targets": [{"target_id": t, "status": "reviewed", "reason": "", "evidence_refs": []}
+                        for t in ("a.py", "b.py")],
+            "claims": [],
+        }
+        binding.admit("so-disc", "structured_output", payload, terminal=True)
+        binding.submit("so-disc", payload)
+    review.close(disc_id)
+    review.finish(disc_id, None, settled=True, allocation=20)
+    uids = list(review.claims)
+    (cid,) = review.plan("challenge", claims=[dict.fromkeys(uids, 1)])
+    cb, _ = review.open(cid, budget=BudgetLedger("c", deadline=1e12, limit=10), reserves=None, incremental=False)
+    async with cb.attempt(HostToolEndpoint):
+        verdicts: list[dict[str, Any]] = [{"uid": u, "revision": 1, "verdict": "confirmed", "duplicate_of": None,
+                                           "grounds": "Confirmed.", "evidence_refs": []} for u in uids]
+        cb.admit("c-all", "structured_output", {"verdicts": verdicts, "claims": []}, terminal=True)
+        cb.submit("c-all", {"verdicts": verdicts, "claims": []})
+    review.close(cid)
+    review.finish(cid, None, settled=True, allocation=10)
+    assert sum(len(canonical_json(c.model_dump()).encode()) for c in review.claims.values()) > 512 * 1024
+    sealed_big = seal(review, {"repository_rules": dict(rules.descriptor)}, projection_valid=True,
+                      requested=frozenset(), immutable_input=immutable)
+    big_out = tmp_path / "big_findings.json"
+    write_findings_artifact(big_out, build_committed_findings_artifact(
+        captured.git, sealed_big, snapshot_diff=captured.diff))
+    assert big_out.stat().st_size <= MAX_ARTIFACT_BYTES
+    assert (sealed_big.terminal_result.analysis_state, len(sealed_big.findings),
+            isinstance(sealed_big.decisions["a.py"], ReviewedDecision)) == ("complete", 72, True)
+
+
+async def test_committed_export_exact_byte_accounting_and_over_512kib_admission(tmp_path: Path) -> None:
+    """Export byte helpers match written findings.json with diff==0 and >512 KiB raw claims export <= 1 MiB."""
+    repo = tmp_path / "repo"
+    # Line 2 (`    return 1`) has anchor `helper_0` 3 lines above hunk at line 5 (TARGET at line 8) -> snaps 2 -> 5.
+    base_lines = ["def helper_0():", "    return 1", "A = 1", "B = 1", "C = 1", "D = 1", "E = 1", "TARGET = 1"]
+    feat_lines = ["def helper_0():", "    return 1", "A = 1", "B = 1", "C = 1", "D = 1", "E = 1", "TARGET = 2"]
+    head = seed_feature_branch(repo, base={"a.py": "\n".join(base_lines) + "\n", "b.py": "B = 1\n"},
+                               feature={"a.py": "\n".join(feat_lines) + "\n", "b.py": "B = 2\n"})
+    base_sha = git(repo, "rev-parse", "main")
+    captured = capture_source(repo, tmp_path / "cap", base_sha=base_sha, head_sha=head, local=False, exclude=[])
+    diff_key = hashlib.sha256(captured.diff.encode()).hexdigest()
+    head_tree, comp_tree = git(repo, "rev-parse", f"{head}^{{tree}}"), git(repo, "rev-parse", f"{base_sha}^{{tree}}")
+    immutable: dict[str, Any] = {
+        "schema_version": 1,
+        "provenance": {"repository": "o/r", "pr_number": 7, "head_sha": head, "requested_base_sha": base_sha,
+                       "comparison_base_sha": base_sha, "title": "Fix", "body": "Body", "context": ""},
+        "materialization": {"kind": "exact", "head_sha": head, "requested_base_sha": base_sha,
+                            "comparison_base_sha": base_sha, "head_tree_sha": head_tree,
+                            "comparison_tree_sha": comp_tree, "review_diff_key": diff_key, "bundle_sha256": None},
+    }
+    await _assert_export_fit_exactness(tmp_path, captured, head, base_sha, diff_key, immutable)
+    await _assert_over_512kib_review_export(tmp_path, captured, head, base_sha, diff_key, immutable)

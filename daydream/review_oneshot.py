@@ -5,8 +5,8 @@ structured-output request first. If Turn 1 returns ``need_more_context(paths, sy
 resolves those exact frozen-blob excerpts locally and runs one stateless Turn 2 on the same prefix
 before escalating. Any unresolvable or Turn-2 ``need_more_context`` signal, transport/schema failure,
 host-tool rejection, or partial submission fails open to ``escalate=True`` with ``stop=None`` and
-releases undecided work for multi-turn completion. Budget exhaustion, interruption, and
-captured-source integrity failures fail closed.
+releases undecided work for multi-turn completion. Budget exhaustion, interruption,
+captured-source integrity, and consecutive-rejection failures fail closed.
 """
 
 from __future__ import annotations
@@ -71,7 +71,7 @@ _HARD_STOP_CODES = frozenset({
     ReasonCode.HOST_WALL_BUDGET_EXHAUSTION,
     ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION,
 })
-_HARD_FATAL_CODES = frozenset({"deadline_expired", "input_unavailable", "authority_closed"})
+_HARD_FATAL_CODES = frozenset({"deadline_expired", "input_unavailable", "authority_closed", "evidence_incomplete"})
 
 
 @dataclass(frozen=True)

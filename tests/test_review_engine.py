@@ -17,15 +17,18 @@ from daydream import clock, first_message_context, review_engine, review_stage_i
 from daydream.backends import Backend, BackendCapabilities
 from daydream.backends.host_endpoint import McpHostEndpoint
 from daydream.committed_review_model import HostNonBehavioralDecision
+from daydream.findings import MAX_ARTIFACT_BYTES, committed_export_envelope_bytes, committed_finding_export_bytes
 from daydream.git.models import TextSource
 from daydream.git.snapshot import capture_source
+from daydream.host_tool_state import MAX_REJECTION_BYTES
 from daydream.host_tools import NATIVE_SUBMIT, HostToolBinding, HostToolEndpoint, HostToolRejected
+from daydream.json_utils import canonical_json
 from daydream.non_behavioral import detect_non_behavioral_targets, is_ast_equivalent
 from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.repo_config import RepoConfig
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord, reason_for_exception
 from daydream.review_capacity import CapacityGate
-from daydream.review_engine import Review
+from daydream.review_engine import Review, unrecovered_challenge_attempt, unrecovered_discovery_attempt
 from daydream.review_enrichment_models import BuiltChangeSummary, Scorer, SummaryFile
 from daydream.review_enrichments import Enrichments, scored_confidence
 from daydream.review_output import (
@@ -47,6 +50,7 @@ from daydream.review_result import (
 from daydream.review_scheduler import ReviewChange, ReviewPlan
 from daydream.review_stage_inputs import StageInputs
 from daydream.run_spec import ModelChoice, ModelPolicy
+from daydream.system1_triage import FastPath
 from daydream.workspace import WorkContext
 from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import commit, git, init_repo, seed_feature_branch, write_and_stage
@@ -274,6 +278,7 @@ async def test_duplicate_verdicts_name_another_retained_claim_without_cycles(rev
         for target in (second, "run:claim:404"):
             with pytest.raises(HostToolRejected, match="name another retained claim"):
                 _submit(binding, {"claims": [], "verdicts": [_verdict(two, "duplicate", duplicate_of=target)]})
+    async with _attempt(review, "challenge", claims={first: 1, second: 1}) as binding:
         with pytest.raises(HostToolRejected, match="name another retained claim"):
             _submit(binding, {"claims": [], "verdicts": [_verdict(one, "duplicate", duplicate_of=second),
                                                          _verdict(two, "duplicate", duplicate_of=first)]})
@@ -348,9 +353,12 @@ async def test_capacity_authority_and_input_integrity_end_admission(
             _submit(binding, {"targets": _reviewed("api.py"), "claims": [_claim(review)]})
         monkeypatch.setattr(review_engine, "SUBMISSION_MAX_BYTES", 128 * 1024)
         monkeypatch.setattr(review_engine, "CLAIMS_MAX_BYTES", 64)
-        with pytest.raises(HostToolRejected, match="shared byte capacity"):
+        with pytest.raises(HostToolRejected, match="shared byte capacity") as cap_err:
             _submit(binding, {"targets": _reviewed("api.py"), "claims": [_claim(review)]})
-        monkeypatch.setattr(review_engine, "CLAIMS_MAX_BYTES", 512 * 1024)
+        assert (cap_err.value.code, len(str(cap_err.value).encode()) < MAX_REJECTION_BYTES,
+                str(cap_err.value).endswith("never drop a finding to mark a target reviewed)")) == (
+            "claims_capacity_exceeded", True, True)
+        monkeypatch.setattr(review_engine, "CLAIMS_MAX_BYTES", MAX_ARTIFACT_BYTES)
         attempt_id = "attempt:1"
     assert (review.owners, review.undecided()) == ({}, ["api.py", "caller.py"])
     with pytest.raises(ValueError, match="already opened"):
@@ -383,6 +391,228 @@ async def test_capacity_authority_and_input_integrity_end_admission(
     assert "Captured review input is unavailable" in blocks[0]
     await _assert_plain_binding_validation_error_fails_closed()
     _assert_diff_integrity_failure_modes(tmp_path)
+
+
+async def _assert_capacity_exceeded_guidance(
+    review: Review, u1: str, u2: str, oversized: dict[str, Any], used_two: int,
+) -> None:
+    async with _attempt(review, "cross_assignment") as binding:
+        with pytest.raises(HostToolRejected) as cross_err:
+            _submit(binding, {"targets": [], "claims": [oversized]})
+    cross_msg = str(cross_err.value)
+    assert (cross_err.value.code, len(cross_msg.encode()) < MAX_REJECTION_BYTES,
+            cross_msg.endswith("never drop a finding to mark a target reviewed)")) == (
+        "claims_capacity_exceeded", True, True)
+    assert all(tok in cross_msg for tok in (
+        f"used={used_two}", f"limit={used_two}", "remaining=0", "over_by=", "claims[0]",
+        "shorten optional prose", "not_reviewed", "never drop a finding"))
+    async with _attempt(review, "challenge", claims={u1: 1, u2: 1}) as binding:
+        with pytest.raises(HostToolRejected) as chal_err:
+            _submit(binding, {"verdicts": [_verdict(review.claims[u1])], "claims": [oversized]})
+        assert (chal_err.value.code, str(chal_err.value).endswith("submit verdicts with claims=[]")) == (
+            "claims_capacity_exceeded", True)
+        with pytest.raises(HostToolRejected) as rev_err:
+            _submit(binding, {"verdicts": [], "claims": [{
+                **_claim(review, uid=u2, revision=1, file="caller.py", claim="Longer revision " + "d" * 700),
+            }]})
+        assert (rev_err.value.code, f"offending={u2}" in str(rev_err.value), "over_by=" in str(rev_err.value)) == (
+            "claims_capacity_exceeded", True, True)
+        _submit(binding, {
+            "verdicts": [_verdict(review.claims[u1], "confirmed")],
+            "claims": [_claim(review, uid=u2, revision=1, file="caller.py", claim="Short.")],
+        })
+        assert (review.claims[u1].disposition, review.claims[u2].revision) == ("confirmed", 2)
+
+
+async def test_active_claims_export_capacity_allows_verdicts_and_reclaims_rejected_or_duplicate(
+    review: Review, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Export-exact capacity counts active claims without verdicts, rejects over-cap additions with kind guidance,
+    keeps verdict-only/non-growing batches unblocked, and reclaims rejected/duplicate capacity."""
+    uid_host = (await _discover(review, _claim(review, claim="Host rejected claim.")))[0]
+    assert review.host_reject_claim(uid_host, FastPath("skip", 0.9, 0.1, 0.5)) is True
+
+    # Measure exact envelope + one claim, then set CLAIMS_MAX_BYTES to fit exactly two such claims.
+    env_bytes = committed_export_envelope_bytes(
+        review.run_id, review.subject, immutable_input=None, include_rule_id=False, target_count=len(review.targets))
+    async with _attempt(review, "cross_assignment") as binding:
+        accepted = _submit(binding, {"targets": [], "claims": [_claim(review, claim="First active " + "a" * 300)]})
+    u1 = accepted["admitted"]["claims"][0]["uid"]
+    c1_bytes = committed_finding_export_bytes(review.claims[u1], include_rule_id=False)
+    sample_2 = _claim(review, file="caller.py", claim="Second active " + "b" * 300)
+    async with _attempt(review, "cross_assignment") as binding:
+        a2 = _submit(binding, {"targets": [], "claims": [sample_2]})
+    u2 = a2["admitted"]["claims"][0]["uid"]
+    c2_bytes = committed_finding_export_bytes(review.claims[u2], include_rule_id=False)
+    used_two = env_bytes + 6 + c1_bytes + c2_bytes  # 2 active claims -> +6 array framing
+    monkeypatch.setattr(review_engine, "CLAIMS_MAX_BYTES", used_two)
+    await _assert_capacity_exceeded_guidance(
+        review, u1, u2, _claim(review, file="caller.py", claim="Too big " + "c" * 400), used_two)
+
+    # Verdicts with large grounds/evidence_refs (claims=[]) succeed even at exact cap,
+    # and rejected/duplicate verdicts immediately free active export capacity for new claims.
+    short_bytes = committed_finding_export_bytes(review.claims[u2], include_rule_id=False)
+    monkeypatch.setattr(review_engine, "CLAIMS_MAX_BYTES", env_bytes + 6 + c1_bytes + short_bytes)
+    await _challenge(review, [_verdict(review.claims[u2], "rejected", grounds="Counterevidence " + "x" * 1000)])
+    assert review.claims[u2].disposition == "rejected"
+    async with _attempt(review, "cross_assignment") as binding:
+        a3 = _submit(binding, {"targets": [], "claims": [_claim(review, file="caller.py", claim="Fit.")]})
+    u3 = a3["admitted"]["claims"][0]["uid"]
+    await _challenge(review, [_verdict(review.claims[u3], "confirmed")])
+    review.mark_confirmed_duplicate(u3, duplicate_of=u1, grounds="Same root cause.")
+    assert review.claims[u3].disposition == "duplicate"
+    monkeypatch.setattr(review_engine, "CLAIMS_MAX_BYTES", MAX_ARTIFACT_BYTES)
+    async with _attempt(review, "cross_assignment") as binding:
+        a4 = _submit(binding, {"targets": [], "claims": [_claim(review, file="caller.py", claim="Freed " + "k" * 200)]})
+    u4 = a4["admitted"]["claims"][0]["uid"]
+    u4_bytes = committed_finding_export_bytes(review.claims[u4], include_rule_id=False)
+    monkeypatch.setattr(review_engine, "CLAIMS_MAX_BYTES", env_bytes + 6 + c1_bytes + u4_bytes)
+    u4_copy = _claim(review, uid=u4, revision=review.claims[u4].revision, file="caller.py",
+                     claim="Freed " + "k" * 200)
+    async with _attempt(review, "challenge", claims={u4: 1}) as cb:
+        with pytest.raises(HostToolRejected) as same_batch_err:
+            _submit(cb, {
+                "verdicts": [_verdict(review.claims[u4], "rejected")],
+                "claims": [u4_copy, _claim(review, file="caller.py", claim="Fits."),
+                           _claim(review, file="caller.py", claim="Overflows " + "z" * 400)],
+            })
+        assert (same_batch_err.value.code, "offending=claims[2]" in str(same_batch_err.value)) == (
+            "claims_capacity_exceeded", True)
+    assert len(canonical_json(review.claims[u1].model_dump()).encode()) > c1_bytes  # verdicts excluded from export cap
+
+
+async def _assert_follow_up_recovery(tmp_path: Path) -> None:
+    recovered2 = _make_review(tmp_path / "recovered2")
+    (aid_1b,) = recovered2.plan("discovery", [("api.py", "caller.py")])
+    recovered2.close(aid_1b)
+    recovered2.finish(aid_1b, None, settled=False, allocation=10)
+    (aid_2,) = recovered2.plan("follow_up", [("api.py", "caller.py")])
+    budget = BudgetLedger("test", deadline=clock.monotonic() + 60, limit=10)
+    binding2, _ = recovered2.open(aid_2, budget=budget, reserves=None, incremental=True)
+    async with binding2.attempt(HostToolEndpoint):
+        _tool(binding2, "review_admit", {"targets": _reviewed("api.py"), "claims": []})
+        _submit(binding2, {"targets": _reviewed("caller.py"), "claims": []})
+    recovered2.close(aid_2)
+    recovered2.finish(aid_2, None, settled=True, allocation=10)
+    assert (unrecovered_discovery_attempt(recovered2), recovered2.unfinished()) == (False, False)
+    sealed_ok = seal(recovered2, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
+    assert (sealed_ok.terminal_result.analysis_state, sealed_ok.terminal_result.phases["discovery"].status) == (
+        "complete", "complete")
+
+
+async def test_unrecovered_discovery_attempt_seals_incomplete_and_preserves_recovery(tmp_path: Path) -> None:
+    """An incremental discovery attempt that admits all targets then fails stays incomplete; follow-up recovers."""
+    # Case 1: incremental discovery decides all reviewable targets via review_admit, then stops before acceptance.
+    rev = _make_review(tmp_path / "unrecovered")
+    async with _attempt(rev, "discovery", ("api.py", "caller.py"), incremental=True) as binding:
+        _tool(binding, "review_admit", {"targets": _reviewed("api.py", "caller.py"), "claims": [_claim(rev)]})
+    # Simulate attempt stopping with stop!=None and/or accepted=False before structured_output.
+    rev.log[-1] = rev.log[-1].model_copy(
+        update={"accepted": True, "stop": _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)})
+    assert unrecovered_discovery_attempt(rev) is True
+    rev.log[-1] = rev.log[-1].model_copy(update={"accepted": False, "stop": None})
+    assert unrecovered_discovery_attempt(rev) is True
+    rev.log[-1] = rev.log[-1].model_copy(update={"stop": _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)})
+    assert (unrecovered_discovery_attempt(rev), rev.unfinished()) == (True, True)
+    # Challenge still settles the admitted claim, yet discovery and overall sealing stay incomplete.
+    await _challenge(rev, [_verdict(rev.claims["run:claim:1"])])
+    sealed = seal(rev, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
+    assert (sealed.terminal_result.analysis_state, sealed.terminal_result.phases["discovery"].status,
+            len(sealed.findings)) == ("incomplete", "incomplete", 1)
+
+    # Case 2: normal follow-up / escalated recovery transfers ownership of targets -> seals complete;
+    # host TargetDecision variants (host_binary / not_reviewed with attempt_id=None) never raise AttributeError.
+    recovered = _make_review(tmp_path / "recovered")
+    (aid_1,) = recovered.plan("discovery", [("api.py", "caller.py")])
+    recovered.close(aid_1)
+    recovered.finish(aid_1, None, settled=False, allocation=10)
+    # Also ensure an attempt listing a host-decided target (HostBinaryDecision has no attempt_id) is evaluated first.
+    recovered.log[-1] = recovered.log[-1].model_copy(update={"targets": ["logo.bin", "api.py", "caller.py"]})
+    assert unrecovered_discovery_attempt(recovered) is False
+    # Case 3: unrecovered follow_up attempt that admits remaining targets then stops unaccepted seals incomplete.
+    (aid_bad_fu,) = recovered.plan("follow_up", [("api.py", "caller.py")])
+    b_fu, _ = recovered.open(aid_bad_fu, budget=BudgetLedger("fu", deadline=clock.monotonic() + 60, limit=10),
+                             reserves=None, incremental=True)
+    async with b_fu.attempt(HostToolEndpoint):
+        _tool(b_fu, "review_admit", {"targets": _reviewed("api.py", "caller.py"), "claims": []})
+    recovered.close(aid_bad_fu)
+    recovered.finish(aid_bad_fu, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION), settled=False, allocation=10)
+    assert (unrecovered_discovery_attempt(recovered), recovered.unfinished()) == (True, True)
+    sealed_fu = seal(recovered, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
+    assert (sealed_fu.terminal_result.analysis_state, sealed_fu.terminal_result.phases["discovery"].status) == (
+        "incomplete", "incomplete")
+    await _assert_follow_up_recovery(tmp_path)
+
+
+async def _assert_incremental_challenge_recovery(tmp_path: Path) -> None:
+    rec = _make_review(tmp_path / "chal-rec")
+    ruids = await _discover(rec, _claim(rec, claim="First"), _claim(rec, file="caller.py", claim="Second"))
+    (rcid_1,) = rec.plan("challenge", claims=[dict.fromkeys(ruids, 1)])
+    rb1, _ = rec.open(rcid_1, budget=BudgetLedger("c1", deadline=clock.monotonic() + 60, limit=10),
+                      reserves=None, incremental=True)
+    async with rb1.attempt(HostToolEndpoint):
+        _tool(rb1, "review_admit", {"verdicts": [_verdict(rec.claims[ruids[0]])], "claims": []})
+    rec.close(rcid_1)
+    rec.finish(rcid_1, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION), settled=False, allocation=10)
+    (rcid_2,) = rec.plan("challenge", claims=[{ruids[1]: 1}])
+    rb2, _ = rec.open(rcid_2, budget=BudgetLedger("c2", deadline=clock.monotonic() + 60, limit=10),
+                      reserves=None, incremental=True)
+    async with rb2.attempt(HostToolEndpoint):
+        _tool(rb2, "review_admit", {"verdicts": [_verdict(rec.claims[ruids[1]])], "claims": []})
+        _submit(rb2, {"verdicts": [], "claims": []})
+    rec.close(rcid_2)
+    rec.finish(rcid_2, None, settled=True, allocation=10)
+    assert (unrecovered_challenge_attempt(rec), rec.unfinished()) == (False, False)
+    sealed_good = seal(rec, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
+    assert (sealed_good.terminal_result.analysis_state, sealed_good.terminal_result.phases["challenge"].status) == (
+        "complete", "complete")
+
+
+async def test_unrecovered_challenge_attempt_seals_incomplete_and_preserves_recovery(tmp_path: Path) -> None:
+    """An incremental challenge that admits all verdicts then stops unaccepted seals incomplete; retry recovers."""
+    rev = _make_review(tmp_path / "chal-unrec")
+    uids = await _discover(rev, _claim(rev, claim="First"), _claim(rev, file="caller.py", claim="Second"))
+    (cid_1,) = rev.plan("challenge", claims=[dict.fromkeys(uids, 1)])
+    b1, _ = rev.open(cid_1, budget=BudgetLedger("c1", deadline=clock.monotonic() + 60, limit=10),
+                     reserves=None, incremental=True)
+    async with b1.attempt(HostToolEndpoint):
+        _tool(b1, "review_admit", {"verdicts": [_verdict(rev.claims[u]) for u in uids], "claims": []})
+    rev.close(cid_1)
+    rev.finish(cid_1, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION), settled=True, allocation=10)
+    assert (unrecovered_challenge_attempt(rev), rev.unfinished()) == (True, True)
+    sealed_bad = seal(rev, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
+    assert (sealed_bad.terminal_result.analysis_state, sealed_bad.terminal_result.phases["challenge"].status) == (
+        "incomplete", "incomplete")
+
+    await _assert_incremental_challenge_recovery(tmp_path)
+
+    unres = _make_review(tmp_path / "chal-unres")
+    (u_id,) = await _discover(unres, _claim(unres, claim="Host rejects later"))
+    (ucid,) = unres.plan("challenge", claims=[{u_id: 1}])
+    ub, _ = unres.open(ucid, budget=BudgetLedger("cu", deadline=clock.monotonic() + 60, limit=10),
+                       reserves=None, incremental=True)
+    async with ub.attempt(HostToolEndpoint):
+        _tool(ub, "review_admit", {"verdicts": [_verdict(unres.claims[u_id], "unresolved")], "claims": []})
+    unres.close(ucid)
+    unres.finish(ucid, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION), settled=False, allocation=10)
+    assert unres.host_reject_claim(u_id, FastPath("skip", 0.9, 0.1, 0.5)) is True
+    assert (unrecovered_challenge_attempt(unres), unres.unfinished()) == (False, False)
+    sealed_u = seal(unres, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
+    assert (sealed_u.terminal_result.analysis_state, sealed_u.terminal_result.phases["challenge"].status) == (
+        "complete", "complete")
+
+
+async def test_unrecovered_cross_assignment_attempt_makes_review_unfinished(tmp_path: Path) -> None:
+    """An unaccepted or stopped cross_assignment attempt marks unfinished until a clean attempt succeeds."""
+    rev = _make_review(tmp_path / "cross-unrec")
+    await _discover(rev)
+    (xa_bad,) = rev.plan("cross_assignment")
+    rev.close(xa_bad)
+    rev.finish(xa_bad, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION), settled=False, allocation=10)
+    assert rev.unfinished() is True
+    async with _attempt(rev, "cross_assignment") as binding:
+        _submit(binding, {"targets": [], "claims": []})
+    assert rev.unfinished() is False
 
 
 def _lookup(nav: Navigator, **selector: str | None) -> dict[str, Any]:
