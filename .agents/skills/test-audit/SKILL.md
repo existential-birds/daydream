@@ -1,6 +1,6 @@
 ---
 name: test-audit
-description: Use when writing, changing, reviewing, or reducing Daydream tests, including audits of low-value, implementation-coupled, or duplicative tests and subsystem test-pruning or test-LOC-reduction campaigns.
+description: Use when writing, changing, reviewing, sweeping, or reducing Daydream tests, including audits of low-value, implementation-coupled, or duplicative tests and subsystem test-pruning, test-sweep, or test-LOC-reduction campaigns.
 ---
 
 # Test Audit
