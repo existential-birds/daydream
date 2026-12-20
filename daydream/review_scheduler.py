@@ -31,6 +31,7 @@ from daydream.observability.spans import record_stop
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_capacity import MIN_WORK_CALLS, DispatchSpec, Reserves, ReviewChange, ReviewPlan, Window
 from daydream.review_enrichments import Enrichments
+from daydream.review_prior import diff_by_file as inputs_diff_by_file
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -81,7 +82,7 @@ class Schedule:
 
     @cached_property
     def diff_by_file(self) -> dict[str, str]:
-        return dp.diff_by_file(self.review)
+        return inputs_diff_by_file(self.review.inputs)
 
     def _drop_attempt_cache(self, attempt_id: str) -> None:
         self._round_tokens.pop(attempt_id, None)

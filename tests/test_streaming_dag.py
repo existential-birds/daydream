@@ -934,8 +934,11 @@ async def test_expired_ledger_refusals_and_cross_preplan_guard(
             await _assert_tool_exhausted_refusals(review, diff_path, traces)
             await _assert_mid_await_expiries(review, diff_path, fake_clock, monkeypatch)
         events = read_trajectory(rec.path)["extra"].get("phase_events", [])
-        assert not [ev for ev in events if ev["event"] == "phase_end" and ev["status"] == "succeeded"
-                    and ev.get("metadata", {}).get("stage") == "committed-discovery"]
+        assert [(ev.get("metadata", {}).get("stage"), ev["status"], ev["reason_code"])
+                for ev in events if ev["event"] == "phase_end"] == [
+            ("committed-discovery-oneshot", "failed", "domain_failure"),
+            ("committed-discovery-oneshot", "failed", "domain_failure"),
+        ]
 
 
 async def _run_enrichment_phase_stops(
@@ -1033,6 +1036,8 @@ async def test_cancel_unlogged_unbounded_multi_budget_and_concurrent_summary_fai
     """cancel_unlogged keeps parent clean, unbounded multi_budget skips limit check, and failed summary falls back."""
     with _temp_review(tmp_path, "round3_guards", ["a.py", "b.py"]) as (review, diff):
         sched = _make_schedule(review, diff, [("a.py",)], tool_calls=12)
+        traces: list[tuple[str, Mapping[str, object]]] = []
+        monkeypatch.setattr(obs_spans, "record_active_event", lambda name, attrs: traces.append((name, dict(attrs))))
         parent = BudgetLedger("committed:local", deadline=clock.monotonic() + 60.0, limit=10)
         (aid_c,) = review.plan("discovery", [("a.py",)])
         dp.cancel_unlogged(review, aid_c, cap.DispatchSpec(parent, {}))
@@ -1040,6 +1045,7 @@ async def test_cancel_unlogged_unbounded_multi_budget_and_concurrent_summary_fai
         assert parent.stopped is None
         assert rec_c.stop is not None
         assert (rec_c.stop.code, rec_c.stop.owner) == (ReasonCode.INTERRUPTION, "committed:discovery")
+        assert [(n, a.get("daydream.stop.code")) for n, a in traces] == [("daydream.stop", "interruption")]
 
         unbounded = BudgetLedger("committed:local", deadline=clock.monotonic() + 60.0, limit=None)
         child = cap.multi_budget(review.attempts[aid_c], "discovery", cap.DispatchSpec(unbounded, {}), sched.system1)

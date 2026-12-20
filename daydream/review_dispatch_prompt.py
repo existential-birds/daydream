@@ -41,14 +41,6 @@ _ASSIGNMENT_PROFILE_KEYS = (
 )
 
 
-def diff_by_file(review: Review) -> dict[str, str]:
-    """Aggregate captured target diffs by file path."""
-    by_file: dict[str, str] = {}
-    for target in review.inputs.targets:
-        by_file[target.file] = by_file.get(target.file, "") + review.inputs.diffs[target.target_id]
-    return by_file
-
-
 def exhausted_code(ledger: BudgetLedger, *, limit: int | None = None) -> ReasonCode | None:
     """Return wall or tool-budget exhaustion when *ledger* cannot fund another attempt."""
     if ledger.expired():
@@ -79,9 +71,7 @@ def cancel_unlogged(review: Review, attempt_id: str, dispatch: DispatchSpec) -> 
     if not any(isinstance(e, AttemptRecord) and e.attempt_id == attempt_id for e in review.log):
         attempt = review.attempts[attempt_id]
         budget = dispatch.budget or dispatch.parent.carve(f"committed:{attempt.kind}", limit=dispatch.allocation)
-        stop = budget.stop(ReasonCode.INTERRUPTION)
-        review.close(attempt_id)
-        review.finish(attempt_id, stop, settled=False, allocation=budget.limit)
+        refuse_unstarted(review, attempt_id, budget, ReasonCode.INTERRUPTION)
 
 
 def refuse_if_expired(review: Review, attempt_id: str, dispatch: DispatchSpec,

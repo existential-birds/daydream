@@ -152,7 +152,8 @@ def _reverse_importers(graph: Mapping[str, set[str]]) -> dict[str, set[str]]:
     return importers
 
 
-def _diff_by_file(inputs: StageInputs) -> dict[str, str]:
+def diff_by_file(inputs: StageInputs) -> dict[str, str]:
+    """Aggregate captured target diffs by file path."""
     parts: dict[str, list[str]] = {}
     for target in inputs.targets:
         parts.setdefault(target.file, []).append(inputs.diffs[target.target_id])
@@ -244,19 +245,19 @@ def compute_target_cache_keys(
     """Compute exact diff and 1-hop neighborhood cache keys for every target; empty when graph is incomplete."""
     if not graph_complete:
         return {}
-    diff_by_file = _diff_by_file(inputs)
+    file_diffs = diff_by_file(inputs)
     importers = _reverse_importers(graph)
     reader = _CachedBlobReader(
         SourceResolver(subject, root, {}, captured=inputs.captured, worktree_snapshot=worktree_snapshot),
     )
     neighbors_by_file: dict[str, frozenset[str]] = {}
     neighborhood_by_file: dict[str, str] = {}
-    for file in diff_by_file:
+    for file in file_diffs:
         neighbors = _file_neighbors(file, graph, importers, reader)
         if neighbors is None:
             continue
         neighbors_by_file[file] = neighbors
-        if (digest := _file_neighborhood_sha256(file, neighbors, diff_by_file, reader)) is not None:
+        if (digest := _file_neighborhood_sha256(file, neighbors, file_diffs, reader)) is not None:
             neighborhood_by_file[file] = digest
     return {
         target.target_id: TargetCacheKey(
@@ -397,12 +398,12 @@ def verify_prior_decisions(  # noqa: PLR0913 -- explicit keyword-only verificati
     keys = compute_target_cache_keys(
         inputs, graph, graph_complete=graph_complete, root=root, subject=subject, worktree_snapshot=worktree_snapshot,
     )
-    diff_by_file = _diff_by_file(inputs)
+    file_diffs = diff_by_file(inputs)
     open_neighbor_files = _open_neighbor_files(prior, inputs)
     admitted: dict[str, HostCachedUnchangedDecision] = {}
     for target in inputs.targets:
         key = keys.get(target.target_id)
-        old_paths = diff_old_paths(diff_by_file.get(target.file, ""))
+        old_paths = diff_old_paths(file_diffs.get(target.file, ""))
         if _is_blocked_target(
             target, prior, already_decided, None if key is None else key.neighbors, open_neighbor_files, old_paths,
         ):
