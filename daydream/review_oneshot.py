@@ -49,7 +49,7 @@ __all__ = [
     "OneShotOutcome", "PreparedAcceleration", "ReviewAcceleration", "build_context_resolver",
     "claims_all_preinlined", "create_one_shot_backend", "is_one_shot_eligible", "plan_one_shot_fallback",
     "preinlined_for_attempt", "prepare_review_acceleration", "record_one_shot_settings",
-    "run_one_shot_attempt", "validate_acceleration", "validate_one_shot_config",
+    "run_one_shot_attempt", "supports_one_shot_kind", "validate_acceleration", "validate_one_shot_config",
 ]
 
 _HARD_STOP_CODES = frozenset({
@@ -267,10 +267,8 @@ def _finalize_attempt(  # noqa: PLR0913 -- one-shot finalization carries ledger,
         review.close(attempt.attempt_id)
     review.finish(attempt.attempt_id, None, settled=False, allocation=budget.limit, route="one_shot_escalated")
     reason = "partial_submission" if accepted else bounded_escalation_reason(escalation_reason)
-    return OneShotOutcome(
-        settled=False, escalate=True, reason=reason, stop=None,
-        remaining_targets=remaining_targets, remaining_claims=remaining_claims,
-    )
+    return OneShotOutcome(settled=False, escalate=True, reason=reason, stop=None,
+                          remaining_targets=remaining_targets, remaining_claims=remaining_claims)
 
 
 def build_context_resolver(review: Review) -> Callable[[ContextNeed, str, float | None], str | None]:
@@ -324,7 +322,9 @@ async def _run_one_shot_phase(  # noqa: PLR0913 -- mirrors committed-review disp
             stop = agent.stop_of(outcome)
         except Exception as exc:  # noqa: BLE001 -- preserve fatal host stops or fail open to escalation
             stop = budget.stopped or budget.fail(exc)
-        finish_phase_for_stop(scope, stop or _settled_stop(budget, binding, stop))
+        phase_stop = stop or _settled_stop(budget, binding, stop) or (
+            None if binding.accepted else StopRecord(code=ReasonCode.MISSING_OUTPUT, owner=budget.owner))
+        finish_phase_for_stop(scope, phase_stop)
     return stop
 
 

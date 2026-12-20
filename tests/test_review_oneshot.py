@@ -716,10 +716,15 @@ async def test_partial_submission_escalates_remaining_targets_only(tmp_path: Pat
             lambda _req: _chat_response({"targets": _reviewed("api.py"), "claims": [], "need_more_context": None})
         )
     )
-    outcome = await run_one_shot_attempt(
-        cfg, review, review.attempts[attempt_id],
-        instructions="Discover.", prompt="Check.", budget=_budget(), reserves={},
-    )
+    rec = make_recorder(tmp_path / "rec_partial")
+    async with rec:
+        outcome = await run_one_shot_attempt(
+            cfg, review, review.attempts[attempt_id],
+            instructions="Discover.", prompt="Check.", budget=_budget(), reserves={},
+        )
+    assert [(ev["status"], ev.get("reason_code"))
+            for ev in read_trajectory(rec.path)["extra"]["phase_events"] if ev["event"] == "phase_end"] == [
+        ("succeeded", None)]
     assert (outcome.settled, outcome.escalate, outcome.reason) == (False, True, "partial_submission")
     assert outcome.remaining_targets == ("caller.py",)
     assert isinstance(review.decisions["api.py"], ReviewedDecision)
@@ -1880,16 +1885,40 @@ async def test_one_shot_escalation_reason_classification(tmp_path: Path) -> None
     assert backend.take_escalation_reason(binding) is None
 
 
-async def test_one_shot_attempt_reports_backend_escalation_reason(tmp_path: Path) -> None:
+async def test_one_shot_attempt_reports_backend_escalation_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daydream import agent, review_oneshot  # noqa: PLC0415
+    from daydream.agent_stream import Completed  # noqa: PLC0415
+
+    assert "supports_one_shot_kind" in review_oneshot.__all__
     review, _ = _make_review(tmp_path)
     (attempt_id,) = review.plan("discovery", [("api.py", "caller.py")])
     cfg = _config(httpx.MockTransport(lambda _req: httpx.Response(429, json={"error": "rate limit"})))
-    outcome = await run_one_shot_attempt(
-        cfg, review, review.attempts[attempt_id], instructions="Discover.", prompt="Check.",
-        budget=_budget(), reserves={},
-    )
-    assert (outcome.settled, outcome.escalate, outcome.reason, outcome.stop) == (
-        False, True, "http_429", None)
+    rec = make_recorder(tmp_path / "rec_429_unaccepted")
+    async with rec:
+        outcome = await run_one_shot_attempt(
+            cfg, review, review.attempts[attempt_id], instructions="Discover.", prompt="Check.",
+            budget=_budget(), reserves={},
+        )
+        assert (outcome.settled, outcome.escalate, outcome.reason, outcome.stop) == (
+            False, True, "http_429", None)
+
+        (comp_id,) = review.plan("discovery", [("caller.py",)])
+
+        async def _unaccepted_completed(*_a: object, **_kw: object) -> Completed:
+            return Completed(None, None)
+
+        monkeypatch.setattr(agent, "run_agent", _unaccepted_completed)
+        comp_out = await run_one_shot_attempt(
+            cfg, review, review.attempts[comp_id], instructions="Discover.", prompt="Check.",
+            budget=_budget(), reserves={},
+        )
+        assert (comp_out.settled, comp_out.escalate, comp_out.reason, comp_out.stop) == (
+            False, True, "other", None)
+    assert [(ev["status"], ev["reason_code"])
+            for ev in read_trajectory(rec.path)["extra"]["phase_events"] if ev["event"] == "phase_end"] == [
+        ("failed", "domain_failure"), ("failed", "domain_failure")]
 
 
 async def test_one_shot_escalation_reason_timeout_and_generation_without_response(
