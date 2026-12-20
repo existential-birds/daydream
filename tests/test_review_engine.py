@@ -1342,11 +1342,10 @@ async def _assert_cancel_wakes_next_lane() -> None:
 
 async def _assert_no_barging_or_narrow_starvation() -> None:
     """Wider-cap lower lanes never barge or starve narrower CROSS."""
-    gate = CapacityGate(10)
-    narrow, wide = cast("Backend", _CapBackend(2)), cast("Backend", _CapBackend(4))
+    gate, narrow, wide = CapacityGate(10), cast("Backend", _CapBackend(2)), cast("Backend", _CapBackend(4))
     two_wide, release_w1, release_w2 = anyio.Event(), anyio.Event(), anyio.Event()
-    narrow_started, barging_started, entered = anyio.Event(), anyio.Event(), list[str]()
-    active_w = 0
+    narrow_started, cross_entered, cross_release = anyio.Event(), anyio.Event(), anyio.Event()
+    barging_started, entered, active_w = anyio.Event(), list[str](), 0
 
     async def active_wide(gate_ev: anyio.Event) -> None:
         nonlocal active_w
@@ -1360,6 +1359,8 @@ async def _assert_no_barging_or_narrow_starvation() -> None:
         narrow_started.set()
         async with gate.priority_slot(narrow, priority=SlotPriority.CROSS):
             entered.append("CROSS")
+            cross_entered.set()
+            await cross_release.wait()
 
     async def waiting_wide_lower() -> None:
         barging_started.set()
@@ -1379,6 +1380,9 @@ async def _assert_no_barging_or_narrow_starvation() -> None:
             await anyio.lowlevel.checkpoint()
             assert entered == []
             release_w1.set()
+            await cross_entered.wait()
+            assert entered == ["CROSS"]
+            cross_release.set()
             release_w2.set()
     assert entered == ["CROSS", "BACKGROUND"]
 
