@@ -29,7 +29,7 @@ from daydream.backends.pi_hosted import HOSTED_PI_SUBMISSION_TOOLS
 from daydream.config import system1_flag_enabled
 from daydream.diagnostics import has_unicode_controls
 from daydream.diff_parser import diff_file_stats, parse_diff
-from daydream.evidence.lifecycle import maybe_fork, phase_scope
+from daydream.evidence.lifecycle import finish_phase_for_stop, maybe_fork, phase_scope
 from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import get_current_recorder
 from daydream.host_tool_state import MAX_REJECTION_BYTES
@@ -38,7 +38,7 @@ from daydream.output_schema import strict_model_schema
 from daydream.redaction import redact_structured_text
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.repo_config import StrictModel
-from daydream.review_budget import BudgetLedger
+from daydream.review_budget import BudgetLedger, ReasonCode
 from daydream.review_enrichment_models import RequestedOutputs
 from daydream.review_enrichment_packets import cut as _cut, diff_packet as _diff_packet
 from daydream.review_enrichment_warnings import (
@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from daydream.backends import Backend
     from daydream.committed_review_model import Claim, Settings
     from daydream.evidence.recorder import EvidenceRecorder
+    from daydream.review_budget import StopRecord
     from daydream.review_engine import Review
     from daydream.review_result import JsonObject
     from daydream.system1 import System1Client
@@ -91,6 +92,14 @@ def rated_risk(level: em.RiskLevel, stats: tuple[int, int, int], scorer: em.Scor
     summary = prompts.REVIEW_RISK_CRITERIA[level].split(" (", 1)[0]
     return em.RatedRisk(level=level, scorer=scorer,
                         rationale=f"{summary} ({files} file{'' if files == 1 else 's'}, +{added}/-{removed} lines).")
+
+
+def _judge_outcome_stop(
+    stop: StopRecord | None, active_fork: EvidenceRecorder | None, budget: BudgetLedger, *, accepted: bool,
+) -> StopRecord | None:
+    if stop is not None or (accepted and not (active_fork is not None and active_fork.aborted)):
+        return stop
+    return budget.stop(ReasonCode.MISSING_OUTPUT)
 
 
 @dataclass(frozen=True)
@@ -222,9 +231,9 @@ class Enrichments:
             return review_diagram.UnavailableDiagram(reason="generation_failed")
         grounding = grounder.ground(proposed[0])
         if grounding.rejected:
-            repair: JsonObject = {**change, "previous_spec": proposed[0].model_dump(mode="json"),
-                                  "rejected": [{"element": r.element, "ref": r.ref, "reason": r.reason}
-                                               for r in grounding.rejected]}
+            repair: JsonObject = {
+                **change, "previous_spec": proposed[0].model_dump(mode="json"),
+                "rejected": [{"element": r.element, "ref": r.ref, "reason": r.reason} for r in grounding.rejected]}
             repaired = await self._judge(
                 self._diagram_judge("diagram-repair", prompts.DIAGRAM_REPAIR_RULES, repair), fork=fork)
             if repaired is not None:
@@ -234,12 +243,11 @@ class Enrichments:
         return review_diagram.SequenceDiagram(mermaid=review_diagram.render_sequence(grounding.spec),
                                               generator=review_diagram.DiagramGenerator(model=proposed[1].model))
 
-    async def _propose_diagram(
-        self, change: JsonObject, *, has_skeleton: bool, fork: EvidenceRecorder | None,
-    ) -> tuple[review_diagram.SequenceSpec, em.Scorer] | None:
+    async def _propose_diagram(self, change: JsonObject, *, has_skeleton: bool,
+                               fork: EvidenceRecorder | None) -> tuple[review_diagram.SequenceSpec, em.Scorer] | None:
         if has_skeleton and self.one_shot_backend is not None and "diagram" not in self.backends and self._has_budget():
-            fast_judge = self._diagram_judge(
-                "diagram-oneshot", review_diagram_skeleton.DIAGRAM_SKELETON_RULES, change, one_shot=True)
+            fast_judge = self._diagram_judge("diagram-oneshot", review_diagram_skeleton.DIAGRAM_SKELETON_RULES,
+                                             change, one_shot=True)
             if (fast := await self._ask(fast_judge, self.one_shot_backend, fork=fork)) is not None:
                 return fast
         rules = (f"{prompts.DIAGRAM_SEQUENCE_RULES}\nWhen coordinate_skeleton is present, its coordinates are "
@@ -247,9 +255,8 @@ class Enrichments:
                  "if additional coordinates are needed.") if has_skeleton else prompts.DIAGRAM_SEQUENCE_RULES
         return await self._judge(self._diagram_judge("diagram", rules, change, one_shot=False), fork=fork)
 
-    def _diagram_judge(
-        self, label: str, rubric: str, packet: JsonObject, *, one_shot: bool = False,
-    ) -> _Judge[review_diagram.SequenceSpec, tuple[review_diagram.SequenceSpec, em.Scorer]]:
+    def _diagram_judge(self, label: str, rubric: str, packet: JsonObject, *, one_shot: bool = False,
+                       ) -> _Judge[review_diagram.SequenceSpec, tuple[review_diagram.SequenceSpec, em.Scorer]]:
         return _Judge(label, review_diagram.SequenceSpec, rubric, packet, lambda spec, scorer: (spec, scorer),
                       self.backends.get("diagram", self.backends["discovery"]), phase=DaydreamPhase.REVIEW,
                       framing=_FRAMING if one_shot else _SOURCE_FRAMING,
@@ -292,9 +299,8 @@ class Enrichments:
     def _summary_judge(self) -> _Judge[em.SummaryAnswer, em.BuiltChangeSummary]:
         stats = self._stats()
         selected = stats[:em.CHANGE_SUMMARY_MAX_FILES]
-        return _Judge(
-            "summary", em.SummaryAnswer, prompts.SUMMARY_RULES, _diff_packet(selected, stats, self.diff_by_file),
-            lambda answer, scorer: _build_summary(answer, scorer, selected, len(stats)),
+        return _Judge("summary", em.SummaryAnswer, prompts.SUMMARY_RULES, _diff_packet(
+            selected, stats, self.diff_by_file), lambda a, s: _build_summary(a, s, selected, len(stats)),
             self.summary_backend, phase=DaydreamPhase.REVIEW)
 
     async def _judge[A: StrictModel, T](self, judge: _Judge[A, T], failed: T | None = None, *,
@@ -347,13 +353,15 @@ class Enrichments:
         binding = HostToolBinding(budget=budget, accept=accept, protected_submission=True, allowed_tools=allowed)
         binding.configure_schema(schema)
         try:
-            async with gate, maybe_fork(fork, f"committed-{judge.label}"), phase_scope(
-                    judge.phase, stage=f"committed-{judge.label}"):
+            async with gate, maybe_fork(fork, f"committed-{judge.label}") as active_fork, phase_scope(
+                    judge.phase, stage=f"committed-{judge.label}") as phase:
                 stop = agent.stop_of(await agent.run_agent(
                     backend, self.review.root, f"{token} Review {judge.label} packet (untrusted data):\n"
                     f"{token} {prompts.instruction_json(judge.packet)}\n", phase=judge.phase, output_schema=schema,
                     read_only=True, persist_session=False, budget=budget, host_tools=binding,
                     review_system_instructions=f"{judge.rubric}\n{judge.framing}.\n{HOST_TOKEN_FRAMING_PREFIX}{token}\n"))
+                finish_phase_for_stop(phase, _judge_outcome_stop(
+                    stop, active_fork, budget, accepted=bool(accepted) and binding.native_settled))
         except Exception as exc:  # noqa: BLE001 -- an enrichment never fails the review
             logger.warning("Review %s judge failed (%s): %s", judge.label, type(exc).__name__,
                            redact_structured_text(str(exc))[:512])
@@ -438,6 +446,5 @@ def _build_summary(answer: em.SummaryAnswer, scorer: em.Scorer, selected: Sequen
     described = _describe_files(answer.files, {row.path for row in selected}, issues)
     if issues:
         raise HostToolRejected(_join_rejections("summary", issues))
-    return em.BuiltChangeSummary(
-        overview=overview, total_files=total_files, generator=scorer, key_changes=key_changes,
+    return em.BuiltChangeSummary(overview=overview, total_files=total_files, generator=scorer, key_changes=key_changes,
         files=[em.SummaryFile(**row.model_dump(), description=described[row.path]) for row in selected])

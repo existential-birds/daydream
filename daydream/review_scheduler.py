@@ -19,7 +19,7 @@ from daydream import agent, review_capacity as cap, review_oneshot as oneshot, r
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review_model import AttemptRecord, section
 from daydream.committed_review_prompts import instruction_json
-from daydream.evidence.lifecycle import maybe_fork, phase_scope
+from daydream.evidence.lifecycle import finish_phase_for_stop, maybe_fork, phase_scope
 from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import get_current_recorder
 from daydream.observability.spans import record_stop
@@ -44,6 +44,12 @@ if TYPE_CHECKING:
 FANOUT_CEILING, FINALIZATION_S = 10, cap.FINALIZATION_S
 _LANES = {"cross_assignment": cap.SlotPriority.CROSS, "challenge": cap.SlotPriority.CHALLENGE}
 __all__ = ["FINALIZATION_S", "ReviewChange", "ReviewPlan", "Schedule", "Window"]
+
+
+def _phase_stop(stop: StopRecord | None, budget: BudgetLedger, *, accepted: bool, ok: bool) -> StopRecord | None:
+    if stop is not None or (accepted and ok):
+        return stop
+    return budget.stop(ReasonCode.MISSING_OUTPUT if not accepted else ReasonCode.BACKEND_FAILURE)
 
 
 class Schedule:
@@ -80,9 +86,8 @@ class Schedule:
         return by_file
 
     async def _slot_dispatch(
-        self, slot: AbstractAsyncContextManager[None], attempt_id: str, dispatch: DispatchSpec, *,
-        recorder: EvidenceRecorder | None = None, on_enter: Callable[[], None] | None = None,
-    ) -> None:
+        self, slot: AbstractAsyncContextManager[None], attempt_id: str, dispatch: DispatchSpec,
+        *, recorder: EvidenceRecorder | None = None, on_enter: Callable[[], None] | None = None) -> None:
         try:
             async with slot, maybe_fork(recorder, f"committed-{attempt_id}"):
                 if on_enter is not None:
@@ -106,9 +111,8 @@ class Schedule:
         queued = time.monotonic_ns()
         self._round_tokens[attempt_id] = token
         try:
-            await self._slot_dispatch(
-                slot, attempt_id, dispatch, recorder=recorder,
-                on_enter=lambda: self._queued.__setitem__(attempt_id, time.monotonic_ns() - queued))
+            await self._slot_dispatch(slot, attempt_id, dispatch, recorder=recorder, on_enter=lambda:
+                self._queued.__setitem__(attempt_id, time.monotonic_ns() - queued))
         finally:
             self._round_tokens.pop(attempt_id, None)
 
@@ -193,9 +197,8 @@ class Schedule:
             ctx = streaming.PumpContext(
                 self.review, ordered_batches or self.batches, self.system1, self.settings, self._gate,
                 self.backends["challenge"], b.challenge, self.diff_by_file, "challenge_fast" in self.backends)
-            pump = streaming.StreamingChallengePump(
-                ctx, recorder, lambda slot, aid, spec, tok: self._dispatch_streamed_challenge(
-                    slot, aid, spec, tok, recorder))
+            pump = streaming.StreamingChallengePump(ctx, recorder, lambda slot, aid, spec, tok:
+                                                    self._dispatch_streamed_challenge(slot, aid, spec, tok, recorder))
             decision_signal = streaming.Signal() if b.decompose else None
             await streaming.run_streaming_stage(
                 self.review, pump, decision_signal,
@@ -290,9 +293,8 @@ class Schedule:
         async def slot(batch: cap.PriorityBatch, attempt_id: str, dispatch: DispatchSpec) -> None:
             queued = time.monotonic_ns()
             try:
-                await self._slot_dispatch(
-                    batch.slot(), attempt_id, dispatch, recorder=recorder,
-                    on_enter=lambda: self._queued.__setitem__(attempt_id, time.monotonic_ns() - queued))
+                await self._slot_dispatch(batch.slot(), attempt_id, dispatch, recorder=recorder, on_enter=lambda:
+                    self._queued.__setitem__(attempt_id, time.monotonic_ns() - queued))
             except UnsupportedHostedPolicy as exc:
                 unsupported.append(exc)
 
@@ -317,9 +319,8 @@ class Schedule:
             slot = self._gate.priority_slot(backend, priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY))
             await self._slot_dispatch(slot, attempt_ids[0], DispatchSpec(parent, reserves, supply=flags[0]))
             return
-        dispatches = [replace(spec, supply=flag) for spec, flag in zip(
-            cap.plan_round(attempt_ids, kind, self._gate.limit(backend), recorder, parent, reserves),
-            flags, strict=True)]
+        dispatches = [replace(spec, supply=flag) for spec, flag in zip(cap.plan_round(
+            attempt_ids, kind, self._gate.limit(backend), recorder, parent, reserves), flags, strict=True)]
         try:
             await self._run_batch(attempt_ids, dispatches, kind, backend, recorder)
         finally:
@@ -333,9 +334,8 @@ class Schedule:
 
     async def _try_one_shot(self, attempt: Attempt, dispatch: DispatchSpec) -> bool:
         cfg, review = self.plan.prepared.one_shot, self.review
-        if (cfg is None or self._is_incremental(attempt, supply=dispatch.supply)
-                or attempt.kind not in {"discovery", "challenge"}
-                or (attempt.kind == "challenge" and not (cfg.challenge and attempt.claims))):
+        if (cfg is None or self._is_incremental(attempt, supply=dispatch.supply) or attempt.kind not in {
+                "discovery", "challenge"} or (attempt.kind == "challenge" and not (cfg.challenge and attempt.claims))):
             return False
         preinlined, has_omitted = await oneshot.preinlined_for_attempt(review, attempt, self.diff_by_file)
         if not oneshot.is_one_shot_eligible(cfg, attempt, review, supply=dispatch.supply, incremental=False,
@@ -396,14 +396,15 @@ class Schedule:
             instructions, prompt = await self._first_message(
                 attempt, token, supply=dispatch.supply, incremental=incremental, backend=backend, preinlined=preinlined)
             phase = DaydreamPhase.CHALLENGE if attempt.kind == "challenge" else DaydreamPhase.REVIEW
-            async with phase_scope(phase, stage=f"committed-{attempt.kind.replace('_', '-')}"):
+            async with phase_scope(phase, stage=f"committed-{attempt.kind.replace('_', '-')}") as scope:
                 stop = agent.stop_of(await agent.run_agent(
                     backend, review.root, prompt, phase=phase, output_schema=schema, read_only=True,
                     persist_session=False, budget=budget, review_system_instructions=instructions,
                     review_stage_scope_id=attempt_id, host_tools=binding,
                     recorded_system_prompt=self.plan.guidance.recorded_for(attempt.repository_rules)))
-            settled = stop is None and binding.native_settled
-            stop = stop or (None if binding.accepted else budget.stop(ReasonCode.MISSING_OUTPUT))
+                settled = stop is None and binding.native_settled
+                stop = _phase_stop(stop, budget, accepted=binding.accepted, ok=settled and binding.cleanup_complete)
+                finish_phase_for_stop(scope, stop)
         except asyncio.CancelledError:
             stop = budget.stopped or budget.stop(ReasonCode.INTERRUPTION)
             raise
@@ -443,8 +444,7 @@ class Schedule:
                              backend: Backend | None = None,
                              preinlined: Sequence[tuple[JsonObject, str]] | None = None) -> tuple[str, str]:
         captured_root = VIRTUAL_WORKSPACE_ROOT if backend is None or backend.capabilities.captured_source_reads else "."
-        return await compose_first_message(
-            self.review, self.settings, self.system1, attempt, token, self.diff_by_file, supply=supply,
-            incremental=incremental, one_shot=backend is None, precompiled=self.plan.prepared.precompiled,
-            operator=self.plan.guidance.operator, preinlined=preinlined, captured_root=captured_root,
-            cross_pairs=self._cross_pairs)
+        return await compose_first_message(self.review, self.settings, self.system1, attempt, token,
+            self.diff_by_file, supply=supply, incremental=incremental, one_shot=backend is None,
+            precompiled=self.plan.prepared.precompiled, operator=self.plan.guidance.operator, preinlined=preinlined,
+            captured_root=captured_root, cross_pairs=self._cross_pairs)

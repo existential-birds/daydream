@@ -31,18 +31,16 @@ from daydream.review_precompiled import (
     prepare_precompiled_context,
     validate_precompiled_blocks,
 )
-from daydream.review_prior import (
-    PriorReviewDecisions,
-    validate_prior_decisions,
-    verify_prior_decisions,
-)
+from daydream.review_prior import PriorReviewDecisions, validate_prior_decisions, verify_prior_decisions
 from daydream.review_telemetry import bounded_escalation_reason
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
     from pathlib import Path
 
+    from daydream.agent_stream import AgentOutcome
     from daydream.backends.openai_compat import ContextNeed, OneShotConfig, OneShotHttpBackend
+    from daydream.evidence.models import DaydreamPhase
     from daydream.host_tool_state import JsonObject
     from daydream.review_admission import Attempt
     from daydream.review_engine import Review
@@ -50,20 +48,10 @@ if TYPE_CHECKING:
     from daydream.review_stage_inputs import StageInputs
 
 __all__ = [
-    "OneShotOutcome",
-    "PreparedAcceleration",
-    "ReviewAcceleration",
-    "build_context_resolver",
-    "claims_all_preinlined",
-    "create_one_shot_backend",
-    "is_one_shot_eligible",
-    "plan_one_shot_fallback",
-    "preinlined_for_attempt",
-    "prepare_review_acceleration",
-    "record_one_shot_settings",
-    "run_one_shot_attempt",
-    "validate_acceleration",
-    "validate_one_shot_config",
+    "OneShotOutcome", "PreparedAcceleration", "ReviewAcceleration", "build_context_resolver",
+    "claims_all_preinlined", "create_one_shot_backend", "is_one_shot_eligible", "plan_one_shot_fallback",
+    "preinlined_for_attempt", "prepare_review_acceleration", "record_one_shot_settings",
+    "run_one_shot_attempt", "validate_acceleration", "validate_one_shot_config",
 ]
 
 _HARD_STOP_CODES = frozenset({
@@ -92,16 +80,11 @@ class PreparedAcceleration:
 
 
 def validate_acceleration(
-    precompiled: Sequence[PrecompiledContextBlock] | None,
-    prior: object,
-    one_shot: object,
+    precompiled: Sequence[PrecompiledContextBlock] | None, prior: object, one_shot: object,
 ) -> ReviewAcceleration:
     """Validate all opt-in acceleration inputs before source preparation."""
-    return ReviewAcceleration(
-        precompiled=validate_precompiled_blocks(precompiled),
-        prior=validate_prior_decisions(prior),
-        one_shot=validate_one_shot_config(one_shot),
-    )
+    return ReviewAcceleration(precompiled=validate_precompiled_blocks(precompiled),
+                              prior=validate_prior_decisions(prior), one_shot=validate_one_shot_config(one_shot))
 
 
 def prepare_review_acceleration(  # noqa: PLR0913 -- coordinates frozen precompiled + prior verification once
@@ -219,13 +202,8 @@ def _discovery_eligible(config: OneShotConfig, attempt: Attempt, review: Review,
 
 
 def is_one_shot_eligible(
-    config: OneShotConfig | None,
-    attempt: Attempt,
-    review: Review,
-    *,
-    supply: bool,
-    incremental: bool,
-    has_omitted_claims: bool,
+    config: OneShotConfig | None, attempt: Attempt, review: Review, *,
+    supply: bool, incremental: bool, has_omitted_claims: bool,
 ) -> bool:
     """Whether *attempt* satisfies every deterministic eligibility gate for stateless one-shot execution."""
     if config is None or incremental:
@@ -237,15 +215,14 @@ def is_one_shot_eligible(
     return False
 
 
-def _hard_stop(
-    stop: StopRecord | None,
-    fatal: HostToolFatal | None,
-    budget: BudgetLedger,
-) -> StopRecord | None:
+def _hard_stop(stop: StopRecord | None, binding: HostToolBinding, budget: BudgetLedger) -> StopRecord | None:
+    fatal = binding.fatal_error
     if stop is not None and stop.code in _HARD_STOP_CODES:
         return stop
     if fatal is not None and (fatal.code in _HARD_FATAL_CODES or not fatal.preacceptance):
         return stop or budget.stopped or budget.fail(fatal)
+    if binding.accepted and not (binding.native_settled and binding.cleanup_complete):
+        return stop or budget.stop(ReasonCode.BACKEND_FAILURE)
     return None
 
 
@@ -254,10 +231,7 @@ def _finalize_attempt(  # noqa: PLR0913 -- one-shot finalization carries ledger,
     escalation_reason: str | None = None, keep_ownership: bool = False,
 ) -> OneShotOutcome:
     accepted, native_settled = binding.accepted, binding.native_settled
-    hard = _hard_stop(stop, binding.fatal_error, budget)
-    if hard is None and accepted and not (native_settled and binding.cleanup_complete):
-        hard = stop or budget.stop(ReasonCode.BACKEND_FAILURE)
-    if hard is not None:
+    if (hard := _hard_stop(stop, binding, budget)) is not None:
         review.close(attempt.attempt_id)
         review.finish(attempt.attempt_id, hard, settled=native_settled, allocation=budget.limit, route="one_shot")
         return OneShotOutcome(settled=False, escalate=False, reason=str(hard.code), stop=hard)
@@ -312,6 +286,45 @@ def create_one_shot_backend(
     return OneShotHttpBackend(config, env=env, context_resolver=build_context_resolver(review))
 
 
+def _is_wall_timeout(exc: BaseException) -> bool:
+    return (isinstance(exc, HostToolFatal) and exc.code == "deadline_expired") or (
+        getattr(exc, "reason_code", None) == ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)
+
+
+async def _check_one_shot_inputs(review: Review, binding: HostToolBinding) -> None:
+    from daydream.prompt_budget import SanctionedInputUnavailable  # noqa: PLC0415
+
+    try:
+        await anyio.to_thread.run_sync(review.check)
+    except SanctionedInputUnavailable as exc:
+        raise binding.fail(HostToolFatal(
+            "Captured review input is unavailable", code="input_unavailable", preacceptance=True)) from exc
+
+
+async def _run_one_shot_phase(
+    phase: DaydreamPhase, stage: str, budget: BudgetLedger, binding: HostToolBinding,
+    run_call: Callable[[], Awaitable[AgentOutcome]],
+) -> StopRecord | None:
+    from daydream import agent  # noqa: PLC0415 -- keep agent/httpx lazy until one-shot runs
+    from daydream.evidence.lifecycle import finish_phase_for_stop, phase_scope  # noqa: PLC0415
+    from daydream.evidence.models import LifecycleReasonCode, LifecycleStatus  # noqa: PLC0415
+
+    async with phase_scope(phase, stage=stage) as scope:
+        try:
+            outcome = await run_call()
+        except Exception as exc:
+            if not _is_wall_timeout(exc):
+                raise
+            scope.finish(LifecycleStatus.TIMED_OUT, LifecycleReasonCode.TIMED_OUT)
+            return budget.stopped or budget.fail(exc)
+        stop = agent.stop_of(outcome)
+        phase_stop = _hard_stop(stop, binding, budget) or stop
+        if phase_stop is None and not binding.accepted:
+            phase_stop = StopRecord(code=ReasonCode.MISSING_OUTPUT, owner=budget.owner)
+        finish_phase_for_stop(scope, phase_stop)
+        return stop
+
+
 async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dispatch boundary
     config: OneShotConfig, review: Review, attempt: Attempt, *, instructions: str, prompt: str,
     budget: BudgetLedger, reserves: Mapping[str, float],
@@ -321,10 +334,8 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
     """Execute one planned attempt through the stateless 1-2 turn HTTP backend."""
     from daydream import agent  # noqa: PLC0415 -- keep agent/httpx lazy until one-shot runs
     from daydream.backends.openai_compat import ONE_SHOT_RULE_SCHEMAS, ONE_SHOT_SCHEMAS  # noqa: PLC0415
-    from daydream.evidence.lifecycle import phase_scope  # noqa: PLC0415
     from daydream.evidence.models import DaydreamPhase  # noqa: PLC0415
     from daydream.evidence.recorder import get_current_recorder  # noqa: PLC0415
-    from daydream.prompt_budget import SanctionedInputUnavailable  # noqa: PLC0415
 
     owned = backend is None
     active_backend = create_one_shot_backend(config, review, env=env) if backend is None else backend
@@ -338,19 +349,12 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
     stage = f"committed-{attempt.kind.replace('_', '-')}-oneshot"
     stop: StopRecord | None = None
     try:
-        try:
-            await anyio.to_thread.run_sync(review.check)
-        except SanctionedInputUnavailable as exc:
-            raise binding.fail(HostToolFatal(
-                "Captured review input is unavailable", code="input_unavailable", preacceptance=True)) from exc
-        async with phase_scope(phase, stage=stage):
-            outcome = await agent.run_agent(
-                active_backend, review.root, prompt, phase=phase, output_schema=schema, read_only=True,
-                persist_session=False, budget=budget, review_system_instructions=instructions,
-                review_stage_scope_id=attempt.attempt_id, host_tools=binding,
-                recorded_system_prompt=recorded_system_prompt,
-            )
-        stop = agent.stop_of(outcome)
+        await _check_one_shot_inputs(review, binding)
+        stop = await _run_one_shot_phase(phase, stage, budget, binding, lambda: agent.run_agent(
+            active_backend, review.root, prompt, phase=phase, output_schema=schema, read_only=True,
+            persist_session=False, budget=budget, review_system_instructions=instructions,
+            review_stage_scope_id=attempt.attempt_id, host_tools=binding,
+            recorded_system_prompt=recorded_system_prompt))
     except asyncio.CancelledError:
         stop = budget.stopped or budget.stop(ReasonCode.INTERRUPTION)
         review.close(attempt.attempt_id)
@@ -373,20 +377,13 @@ def plan_one_shot_fallback(review: Review, attempt: Attempt, outcome: OneShotOut
         return None
     if attempt.kind == "discovery" and outcome.remaining_targets:
         held = any(review.owners.get(t) == attempt.attempt_id for t in outcome.remaining_targets)
-        return (
-            review.continue_attempt(attempt.attempt_id, targets=outcome.remaining_targets)
-            if held
-            else review.plan("discovery", [outcome.remaining_targets])[0]
-        )
+        return (review.continue_attempt(attempt.attempt_id, targets=outcome.remaining_targets)
+                if held else review.plan("discovery", [outcome.remaining_targets])[0])
     if attempt.kind == "challenge" and outcome.remaining_claims:
         held = any(
-            review.owners.get(f"{uid}@{rev}") == attempt.attempt_id for uid, rev in outcome.remaining_claims.items()
-        )
-        return (
-            review.continue_attempt(attempt.attempt_id, claims=outcome.remaining_claims)
-            if held
-            else review.plan("challenge", claims=[outcome.remaining_claims])[0]
-        )
+            review.owners.get(f"{uid}@{rev}") == attempt.attempt_id for uid, rev in outcome.remaining_claims.items())
+        return (review.continue_attempt(attempt.attempt_id, claims=outcome.remaining_claims)
+                if held else review.plan("challenge", claims=[outcome.remaining_claims])[0])
     return None
 
 
