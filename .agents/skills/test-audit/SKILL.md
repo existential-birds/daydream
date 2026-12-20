@@ -1,6 +1,6 @@
 ---
 name: test-audit
-description: Use when writing, changing, reviewing, or sweeping Daydream tests, including audits of low-value, implementation-coupled, duplicative tests and subsystem test-pruning campaigns.
+description: Use when writing, changing, reviewing, sweeping, or reducing Daydream tests, including audits of low-value, implementation-coupled, or duplicative tests and subsystem test-pruning, test-sweep, or test-LOC-reduction campaigns.
 ---
 
 # Test Audit
@@ -8,9 +8,11 @@ description: Use when writing, changing, reviewing, or sweeping Daydream tests, 
 Three modes share one value bar: **authoring** gates new or changed tests;
 **audit** removes low-value coverage in a focused batch; **campaign** examines
 one subsystem's whole test surface. Before a campaign, read
-[CAMPAIGN.md](CAMPAIGN.md). Optimize for a fast gate with no coverage or
-unique-contract gap: deletion is the default, then merging into an existing test,
-then replacing with a faster one.
+[CAMPAIGN.md](CAMPAIGN.md). Optimize for a fast gate with no execution-coverage
+or assertion/contract gap: retain every unique contract, consolidate into a named
+keeper only after carrying its assertions, delete only with proof nothing unique
+depends on the test, and replace only to move the same proof to a faster boundary.
+A requested line-reduction target never outranks that preservation bar.
 
 Read [AGENTS.md](../../../AGENTS.md), [CONTRIBUTING.md](../../../CONTRIBUTING.md),
 and applicable scoped agent instructions first.
@@ -84,6 +86,28 @@ For an individual candidate, read the complete test, parametrized rows, fixture
 chain, production owner, callers, overlapping tests, and relevant history. Inspect
 dependency source or types when a claim depends on SDK behavior.
 
+## Coverage evidence
+
+Keep three claims separate; only the first is what the coverage gate prints:
+
+- **Execution coverage** — line/branch percentage from `make check`. It records
+  that production lines ran. It cannot prove an assertion still checks their
+  result, because deleting an assertion, discarding a return value, or keeping
+  one field of a result tuple leaves execution coverage unchanged.
+- **Assertion coverage** — every removed or changed assertion's contract still has
+  a named keeper with equivalent inputs and failure evidence. Weakening a full
+  result check to ID matching or deleting a test that another test replaces with
+  fewer assertions is a coverage gap even when the percentage stays flat or rises.
+- **Mutation evidence** — for any consolidated or deleted contract whose keeper
+  does not carry an unchanged superset of the assertions, mutate the production
+  owner in an isolated checkout and confirm the keeper fails for the intended
+  reason.
+
+Never claim "no coverage gap" from a coverage percentage alone. Report execution
+coverage separately from the assertion ledger and mutation results. If a requested
+line-reduction target cannot be met under this bar, stop and report the shortfall
+instead of deleting unique assertions to hit it.
+
 ## Discovery and evidence
 
 Keep discovery read-only and report evidence before editing. Broad discovery
@@ -93,9 +117,19 @@ and benchmark/tooling/workflows.
 Assign each agent explicit paths and keep shared harness ownership with one
 coordinator.
 
+Search comprehensively before editing. Compare the complete base-to-head change
+against the pinned baseline, not a sample or a summary: list every changed test
+file and record the baseline collected nodes and assertion inventory. In each
+changed file, inspect the full test body, parameter rows, fixture chain, and
+assertion statements against the baseline; an edited assertion that drops fields,
+narrows a result check, or discards a returned value is a removed assertion.
+
 Record all fields before deleting or consolidating a candidate:
 
 - exact pytest node or declaration and affected parameter rows;
+- every removed or changed assertion and the named keeper assertion that checks
+  the same contract with equivalent inputs and failure evidence, or why it is
+  an exact duplicate;
 - the failure it actually detects;
 - production callers, extension obligations, and remaining test consumers of
   the covered seam;
@@ -105,10 +139,11 @@ Record all fields before deleting or consolidating a candidate:
 - production/test-support deletion unlocked;
 - risk and the focused validation command.
 
-For bulk deletions, mechanical evidence replaces this per-candidate record: a
-per-test coverage map (`--cov-context=test`) showing the deleted test's branch arcs
-are a subset of the kept tests', plus a contract check that names any keeper the
-arcs cannot show. Record one ledger line per test function.
+A per-test coverage map (`--cov-context=test`) shows which kept tests execute a
+deleted test's branch arcs; it proves execution, not assertions. Use bulk deletion
+only for exact duplicate declarations or when the assertion mapping proves every
+removed assertion is carried. Record one ledger line per test function and its
+assertion mappings; an unmapped assertion keeps its test.
 
 For example, deleting a helper-call assertion about declining fixes requires a
 keeper that enters the real runner, declines the gate, and observes unchanged
@@ -118,11 +153,14 @@ cannot be that keeper. The real-path exemplars are in
 
 ## Edit shape
 
-Choose one coherent owner-boundary batch. Carry unique assertions into keepers
-before deleting their old home. Remove obsolete test-only seams and dead paths
-only after checking all consumers and public/extension contracts; retain useful
-external-boundary and fault-injection seams. Prefer simpler production code,
-without replacing deleted tests with new implementation assertions.
+Choose one coherent owner-boundary batch per PR; split a multi-lane campaign into
+sequential PRs before cutover so the complete diff can be reviewed honestly. Carry
+unique assertions into keepers before deleting their old home, and never shorten a
+test body by dropping assertions that have no mapped keeper. Remove obsolete
+test-only seams and dead paths only after checking all consumers and
+public/extension contracts; retain useful external-boundary and fault-injection
+seams. Prefer simpler production code, without replacing deleted tests with new
+implementation assertions.
 
 Reuse `tests/conftest.py` and `tests/harness/` for backend scripts, fake `gh`,
 real Git, isolated artifact roots, clocks, and fault injection. Preserve
@@ -150,12 +188,16 @@ preserving existing user changes.
    implementation audits with `make check`, including the integrated branch
    coverage gate. Preserve coverage settings and exclusions; follow
    [coverage policy](../../../docs/coverage.md) rather than adjusting gates to
-   make pruning pass.
+   make pruning pass. Treat the branch-coverage percentage as execution evidence
+   only; it does not satisfy the assertion/mutation preservation gate.
 5. Obtain a final independent read-only review of the audit changes against the
-   pinned baseline, comparing deleted coverage with named keepers. Campaigns
-   require the full preservation review in [CAMPAIGN.md](CAMPAIGN.md).
+   pinned baseline, comparing the full diff, every deleted or weakened assertion,
+   and the named keepers. Campaigns require the full preservation review in
+   [CAMPAIGN.md](CAMPAIGN.md).
 6. Inspect `git diff --numstat`; count production/tooling, tests, and support
-   separately. If runtime reduction is claimed, compare identical selections,
+   separately. Compare baseline and final collected pytest nodes, assertion
+   inventory, and execution coverage separately; report any requested LOC-target
+   shortfall. If runtime reduction is claimed, compare identical selections,
    workers, coverage settings, and environments, including fixture setup cost.
 
 The gate has no live or opt-in tests: prove live CLI, GitHub, and Docker
@@ -173,7 +215,9 @@ mechanisms. Fix hook failures on the current branch and retry normally, or
 report the blocker; landing is complete only when the ordinary command succeeds.
 
 Report removed categories, owner simplifications, retained false positives,
-keepers and preserved contracts, commands/results actually run, skips and
-blockers, production versus test/support LOC, measured runtime if requested,
-and PR/merge state. Name remaining work without claiming a partial audit is
-complete. Refresh discovery against the current base before a subsequent batch.
+keepers and preserved contracts, the assertion-preservation ledger and mutation
+results, execution coverage separately, commands/results actually run, skips and
+blockers, production versus test/support LOC, recommended vs achieved reduction
+(and any LOC-target shortfall), measured runtime if requested, and PR/merge state.
+Name remaining work without claiming a partial audit is complete. Refresh
+discovery against the current base before a subsequent batch.
