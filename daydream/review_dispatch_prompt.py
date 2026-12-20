@@ -27,6 +27,7 @@ from daydream.review_capacity import (
     round_seconds,
 )
 from daydream.review_precompiled import PRECOMPILED_CONTEXT_LABEL, VerifiedPrecompiledContext, render_precompiled_blocks
+from daydream.review_telemetry import pre_agent_stop
 from daydream.target_context import CALLER_SCAN_WALL_BUDGET_S
 
 if TYPE_CHECKING:
@@ -34,10 +35,11 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
+    from daydream.backends.openai_compat import OneShotConfig
     from daydream.host_tool_state import JsonObject
     from daydream.host_tools import HostToolBinding
     from daydream.review_admission import Attempt
-    from daydream.review_capacity import DispatchSpec
+    from daydream.review_capacity import DispatchSpec, PriorityBatch
     from daydream.review_engine import Review
     from daydream.review_system1_hooks import System1Hooks
     from daydream.system1_triage import CoupledBatchPair
@@ -53,6 +55,28 @@ _ASSIGNMENT_PROFILE_KEYS = (
 def is_incremental(attempt: Attempt, *, supply: bool) -> bool:
     """Whether an attempt exposes incremental ``review_admit`` rather than a single final submission."""
     return not supply or len(attempt.claims if attempt.kind == "challenge" else attempt.targets) > 16
+
+
+def supports_one_shot(cfg: OneShotConfig, attempt: Attempt, *, supply: bool) -> bool:
+    """Cheap pre-check before pre-inlining whether *attempt* can enter one-shot dispatch."""
+    return (not is_incremental(attempt, supply=supply)
+            and ((attempt.kind == "discovery" and cfg.discovery)
+                 or (attempt.kind == "challenge" and cfg.challenge and bool(attempt.claims))))
+
+
+def host_stop(review: Review, kind: str, stop: StopRecord) -> None:
+    """Record a host-level refusal stop on the trace and review log."""
+    record_stop(stop)
+    review.host_stop(kind, stop)
+
+
+def cross_exhausted(review: Review, inv: BudgetLedger, *, overlap: bool) -> bool:
+    """Refuse fallback cross assignment and return True when *inv* cannot fund cross work."""
+    if (code := exhausted_code(inv)) is None:
+        return False
+    if not overlap:
+        host_stop(review, "cross_assignment", inv.carve("committed:cross_assignment").stop(code))
+    return True
 
 
 def inputs_diff_by_file(review: Review) -> dict[str, str]:
@@ -96,12 +120,22 @@ def refuse_unstarted(review: Review, attempt_id: str, budget: BudgetLedger, code
     review.finish(attempt_id, stop, settled=False, allocation=budget.limit, route=route)
 
 
-def cancel_unlogged(review: Review, attempt_id: str, dispatch: DispatchSpec, *, route: str | None = None) -> None:
-    """Record an interruption stop on *attempt_id* if cancellation hit before logging."""
+def skip_batch_slot(batch: PriorityBatch) -> None:
+    """Release one skipped pre-reserved lane slot on *batch* so lower priority lanes never block."""
+    if batch._unentered > 0:  # noqa: SLF001 -- release one skipped pre-reserved lane slot
+        batch._unentered -= 1  # noqa: SLF001
+        batch._gate._release_waiting(batch._priority, 1)  # noqa: SLF001
+
+
+def finish_unlogged(review: Review, attempt_id: str, dispatch: DispatchSpec, exc: BaseException,
+                    *, route: str | None = None) -> None:
+    """Record a pre-agent stop on *attempt_id* if *exc* escaped before any ``AttemptRecord`` was logged."""
     if not any(isinstance(e, AttemptRecord) and e.attempt_id == attempt_id for e in review.log):
         attempt = review.attempts[attempt_id]
         budget = dispatch.budget or dispatch.parent.carve(f"committed:{attempt.kind}", limit=dispatch.allocation)
-        refuse_unstarted(review, attempt_id, budget, ReasonCode.INTERRUPTION, route=route)
+        stop = pre_agent_stop(budget, exc, entered=budget.stopped is not None)
+        review.close(attempt_id)
+        review.finish(attempt_id, stop, settled=False, allocation=budget.limit, route=route)
 
 
 def refuse_if_expired(review: Review, attempt_id: str, dispatch: DispatchSpec,
