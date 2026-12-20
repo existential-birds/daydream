@@ -460,13 +460,13 @@ async def _assert_enrichment_default_lane(tmp_path: Path, monkeypatch: pytest.Mo
                 group.start_soon(sched.run, None)
                 await enr_waiting.wait()
                 await anyio.lowlevel.checkpoint()
+                enr_lanes = dict(gate._waiting)  # noqa: SLF001
                 group.start_soon(_stream_waiter)
                 await stream_started.wait()
                 await anyio.lowlevel.checkpoint()
                 release_hold.set()
-        assert order == ["STREAM_CHALLENGE", "ENRICHMENT"]
-        assert gated == [(disc_bk, cap.SlotPriority.BACKGROUND), (sum_bk, None),
-                         (disc_bk, cap.SlotPriority.STREAM_CHALLENGE)]
+        assert (enr_lanes, order, [bk for bk, _ in gated]) == (
+            {cap.SlotPriority.BACKGROUND: 1}, ["STREAM_CHALLENGE", "ENRICHMENT"], [disc_bk, sum_bk, disc_bk])
 
 
 async def _assert_challenge_and_single_lanes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
