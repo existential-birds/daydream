@@ -46,6 +46,12 @@ _LANES = {"cross_assignment": cap.SlotPriority.CROSS, "challenge": cap.SlotPrior
 __all__ = ["FINALIZATION_S", "ReviewChange", "ReviewPlan", "Schedule", "Window"]
 
 
+def _phase_stop(stop: StopRecord | None, budget: BudgetLedger, *, accepted: bool, ok: bool) -> StopRecord | None:
+    if stop is not None or (accepted and ok):
+        return stop
+    return budget.stop(ReasonCode.MISSING_OUTPUT if not accepted else ReasonCode.BACKEND_FAILURE)
+
+
 class Schedule:
     """Plans and dispatches every attempt of one review on the ledgers the module docstring describes."""
 
@@ -313,9 +319,8 @@ class Schedule:
             slot = self._gate.priority_slot(backend, priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY))
             await self._slot_dispatch(slot, attempt_ids[0], DispatchSpec(parent, reserves, supply=flags[0]))
             return
-        dispatches = [replace(spec, supply=flag) for spec, flag in zip(
-            cap.plan_round(attempt_ids, kind, self._gate.limit(backend), recorder, parent, reserves),
-            flags, strict=True)]
+        dispatches = [replace(spec, supply=flag) for spec, flag in zip(cap.plan_round(
+            attempt_ids, kind, self._gate.limit(backend), recorder, parent, reserves), flags, strict=True)]
         try:
             await self._run_batch(attempt_ids, dispatches, kind, backend, recorder)
         finally:
@@ -398,7 +403,7 @@ class Schedule:
                     review_stage_scope_id=attempt_id, host_tools=binding,
                     recorded_system_prompt=self.plan.guidance.recorded_for(attempt.repository_rules)))
                 settled = stop is None and binding.native_settled
-                stop = stop or (None if binding.accepted else budget.stop(ReasonCode.MISSING_OUTPUT))
+                stop = _phase_stop(stop, budget, accepted=binding.accepted, ok=settled and binding.cleanup_complete)
                 finish_phase_for_stop(scope, stop)
         except asyncio.CancelledError:
             stop = budget.stopped or budget.stop(ReasonCode.INTERRUPTION)
@@ -439,8 +444,7 @@ class Schedule:
                              backend: Backend | None = None,
                              preinlined: Sequence[tuple[JsonObject, str]] | None = None) -> tuple[str, str]:
         captured_root = VIRTUAL_WORKSPACE_ROOT if backend is None or backend.capabilities.captured_source_reads else "."
-        return await compose_first_message(
-            self.review, self.settings, self.system1, attempt, token, self.diff_by_file, supply=supply,
-            incremental=incremental, one_shot=backend is None, precompiled=self.plan.prepared.precompiled,
-            operator=self.plan.guidance.operator, preinlined=preinlined, captured_root=captured_root,
-            cross_pairs=self._cross_pairs)
+        return await compose_first_message(self.review, self.settings, self.system1, attempt, token,
+            self.diff_by_file, supply=supply, incremental=incremental, one_shot=backend is None,
+            precompiled=self.plan.prepared.precompiled, operator=self.plan.guidance.operator, preinlined=preinlined,
+            captured_root=captured_root, cross_pairs=self._cross_pairs)

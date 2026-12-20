@@ -215,11 +215,14 @@ def is_one_shot_eligible(
     return False
 
 
-def _hard_stop(stop: StopRecord | None, fatal: HostToolFatal | None, budget: BudgetLedger) -> StopRecord | None:
+def _hard_stop(stop: StopRecord | None, binding: HostToolBinding, budget: BudgetLedger) -> StopRecord | None:
+    fatal = binding.fatal_error
     if stop is not None and stop.code in _HARD_STOP_CODES:
         return stop
     if fatal is not None and (fatal.code in _HARD_FATAL_CODES or not fatal.preacceptance):
         return stop or budget.stopped or budget.fail(fatal)
+    if binding.accepted and not (binding.native_settled and binding.cleanup_complete):
+        return stop or budget.stop(ReasonCode.BACKEND_FAILURE)
     return None
 
 
@@ -228,10 +231,7 @@ def _finalize_attempt(  # noqa: PLR0913 -- one-shot finalization carries ledger,
     escalation_reason: str | None = None, keep_ownership: bool = False,
 ) -> OneShotOutcome:
     accepted, native_settled = binding.accepted, binding.native_settled
-    hard = _hard_stop(stop, binding.fatal_error, budget)
-    if hard is None and accepted and not (native_settled and binding.cleanup_complete):
-        hard = stop or budget.stop(ReasonCode.BACKEND_FAILURE)
-    if hard is not None:
+    if (hard := _hard_stop(stop, binding, budget)) is not None:
         review.close(attempt.attempt_id)
         review.finish(attempt.attempt_id, hard, settled=native_settled, allocation=budget.limit, route="one_shot")
         return OneShotOutcome(settled=False, escalate=False, reason=str(hard.code), stop=hard)
@@ -302,7 +302,8 @@ async def _check_one_shot_inputs(review: Review, binding: HostToolBinding) -> No
 
 
 async def _run_one_shot_phase(
-    phase: DaydreamPhase, stage: str, budget: BudgetLedger, run_call: Callable[[], Awaitable[AgentOutcome]],
+    phase: DaydreamPhase, stage: str, budget: BudgetLedger, binding: HostToolBinding,
+    run_call: Callable[[], Awaitable[AgentOutcome]],
 ) -> StopRecord | None:
     from daydream import agent  # noqa: PLC0415 -- keep agent/httpx lazy until one-shot runs
     from daydream.evidence.lifecycle import finish_phase_for_stop, phase_scope  # noqa: PLC0415
@@ -317,7 +318,7 @@ async def _run_one_shot_phase(
             scope.finish(LifecycleStatus.TIMED_OUT, LifecycleReasonCode.TIMED_OUT)
             return budget.stopped or budget.fail(exc)
         stop = agent.stop_of(outcome)
-        finish_phase_for_stop(scope, stop)
+        finish_phase_for_stop(scope, _hard_stop(stop, binding, budget) or stop)
         return stop
 
 
@@ -346,7 +347,7 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
     stop: StopRecord | None = None
     try:
         await _check_one_shot_inputs(review, binding)
-        stop = await _run_one_shot_phase(phase, stage, budget, lambda: agent.run_agent(
+        stop = await _run_one_shot_phase(phase, stage, budget, binding, lambda: agent.run_agent(
             active_backend, review.root, prompt, phase=phase, output_schema=schema, read_only=True,
             persist_session=False, budget=budget, review_system_instructions=instructions,
             review_stage_scope_id=attempt.attempt_id, host_tools=binding,

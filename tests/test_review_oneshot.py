@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from daydream import clock
-from daydream.agent import Stopped
+from daydream.agent import Completed, Stopped
 from daydream.backends import AgentRequest, DiagnosticEvent, HostToolOutput, JsonOutput, TurnEndEvent, UsageEvent
 from daydream.backends.openai_compat import (
     ONE_SHOT_MAX_RESPONSE_BYTES,
@@ -1961,8 +1961,17 @@ async def test_one_shot_phase_scope_records_stop_and_deadline_expired_outcomes(
         (HostToolFatal("incomplete", code="evidence_incomplete", preacceptance=True), "failed", "uncaught_exception"),
     )
     next_result: list[object] = [None]
+    accept_cleanup_fail = [False]
 
-    async def fake_run_agent(*_args: Any, **_kwargs: Any) -> object:  # noqa: ANN401
+    async def fake_run_agent(*_args: Any, host_tools: HostToolBinding, **_kwargs: Any) -> object:  # noqa: ANN401
+        if accept_cleanup_fail[0]:
+            payload: dict[str, Any] = {"targets": _reviewed("api.py", "caller.py"), "claims": []}
+            async with host_tools.attempt(HostToolEndpoint):
+                host_tools.admit("c1", "structured_output", payload, terminal=True)
+                host_tools.submit("c1", payload)
+            host_tools.native_settled = True
+            host_tools.cleanup_complete = False
+            return Completed("accepted-without-cleanup")
         if isinstance(result := next_result[0], BaseException):
             raise result
         return result
@@ -1981,5 +1990,17 @@ async def test_one_shot_phase_scope_records_stop_and_deadline_expired_outcomes(
             assert ends[-1]["status"] == expected_status
             assert ends[-1]["reason_code"] == expected_reason
             assert ends[-1]["status"] != "succeeded"
+        accept_cleanup_fail[0] = True
+        (cleanup_aid,) = review.plan("discovery", [("api.py", "caller.py")])
+        cleanup_outcome = await run_one_shot_attempt(
+            cfg, review, review.attempts[cleanup_aid], instructions="Discover.", prompt="Check.",
+            budget=_budget(), reserves={},
+        )
+        assert cleanup_outcome.stop is not None
+        assert cleanup_outcome.stop.code == ReasonCode.BACKEND_FAILURE
+        ends = [e for e in recorder.phase_event_summaries() if e["event"] == "phase_end"]
+        assert len(ends) == len(cases) + 1
+        assert (ends[-1]["status"], ends[-1]["reason_code"]) == ("failed", "domain_failure")
     persisted = [e for e in read_trajectory(recorder.path)["extra"]["phase_events"] if e["event"] == "phase_end"]
-    assert [(e["status"], e["reason_code"]) for e in persisted] == [(s, r) for _, s, r in cases]
+    expected_pairs = [*((s, r) for _, s, r in cases), ("failed", "domain_failure")]
+    assert [(e["status"], e["reason_code"]) for e in persisted] == expected_pairs

@@ -1902,15 +1902,24 @@ async def test_enrichments_resolve_summary_charges_spent_calls_on_discard(review
 async def test_scheduler_dispatch_phase_scope_records_stop_outcomes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Non-raising stops and missing output in Schedule._dispatch_multi emit timed_out/failed, never succeeded."""
+    """Non-raising stops, missing output, and cleanup failure emit timed_out/failed, never succeeded."""
     cases: tuple[tuple[object, str, str], ...] = (
         (Stopped(StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="d")), "timed_out", "timed_out"),
         (Stopped(StopRecord(code=ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="d")), "failed", "domain_failure"),
         (Completed("unsubmitted"), "failed", "domain_failure"),
+        ("cleanup_failed", "failed", "domain_failure"),
     )
     next_result: list[object] = [None]
 
-    async def fake_run_agent(*_args: Any, **_kwargs: Any) -> object:  # noqa: ANN401
+    async def fake_run_agent(*_args: object, host_tools: HostToolBinding, **_kwargs: object) -> object:
+        if next_result[0] == "cleanup_failed":
+            payload: dict[str, Any] = {"targets": _reviewed("api.py", "caller.py"), "claims": []}
+            async with host_tools.attempt(HostToolEndpoint):
+                host_tools.admit("c1", "structured_output", payload, terminal=True)
+                host_tools.submit("c1", payload)
+            host_tools.native_settled = True
+            host_tools.cleanup_complete = False
+            return Completed("accepted-without-cleanup")
         return next_result[0]
 
     monkeypatch.setattr("daydream.agent.run_agent", fake_run_agent)
@@ -1935,6 +1944,9 @@ async def test_scheduler_dispatch_phase_scope_records_stop_outcomes(
                     if e["event"] == "phase_end" and e.get("metadata") == {"stage": "committed-discovery"}]
             assert ends
             assert all((e["status"], e["reason_code"]) == (expected_status, expected_reason) for e in ends)
+            if result == "cleanup_failed":
+                assert case_review.log[-1].stop is not None
+                assert case_review.log[-1].stop.code == ReasonCode.BACKEND_FAILURE
 
 
 async def test_enrichments_phase_scope_records_stops_and_preserves_fork_aborted(
