@@ -72,19 +72,16 @@ class Schedule:
         self._preinlined: dict[str, list[tuple[JsonObject, str]]] = {}
         self._cross_pairs: tuple[CoupledBatchPair, ...] = ()
         self._one_shot = oneshot.OneShotPool(self.plan.prepared.one_shot, self.review, self.plan.system1_env)
-
     def _resolved(self, attempt_id: str) -> str:
         while attempt_id in self._escalated_to:
             attempt_id = self._escalated_to[attempt_id]
         return attempt_id
-
     @cached_property
     def diff_by_file(self) -> dict[str, str]:
         by_file: dict[str, str] = {}
         for target in self.review.inputs.targets:
             by_file[target.file] = by_file.get(target.file, "") + self.review.inputs.diffs[target.target_id]
         return by_file
-
     async def _slot_dispatch(
         self, slot: AbstractAsyncContextManager[None], attempt_id: str, dispatch: DispatchSpec,
         *, recorder: EvidenceRecorder | None = None, on_enter: Callable[[], None] | None = None) -> None:
@@ -104,7 +101,6 @@ class Schedule:
         finally:
             if dispatch.budget is not None:
                 dispatch.budget.release()
-
     async def _dispatch_streamed_challenge(self, slot: AbstractAsyncContextManager[None], attempt_id: str,
                                            dispatch: DispatchSpec, token: str,
                                            recorder: EvidenceRecorder | None) -> None:
@@ -119,8 +115,12 @@ class Schedule:
     async def _dispatch_cross(self, ordered_batches: Sequence[Sequence[str]], recorder: EvidenceRecorder | None,
                               *, overlap: bool) -> bool:
         b, inv, s1, r = self._budgets, self._budgets.investigation, self.system1, self.review
-        if s1.cross is None and await s1.cross_gate(r, ordered_batches, inv, self.settings):
+        if not inv.expired() and s1.cross is None and await s1.cross_gate(r, ordered_batches, inv, self.settings):
             return True
+        if inv.expired():
+            if not overlap:
+                self.refuse("cross_assignment", inv.stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION))
+            return False
         if overlap and ((s1.cross and not streaming.cross_pairs_ready(s1.cross.focused_pairs, ordered_batches, r))
                         or (budget := inv.carve_isolated("committed:cross_assignment", b.local,
                                                          limit=b.cross_calls, reserve=MIN_WORK_CALLS)) is None):

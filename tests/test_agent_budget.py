@@ -866,3 +866,18 @@ async def test_carve_pool_limit_caps_children_and_shares_parent_pool() -> None:
     assert (tight_stop.bound, tight_stop.limit, tight_stop.spent) == ("stage:tight", 9, 9)
     t0.release()
     t1.release()
+
+
+async def test_budget_ledger_refusal_code(tmp_path: Path, fake_clock: FakeClock) -> None:
+    """BudgetLedger.refusal_code prioritizes wall expiry, then avail < start_floor, else None."""
+    ledger = BudgetLedger("stage", deadline=fake_clock.monotonic_value + 10.0, limit=5, start_floor=1)
+    assert (ledger.refusal_code(), ledger.refusal_code(avail=1), ledger.refusal_code(avail=0),
+            ledger.refusal_code(avail=0, start_floor=0), ledger.refusal_code(avail=1, start_floor=2)) == (
+        None, None, TOOL, None, TOOL)
+    fake_clock.advance(10.0)
+    assert (ledger.refusal_code(), ledger.refusal_code(avail=5), ledger.refusal_code(avail=0)) == (WALL, WALL, WALL)
+    binding = HostToolBinding(budget=ledger, accept=lambda payload: payload)
+    backend = ScriptedBackend(events=[TextEvent(text="never")], supports_host_tools=True)
+    outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.REVIEW, budget=ledger, host_tools=binding)
+    stop = stop_of(outcome)
+    assert (None if stop is None else stop.code, backend.call_count, binding.closed) == (WALL, 0, True)
