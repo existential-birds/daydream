@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import anyio
 import pytest
 
 from daydream import (
+    agent,
     clock,
     committed_review_model as crm,
     review_capacity as cap,
@@ -21,7 +23,6 @@ from daydream.committed_review import run_committed_review
 from daydream.host_tool_state import Failed
 from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
-from daydream.review_enrichments import Enrichments
 from daydream.review_scheduler import ReviewChange, ReviewPlan, Schedule, Window
 from daydream.review_stage_inputs import BATCH_MAX_FILES
 from daydream.review_system1_hooks import System1Hooks
@@ -34,7 +35,7 @@ from tests.test_deep_orchestrator import _profile_with_pipeline
 from tests.test_review_oneshot import _review_from_repo
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
     from pathlib import Path
 
@@ -397,24 +398,75 @@ async def test_cross_boundaries_hunk_split_two_batch_and_s1_pairs_ready(tmp_path
 
 
 def _install_gate_recorders(
-    monkeypatch: pytest.MonkeyPatch, gate: cap.CapacityGate,
-) -> tuple[list[tuple[object, int]], list[tuple[object, int, int]]]:
-    gated, batched = list[tuple[object, int]](), list[tuple[object, int, int]]()
+    monkeypatch: pytest.MonkeyPatch, gate: cap.CapacityGate, *,
+    on_slot: Callable[[Backend], None] | None = None,
+) -> tuple[list[tuple[object, int | None]], list[tuple[object, int, int | None]]]:
+    gated, batched = list[tuple[object, int | None]](), list[tuple[object, int, int | None]]()
     orig_slot, orig_batch = gate.priority_slot, gate.priority_batch
 
-    def _rec_slot(bk: Backend, *, priority: int = cap.SlotPriority.BACKGROUND,
+    def _rec_slot(bk: Backend, *, priority: int | None = None,
                   pre_reserved: bool = False) -> AbstractAsyncContextManager[None]:
         gated.append((bk, priority))
-        return orig_slot(bk, priority=priority, pre_reserved=pre_reserved)
+        if on_slot is not None:
+            on_slot(bk)
+        return (orig_slot(bk, pre_reserved=pre_reserved) if priority is None
+                else orig_slot(bk, priority=priority, pre_reserved=pre_reserved))
 
     def _rec_batch(bk: Backend, count: int, *,
-                   priority: int = cap.SlotPriority.BACKGROUND) -> AbstractContextManager[cap.PriorityBatch]:
+                   priority: int | None = None) -> AbstractContextManager[cap.PriorityBatch]:
         batched.append((bk, count, priority))
-        return orig_batch(bk, count, priority=priority)
+        return orig_batch(bk, count) if priority is None else orig_batch(bk, count, priority=priority)
 
     monkeypatch.setattr(gate, "priority_slot", _rec_slot)
     monkeypatch.setattr(gate, "priority_batch", _rec_batch)
     return gated, batched
+
+
+async def _assert_enrichment_default_lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with _temp_review(tmp_path / "enr_lane", "enr_lane", ["e.py"]) as (rev, diff):
+        sched = _make_schedule(rev, diff, [("e.py",)])
+        sched.plan = replace(sched.plan, requested=frozenset({"change_summary"}))
+        sched._gate = (gate := cap.CapacityGate(1))  # noqa: SLF001
+        sched.backends["change_summary"] = (sum_bk := create_backend("claude", model="fake-sum"))
+        disc_bk = sched.backends["discovery"]
+        held, release_hold = anyio.Event(), anyio.Event()
+        enr_waiting, stream_started, order = anyio.Event(), anyio.Event(), list[str]()
+        gated, _ = _install_gate_recorders(
+            monkeypatch, gate, on_slot=lambda bk: enr_waiting.set() if bk is sum_bk else None)
+
+        async def _noop(*_a: object, **_kw: object) -> None:
+            return None
+
+        async def _fake_run_agent(*_a: object, **_kw: object) -> NoReturn:
+            order.append("ENRICHMENT")
+            raise RuntimeError("stop-enrichment")
+
+        async def _holder() -> None:
+            async with gate.priority_slot(disc_bk, priority=cap.SlotPriority.BACKGROUND):
+                held.set()
+                await release_hold.wait()
+
+        async def _stream_waiter() -> None:
+            stream_started.set()
+            async with gate.priority_slot(disc_bk, priority=cap.SlotPriority.STREAM_CHALLENGE):
+                order.append("STREAM_CHALLENGE")
+
+        monkeypatch.setattr(sched, "_investigate_and_challenge", _noop)
+        monkeypatch.setattr(agent, "run_agent", _fake_run_agent)
+        with anyio.fail_after(2):
+            async with anyio.create_task_group() as group:
+                group.start_soon(_holder)
+                await held.wait()
+                group.start_soon(sched.run, None)
+                await enr_waiting.wait()
+                await anyio.lowlevel.checkpoint()
+                group.start_soon(_stream_waiter)
+                await stream_started.wait()
+                await anyio.lowlevel.checkpoint()
+                release_hold.set()
+        assert order == ["STREAM_CHALLENGE", "ENRICHMENT"]
+        assert gated == [(disc_bk, cap.SlotPriority.BACKGROUND), (sum_bk, None),
+                         (disc_bk, cap.SlotPriority.STREAM_CHALLENGE)]
 
 
 async def _assert_challenge_and_single_lanes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -459,24 +511,10 @@ async def _assert_challenge_and_single_lanes(tmp_path: Path, monkeypatch: pytest
                     _decide(rev, "s.py", aid)
                 rev.close(aid)
 
-        async def _noop(*_a: object, **_kw: object) -> None:
-            return None
-
-        async def _enr_slot(self: Enrichments, **_kw: object) -> None:
-            assert self.slot is not None
-            async with self.slot(disc_bk):
-                pass
-
         monkeypatch.setattr(sched, "_slot_dispatch", _cap_then_ok)
         await sched._investigate_single()  # noqa: SLF001
-        monkeypatch.setattr(sched, "_investigate_and_challenge", _noop)
-        monkeypatch.setattr(Enrichments, "run", _enr_slot)
-        await sched.run(None)
-        assert (gated, batched) == (
-            [(disc_bk, cap.SlotPriority.DISCOVERY), (disc_bk, cap.SlotPriority.DISCOVERY),
-             (disc_bk, cap.SlotPriority.BACKGROUND)],
-            [],
-        )
+        assert (gated, batched) == ([(disc_bk, cap.SlotPriority.DISCOVERY)] * 2, [])
+    await _assert_enrichment_default_lane(tmp_path, monkeypatch)
 
 
 async def test_overlap_recovery_and_single_cross_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -493,13 +531,14 @@ async def test_overlap_recovery_and_single_cross_gate(tmp_path: Path, monkeypatc
         review.close(aid_c)
         sched._unsupplied.update({"f0.py", "f5.py"})  # noqa: SLF001
         review.host_stop("follow_up", led.stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION))
-        gated, rounds, gate_calls = list[tuple[object, int]](), list[tuple[tuple[str, ...], bool]](), [0]
+        gated, rounds, gate_calls = list[tuple[object, int | None]](), list[tuple[tuple[str, ...], bool]](), [0]
         orig_slot = sched._gate.priority_slot  # noqa: SLF001
 
-        def _rec_slot(bk: Backend, *, priority: int = cap.SlotPriority.BACKGROUND,
+        def _rec_slot(bk: Backend, *, priority: int | None = None,
                       pre_reserved: bool = False) -> AbstractAsyncContextManager[None]:
             gated.append((bk, priority))
-            return orig_slot(bk, priority=priority, pre_reserved=pre_reserved)
+            return (orig_slot(bk, pre_reserved=pre_reserved) if priority is None
+                    else orig_slot(bk, priority=priority, pre_reserved=pre_reserved))
 
         async def _step(slot: AbstractAsyncContextManager[None], aid: str, dispatch: DispatchSpec,
                         **_kw: object) -> None:
@@ -617,12 +656,13 @@ async def test_open_attempts_and_pump_min_work_calls(tmp_path: Path, monkeypatch
                 two_started.set()
             await hold.wait()
 
-        pump_lanes, orig_slot = list[int](), (pump_gate := cap.CapacityGate(4)).priority_slot
+        pump_lanes, orig_slot = list[int | None](), (pump_gate := cap.CapacityGate(4)).priority_slot
 
-        def _rec_stream(bk: Backend, *, priority: int = cap.SlotPriority.BACKGROUND,
+        def _rec_stream(bk: Backend, *, priority: int | None = None,
                         pre_reserved: bool = False) -> AbstractAsyncContextManager[None]:
             pump_lanes.append(priority)
-            return orig_slot(bk, priority=priority, pre_reserved=pre_reserved)
+            return (orig_slot(bk, pre_reserved=pre_reserved) if priority is None
+                    else orig_slot(bk, priority=priority, pre_reserved=pre_reserved))
 
         monkeypatch.setattr(pump_gate, "priority_slot", _rec_stream)
         ctx = streaming.PumpContext(review, [("b0.py",), ("b1.py",), ("b2.py",)], System1Hooks(None, {}), {},
