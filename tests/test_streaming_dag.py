@@ -20,7 +20,7 @@ from daydream import (
     system1_triage as s1t,
 )
 from daydream.agent_stream import Completed, Stopped
-from daydream.backends import create_backend
+from daydream.backends import BackendExecutionInput, create_backend
 from daydream.backends.openai_compat import OneShotConfig
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review import run_committed_review
@@ -43,7 +43,7 @@ from tests.test_review_oneshot import _review_from_repo
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
-    from contextlib import AbstractAsyncContextManager
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
     from pathlib import Path
 
     from daydream.backends import Backend
@@ -406,6 +406,47 @@ async def test_cross_boundaries_hunk_split_two_batch_and_s1_pairs_ready(tmp_path
             frozenset({"big.py", "h.py"}), True, 4, frozenset(f"m{i}.py" for i in range(6)), False, True)
 
 
+def _install_gate_recorders(
+    monkeypatch: pytest.MonkeyPatch, gate: cap.CapacityGate,
+) -> tuple[list[tuple[object, int]], list[tuple[object, int]]]:
+    gated, batched = list[tuple[object, int]](), list[tuple[object, int]]()
+    orig_slot, orig_batch = gate.priority_slot, gate.priority_batch
+
+    def _rec_slot(bk: Backend, *, priority: int = cap.SlotPriority.BACKGROUND,
+                  pre_reserved: bool = False) -> AbstractAsyncContextManager[None]:
+        gated.append((bk, priority))
+        return orig_slot(bk, priority=priority, pre_reserved=pre_reserved)
+
+    def _rec_batch(bk: Backend, count: int, *,
+                   priority: int = cap.SlotPriority.BACKGROUND) -> AbstractContextManager[cap.PriorityBatch]:
+        batched.append((bk, priority))
+        return orig_batch(bk, count, priority=priority)
+
+    monkeypatch.setattr(gate, "priority_slot", _rec_slot)
+    monkeypatch.setattr(gate, "priority_batch", _rec_batch)
+    return gated, batched
+
+
+async def _assert_cross_and_challenge(
+    sched: Schedule, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[bool, bool, list[tuple[bool, int]]]:
+    r1 = await sched._dispatch_cross([("f0.py",), ("f1.py",)], None, overlap=True)  # noqa: SLF001
+    r2 = await sched._dispatch_cross([("f0.py",), ("f1.py",)], None, overlap=False)  # noqa: SLF001
+    with _temp_review(tmp_path / "chal_lane", "chal_lane", ["c.py"]) as (chal_rev, chal_diff):
+        chal_sched = _make_schedule(chal_rev, chal_diff, [("c.py",)])
+        chal_gated, _ = _install_gate_recorders(monkeypatch, chal_sched._gate)  # noqa: SLF001
+
+        async def _noop(*_a: object, **_kw: object) -> None:
+            return None
+
+        monkeypatch.setattr(chal_sched, "_slot_dispatch", _noop)
+        await _admit_discovery(chal_rev, ["c.py"], [_claim("Div0", "c.py", _ref(chal_rev, "c.py"))])
+        uid_c = next(iter(chal_rev.claims))
+        await chal_sched._round(chal_rev.plan("challenge", claims=[{uid_c: chal_rev.claims[uid_c].revision}]),  # noqa: SLF001
+                                None, chal_sched._budgets.challenge, {})  # noqa: SLF001
+    return r1, r2, [(bk is chal_sched.backends["challenge"], p) for bk, p in chal_gated]
+
+
 async def test_overlap_recovery_and_single_cross_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Overlap recovery routes via discovery, skips retried solo cap stops, and calls cross_gate once."""
     with _temp_review(tmp_path, "rec_skip", [f"f{i}.py" for i in range(6)]) as (review, diff_path):
@@ -420,13 +461,8 @@ async def test_overlap_recovery_and_single_cross_gate(tmp_path: Path, monkeypatc
         review.close(aid_c)
         sched._unsupplied.update({"f0.py", "f5.py"})  # noqa: SLF001
         review.host_stop("follow_up", led.stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION))
-        gated, rounds, gate_calls = list[object](), list[tuple[tuple[str, ...], bool]](), [0]
-        orig_slot = sched._gate.priority_slot  # noqa: SLF001
-
-        def _rec_slot(bk: Backend, *, priority: int = cap.SlotPriority.BACKGROUND,
-                      pre_reserved: bool = False) -> AbstractAsyncContextManager[None]:
-            gated.append(bk)
-            return orig_slot(bk, priority=priority, pre_reserved=pre_reserved)
+        gated, batched = _install_gate_recorders(monkeypatch, sched._gate)  # noqa: SLF001
+        rounds, gate_calls = list[tuple[tuple[str, ...], bool]](), [0]
 
         async def _step(slot: AbstractAsyncContextManager[None], aid: str, dispatch: DispatchSpec,
                         **_kw: object) -> None:
@@ -443,20 +479,23 @@ async def test_overlap_recovery_and_single_cross_gate(tmp_path: Path, monkeypatc
             sched.system1.cross = s1t.CrossAssignmentPlan()
             return False
 
-        monkeypatch.setattr(sched._gate, "priority_slot", _rec_slot)  # noqa: SLF001
         monkeypatch.setattr(sched, "_slot_dispatch", _step)
         monkeypatch.setattr(sched.system1, "cross_gate", _fake_gate)
         monkeypatch.setattr(sched._budgets.investigation, "carve_isolated", lambda *_a, **_kw: None)  # noqa: SLF001
         await sched._run_overlap_recovery(None)  # noqa: SLF001
         rec_gated = list(gated)
+        gated.clear()
         _decide(review, "f0.py", "manual")
         not_unfin = not review.unfinished()
         review.host_stop("follow_up", led.stop(ReasonCode.INTERRUPTION))
-        r1 = await sched._dispatch_cross([("f0.py",), ("f1.py",)], None, overlap=True)  # noqa: SLF001
-        r2 = await sched._dispatch_cross([("f0.py",), ("f1.py",)], None, overlap=False)  # noqa: SLF001
-        assert (all(bk is sched.backends["discovery"] for bk in rec_gated),
+        r1, r2, chal_lanes = await _assert_cross_and_challenge(sched, tmp_path, monkeypatch)
+        assert ({(bk is sched.backends["discovery"], p) for bk, p in rec_gated},
+                batched, gated, chal_lanes,
                 all(sup and len(t) <= BATCH_MAX_FILES and "f0.py" not in t for t, sup in rounds),
-                not_unfin, review.unfinished(), r1, r2, gate_calls[0]) == (True, True, True, True, False, True, 1)
+                not_unfin, review.unfinished(), r1, r2, gate_calls[0]) == (
+            {(True, cap.SlotPriority.DISCOVERY)}, [(sched.backends["discovery"], cap.SlotPriority.DISCOVERY)],
+            [(sched.backends["cross_assignment"], cap.SlotPriority.CROSS)], [(True, cap.SlotPriority.CHALLENGE)],
+            True, True, True, False, True, 1)
 
 
 async def test_overlap_recovery_host_stop_on_exhausted_investigation_budget(tmp_path: Path) -> None:
@@ -619,13 +658,21 @@ async def _drive_bounded_pump(
     pump.stop(drain=True)
 
 
-async def _assert_pump_drains_after_stop(tmp_path: Path) -> None:
-    with _temp_review(tmp_path / "drain_stop", "drain_stop", ["x.py", "y.py"]) as (rev, _):
-        await _admit_discovery(rev, ["x.py", "y.py"], [
+async def _assert_pump_drains_after_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with _temp_review(tmp_path / "drain_stop", "drain_stop", ["x.py", "y.py", "z.py"]) as (rev, _):
+        await _admit_discovery(rev, ["x.py", "y.py", "z.py"], [
             _claim(t, f, _ref(rev, f), desc=(c, tr, co))
-            for (t, c, tr, co), f in zip(_DISTINCT[:2], ["x.py", "y.py"], strict=True)])
+            for (t, c, tr, co), f in zip(_DISTINCT[:3], ["x.py", "y.py", "z.py"], strict=True)])
         gate, backend = cap.CapacityGate(1), create_backend("claude", model="fake")
-        w1_entered, w1_release = anyio.Event(), anyio.Event()
+        w1_entered, w1_release, seen_lanes = anyio.Event(), anyio.Event(), list[int]()
+        orig_slot = gate.priority_slot
+
+        def _rec_stream_slot(bk: Backend, *, priority: int = cap.SlotPriority.BACKGROUND,
+                             pre_reserved: bool = False) -> AbstractAsyncContextManager[None]:
+            seen_lanes.append(priority)
+            return orig_slot(bk, priority=priority, pre_reserved=pre_reserved)
+
+        monkeypatch.setattr(gate, "priority_slot", _rec_stream_slot)
 
         async def _dispatch(slot: AbstractAsyncContextManager[None], _aid: str, _spec: DispatchSpec, _tok: str) -> None:
             async with slot:
@@ -633,7 +680,7 @@ async def _assert_pump_drains_after_stop(tmp_path: Path) -> None:
                     w1_entered.set()
                     await w1_release.wait()
 
-        ctx = streaming.PumpContext(rev, [("x.py",), ("y.py",)], System1Hooks(None, {}), {}, gate, backend,
+        ctx = streaming.PumpContext(rev, [("x.py",), ("y.py",), ("z.py",)], System1Hooks(None, {}), {}, gate, backend,
                                     BudgetLedger("ch", limit=20, deadline=clock.monotonic() + 60.0), {}, has_fast=False)
         pump = streaming.StreamingChallengePump(ctx, None, _dispatch)
 
@@ -644,7 +691,7 @@ async def _assert_pump_drains_after_stop(tmp_path: Path) -> None:
 
         with anyio.fail_after(3):
             await streaming.run_streaming_stage(rev, pump, None, _stop_while_full)
-        assert len(pump.dispatched) == 2
+        assert (len(pump.dispatched), seen_lanes) == (3, [cap.SlotPriority.STREAM_CHALLENGE] * 3)
 
 
 async def test_streaming_pump_bounds_active_workers_and_yields_to_cross(
@@ -656,7 +703,11 @@ async def test_streaming_pump_bounds_active_workers_and_yields_to_cross(
         await _admit_discovery(review, files, [
             _claim(t, f, _ref(review, f), desc=(c, tr, co))
             for (t, c, tr, co), f in zip(_DISTINCT, files, strict=True)])
-        gate, backend = cap.CapacityGate(2), create_backend("claude", model="fake")
+        gate, backend = cap.CapacityGate(4), create_backend(
+            "claude", model="fake",
+            execution_input=BackendExecutionInput.from_environment(
+                {"DAYDREAM_FANOUT_CONCURRENCY": "2"}, backend="claude"))
+        assert gate.limit(backend) == 2
         disc_held, disc_release_one, disc_release_two = 0, anyio.Event(), anyio.Event()
         disc_both_held, chal_release, wave_two_ready = anyio.Event(), anyio.Event(), anyio.Event()
         events, chal_gate_entered, active_peaks = list[str](), [0], list[int]()
@@ -698,7 +749,7 @@ async def test_streaming_pump_bounds_active_workers_and_yields_to_cross(
                 group.start_soon(streaming.run_streaming_stage, review, pump, None,
                                    lambda: _drive_bounded_pump(pump, gate, backend, sync, (events, budget_checks)))
         assert (max(active_peaks) <= 2, len(pump.dispatched), events[0]) == (True, 5, "CROSS")
-    await _assert_pump_drains_after_stop(tmp_path)
+    await _assert_pump_drains_after_stop(tmp_path, monkeypatch)
 
 
 async def _assert_wait_and_batch_skip_expiry(

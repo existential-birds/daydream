@@ -1376,7 +1376,7 @@ async def _assert_batch_lane_and_skip() -> None:
         async with gate.priority_slot(wide, priority=SlotPriority.STREAM_CHALLENGE):
             stream_entered.set()
 
-    with anyio.fail_after(2), gate.priority_batch(wide, 2, priority=SlotPriority.DISCOVERY) as batch:
+    with anyio.fail_after(2), gate.priority_batch(wide, 3, priority=SlotPriority.DISCOVERY) as batch:
         async with anyio.create_task_group() as group:
             group.start_soon(run_cross)
             await cross_ok.wait()
@@ -1385,6 +1385,9 @@ async def _assert_batch_lane_and_skip() -> None:
             assert not stream_entered.is_set()
             async with batch.slot():
                 assert not stream_entered.is_set()
+            await anyio.lowlevel.checkpoint()
+            assert not stream_entered.is_set()
+            batch.skip()
             await anyio.lowlevel.checkpoint()
             assert not stream_entered.is_set()
             batch.skip()
