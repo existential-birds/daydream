@@ -649,8 +649,9 @@ async def test_detect_non_behavioral_and_plan_review_fail_closed(tmp_path: Path,
     base_sha, head = _seed_mixed_non_behavioral_repo(repo)
     program, captured, diff_path, diff_key = await _plan_captured(tmp_path, repo, base_sha, head)
     review, settings = (program.review, program.settings)
-    expected_skipped = {'fmt.py': 'ast_equivalent', 'part:000001': 'lockfile', 'tests/ui.snap': 'snapshot', \
-     'README.md': 'documentation', 'docs/guide.md': 'documentation'}
+    expected_skipped = {'fmt.py': 'ast_equivalent', **dict.fromkeys(
+        ('part:000001', 'part:000002', 'part:000003', 'part:000004'), 'lockfile'),
+        'tests/ui.snap': 'snapshot', 'README.md': 'documentation', 'docs/guide.md': 'documentation'}
     fail_closed = {'auth/login.py', 'secret/tokens.py', 'tests/fixtures/comment_snapshots/inline.md', \
      'fixtures/expected.md', 'AGENTS.md', '.github/docs.md', 'docs/page.mdx', 'requirements.txt', 'exec_script.py', \
      'chmod_me.py', 'renamed_new.py', 'docs/added.md', 'docs/deleted.md', 'config.yaml', 'broken.py', 'real.py', \

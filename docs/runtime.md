@@ -500,7 +500,9 @@ or changes its coverage, findings or terminal result. Local reports render it in
 
 [Planning](../daydream/review_stage_inputs.py) turns the captured diff into targets. A
 file whose diff fits 24 KiB is one target whose id is its path; a larger file is one
-target per hunk (`part:NNNNNN`), and a hunk larger than a page is paged by `review_source`.
+target per hunk (`part:NNNNNN`), and a hunk whose payload exceeds 24 KiB is split into
+balanced contiguous diff-line sub-hunks with synthetic `@@` bounds (an indivisible single
+line stays its own target; a target larger than a page is paged by `review_source`).
 Each target's `source_options` are `source:N` assigned references, one per non-empty side
 range of its hunks, or one `diff`-side reference for a range-less change. A file whose diff
 is binary (Git's `Binary files … differ`, with no text hunk) is decided by the host as
@@ -551,8 +553,10 @@ show bytes that are not UTF-8 as U+FFFD, so such a file is reviewed as text; a s
 selector still requires a UTF-8 file. Changed canonical bytes are refused, never re-read.
 
 The remaining targets pack, in canonical order, into batches of at most four files within
-64 KiB of diff, keeping directly importing changed files
-([`tree_sitter_index.py`](../daydream/tree_sitter_index.py)) adjacent. A single-batch change
+32 KiB of diff, keeping directly importing changed files
+([`tree_sitter_index.py`](../daydream/tree_sitter_index.py)) adjacent. Test files whose diff
+exceeds 24 KiB are isolated: their targets never share a batch with non-test targets, while
+smaller test changes pack as before. A single-batch change
 (`B == 1`) stays on the single-batch fast path; multi-batch changes split into one concurrent
 local discovery attempt per batch as soon as local capacity covers `MIN_WORK_CALLS` per batch:
 
@@ -561,9 +565,10 @@ split  <=>  B >= 2  and  I - X >= 2 * B
 ```
 
 `B` is the number of batches; `I` and `X` are the discovery and cross-assignment
-allowances defined below. Split batches are ordered by hybrid `(risk_tier, -diff_bytes)`
-(Longest-Processing-Time-first within each risk tier, prioritizing hard-denied paths first when
-System 1 is off) so the largest/riskiest batch starts at `t=0`. Otherwise one discovery attempt holds every target. A change of
+allowances defined below. Split batches are ordered by hybrid `(risk_tier, is_test, -diff_bytes)`
+(within each risk tier production batches precede test-only batches, then Longest-Processing-Time-first
+by diff bytes, prioritizing hard-denied paths first when System 1 is off) so the largest/riskiest
+production batch starts at `t=0`. Otherwise one discovery attempt holds every target. A change of
 only host-decided targets plans no attempt. No setting selects another rule; a profile
 that still sets `[pipeline] assignment_policy` is refused before any review work. Split
 attempts, streaming micro-challenges, and optional background enrichments share one review-wide `CapacityGate` bounded by

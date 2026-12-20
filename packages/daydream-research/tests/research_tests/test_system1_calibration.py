@@ -181,7 +181,8 @@ def test_frozen_renamed_hunk_is_confirmed_by_its_old_side_ref(tmp_path: Path) ->
         "@@ -1 +1 @@\n-old_guard()\n+pass\n" f"@@ -10 +10 @@\n-old\n+{'x' * TARGET_MAX_BYTES}\n")
     task.update(changed_files=["context.py", "new.py"], diff=diff,
         diff_sha256=hashlib.sha256(diff.encode()).hexdigest())
-    (context, _), (guard, _), _ = plan_targets(diff, task["changed_files"])
+    (context, _), (guard, _), *replayed = plan_targets(diff, task["changed_files"])
+    assert len(replayed) == 2  # The >24 KiB hunk splits into a deletion and an addition target.
     refs = [t.source_options[0].model_dump(mode="json") for t in (guard, context)]
     findings = run["findings"]["value"]
     findings["items"][0]["path"] = "new.py"
@@ -192,7 +193,7 @@ def test_frozen_renamed_hunk_is_confirmed_by_its_old_side_ref(tmp_path: Path) ->
     snapshot = store.select_snapshot(observed_before="2100-01-01T00:00:00Z")
     assert [(t.state["path"], t.positive) for t in
         load_shadow_cases_from_store(store.root, snapshot["snapshot_id"]).targets] == [
-        ("context.py", False), ("new.py", True), ("new.py", False)]
+        ("context.py", False), ("new.py", True), ("new.py", False), ("new.py", False)]
 def test_frozen_claims_and_cross_assignment_use_recorded_scores_and_distinct_labels(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
