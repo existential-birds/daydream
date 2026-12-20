@@ -229,21 +229,18 @@ class StubBackend:
         return next((handler() for matched, handler in handlers if matched), ("", None))
 
     def _fix(self, cwd: Path, prompt: str) -> tuple[str, JsonValue]:
-        """Sentinels make gate authorization observable; several "File: <path>" lines are one batched turn."""
+        """Several "File: <path>" lines are one batched turn."""
         files = re.findall(r"^\s*File: (.+)$", prompt, re.M)
         fixed_file = files[0].strip() if files else "unknown"
         fixed_name = Path(fixed_file).name
         if self.fail_batched_fix_file is not None and len(files) > 1 and fixed_name == self.fail_batched_fix_file:
             raise RuntimeError(f"stub: batched fix failure for {fixed_name}")
-        (cwd / ".daydream-fix-applied").write_text("applied\n")  # legacy sentinel
-        (cwd / f".fixed-{fixed_name.replace('.', '_')}").write_text("applied\n")
         edit_target = Path(fixed_file) if Path(fixed_file).is_absolute() else (cwd / fixed_file)
         if self.fix_edit_line is not None and edit_target.exists():
             edit_target.write_text(edit_target.read_text() + self.fix_edit_line)
         return "Applied the fix.", None
 
     def _heal(self, cwd: Path) -> tuple[str, JsonValue]:
-        (cwd / ".daydream-heal-fix-applied").write_text("healed\n")
         if self.heal_fix_generated is not None and (generated := cwd / self.heal_fix_generated).exists():
             generated.write_text(generated.read_text() + "\n-- FORBIDDEN HEAL EDIT\n")
         if self.heal_fix_new_generated is not None:

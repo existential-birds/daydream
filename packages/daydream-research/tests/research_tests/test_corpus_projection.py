@@ -61,7 +61,6 @@ def test_gold_requires_decisive_timely_evidence() -> None:
     # flagged record classifies silver, never gold.
     assert classify_tier(_resolution("accepted", evidence_after_as_of=True)) == "silver"
     assert classify_tier(_resolution("rejected", evidence_after_as_of=True)) == "silver"
-    assert classify_tier(_resolution("accepted", evidence_after_as_of=False)) == "gold"
     assert classify_tier(_resolution("accepted")) == "gold"
 
 

@@ -45,8 +45,8 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 _active_session: ContextVar[TraceSession | None] = ContextVar("daydream_trace_session", default=None)
 _diagnostic_policy: ContextVar[PrivacyPolicy | None] = ContextVar("daydream_telemetry_diagnostics", default=None)
-#: The Daydream field contract revision recorded as a resource attribute; it pins the checked-in
-#: semconv fixture manifest's source commit.
+#: The Daydream field contract revision recorded as a resource attribute; it pins the
+#: open-telemetry/semantic-conventions-genai commit 94f432d7.
 CONTRACT_VERSION = "94f432d"
 _MISSING_DEPENDENCIES = (
     "Tracing dependencies are missing or incompatible. From the Daydream clone, run "

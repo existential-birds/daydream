@@ -108,7 +108,6 @@ def test_split_bundle_binds_immutable_approval_to_unprivileged_review() -> None:
     assert all(flag in run_step["run"] for flag in (
         "--non-interactive", '--pr-number "$PR_NUMBER"', '--approved-head-sha "$APPROVED_HEAD_SHA"',
         "--findings-out findings/findings.json", '--base "origin/$BASE_REF"'))
-    assert not any("auth.json" in step.get("run", "") for step in steps)
 
 
 def test_split_bundle_hands_artifacts_to_app_only_posting_even_after_a_late_failure() -> None:

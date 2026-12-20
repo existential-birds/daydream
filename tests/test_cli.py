@@ -82,19 +82,12 @@ def test_signal_handler_flushes_before_backend_registry_snapshot(
     ids=["configured-review", "packaged-single-workflow-export", "selected-fixing"],
 )
 def test_compatible_cli_vectors_resolve_coherent_configuration(
-    capsys: pytest.CaptureFixture[str], make_work: Callable[..., WorkContext], argv: list[str],
-    expected: dict[str, Any],
+    make_work: Callable[..., WorkContext], argv: list[str], expected: dict[str, Any],
 ) -> None:
     """Compatible options compose in one real parse, including defaults and repeatable flags."""
     spec = parse_args(["review", *argv])
     for field, value in expected.items():
         assert (attrgetter(field)(spec), type(attrgetter(field)(spec))) == (value, type(value)), field
-    # The two-tier help: --help-all shows --verbose but never the removed --log.
-    with pytest.raises(SystemExit):
-        parse_args(["--help-all"])
-    help_out = capsys.readouterr().out
-    assert "--verbose" in help_out
-    assert "--log" not in help_out
     # A CLI switch overrides repository policy; an unset switch defers to it.
     cli_summary, cli_risk = spec.review.change_summary, spec.review.risk
     for summary_file, risk_file in ((True, False), (False, True)):
@@ -146,10 +139,11 @@ def test_help_lists_visible_verbs_and_unavailable_verbs_never_become_review_targ
         assert [line.split()[0] for line in listing.splitlines()] == [
             "review", "setup", "post-findings", "evidence", "improve"]
         assert (out.startswith("usage: daydream review "), re.search(r"--review(?![\w-])", out)) == (True, None)
-        assert [hidden for hidden in ("--no-tracing", "--no-capture-data", "--dataset-store") if hidden in out] == []
-        assert [tuning for tuning in ("--review-profile", "--reasoning-effort", "--capture-data [DIR]")
-                if tuning in out] == ([] if flag == "--help" else ["--review-profile", "--reasoning-effort",
-                                                                     "--capture-data [DIR]"])
+        assert [hidden for hidden in ("--no-tracing", "--no-capture-data", "--dataset-store", "--log")
+                if hidden in out] == []
+        tuning_flags = ("--review-profile", "--reasoning-effort", "--capture-data [DIR]", "--verbose")
+        assert [item for item in tuning_flags if item in out] == (
+            [] if flag == "--help" else list(tuning_flags))
     # Without its plugin, a plugin verb exits with an install hint, like a removed command, instead of a review.
     monkeypatch.setattr(cli, "entry_points", lambda **_kwargs: ())
     for verb, hint in (("improve", "needs the daydream-improve plugin"), ("bench", "is no longer a command")):

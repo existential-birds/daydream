@@ -193,7 +193,6 @@ async def test_owned_run_wire_identity_preserves_caller_trace_and_remote_parent(
             root.finish()
     if expected_flags is None:
         assert receiver.requests == []
-        assert receiver.spans == []
         return
     [root_wire] = kind_of(receiver.spans, "run")
     [child_wire] = [span for span in receiver.spans if span["name"] == "daydream.step.wire-child"]

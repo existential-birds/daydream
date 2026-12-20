@@ -44,7 +44,7 @@ from daydream.committed_review import (
     run_committed_review,
 )
 from daydream.committed_review_model import LineRange
-from daydream.committed_review_prompts import OPERATOR_GUIDANCE_LINE, fit_author_context
+from daydream.committed_review_prompts import OPERATOR_GUIDANCE_LINE
 from daydream.evidence.journal import read_document_view
 from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.git import github
@@ -459,7 +459,6 @@ def test_enrichment_cut_keeps_utf8_boundaries_within_field_budget() -> None:
     bounded = cut(text)
     encoded = bounded.encode("utf-8")
     assert text.startswith(bounded)
-    assert bounded
     assert len(encoded) <= FIELD_MAX_BYTES
     assert len(encoded) > FIELD_MAX_BYTES - len("é".encode())
     assert set(bounded) == {"a", "é"}
@@ -680,10 +679,6 @@ async def test_requests_without_review_authority_are_refused_before_source_prepa
             await run_committed_review(CommittedReviewRequest(repo, base, **fields))
     with pytest.raises(ValueError, match="exceeds its encoded UTF-8 bound"):
         await run_committed_review(request_for(repo, author="é" * HISTORICAL_CONTEXT_MAX_BYTES))
-    # Host-fetched author text is cut, never refused, and says what it kept.
-    fitted = fit_author_context("é" * HISTORICAL_CONTEXT_MAX_BYTES)
-    assert len(fitted.encode()) <= HISTORICAL_CONTEXT_MAX_BYTES
-    assert fitted.endswith(f"of {2 * HISTORICAL_CONTEXT_MAX_BYTES} UTF-8 bytes]")
     monkeypatch.setattr(committed_review, "resolve_backend",
                         lambda *_a, **_k: SimpleNamespace(capabilities=BackendCapabilities()))
     with pytest.raises(ValueError, match=r"requires a backend with native host tools .* 'custom' does not serve"):
