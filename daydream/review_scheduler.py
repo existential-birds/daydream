@@ -144,7 +144,7 @@ class Schedule:
             return True
         if (code := dp.exhausted_code(inv)) is not None:
             if not overlap:
-                self.refuse("cross_assignment", inv.stop(code))
+                self.refuse("cross_assignment", inv.carve("committed:cross_assignment").stop(code))
             return False
         if overlap and ((s1.cross and not streaming.cross_pairs_ready(s1.cross.focused_pairs, ordered_batches, r))
                         or (budget := inv.carve_isolated("committed:cross_assignment", b.local,
@@ -413,7 +413,7 @@ class Schedule:
         incremental = self._announce(attempt, route, budget, dispatch)
         binding, schema = dp.open_multi_binding(review, attempt_id, budget, dispatch, token, incremental=incremental)
         stop: StopRecord | None = None
-        settled = agent_entered = False
+        settled = False
         try:
             await anyio.to_thread.run_sync(review.check)
             if (stop := dp.exhausted_stop(budget)) is not None:
@@ -422,14 +422,13 @@ class Schedule:
                 attempt, token, supply=dispatch.supply, incremental=incremental, backend=backend, preinlined=preinlined)
             if (stop := dp.exhausted_stop(budget)) is not None:
                 return
-            agent_entered = True
             stop, settled = await self._run_multi_phase(attempt, backend, budget, binding,
                                                         (schema, instructions, prompt))
         except asyncio.CancelledError as exc:
-            stop = pre_agent_stop(budget, exc, entered=agent_entered)
+            stop = pre_agent_stop(budget, exc, entered=budget.stopped is not None)
             raise
         except Exception as exc:
-            stop = pre_agent_stop(budget, exc, entered=agent_entered)
+            stop = pre_agent_stop(budget, exc, entered=budget.stopped is not None)
             if isinstance(exc, UnsupportedHostedPolicy):
                 raise
         finally:

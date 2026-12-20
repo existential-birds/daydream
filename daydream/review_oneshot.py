@@ -347,24 +347,22 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
     phase = DaydreamPhase.CHALLENGE if attempt.kind == "challenge" else DaydreamPhase.REVIEW
     stage = f"committed-{attempt.kind.replace('_', '-')}-oneshot"
     stop: StopRecord | None = None
-    phase_entered = False
     try:
         await _check_one_shot_inputs(review, binding)
-        phase_entered = True
         stop = await _run_one_shot_phase(phase, stage, budget, binding, lambda: agent.run_agent(
             active_backend, review.root, prompt, phase=phase, output_schema=schema, read_only=True,
             persist_session=False, budget=budget, review_system_instructions=instructions,
             review_stage_scope_id=attempt.attempt_id, host_tools=binding,
             recorded_system_prompt=recorded_system_prompt))
     except asyncio.CancelledError as exc:
-        stop = pre_agent_stop(budget, exc, entered=phase_entered)
+        stop = pre_agent_stop(budget, exc, entered=budget.stopped is not None)
         review.close(attempt.attempt_id)
         review.finish(attempt.attempt_id, stop, settled=False, allocation=budget.limit, route="one_shot")
         raise
     except Exception as exc:  # noqa: BLE001 -- record stops only when fail-closed or post-phase
-        if (phase_entered or budget.stopped is not None
-                or reason_for_exception(exc) in _HARD_STOP_CODES or _is_hard_fatal(binding.fatal_error)):
-            stop = pre_agent_stop(budget, exc, entered=phase_entered)
+        if (budget.stopped is not None or reason_for_exception(exc) in _HARD_STOP_CODES
+                or _is_hard_fatal(binding.fatal_error)):
+            stop = pre_agent_stop(budget, exc, entered=budget.stopped is not None)
     finally:
         escalation_reason = active_backend.take_escalation_reason(binding)
         if owned:
