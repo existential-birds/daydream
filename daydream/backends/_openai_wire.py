@@ -135,12 +135,8 @@ class OneShotRuleChallengeSubmission(RuleChallengeSubmission):
     need_more_context: ContextNeed | None = None
 
 
-type OneShotSubmission = (
-    OneShotDiscoverySubmission
-    | OneShotChallengeSubmission
-    | OneShotRuleDiscoverySubmission
-    | OneShotRuleChallengeSubmission
-)
+type OneShotSubmission = (OneShotDiscoverySubmission | OneShotChallengeSubmission
+                          | OneShotRuleDiscoverySubmission | OneShotRuleChallengeSubmission)
 
 ONE_SHOT_SCHEMAS: dict[Literal["discovery", "challenge"], JsonObject] = {
     "discovery": strict_model_schema(OneShotDiscoverySubmission),
@@ -169,10 +165,11 @@ def validate_reasoning_effort(value: object) -> str | None:
 
 @dataclass(frozen=True, kw_only=True)
 class _OneShotTransport:
-    """Optional HTTP transport override, extra headers, and reasoning effort."""
+    """Optional HTTP transport override, extra headers, reasoning effort, and prompt cap."""
     transport: httpx.AsyncBaseTransport | None = field(default=None, repr=False, compare=False)
     headers: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
     reasoning_effort: str | None = None
+    max_prompt_bytes: int | None = 36 * 1024
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -199,6 +196,8 @@ class OneShotConfig(_OneShotTransport):
             raise ValueError("one-shot timeout_s must be a finite positive number")
         require_positive_int(self.max_discovery_targets, "max_discovery_targets")
         require_positive_int(self.max_discovery_bytes, "max_discovery_bytes")
+        if self.max_prompt_bytes is not None:
+            require_positive_int(self.max_prompt_bytes, "max_prompt_bytes")
         require_bool(self.discovery, "discovery")
         require_bool(self.challenge, "challenge")
         if self.api_key is not None and not isinstance(self.api_key, str):

@@ -57,7 +57,8 @@ class Schedule:
         self._gate, self._discovery_entered = cap.CapacityGate(FANOUT_CEILING), anyio.Event()
         self._followed, self._unsupplied = set[str](), set[str]()
         self._queued, self._round_tokens, self._escalated_to = dict[str, int](), dict[str, str](), dict[str, str]()
-        self._preinlined: dict[str, list[tuple[JsonObject, str]]] = {}
+        self._cached_blocks: dict[
+            str, tuple[list[tuple[JsonObject, str]] | None, list[tuple[JsonObject, str]] | None]] = {}
         self._cross_pairs: tuple[CoupledBatchPair, ...] = ()
         self._cross_scopes: dict[str, tuple[str, ...]] = {}  # each concurrent attempt's share of the changed files
         self._one_shot = oneshot.OneShotPool(self.plan.prepared.one_shot, self.review, self.plan.system1_env)
@@ -259,7 +260,6 @@ class Schedule:
         finally:
             await self._one_shot.aclose()
 
-
     def _refuse_if_spent(self, kind: str, ledger: BudgetLedger, *, min_calls: int | None = None) -> bool:
         avail = None if min_calls is None else cap.remaining_calls(ledger)
         if (code := ledger.refusal_code(avail=avail, start_floor=min_calls or 1)) is None:
@@ -335,21 +335,18 @@ class Schedule:
 
     async def _try_one_shot(self, attempt: Attempt, dispatch: DispatchSpec) -> bool:
         cfg, review = self.plan.prepared.one_shot, self.review
-        if (cfg is None or self._is_incremental(attempt, supply=dispatch.supply) or attempt.kind not in {
-                "discovery", "challenge"} or (attempt.kind == "challenge" and not (cfg.challenge and attempt.claims))):
+        if cfg is None or self._is_incremental(attempt, supply=dispatch.supply):
             return False
-        preinlined, has_omitted = await oneshot.preinlined_for_attempt(review, attempt, self.diff_by_file)
-        if not oneshot.is_one_shot_eligible(cfg, attempt, review, supply=dispatch.supply, incremental=False,
-                                            has_omitted_claims=has_omitted):
-            if preinlined is not None:
-                self._preinlined[attempt.attempt_id] = preinlined
+        token = self._round_tokens.get(aid := attempt.attempt_id) or secrets.token_hex(16)
+        if (msg := await oneshot.prepare_one_shot_attempt(
+                cfg, review, attempt, self.diff_by_file, supply=dispatch.supply, cached_blocks=self._cached_blocks,
+                compose=lambda p, s: self._first_message(
+                    attempt, token, supply=dispatch.supply, incremental=False, preinlined=p, supplied=s))) is None:
             return False
+        self._round_tokens.pop(aid, None)
         budget = dispatch.budget or dispatch.parent.carve(f"committed:{attempt.kind}", limit=dispatch.allocation)
         self._announce(attempt, "one_shot", budget, supply=dispatch.supply, assignment_id=dispatch.assignment_id)
-        token = self._round_tokens.pop(attempt.attempt_id, None) or secrets.token_hex(16)
-        instructions, prompt = await self._first_message(
-            attempt, token, supply=dispatch.supply, incremental=False, preinlined=preinlined)
-        outcome = await oneshot.run_one_shot_attempt(cfg, review, attempt, instructions=instructions, prompt=prompt,
+        outcome = await oneshot.run_one_shot_attempt(cfg, review, attempt, instructions=msg[0], prompt=msg[1],
             budget=budget, reserves=dispatch.reserves, env=self.plan.system1_env, backend=self._one_shot.get(),
             recorded_system_prompt=self.plan.guidance.recorded_for(attempt.repository_rules), keep_ownership=True)
         oneshot.record_one_shot_settings(self.settings, cfg, outcome, attempt.kind)
@@ -383,6 +380,7 @@ class Schedule:
             return
         review, attempt = self.review, self.review.attempts[attempt_id]
         token = self._round_tokens.pop(attempt_id, None) or secrets.token_hex(16)
+        preinlined, supplied = self._cached_blocks.pop(attempt_id, (None, None))
         route, backend = self.system1.route(attempt, self.backends)
         budget = self._multi_budget(attempt, route, dispatch)
         incremental = self._announce(attempt, route, budget, supply=dispatch.supply,
@@ -395,7 +393,7 @@ class Schedule:
         try:
             await anyio.to_thread.run_sync(review.check)
             instructions, prompt = await self._first_message(attempt, token, supply=dispatch.supply,
-                incremental=incremental, backend=backend, preinlined=self._preinlined.pop(attempt_id, None))
+                incremental=incremental, backend=backend, preinlined=preinlined, supplied=supplied)
             phase = {"challenge": DaydreamPhase.CHALLENGE}.get(attempt.kind, DaydreamPhase.REVIEW)
             async with phase_scope(phase, stage=f"committed-{attempt.kind.replace('_', '-')}") as scope:
                 stop = agent.stop_of(await agent.run_agent(backend, review.root, prompt, phase=phase,
@@ -440,10 +438,12 @@ class Schedule:
         self.review.finish(attempt_id, stop, settled=settled, allocation=budget.limit,
                            route=route if self.system1.routed else None)
 
-    async def _first_message(self, attempt: Attempt, token: str, *, supply: bool, incremental: bool,
-        backend: Backend | None = None, preinlined: Sequence[tuple[JsonObject, str]] | None = None) -> tuple[str, str]:
+    async def _first_message(self, attempt: Attempt, token: str, *, supply: bool, incremental: bool,  # noqa: PLR0913
+        backend: Backend | None = None, preinlined: Sequence[tuple[JsonObject, str]] | None = None,
+        supplied: Sequence[tuple[JsonObject, str]] | None = None) -> tuple[str, str]:
         captured_root = VIRTUAL_WORKSPACE_ROOT if backend is None or backend.capabilities.captured_source_reads else "."
-        return await compose_first_message(self.review, self.settings, self.system1, attempt, token, self.diff_by_file,
-            supply=supply, incremental=incremental, one_shot=backend is None, captured_root=captured_root,
-            precompiled=self.plan.prepared.precompiled, operator=self.plan.guidance.operator, preinlined=preinlined,
+        return await compose_first_message(self.review, self.settings, self.system1, attempt, token,
+            self.diff_by_file, supply=supply, incremental=incremental, one_shot=backend is None,
+            precompiled=self.plan.prepared.precompiled, operator=self.plan.guidance.operator,
+            preinlined=preinlined, supplied=supplied, captured_root=captured_root,
             cross_pairs=self._cross_pairs, cross_scope=self._cross_scopes.get(attempt.attempt_id, ()))
