@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.58.0] - 2026-12-21
+
 ### Added
 
 - `ReviewSummary` schema version `2` (`review-summary.json`): phase `reasoning_tokens` and `cache_write_tokens`, target skip counts (`host_binary`, `host_non_behavioral`, `host_cached_unchanged`, `system1_skipped`) and `duplicate` claim counts, and a bounded, sanitized `runtime_telemetry` section with whole-review token totals and `cost_source` (`reported`/`estimated`/`mixed`/`none`), total and per-phase timing, cumulative retry backoff, observed streaming `ttft_ns` median/max, compaction count, one-shot escalation counts by bounded reason, a System 1 call/error/latency/triage summary, and redacted enrichment/System 1 warning codes. `System1Client` emits bounded `system1_call` evidence and `daydream.system1.call` span events; enrichment and System 1 failures emit `diagnostic_warning` events and redact logged exception text ([#2181](https://github.com/existential-birds/daydream/issues/2181)).
@@ -16,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Retry backoff treats a server `Retry-After` as the floor of its capped exponential jitter instead of the whole wait, so a provider that advertises one second during a rate-limit burst is no longer retried one second later. A rate limit no longer counts toward the outage circuit and is not refused by it, so siblings rate-limited together each back off and retry instead of all but one failing. The wait is credited back to the wall budget: every deadline of the invocation's `BudgetLedger` tree and the review's finalization allowance move out by the time waited (overlapping waits count once). `DAYDREAM_RETRY_WAIT_CREDIT_S` caps the credit in seconds; a hosted review credits nothing unless its operator environment sets it. `RetryPolicy` gains `wait_credit_s`, and `ReviewProgram.finish` is replaced by the live `Schedule.finish`.
 - Active claims capacity (`Review._install`) now uses incremental O(1) export-exact byte accounting (`committed_export_envelope_bytes` and 4-space-indented `committed_finding_export_bytes`) aligned with `MAX_ARTIFACT_BYTES = 1_048_576`, measuring only `unresolved`/`confirmed` claims without verdicts so `rejected`/`duplicate` verdicts free capacity and non-growing batches (`claims=[]`, verdict-only, or shorter prose) always install, rejecting over-cap additions with actionable `HostToolRejected(code="claims_capacity_exceeded")` ([#2200](https://github.com/existential-birds/daydream/issues/2200)).
 - On a split committed review `cross_assignment` now runs beside local discovery from the start instead of waiting for decided boundary targets: targetless, on its protected `X` calls, reserving its capacity before discovery. One attempt covers every four planned batches (each told its share of the changed files in `work.cross_scope`), and the phase completes only when every attempt is accepted. `BudgetLedger.carve_isolated` is removed; local work is already limited to `I - X`.
 - Discovery target planning splits any diff hunk over 24 KiB (including large newly-added files) into balanced contiguous sub-hunks, packs batches within a fixed 32 KiB cap, isolates test files over 24 KiB from production batches, and orders production batches before test-only batches within each risk tier ([#2184](https://github.com/existential-birds/daydream/issues/2184)).
@@ -4553,7 +4556,8 @@ Initial release of Daydream - an automated code review and fix loop using the Cl
 - `rich` - Terminal UI components
 - `pyfiglet` - ASCII art header generation
 
-[unreleased]: https://github.com/existential-birds/daydream/compare/v0.57.0...HEAD
+[unreleased]: https://github.com/existential-birds/daydream/compare/v0.58.0...HEAD
+[0.58.0]: https://github.com/existential-birds/daydream/compare/v0.57.0...v0.58.0
 [0.57.0]: https://github.com/existential-birds/daydream/compare/v0.56.0...v0.57.0
 [0.56.0]: https://github.com/existential-birds/daydream/compare/v0.55.2...v0.56.0
 [0.55.2]: https://github.com/existential-birds/daydream/compare/v0.55.1...v0.55.2

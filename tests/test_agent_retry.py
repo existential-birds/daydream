@@ -155,10 +155,18 @@ async def test_retry_settings_and_hints_refuse_invalid_evidence(tmp_path: Path) 
     assert retry.parse_message_retry_hint("slow down; Retry-After: 2.5") == 2.5
     # The real sampler is full jitter within the cap, and a nonpositive cap never sleeps.
     assert (retry.sample_retry_delay(0.0), 0.0 <= retry.sample_retry_delay(1.0) <= 1.0) == (0.0, True)
-    # A fitting hint (zero included) is waited in full instead of jitter; a hostile sample is clamped to the cap.
-    with patch.object(retry, "sample_retry_delay", return_value=1e9):
-        assert [retry.plan_retry_delay(RetryPolicy(3, 1.0, 4.0), attempt=5, deadline_remaining_s=left, hint=hint)
-                for left, hint in ((None, 30.0), (5.0, 0.0), (5.0, 6.0), (None, None))] == [30.0, 0.0, None, 4.0]
+    # A fitting hint is the floor of the capped exponential jitter, never the whole wait: the provider's 1 s keeps
+    # backing off. A hint above the cap is waited in full, and a hostile sample is clamped to the cap.
+    for sample, delays in ((0.0, [30.0, 1.0, None, 0.0]), (1e9, [30.0, 4.0, None, 4.0])):
+        with patch.object(retry, "sample_retry_delay", return_value=sample):
+            assert [retry.plan_retry_delay(RetryPolicy(3, 1.0, 4.0), attempt=5, deadline_remaining_s=left, hint=hint)
+                    for left, hint in ((None, 30.0), (5.0, 1.0), (5.0, 6.0), (None, None))] == delays
+    # The wait-credit allowance is finite nonnegative seconds; unset or malformed leaves the credit uncapped.
+    assert [retry.retry_policy_from_environment(env, backend="pi").wait_credit_s for env in (
+        {}, *({"DAYDREAM_RETRY_WAIT_CREDIT_S": raw} for raw in ("90", "0", "-1", "inf", "soon")))] == [
+        None, 90.0, 0.0, None, None, None]
+    with pytest.raises(ValueError, match="wait credit"):
+        RetryPolicy(1, 1.0, 4.0, wait_credit_s=-1.0)
 
 
 def test_outage_circuit_observer_reports_bounded_transitions() -> None:
@@ -370,6 +378,49 @@ async def test_retry_backoff_and_outage_circuit_evidence_and_span_events(
     observed = set(observed_clock)
     assert {1_000.0, 1_001.0, 1_003.0, 1_007.0, 1_037.0, 1_038.0} <= observed
     _assert_bounded_retry_telemetry(recorder, exporter, observed)
+
+
+async def test_backoff_waits_are_credited_to_the_ledger_tree_once_and_within_the_allowance(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A backoff is not the review running: its wait moves every deadline of the ledger tree out.
+
+    Overlapping waits count once, so a sibling that waits inside a longer wait loses nothing and the tree gains
+    the union, never the sum. A policy allowance caps the total, and zero credits nothing.
+    """
+    fake_clock = FakeClock(monotonic_value=1_000.0).install(monkeypatch)
+    slept = patch_retry_sleep(monkeypatch, fake_clock)
+    monkeypatch.setattr(retry, "sample_retry_delay", lambda cap: cap)
+    left: dict[float | None, float | None] = {}
+    notices: list[str] = []
+    for allowance in (None, 5.0, 0.0):
+        root = BudgetLedger("committed", deadline=fake_clock.monotonic_value + 20.0)
+        sibling = root.carve("committed:challenge")
+        backend = ScriptedBackend(model="mock-model", retry_policy=RetryPolicy(2, 4.0, 4.0, allowance), script=[
+            [_RetryableError("429 retry-after: 1")], [_RetryableError("429 retry-after: 4")],
+            [TextEvent("ok"), ResultEvent(None, None)]])
+        outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=root.carve("local"),
+                                  progress_callback=lambda text: notices.append(text.plain))
+        assert outcome.output == "ok"
+        left[allowance] = sibling.remaining_s()
+    # Two 4 s waits pass each time, the first above the provider's 1 s hint and so not reported as its wait:
+    # uncapped, a sibling keeps its whole 20 s; 5 s of allowance returns 5 s.
+    assert (slept, left) == ([4.0] * 6, {None: 20.0, 5.0: 17.0, 0.0: 12.0})
+    assert ["server-advertised" in notice for notice in notices if "retrying" in notice] == [False, True] * 3
+    root = BudgetLedger("committed", deadline=fake_clock.monotonic_value + 20.0)
+    long_wait, short_wait = root.carve("committed:local"), root.carve("committed:local")
+    with long_wait.wait_credit.wait(clock.monotonic, None):
+        fake_clock.advance(90.0)
+        with short_wait.wait_credit.wait(clock.monotonic, None):
+            fake_clock.advance(5.0)
+        regained = short_wait.remaining_s()  # the shorter wait ends first and already has everything waited so far
+        fake_clock.advance(5.0)
+    # A deadline set afterwards is not moved by the 100 s already credited, only by later waits within the allowance.
+    later = root.carve("committed:challenge", deadline=fake_clock.monotonic_value + 10.0)
+    assert (regained, root.remaining_s(), long_wait.remaining_s(), later.remaining_s()) == (20.0, 20.0, 20.0, 10.0)
+    with later.wait_credit.wait(clock.monotonic, 103.0):
+        fake_clock.advance(10.0)
+    assert (root.remaining_s(), later.remaining_s()) == (13.0, 3.0)
 
 
 @pytest.mark.parametrize("broken", ["recorder", "trace"])

@@ -31,7 +31,7 @@ from daydream.backends import (
 from daydream.backends.codex import CodexBackend
 from daydream.backends.driver import current_lifecycle
 from daydream.backends.host_endpoint import McpHostEndpoint
-from daydream.backends.pi import PiBackend
+from daydream.backends.pi import PiBackend, PiError
 from daydream.config import BUDGET_CLEANUP_GRACE_S, RETRY_CIRCUIT_FAILURE_THRESHOLD
 from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import flush_active_signal_recorders
@@ -474,8 +474,15 @@ async def test_concurrent_invocations_share_one_run_scoped_circuit(
                         tg.start_soon(_expect_retryable_failure, backend, tmp_path)
         assert sorted(b.call_count for b in backends) == [1, 1, 2]  # threshold + the one tripper retry
         assert len(slept) == 3
-        assert isinstance(run_context.outage_circuit.state(), Open)
+        opened = run_context.outage_circuit.state()
+        assert isinstance(opened, Open)
         assert isinstance(RunContext(InteractionPolicy(interactive=False)).outage_circuit.state(), Closed)
+        # A rate limit is the provider answering as well: its retries back off through the open circuit, uncounted.
+        metered = ScriptedBackend(events=[PiError("HTTP 429", category="RATE_LIMIT", status=429)], model="mock-model",
+                                  retry_policy=RetryPolicy(attempts=3, base_delay_s=0.0, max_delay_s=0.0))
+        with pytest.raises(PiError):
+            await run_agent(metered, tmp_path, "go", phase=DaydreamPhase.FIX)
+        assert (metered.call_count, run_context.outage_circuit.state()) == (4, opened)
         patch_retry_sleep(monkeypatch, fake_clock)
         # Reviewers that never submit, each retried once with zero backoff, leave the circuit closed;
         # the provider failures that follow one more unsubmitted turn still get the whole threshold of retries.

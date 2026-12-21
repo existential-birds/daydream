@@ -439,7 +439,7 @@ class _Run:
 
 
 def _require_allowance(program: review_planning.ReviewProgram, step: str) -> None:
-    if clock.monotonic() >= program.finish:
+    if clock.monotonic() >= program.schedule.finish:
         raise TimeoutError(f"finalization allowance exhausted before {step}")
 
 

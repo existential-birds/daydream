@@ -195,7 +195,9 @@ def hosted_phase_execution_input(environment: Mapping[str, str], agent_dir: Path
            "PI_PROVIDER": phase.provider, "PI_THINKING": phase.thinking}
     execution = BackendExecutionInput.from_environment(env, backend="pi")
     assert isinstance(execution.settings, PiSettings)
-    return replace(execution, settings=replace(execution.settings, hosted_read_only=True))
+    # The supervisor's execution deadline is fixed outside the review: credit only the wait its operator allows.
+    retry = replace(execution.retry_policy, wait_credit_s=execution.retry_policy.wait_credit_s or 0.0)
+    return replace(execution, retry_policy=retry, settings=replace(execution.settings, hosted_read_only=True))
 
 
 def hosted_policy_settings(*, backend: str, provider: str, model: str, thinking: str,

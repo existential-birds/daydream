@@ -469,10 +469,11 @@ def test_enrichment_cut_keeps_utf8_boundaries_within_field_budget() -> None:
     assert cut("€" * 400) == "€" * (FIELD_MAX_BYTES // 3)
 
 
-async def test_spent_wall_clock_refuses_challenge_at_the_host_ledger(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock,
+@pytest.mark.parametrize("backoff", [False, True], ids=["spent", "backoff"])
+async def test_the_host_ledger_refuses_work_past_its_deadline_and_credits_backoff_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock, *, backoff: bool,
 ) -> None:
-    """The host ledger, not the model, refuses work past its deadline."""
+    """The host ledger, not the model, refuses work past its deadline; a retry backoff wait does not spend it."""
     repo = subject_repo(tmp_path)
 
     def spend(binding: HostToolBinding) -> None:
@@ -480,12 +481,21 @@ async def test_spent_wall_clock_refuses_challenge_at_the_host_ledger(
         while root.parent is not None:
             root = root.parent
         assert root.deadline is not None
-        fake_clock.monotonic_value = root.deadline + 1
+        if backoff:  # longer than the whole review window and its finalization allowance
+            with binding.budget.wait_credit.wait(fake_clock.monotonic, None):
+                fake_clock.advance(10 * (root.deadline - fake_clock.monotonic_value))
+        else:
+            fake_clock.monotonic_value = root.deadline + 1
 
     reviewer = Reviewer(after={"discovery": spend})
     install(monkeypatch, reviewer)
     result = await run_committed_review(request_for(repo, risk=True))
     value = sealed_of(result)
+    if backoff:  # the credited wait moved every later deadline: challenge, the judges and finalization still fit
+        assert (reviewer.kinds(), value["host_stops"], value["terminal_result"]["analysis_state"],
+                result.output_installed, result.output_error) == (
+            ["discovery", "challenge", "confidence", "risk"], [], "complete", True, None)
+        return
     assert reviewer.kinds() == ["discovery"]
     assert [(s["kind"], s["stop"]["code"]) for s in value["host_stops"]] == [
         ("challenge", "host_wall_budget_exhaustion")]
@@ -1540,6 +1550,7 @@ async def test_hosted_phase_overrides_dispatch_and_summarize_each_stage(
     reviewer = Reviewer(claimed=lambda file: file == "m00.py", hooks={**sat_hooks, "diagram": lambda *_: GROUNDED})
     install(monkeypatch, reviewer)
     validated, providers, real_create = list[Backend](), dict[Backend, str | None](), daydream_backends.create_backend
+    credits = set[float | None]()
 
     async def record_ready(backend: PiBackend) -> None:
         validated.append(backend)
@@ -1549,6 +1560,7 @@ async def test_hosted_phase_overrides_dispatch_and_summarize_each_stage(
         backend = real_create(name, model, reasoning_effort=reasoning_effort, execution_input=execution_input, cwd=cwd)
         settings = None if execution_input is None else execution_input.settings
         providers[backend] = settings.provider if isinstance(settings, PiSettings) else None
+        credits.add(None if execution_input is None else execution_input.retry_policy.wait_credit_s)
         return backend
 
     monkeypatch.setattr(PiBackend, "validate_hosted_policy", record_ready)
@@ -1563,6 +1575,8 @@ async def test_hosted_phase_overrides_dispatch_and_summarize_each_stage(
         ("challenge", "openrouter", "chal-m", "medium"), ("summary", "nous", "primary-m", "off"),
         ("diagram", "openrouter", "diag-m", "minimal")}
     assert (set(validated), len(validated), read_sat()) == (set(providers), 5, (2, 4))
+    # No operator allowance: a hosted backoff wait is not credited past the supervisor's execution deadline.
+    assert credits == {0.0}
     expected_phases = {
         "discovery": {"provider": "nous", "model": "disc-m", "reasoning_effort": "high"},
         "cross_assignment": {"provider": "openrouter", "model": "cross-m", "reasoning_effort": "xhigh"},
