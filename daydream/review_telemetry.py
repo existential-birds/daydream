@@ -56,11 +56,18 @@ def bounded_escalation_reason(reason: str | None) -> str:
     return reason if reason is not None and reason in _ESCALATION_REASON_SET else "other"
 
 
+def exhausted_code(ledger: BudgetLedger, *, limit: int | None = None) -> ReasonCode | None:
+    """Return wall or tool-budget exhaustion when *ledger* (capped by *limit*) cannot fund another attempt."""
+    remaining = ledger.remaining_tool_calls
+    avail = limit if remaining is None else remaining if limit is None else min(remaining, limit)
+    return ledger.refusal_code(avail=avail, start_floor=ledger.start_floor)
+
+
 def stop_if_exhausted(budget: BudgetLedger) -> StopRecord | None:
     """Record and emit ``daydream.stop`` once when an unstopped *budget* is wall- or tool-exhausted."""
     if budget.stopped is not None:
         return budget.stopped
-    if (code := budget.refusal_code(avail=budget.remaining_tool_calls, start_floor=budget.start_floor)) is None:
+    if (code := exhausted_code(budget)) is None:
         return None
     record_stop(stop := budget.stop(code))
     return stop

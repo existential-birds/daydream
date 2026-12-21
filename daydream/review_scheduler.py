@@ -26,7 +26,7 @@ from daydream.observability.spans import record_stop
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_capacity import MIN_WORK_CALLS, DispatchSpec, Reserves, ReviewChange, ReviewPlan, Window
 from daydream.review_enrichments import Enrichments
-from daydream.review_telemetry import pre_agent_stop
+from daydream.review_telemetry import exhausted_code, pre_agent_stop
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -94,20 +94,20 @@ class Schedule:
         self, slot: AbstractAsyncContextManager[None], attempt_id: str, dispatch: DispatchSpec,
         *, recorder: EvidenceRecorder | None = None, on_enter: Callable[[], None] | None = None,
         on_skip: Callable[[], None] | None = None,
-    ) -> None:
+    ) -> bool:
         queued = time.monotonic_ns()
         try:
             if self._refuse_if_expired(attempt_id, dispatch, on_skip=on_skip):
-                return
+                return False
             async with slot:
                 if self._refuse_if_expired(attempt_id, dispatch):
-                    return
+                    return False
                 self._queued[attempt_id] = time.monotonic_ns() - queued
                 async with maybe_fork(recorder, f"committed-{attempt_id}"):
                     if on_enter is not None:
                         on_enter()
-                    if not await self._try_one_shot(self.review.attempts[attempt_id], dispatch):
-                        await self._dispatch_multi(attempt_id, dispatch)
+                    return (True if await self._try_one_shot(self.review.attempts[attempt_id], dispatch)
+                            else await self._dispatch_multi(attempt_id, dispatch))
         except asyncio.CancelledError as exc:
             self._drop_attempt_cache(attempt_id)
             dp.finish_unlogged(self.review, attempt_id, dispatch, exc)
@@ -144,9 +144,9 @@ class Schedule:
         (attempt_id,) = self.review.plan("cross_assignment", [() if overlap else self.review.undecided()])
         slot = self._gate.priority_slot(self.backends.get("cross_assignment", self.backends["discovery"]),
                                         priority=_LANES["cross_assignment"])
-        await self._slot_dispatch(slot, attempt_id, DispatchSpec(inv, b.cross_reserves, budget=budget),
-                                  recorder=recorder if overlap else None)
-        return True
+        return (await self._slot_dispatch(
+            slot, attempt_id, DispatchSpec(inv, b.cross_reserves, budget=budget),
+            recorder=recorder if overlap else None)) is not False
 
     async def _investigate_decomposed(self, ordered_batches: list[list[str]], recorder: EvidenceRecorder | None,
                                       decision_signal: streaming.Signal) -> None:
@@ -264,7 +264,7 @@ class Schedule:
 
     def _spent(self) -> bool:
         """Refuse a challenge round, as a host stop, once the review's calls or time are spent."""
-        if (code := dp.exhausted_code(ledger := self._budgets.ledger)) is not None:
+        if (code := exhausted_code(ledger := self._budgets.ledger)) is not None:
             self.refuse("challenge", ledger.stop(code))
             return True
         return False
@@ -399,9 +399,9 @@ class Schedule:
             finish_phase_for_stop(scope, stop)
             return stop, settled
 
-    async def _dispatch_multi(self, attempt_id: str, dispatch: DispatchSpec) -> None:
+    async def _dispatch_multi(self, attempt_id: str, dispatch: DispatchSpec) -> bool:
         if self._refuse_if_expired(attempt_id, dispatch):
-            return
+            return False
         review, attempt = self.review, self.review.attempts[attempt_id]
         token = self._round_tokens.pop(attempt_id, None) or secrets.token_hex(16)
         preinlined = self._preinlined.pop(attempt_id, None)
@@ -416,14 +416,14 @@ class Schedule:
         settled = False
         try:
             await anyio.to_thread.run_sync(review.check)
-            if (code := dp.exhausted_code(budget)) is not None:
+            if (code := exhausted_code(budget)) is not None:
                 record_stop(stop := budget.stop(code))
-                return
+                return False
             instructions, prompt = await self._first_message(
                 attempt, token, supply=dispatch.supply, incremental=incremental, backend=backend, preinlined=preinlined)
-            if (code := dp.exhausted_code(budget)) is not None:
+            if (code := exhausted_code(budget)) is not None:
                 record_stop(stop := budget.stop(code))
-                return
+                return False
             stop, settled = await self._run_multi_phase(
                 attempt, backend, budget, binding, (schema, instructions, prompt))
         except asyncio.CancelledError as exc:
@@ -437,6 +437,7 @@ class Schedule:
             dp.settle_attempt(review, attempt_id, budget, stop, settled=settled,
                               route=route if self.system1.routed else None)
             budget.release()
+        return True
 
     async def _first_message(self, attempt: Attempt, token: str, *, supply: bool, incremental: bool,
                              backend: Backend | None = None,

@@ -21,7 +21,7 @@ from daydream.first_message_context import historical_context_preview, preinline
 from daydream.observability.spans import record_stop
 from daydream.review_budget import ReasonCode
 from daydream.review_precompiled import PRECOMPILED_CONTEXT_LABEL, VerifiedPrecompiledContext, render_precompiled_blocks
-from daydream.review_telemetry import pre_agent_stop
+from daydream.review_telemetry import exhausted_code, pre_agent_stop
 from daydream.target_context import CALLER_SCAN_WALL_BUDGET_S
 
 if TYPE_CHECKING:
@@ -48,13 +48,6 @@ _ASSIGNMENT_PROFILE_KEYS = (
 def is_incremental(attempt: Attempt, *, supply: bool) -> bool:
     """Whether an attempt exposes incremental ``review_admit`` rather than a single final submission."""
     return not supply or len(attempt.claims if attempt.kind == "challenge" else attempt.targets) > 16
-
-
-def exhausted_code(ledger: BudgetLedger, *, limit: int | None = None) -> ReasonCode | None:
-    """Return wall or tool-budget exhaustion when *ledger* (capped by *limit*) cannot fund another attempt."""
-    remaining = ledger.remaining_tool_calls
-    avail = limit if remaining is None else remaining if limit is None else min(remaining, limit)
-    return ledger.refusal_code(avail=avail, start_floor=ledger.start_floor)
 
 
 def cross_exhausted(review: Review, inv: BudgetLedger, *, overlap: bool) -> bool:

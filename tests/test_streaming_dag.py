@@ -18,6 +18,7 @@ from daydream import (
     review_capacity as cap,
     review_oneshot as oneshot,
     review_streaming as streaming,
+    review_telemetry as telemetry,
     system1_triage as s1t,
 )
 from daydream.backends import BackendExecutionInput, create_backend
@@ -631,6 +632,16 @@ async def test_dispatch_cross_expired_ledger_refuses_without_planning(
         monkeypatch.setattr(rev_t, "plan", lambda *_a, **_kw: _raise(AssertionError("unexpected plan")))
         monkeypatch.setattr(s_t.system1, "cross_gate", _drain)
         assert (await s_t._dispatch_cross([("x0.py",), ("x1.py",)], None, overlap=False), await s_t._dispatch_cross([("x0.py",), ("x1.py",)], None, overlap=False), g[0], [(e.kind, e.stop.code) for e in rev_t.log if isinstance(e, crm.HostStop)]) == (False, False, 1, [("cross_assignment", ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION)] * 2)  # noqa: E501,SLF001
+    with _temp_review(tmp_path, "cross_ov", ["x0.py", "x1.py"]) as (rev_o, diff_o):
+        s_o, res_ov = _make_schedule(rev_o, diff_o, [("x0.py",), ("x1.py",)]), list[bool]()
+        s_o._gate, s_o.system1.cross = cap.CapacityGate(1), s1t.CrossAssignmentPlan()  # noqa: SLF001
+        bk_o = s_o.backends.get("cross_assignment", s_o.backends["discovery"])
+        async def _call_ov() -> None:
+            res_ov.append(await s_o._dispatch_cross([("x0.py",), ("x1.py",)], None, overlap=True))  # noqa: SLF001
+        await _hold_wait(s_o._gate, bk_o, _call_ov, lambda: fake_clock.advance(60.0))  # noqa: SLF001
+        res_seq = await s_o._dispatch_cross([("x0.py",), ("x1.py",)], None, overlap=False)  # noqa: SLF001
+        assert (res_ov, res_seq, [(e.kind, e.stop.code) for e in rev_o.log if isinstance(e, crm.HostStop)]) == (
+            [False], False, [("cross_assignment", ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)])
 
 
 async def test_unsupported_cancel_and_solo_capacity_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1093,9 +1104,12 @@ async def test_post_setup_refusals_and_pre_agent_stop(tmp_path: Path, fake_clock
             (review, "check", lambda: _raise(BudgetExhausted()), lambda: _os(cfg, review, a_hard_os, _led(30.0, 4, "committed:discovery")), None),  # noqa: E501
             (review, "check", lambda: _raise(RuntimeError("transient")), lambda: _os(cfg, review, a_exp_err, _led(-1.0, 4, "committed:discovery")), None),  # noqa: E501
             (review, "check", lambda: fake_clock.advance(40.0), lambda: _os(cfg, review, a_exp_ret, _led(10.0, 4, "committed:discovery")), None)])  # noqa: E501
-        hw, it, bf, mo = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.INTERRUPTION, ReasonCode.BACKEND_FAILURE, ReasonCode.MISSING_OUTPUT  # noqa: E501
-        assert (sched._one_shot.get() is not None, out.escalate, b_open.stopped, out_hard.escalate, out_hard.stop and out_hard.stop.code, out_exp.escalate, out_exp.stop and out_exp.stop.code, out_ret.escalate, out_ret.stop and out_ret.stop.code) == (True, True, None, False, hw, False, hw, False, hw)  # noqa: E501,SLF001
+        b_tool_os, (a_tool_os,) = BudgetLedger("committed:discovery", deadline=clock.monotonic() + 30.0, limit=1, start_floor=2), review.plan("discovery", [("a.py",)])  # noqa: E501
+        out_tool = await _os(cfg, review, a_tool_os, b_tool_os)
+        hw, ht, it, bf, mo = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, ReasonCode.INTERRUPTION, ReasonCode.BACKEND_FAILURE, ReasonCode.MISSING_OUTPUT  # noqa: E501
+        existing_stop = (b_stopped := _led()).stop(mo)
+        assert (sched._one_shot.get() is not None, out.escalate, b_open.stopped, out_hard.escalate, out_hard.stop and out_hard.stop.code, out_exp.escalate, out_exp.stop and out_exp.stop.code, out_ret.escalate, out_ret.stop and out_ret.stop.code, out_tool.escalate, out_tool.stop and out_tool.stop.code, telemetry.pre_agent_stop_if(b_stopped, RuntimeError("x"), hard=True) is existing_stop) == (True, True, None, False, hw, False, hw, False, hw, False, ht, True)  # noqa: E501,SLF001
         extra_ids = await _assert_pre_and_entered_stops(sched, review, cfg, monkeypatch)
         recs, o = {e.attempt_id: e for e in review.log if isinstance(e, crm.AttemptRecord)}, "one_shot"
-        assert ([a.get("daydream.stop.code") for n, a in traces if n == "daydream.stop"], len(traces)) == ([*["host_wall_budget_exhaustion"] * 8, *["interruption"] * 3, "backend_failure", "backend_failure", "interruption"], 14)  # noqa: E501
+        assert ([a.get("daydream.stop.code") for n, a in traces if n == "daydream.stop"], len(traces)) == ([*["host_wall_budget_exhaustion"] * 8, "host_tool_budget_exhaustion", *["interruption"] * 3, "backend_failure", "backend_failure", "interruption"], 15)  # noqa: E501
         assert [None if (s := recs[x].stop) is None else (s.code, recs[x].route) for x in (*guard_ids, sched._escalated_to[a_esc], *extra_ids)] == [(hw, None), (hw, None), (hw, o), (hw, o), (hw, None), (it, None), (it, o), (it, None), (bf, None), (mo, None), (bf, o), (it, o)]  # noqa: E501,SLF001
