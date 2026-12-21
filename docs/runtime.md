@@ -535,7 +535,7 @@ When an embedder passes `CommittedReviewRequest.prior_decisions`
 fail-closed after `host_non_behavioral` classification and before System 1 triage and
 batching. A prior target is admitted as `host_cached_unchanged` (`prior_run_id`,
 `target_diff_sha256`, `neighborhood_sha256`, `profile_digest`, and up to four assigned
-`evidence_refs`) only when the import graph is complete (`graph_complete=True`),
+`evidence_refs`) only when
 `profile_digest`, `operator_instructions_sha256` and `repository_rules_sha256` match exactly, the prior `target_id` is
 unique and carries a reusable prior status (`reviewed` or `host_cached_unchanged`;
 `system1_skipped`, `host_non_behavioral`, and `host_binary` fail closed), the target is not
@@ -543,12 +543,15 @@ binary or already decided, neither the current path nor any pre-rename path
 (`diff_old_paths`) matches `path_is_hard_denied`, neither the target, its file, nor any 1-hop
 import/importer neighbor has an open claim (`open_claim_files`/`open_claim_targets`), and its
 exact diff SHA-256 and 1-hop frozen-blob neighborhood SHA-256 (`compute_target_cache_keys`,
-hashing the target's frozen `old` paths and `new` blob OID+mode plus sorted 1-hop direct
-imports resolved from the frozen `new` blob and 1-hop importers from the changed-file import
-`graph`) match verbatim. Any mismatch, duplicate, storage error, `TooLargeSource`, non-UTF-8
-text-diffed source, non-regular/symlink import target, syntax-error/unparsable file, or
-incomplete graph fails closed to normal review (`MissingSource(absent=True)` hashes as
-`missing:absent` so added or deleted targets remain verifiable). `host_cached_unchanged`
+hashing the target's frozen `old` paths and `new` blob OID+mode plus its sorted neighbors:
+1-hop direct imports and changed 1-hop importers, both resolved from frozen `new` blobs, and
+every changed file whose imports cannot be read) match verbatim. A changed file whose imports
+cannot be read (no import grammar, binary or non-regular) is never reused itself and
+is a neighbor of every target, so nothing is reused once it changes or carries an open claim. A
+file with a syntax error is never reused itself and contributes the imports that still parsed.
+Any mismatch, duplicate, storage error, `TooLargeSource`, non-UTF-8 text-diffed source, or
+non-regular/symlink import target fails closed to normal review (`MissingSource(absent=True)`
+hashes as `missing:absent` so added or deleted targets remain verifiable). `host_cached_unchanged`
 targets are excluded from System 1 triage, batches and `scale`, recorded in
 `settings.prior_decisions`, and named in the report. Review diffs
 show bytes that are not UTF-8 as U+FFFD, so such a file is reviewed as text; a supporting

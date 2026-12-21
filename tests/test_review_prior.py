@@ -39,8 +39,6 @@ _OP_B = "2" * 64
 class _CapturedSnapshot:
     captured: IsolatedRepo
     inputs: StageInputs
-    graph: dict[str, set[str]]
-    graph_complete: bool
     subject: AnalyzedSubject
 
 
@@ -49,10 +47,9 @@ def _capture(repo: Path, dest: Path, *, base_sha: str, head_sha: str) -> _Captur
     diff_path = dest.parent / f"{dest.name}.patch"
     diff_path.write_text(captured.diff, encoding="utf-8")
     inputs = StageInputs.capture(diff_path, list(captured.files), captured)
-    graph, complete = build_import_graph(list(captured.files), captured.root)
     diff_key = hashlib.sha256(captured.diff.encode()).hexdigest()
     subject = analyzed_subject("committed", head_sha, base_sha, diff_key)
-    return _CapturedSnapshot(captured, inputs, graph, complete, subject)
+    return _CapturedSnapshot(captured, inputs, subject)
 
 
 def _prior_from_keys(
@@ -115,9 +112,8 @@ def test_exact_match_admits_unchanged_targets_caps_refs_and_memoizes_reads(
     )
     base_sha = git(repo, "rev-parse", "main")
     snap_1 = _capture(repo, tmp_path / "cap1", base_sha=base_sha, head_sha=head_1)
-    assert snap_1.graph_complete is True
     keys_1 = compute_target_cache_keys(
-        snap_1.inputs, snap_1.graph, graph_complete=True, root=snap_1.captured.root, subject=snap_1.subject,
+        snap_1.inputs, root=snap_1.captured.root, subject=snap_1.subject,
     )
     assert set(keys_1) == {"added.py", "caller.py", "service.py"}
 
@@ -125,7 +121,6 @@ def test_exact_match_admits_unchanged_targets_caps_refs_and_memoizes_reads(
     write_and_stage(repo, "unrelated.py", "EXTRA = 42\n")
     head_2 = commit(repo, "add unrelated")
     snap_2 = _capture(repo, tmp_path / "cap2", base_sha=base_sha, head_sha=head_2)
-    assert snap_2.graph_complete is True
 
     read_calls: list[tuple[str, str]] = []
     orig_read = SourceResolver.read_captured
@@ -140,8 +135,6 @@ def test_exact_match_admits_unchanged_targets_caps_refs_and_memoizes_reads(
     result = verify_prior_decisions(
         prior,
         snap_2.inputs,
-        snap_2.graph,
-        graph_complete=snap_2.graph_complete,
         profile_digest=_PROFILE_A,
         operator_sha256=_OP_A,
         root=snap_2.captured.root,
@@ -186,7 +179,7 @@ def test_changed_target_diff_fails_closed(tmp_path: Path) -> None:
     base_sha = git(repo, "rev-parse", "main")
     snap_1 = _capture(repo, tmp_path / "cap1", base_sha=base_sha, head_sha=head_1)
     keys_1 = compute_target_cache_keys(
-        snap_1.inputs, snap_1.graph, graph_complete=snap_1.graph_complete,
+        snap_1.inputs,
         root=snap_1.captured.root, subject=snap_1.subject,
     )
 
@@ -196,8 +189,6 @@ def test_changed_target_diff_fails_closed(tmp_path: Path) -> None:
     result = verify_prior_decisions(
         _prior_from_keys(keys_1),
         snap_2.inputs,
-        snap_2.graph,
-        graph_complete=snap_2.graph_complete,
         profile_digest=_PROFILE_A,
         operator_sha256=None,
         root=snap_2.captured.root,
@@ -210,12 +201,12 @@ def _assert_mid_invalidated(
     snap: _CapturedSnapshot, prior: PriorReviewDecisions, orig_mid: TargetCacheKey,
 ) -> set[str]:
     keys = compute_target_cache_keys(
-        snap.inputs, snap.graph, graph_complete=snap.graph_complete, root=snap.captured.root, subject=snap.subject,
+        snap.inputs, root=snap.captured.root, subject=snap.subject,
     )
     assert keys["mid.py"].target_diff_sha256 == orig_mid.target_diff_sha256
     assert keys["mid.py"].neighborhood_sha256 != orig_mid.neighborhood_sha256
     res = verify_prior_decisions(
-        prior, snap.inputs, snap.graph, graph_complete=snap.graph_complete,
+        prior, snap.inputs,
         profile_digest=_PROFILE_A, operator_sha256=None, root=snap.captured.root, subject=snap.subject,
     )
     assert "mid.py" not in res.admitted
@@ -224,7 +215,7 @@ def _assert_mid_invalidated(
 
 
 def test_changed_one_hop_imports_and_importers_invalidate_neighborhood(tmp_path: Path) -> None:
-    """Changing a 1-hop imported file (unchanged or changed in PR) or 1-hop importer fails closed."""
+    """A changed 1-hop import or importer fails closed; a changed file with unreadable imports neighbors all targets."""
     repo = tmp_path / "repo"
     head_1 = seed_feature_branch(
         repo,
@@ -234,8 +225,10 @@ def test_changed_one_hop_imports_and_importers_invalidate_neighborhood(tmp_path:
             "mid.py": "import dep_unchanged\nimport dep_changed\nM = dep_unchanged.U + dep_changed.C\n",
             "caller.py": "import mid\nR = mid.M\n",
             "isolated.py": "I = 1\n",
+            "NOTES.md": "one\n",
         },
         feature={
+            "NOTES.md": "two\n",
             "dep_changed.py": "C = 2\n",
             "mid.py": "import dep_unchanged\nimport dep_changed\nM = dep_unchanged.U + dep_changed.C + 1\n",
             "caller.py": "import mid\nR = mid.M + 1\n",
@@ -245,10 +238,11 @@ def test_changed_one_hop_imports_and_importers_invalidate_neighborhood(tmp_path:
     base_1 = git(repo, "rev-parse", "main")
     snap_1 = _capture(repo, tmp_path / "cap1", base_sha=base_1, head_sha=head_1)
     keys_1 = compute_target_cache_keys(
-        snap_1.inputs, snap_1.graph, graph_complete=snap_1.graph_complete,
+        snap_1.inputs,
         root=snap_1.captured.root, subject=snap_1.subject,
     )
     prior_1 = _prior_from_keys(keys_1)
+    assert "NOTES.md" not in keys_1
 
     # 1. Change 1-hop imported file that is CHANGED in the PR -> invalidates mid.py (and dep_changed.py).
     git(repo, "checkout", "-b", "branch-dep-changed", head_1)
@@ -262,6 +256,11 @@ def test_changed_one_hop_imports_and_importers_invalidate_neighborhood(tmp_path:
     snap_imp = _capture(repo, tmp_path / "cap_imp", base_sha=base_1, head_sha=commit(repo, "edit caller"))
     admitted_imp = _assert_mid_invalidated(snap_imp, prior_1, keys_1["mid.py"])
     assert {"dep_changed.py", "isolated.py"} <= admitted_imp
+    notes_open = verify_prior_decisions(
+        _prior_from_keys(keys_1, open_claim_files=frozenset({"NOTES.md"})), snap_imp.inputs,
+        profile_digest=_PROFILE_A, operator_sha256=None, root=snap_imp.captured.root, subject=snap_imp.subject,
+    )
+    assert notes_open.admitted == {}
 
     # 3. Change 1-hop imported file that stays UNCHANGED in PR (changed on main and rebased) -> invalidates mid.py.
     git(repo, "checkout", "main")
@@ -272,6 +271,16 @@ def test_changed_one_hop_imports_and_importers_invalidate_neighborhood(tmp_path:
     snap_rebased = _capture(repo, tmp_path / "cap_rebased", base_sha=base_2, head_sha=git(repo, "rev-parse", "HEAD"))
     assert "dep_unchanged.py" not in snap_rebased.inputs.diffs
     _assert_mid_invalidated(snap_rebased, prior_1, keys_1["mid.py"])
+
+    # 4. Change the file whose imports cannot be read -> invalidates every target.
+    git(repo, "checkout", "-b", "branch-notes", head_1)
+    write_and_stage(repo, "NOTES.md", "three\n")
+    snap_notes = _capture(repo, tmp_path / "cap_notes", base_sha=base_1, head_sha=commit(repo, "edit notes"))
+    notes_changed = verify_prior_decisions(
+        prior_1, snap_notes.inputs,
+        profile_digest=_PROFILE_A, operator_sha256=None, root=snap_notes.captured.root, subject=snap_notes.subject,
+    )
+    assert notes_changed.admitted == {}
 
 
 def test_base_branch_rebase_outside_diff_and_mode_change_fail_closed(tmp_path: Path) -> None:
@@ -286,7 +295,7 @@ def test_base_branch_rebase_outside_diff_and_mode_change_fail_closed(tmp_path: P
     base_1 = git(repo, "rev-parse", "main")
     snap_1 = _capture(repo, tmp_path / "cap1", base_sha=base_1, head_sha=head_1)
     keys_1 = compute_target_cache_keys(
-        snap_1.inputs, snap_1.graph, graph_complete=snap_1.graph_complete,
+        snap_1.inputs,
         root=snap_1.captured.root, subject=snap_1.subject,
     )
 
@@ -303,7 +312,7 @@ def test_base_branch_rebase_outside_diff_and_mode_change_fail_closed(tmp_path: P
 
     snap_2 = _capture(repo, tmp_path / "cap2", base_sha=base_2, head_sha=head_2)
     keys_2 = compute_target_cache_keys(
-        snap_2.inputs, snap_2.graph, graph_complete=snap_2.graph_complete,
+        snap_2.inputs,
         root=snap_2.captured.root, subject=snap_2.subject,
     )
     assert keys_2["app.py"].neighborhood_sha256 != keys_1["app.py"].neighborhood_sha256
@@ -312,8 +321,6 @@ def test_base_branch_rebase_outside_diff_and_mode_change_fail_closed(tmp_path: P
     result = verify_prior_decisions(
         _prior_from_keys(keys_1),
         snap_2.inputs,
-        snap_2.graph,
-        graph_complete=snap_2.graph_complete,
         profile_digest=_PROFILE_A,
         operator_sha256=None,
         root=snap_2.captured.root,
@@ -323,7 +330,7 @@ def test_base_branch_rebase_outside_diff_and_mode_change_fail_closed(tmp_path: P
 
 
 def test_global_fail_closed_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Incomplete graph, profile mismatch, operator-instruction mismatch, and graph errors fail closed globally."""
+    """Profile, operator-instruction and repository-rules mismatches reject a prior; a graph error reads incomplete."""
     repo = tmp_path / "repo"
     head = seed_feature_branch(repo, base={"a.py": "X = 1\n"}, feature={"a.py": "X = 2\n"})
     base_sha = git(repo, "rev-parse", "main")
@@ -336,12 +343,7 @@ def test_global_fail_closed_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     )
     assert build_import_graph(["a.py"], snap.captured.root) == ({}, False)
     monkeypatch.undo()
-    keys = compute_target_cache_keys(
-        snap.inputs, snap.graph, graph_complete=True, root=snap.captured.root, subject=snap.subject,
-    )
-    assert compute_target_cache_keys(
-        snap.inputs, snap.graph, graph_complete=False, root=snap.captured.root, subject=snap.subject,
-    ) == {}
+    keys = compute_target_cache_keys(snap.inputs, root=snap.captured.root, subject=snap.subject)
 
     prior_none = _prior_from_keys(keys, profile_digest=_PROFILE_A, operator_sha256=None)
     prior_op_a = _prior_from_keys(keys, profile_digest=_PROFILE_A, operator_sha256=_OP_A)
@@ -349,18 +351,17 @@ def test_global_fail_closed_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     prior_rules_a = prior_none.model_copy(update={"repository_rules_sha256": rules_a})
 
     cases = [
-        (prior_none, False, _PROFILE_A, None, None, "graph_incomplete"),
-        (prior_none, True, _PROFILE_B, None, None, "profile_digest_mismatch"),
-        (prior_none, True, _PROFILE_A, _OP_A, None, "operator_instructions_mismatch"),
-        (prior_op_a, True, _PROFILE_A, None, None, "operator_instructions_mismatch"),
-        (prior_op_a, True, _PROFILE_A, _OP_B, None, "operator_instructions_mismatch"),
-        (prior_none, True, _PROFILE_A, None, rules_a, "repository_rules_mismatch"),
-        (prior_rules_a, True, _PROFILE_A, None, None, "repository_rules_mismatch"),
-        (prior_rules_a, True, _PROFILE_A, None, rules_b, "repository_rules_mismatch"),
+        (prior_none, _PROFILE_B, None, None, "profile_digest_mismatch"),
+        (prior_none, _PROFILE_A, _OP_A, None, "operator_instructions_mismatch"),
+        (prior_op_a, _PROFILE_A, None, None, "operator_instructions_mismatch"),
+        (prior_op_a, _PROFILE_A, _OP_B, None, "operator_instructions_mismatch"),
+        (prior_none, _PROFILE_A, None, rules_a, "repository_rules_mismatch"),
+        (prior_rules_a, _PROFILE_A, None, None, "repository_rules_mismatch"),
+        (prior_rules_a, _PROFILE_A, None, rules_b, "repository_rules_mismatch"),
     ]
-    for prior, complete, digest, op_sha, rules_sha, expected_reason in cases:
+    for prior, digest, op_sha, rules_sha, expected_reason in cases:
         res = verify_prior_decisions(
-            prior, snap.inputs, snap.graph, graph_complete=complete, profile_digest=digest,
+            prior, snap.inputs, profile_digest=digest,
             operator_sha256=op_sha, repository_rules_sha256=rules_sha, root=snap.captured.root, subject=snap.subject,
         )
         assert (res.admitted, res.submitted, res.rejected, res.reason) == ({}, 1, 1, expected_reason)
@@ -369,14 +370,14 @@ def test_global_fail_closed_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         }
 
     matched_rules = verify_prior_decisions(
-        prior_rules_a, snap.inputs, snap.graph, graph_complete=True, profile_digest=_PROFILE_A,
+        prior_rules_a, snap.inputs, profile_digest=_PROFILE_A,
         operator_sha256=None, repository_rules_sha256=rules_a, root=snap.captured.root, subject=snap.subject,
     )
     assert (set(matched_rules.admitted), matched_rules.rejected, matched_rules.reason) == ({"a.py"}, 0, None)
 
     empty_prior = PriorReviewDecisions(prior_run_id="run-empty", profile_digest=_PROFILE_A)
     empty_res = verify_prior_decisions(
-        empty_prior, snap.inputs, snap.graph, graph_complete=True, profile_digest=_PROFILE_A,
+        empty_prior, snap.inputs, profile_digest=_PROFILE_A,
         operator_sha256=None, root=snap.captured.root, subject=snap.subject,
     )
     assert (empty_res.admitted, empty_res.submitted, empty_res.rejected, empty_res.reason) == ({}, 0, 0, None)
@@ -410,7 +411,7 @@ def test_open_claims_block_target_file_and_one_hop_neighbors(
     base_sha = git(repo, "rev-parse", "main")
     snap = _capture(repo, tmp_path / "cap", base_sha=base_sha, head_sha=head)
     keys = compute_target_cache_keys(
-        snap.inputs, snap.graph, graph_complete=snap.graph_complete, root=snap.captured.root, subject=snap.subject,
+        snap.inputs, root=snap.captured.root, subject=snap.subject,
     )
     split_ids = sorted(tid for tid, key in keys.items() if key.file == "split.py")
     assert len(split_ids) == 2
@@ -425,7 +426,7 @@ def test_open_claims_block_target_file_and_one_hop_neighbors(
     ) -> set[str]:
         return set(verify_prior_decisions(
             _prior_from_keys(keys, open_claim_files=open_files, open_claim_targets=open_targets),
-            target_snap.inputs, target_snap.graph, graph_complete=target_snap.graph_complete,
+            target_snap.inputs,
             profile_digest=_PROFILE_A, operator_sha256=None, root=target_snap.captured.root,
             subject=target_snap.subject,
         ).admitted)
@@ -464,7 +465,7 @@ def test_open_claims_block_target_file_and_one_hop_neighbors(
     without_split_part = {tid: key for tid, key in keys.items() if tid != split_ids[0]}
     unresolved = verify_prior_decisions(
         _prior_from_keys(without_split_part, open_claim_targets=frozenset({split_ids[0]})),
-        snap_shifted.inputs, snap_shifted.graph, graph_complete=snap_shifted.graph_complete,
+        snap_shifted.inputs,
         profile_digest=_PROFILE_A, operator_sha256=None, root=snap_shifted.captured.root,
         subject=snap_shifted.subject,
     )
@@ -482,14 +483,12 @@ def test_hard_denied_paths_fail_closed_even_with_exact_hashes(tmp_path: Path) ->
     base_sha = git(repo, "rev-parse", "main")
     snap = _capture(repo, tmp_path / "cap", base_sha=base_sha, head_sha=head)
     keys = compute_target_cache_keys(
-        snap.inputs, snap.graph, graph_complete=snap.graph_complete, root=snap.captured.root, subject=snap.subject,
+        snap.inputs, root=snap.captured.root, subject=snap.subject,
     )
     assert set(keys) == {"auth.py", "auth/login.py", "plain.py"}
     result = verify_prior_decisions(
         _prior_from_keys(keys),
         snap.inputs,
-        snap.graph,
-        graph_complete=snap.graph_complete,
         profile_digest=_PROFILE_A,
         operator_sha256=None,
         root=snap.captured.root,
@@ -518,9 +517,8 @@ def test_binary_already_decided_duplicate_and_mismatched_file_fail_closed(tmp_pa
     head = seed_feature_branch(repo, base=base, feature=feature)
     base_sha = git(repo, "rev-parse", "main")
     snap = _capture(repo, tmp_path / "cap", base_sha=base_sha, head_sha=head)
-    # Pass graph_complete=True directly so we prove each per-target gate independently of .bin grammar support.
     keys = compute_target_cache_keys(
-        snap.inputs, snap.graph, graph_complete=True, root=snap.captured.root, subject=snap.subject,
+        snap.inputs, root=snap.captured.root, subject=snap.subject,
     )
     assert set(keys) == {"dup.py", "fmt.py", "mismatch.py", "ok.py"}
 
@@ -571,8 +569,6 @@ def test_binary_already_decided_duplicate_and_mismatched_file_fail_closed(tmp_pa
     result = verify_prior_decisions(
         prior,
         snap.inputs,
-        snap.graph,
-        graph_complete=True,
         profile_digest=_PROFILE_A,
         operator_sha256=None,
         root=snap.captured.root,
@@ -583,7 +579,7 @@ def test_binary_already_decided_duplicate_and_mismatched_file_fail_closed(tmp_pa
     for bad_status in ("system1_skipped", "host_non_behavioral", "host_binary"):
         bad_prior = _prior_from_keys({"ok.py": keys["ok.py"]}, status=bad_status)
         bad_res = verify_prior_decisions(
-            bad_prior, snap.inputs, snap.graph, graph_complete=True, profile_digest=_PROFILE_A,
+            bad_prior, snap.inputs, profile_digest=_PROFILE_A,
             operator_sha256=None, root=snap.captured.root, subject=snap.subject,
         )
         assert (bad_res.admitted, bad_res.rejected) == ({}, 1), bad_status
@@ -616,7 +612,7 @@ def test_storage_errors_oversized_blobs_symlinks_and_unfrozen_worktrees_fail_clo
     head = commit(repo, "feature")
     snap = _capture(repo, tmp_path / "cap", base_sha=base_sha, head_sha=head)
     keys = compute_target_cache_keys(
-        snap.inputs, snap.graph, graph_complete=True, root=snap.captured.root, subject=snap.subject,
+        snap.inputs, root=snap.captured.root, subject=snap.subject,
     )
     # link.py replaced a symlink (MissingSource(absent=False)) with a regular file and still hashes cleanly.
     assert set(keys) == {"caller.py", "good.py", "link.py", "uses_dep.py"}
@@ -628,10 +624,10 @@ def test_storage_errors_oversized_blobs_symlinks_and_unfrozen_worktrees_fail_clo
     diff_key = snap.subject.diff_key
     local_subj = analyzed_subject("local", head, base_sha, diff_key, source_id="f" * 64)
     wt_subj = analyzed_subject("worktree", head, base_sha, diff_key)
-    assert compute_target_cache_keys(uncaptured, {}, graph_complete=True, root=repo, subject=local_subj) == {}
-    assert compute_target_cache_keys(uncaptured, {}, graph_complete=True, root=repo, subject=wt_subj) == {}
+    assert compute_target_cache_keys(uncaptured, root=repo, subject=local_subj) == {}
+    assert compute_target_cache_keys(uncaptured, root=repo, subject=wt_subj) == {}
     assert set(compute_target_cache_keys(
-        uncaptured, {}, graph_complete=True, root=repo, subject=wt_subj, worktree_snapshot=head,
+        uncaptured, root=repo, subject=wt_subj, worktree_snapshot=head,
     )) == {"good.py"}
 
     # Oversized imported candidate (dep.py), oversized target (link.py), and GitError on neighbor fail closed.
@@ -650,8 +646,6 @@ def test_storage_errors_oversized_blobs_symlinks_and_unfrozen_worktrees_fail_clo
     faulty_res = verify_prior_decisions(
         _prior_from_keys(keys),
         snap.inputs,
-        snap.graph,
-        graph_complete=True,
         profile_digest=_PROFILE_A,
         operator_sha256=None,
         root=snap.captured.root,
@@ -690,12 +684,12 @@ def _assert_edge_files_fail_closed(tmp_path: Path) -> None:
     edge_head = commit(edge_repo, "feat")
     edge_snap = _capture(edge_repo, tmp_path / "edge_cap", base_sha=edge_base, head_sha=edge_head)
     edge_keys = compute_target_cache_keys(
-        edge_snap.inputs, edge_snap.graph, graph_complete=True, root=edge_snap.captured.root, subject=edge_snap.subject,
+        edge_snap.inputs, root=edge_snap.captured.root, subject=edge_snap.subject,
     )
     # Only plain.py has a key; latin.py (non-UTF-8), broken.py (syntax error), and uses_link.py (symlink) fail closed.
     assert set(edge_keys) == {"plain.py"}
     edge_res = verify_prior_decisions(
-        _prior_from_keys(edge_keys), edge_snap.inputs, edge_snap.graph, graph_complete=True,
+        _prior_from_keys(edge_keys), edge_snap.inputs,
         profile_digest=_PROFILE_A, operator_sha256=None, root=edge_snap.captured.root, subject=edge_snap.subject,
     )
     assert (edge_res.admitted, edge_res.rejected) == ({}, 1)

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking for embedders:** `review_prior.compute_target_cache_keys` and
+  `review_prior.verify_prior_decisions` no longer take `graph` or `graph_complete`. Cache keys
+  are computed from frozen blobs alone, and the neighborhood digest is version 2, so keys
+  stored by an earlier release never match. An embedder that stores keys must drop both
+  arguments and must store keys even when `build_import_graph` reports an incomplete graph.
+
+### Fixed
+
+- Reuse of a prior review (`CommittedReviewRequest.prior_decisions`) no longer switches off
+  for the whole change when one changed file has no readable imports, such as a changelog,
+  JSON, TOML, SQL or `.mjs` file. Before, that file made the import graph incomplete and
+  every prior decision was rejected with `graph_incomplete`. Such a file is now a neighbor
+  of every target: nothing is reused once it changes or carries an open claim, and it is
+  never reused itself. The `graph_incomplete` rejection reason is removed.
+
 ## [0.59.0] - 2026-12-21
 
 ### Changed

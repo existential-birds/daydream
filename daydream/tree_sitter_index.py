@@ -410,13 +410,16 @@ def _file_imports(repo_root: Path, file: str) -> tuple[str, ...] | None:
     return None if index is None else index.imports
 
 
-def direct_import_paths_for_source(file: str, source: bytes) -> list[str] | None:
-    """Candidate repository paths for every direct import of frozen *source*, or None if unsupported/unparsable."""
+def direct_import_paths_for_source(file: str, source: bytes, *, tolerate_errors: bool = False) -> list[str] | None:
+    """Candidate repository paths for every direct import of frozen *source*, or None if unsupported/unparsable.
+
+    With *tolerate_errors*, a source with syntax errors yields the imports that still parsed.
+    """
     suffix = PurePosixPath(file).suffix.lower()
     if suffix not in _CANDIDATES:
         return None
     index = file_index(LANGUAGE_BY_SUFFIX[suffix], source)
-    if index is None or index.tree.root_node.has_error:
+    if index is None or (index.tree.root_node.has_error and not tolerate_errors):
         return None
     return [candidate for imp in index.imports for candidate in _resolve_import(imp, file)]
 
