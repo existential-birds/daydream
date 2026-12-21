@@ -705,7 +705,11 @@ concurrently with investigation in one `TaskGroup` on the shared `CapacityGate` 
 workers to `gate.limit(backend)` so `Review.owners` and budgets are never pinned ahead of gate
 capacity, queuing up to that limit into `priority_slot` without waiting for free gate slots):
 during investigation, the pool carves workers from the isolated challenge reserve (`T' - I`) via
-`BudgetLedger.carve_pool(minimum=2, limit=12)` at `SlotPriority.STREAM_CHALLENGE`, dispatching
+`BudgetLedger.carve_pool(minimum=2, limit=12)`—giving the first
+`min(2, min(gate.limit(challenge), gate.limit(discovery)) // 4)` active streaming workers
+`SlotPriority.STREAM_FLOOR` (`CROSS < STREAM_FLOOR < DISCOVERY`, yielding `0` floor slots when either
+backend has `cap < 4` so discovery is never starved) and remaining streaming workers
+`SlotPriority.STREAM_CHALLENGE`—dispatching
 single-revision 1–3 claim micro-challenges (bucketed by batch, keeping System 1 duplicate clusters
 together, and sharing one framing token per claim revision) as soon as claims arrive, alongside
 inline revisions (`rev >= 2`) and inline retries (`progressed`, or once after a stop) under

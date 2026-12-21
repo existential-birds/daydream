@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Streaming challenge floor lane:** Added `SlotPriority.STREAM_FLOOR` (`CROSS < STREAM_FLOOR < DISCOVERY < CHALLENGE < STREAM_CHALLENGE < BACKGROUND`) in `daydream/review_capacity.py` and updated `StreamingChallengePump` (`daydream/review_streaming.py`) so up to `min(2, min(gate.limit(challenge), gate.limit(discovery)) // 4)` active streaming challenge workers run at `STREAM_FLOOR` during discovery backlogs, promoting queued workers as floor slots free and yielding `0` when either backend has `cap < 4` (Closes [#2136](https://github.com/existential-birds/daydream/issues/2136)).
 - **Barrierless continuous challenge pool:** Replaced the discovery-to-challenge drain barrier, lockstep `Schedule._challenge` rounds, and `uncommitted_calls()` with one event-driven continuous pool (`daydream/review_streaming.py`) using `BudgetLedger.carve_pool` (`minimum=2, limit=12` streaming on `SlotPriority.STREAM_CHALLENGE`; `minimum=1, limit=None` after promoting to final on `SlotPriority.CHALLENGE` without draining active workers or mutating `.parent`), dispatching single-revision inline revisions and worker retries immediately with per-revision framing tokens and running `dedup_confirmed_claims` only after all workers exit ([#2204](https://github.com/existential-birds/daydream/issues/2204)).
 
 ### Fixed

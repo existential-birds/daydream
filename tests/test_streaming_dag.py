@@ -210,13 +210,14 @@ async def test_streaming_micro_challenges(tmp_path: Path, monkeypatch: pytest.Mo
     install(monkeypatch, reviewer)
     value = sealed_of(await run_committed_review(request_for(repo, profile=_profile())))
     tokens = _tokens_by_rev(reviewer.calls)
-    chal_lanes = [p for _, p in gated_runs[0] if p in {cap.SlotPriority.STREAM_CHALLENGE, cap.SlotPriority.CHALLENGE}]
+    chal_lanes = [p for _, p in gated_runs[0] if p in {
+        cap.SlotPriority.STREAM_FLOOR, cap.SlotPriority.STREAM_CHALLENGE, cap.SlotPriority.CHALLENGE}]
     assert (entered.is_set(), value["terminal_result"]["analysis_state"], len(pairs), len(set(pairs)),
             sorted(sizes), len(tokens[1]), len(tokens[2]), tokens[1] != tokens[2],
             at_promote[0] >= 1, at_dedup, parents_limits[0], parents_limits[-1],
             chal_lanes[0], chal_lanes[-1]) == (
         True, "complete", 5, 5, [1, 3], 1, 1, True, True, [0], ("committed:challenge", 12), ("committed", None),
-        cap.SlotPriority.STREAM_CHALLENGE, cap.SlotPriority.CHALLENGE)
+        cap.SlotPriority.STREAM_FLOOR, cap.SlotPriority.CHALLENGE)
 
 
 async def test_concurrent_cross_takes_capacity_first_with_scoped_shares(
@@ -718,7 +719,7 @@ async def test_open_attempts_and_pump_min_work_calls(
         await streaming.run_streaming_stage(review, pump, lambda: _stop_after_wave(pump))
         assert (g0, g1, g2, sorted(a for a in allocs if a is not None), len(pump.attempted), [p for _, p in gated]) == (
             [], [(["a.py"], True)], [(["b.py"], False)], [12, 12], 2,
-            [cap.SlotPriority.STREAM_CHALLENGE, cap.SlotPriority.STREAM_CHALLENGE])
+            [cap.SlotPriority.STREAM_FLOOR, cap.SlotPriority.STREAM_CHALLENGE])
 
     with _open_review(pump_repo, tmp_path / "tight_pool") as (tight_rev, _):
         await _admit_pump_claims(tight_rev, files)
@@ -1195,3 +1196,192 @@ async def test_one_shot_prompt_size_gate(tmp_path: Path, monkeypatch: pytest.Mon
             uncapped["settings"]["one_shot"]["escalations"]) == (
         True, 1, True, True, "complete", "sequence", True, 1, True,
         {"attempts": None, "settled": None, "escalations": None, "by_reason": {}}, False, "complete", True, 0)
+
+
+async def _hold_lane(
+    dg: anyio.abc.TaskGroup, gate: cap.CapacityGate, bk: Backend, count: int, prio: cap.SlotPriority,
+) -> list[anyio.Event]:
+    rels = [anyio.Event() for _ in range(count)]
+    for rel in rels:
+        dg.start_soon(_hold_bg, gate, bk, h := anyio.Event(), rel, prio)
+        await h.wait()
+    return rels
+
+
+async def _assert_narrow_cap_has_zero_floor(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caps: tuple[int, int, int | None],
+) -> None:
+    """When either challenge or discovery has cap < 4, STREAM_FLOOR gets 0 slots so discovery never starves."""
+    gate_cap, chal_cap, disc_cap = caps
+    with _open_review(repo, tmp_path / f"narrow_{gate_cap}_{chal_cap}_{disc_cap}") as (rev, diff):
+        gate = cap.CapacityGate(gate_cap)
+        chal_bk = create_backend("claude", model="fake", execution_input=BackendExecutionInput.from_environment(
+            {"DAYDREAM_FANOUT_CONCURRENCY": str(chal_cap)}, backend="claude"))
+        disc_bk = None if disc_cap is None else create_backend(
+            "claude", model="fake-disc", execution_input=BackendExecutionInput.from_environment(
+                {"DAYDREAM_FANOUT_CONCURRENCY": str(disc_cap)}, backend="claude"))
+        files = ["a.py", "b.py"]
+        ctx = streaming.PumpContext(rev, [(f,) for f in files], System1Hooks(None, {}), {},
+                                    gate, chal_bk, BudgetLedger("ch", limit=40, deadline=clock.monotonic() + 60.0),
+                                    {}, has_fast=False)
+        gated, _ = _install_gate_recorders(monkeypatch, gate)
+        bl_in, bl_rel, ch_in, ch_done = anyio.Event(), anyio.Event(), anyio.Event(), [0]
+        holder_bk = disc_bk or chal_bk
+
+        async def _dispatch(slot: AbstractAsyncContextManager[None], *_a: object) -> None:
+            async with slot:
+                ch_done[0] += 1
+                if ch_done[0] == 2:
+                    ch_in.set()
+
+        async def _investigate() -> None:
+            async with anyio.create_task_group() as dg:
+                rels = await _hold_lane(dg, gate, holder_bk, 2, cap.SlotPriority.DISCOVERY)
+                dg.start_soon(_hold_bg, gate, holder_bk, bl_in, bl_rel, cap.SlotPriority.DISCOVERY)
+                while cap.SlotPriority.DISCOVERY not in gate._waiting:  # noqa: SLF001
+                    await anyio.lowlevel.checkpoint()
+                await _admit_pump_claims(rev, files)
+                while gate._waiting.get(cap.SlotPriority.STREAM_CHALLENGE, 0) < 2:  # noqa: SLF001
+                    await anyio.lowlevel.checkpoint()
+                rels[0].set()
+                await bl_in.wait()
+                assert ch_done[0] == 0
+                rels[1].set()
+                bl_rel.set()
+            await ch_in.wait()
+
+        pump = streaming.StreamingChallengePump(ctx, None, _dispatch, discovery_backend=disc_bk)
+        with anyio.fail_after(3.0):
+            await streaming.run_streaming_stage(rev, pump, _investigate)
+        sched = _make_schedule(rev, diff, [("a.py",)])
+        assert ([p for _, p in gated if p != cap.SlotPriority.DISCOVERY],
+                sched._new_challenge_pool(None, sched._budgets.ledger)._discovery_backend  # noqa: SLF001
+                is sched.backends["discovery"]) == ([cap.SlotPriority.STREAM_CHALLENGE] * 2, True)
+
+
+async def _drive_wide_floor_wave(
+    rev: Review, gate: cap.CapacityGate, bk: Backend, evs: dict[str, anyio.Event],
+    fl_active: list[int], entered: list[int],
+) -> None:
+    bl_count, bl_in = [0], anyio.Event()
+
+    async def _backlog() -> None:
+        async with gate.priority_slot(bk, priority=cap.SlotPriority.DISCOVERY):
+            bl_count[0] += 1
+            if bl_count[0] == 1:
+                bl_in.set()
+            await evs["bl_rel"].wait()
+
+    async with anyio.create_task_group() as dg:
+        rels = await _hold_lane(dg, gate, bk, 8, cap.SlotPriority.DISCOVERY)
+        for _ in range(6):
+            dg.start_soon(_backlog)
+        await _admit_pump_claims(rev, ["a.py", "b.py", "c.py", "d.py"])
+        while (gate._waiting.get(cap.SlotPriority.STREAM_FLOOR, 0) < 2  # noqa: SLF001
+               or gate._waiting.get(cap.SlotPriority.STREAM_CHALLENGE, 0) < 2):  # noqa: SLF001
+            await anyio.lowlevel.checkpoint()
+        dg.start_soon(_hold_bg, gate, bk, evs["cross_in"], evs["cross_rel"], cap.SlotPriority.CROSS)
+        while cap.SlotPriority.CROSS not in gate._waiting:  # noqa: SLF001
+            await anyio.lowlevel.checkpoint()
+        rels[0].set()
+        await evs["cross_in"].wait()
+        assert (entered[0], bl_count[0]) == (0, 0)
+        evs["cross_rel"].set()
+        rels[1].set()
+        await evs["two_fl_in"].wait()
+        assert (fl_active[0], bl_count[0]) == (2, 0)
+        rels[2].set()
+        await bl_in.wait()
+        assert entered[0] == 2
+        evs["fl_rel"].set()
+        await evs["two_fl_done"].wait()
+        # Already-queued STREAM_CHALLENGE workers (c.py, d.py) promote to STREAM_FLOOR without new claims.
+        while (fl_active[0] + gate._waiting.get(cap.SlotPriority.STREAM_FLOOR, 0)) < 2:  # noqa: SLF001
+            await anyio.lowlevel.checkpoint()
+        rels[3].set()
+        rels[4].set()
+        await evs["two_prom_in"].wait()
+        assert (fl_active[0], bl_count[0] <= 3) == (2, True)
+        for ev in (evs["prom_rel"], evs["bl_rel"], *rels[5:]):
+            ev.set()
+
+
+async def test_stream_floor_concurrency_cross_precedence_and_narrow_cap(
+    pump_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """STREAM_FLOOR lets min(2, cap // 4) challenges run during discovery backlog without starving CROSS."""
+    with _open_review(pump_repo, tmp_path / "wide_floor") as (rev, _):
+        gate, bk = cap.CapacityGate(8), create_backend("claude", model="fake")
+        gated, _ = _install_gate_recorders(monkeypatch, gate)
+        ctx = streaming.PumpContext(rev, [(f"{c}.py",) for c in "abcd"], System1Hooks(None, {}), {}, gate, bk,
+                                    BudgetLedger("ch", limit=40, deadline=clock.monotonic() + 60.0), {}, has_fast=False)
+        evs = {n: anyio.Event() for n in (
+            "cross_in", "cross_rel", "two_fl_in", "fl_rel", "two_fl_done", "two_prom_in", "prom_rel", "bl_rel")}
+        fl_active, fl_done, entered = [0], [0], [0]
+
+        async def _dispatch(slot: AbstractAsyncContextManager[None], *_a: object) -> None:
+            async with slot:
+                entered[0] += 1
+                fl_active[0] += 1
+                if fl_active[0] == 2:
+                    evs["two_fl_in" if fl_done[0] == 0 else "two_prom_in"].set()
+                await evs["fl_rel" if fl_done[0] == 0 and entered[0] <= 2 else "prom_rel"].wait()
+                fl_active[0] -= 1
+                fl_done[0] += 1
+                if fl_done[0] == 2:
+                    evs["two_fl_done"].set()
+
+        with anyio.fail_after(3.0):
+            await streaming.run_streaming_stage(rev, streaming.StreamingChallengePump(ctx, None, _dispatch),
+                lambda: _drive_wide_floor_wave(rev, gate, bk, evs, fl_active, entered))
+        assert ([p for _, p in gated if p == cap.SlotPriority.STREAM_FLOOR], gate._active_total,  # noqa: SLF001
+                gate._waiting) == ([cap.SlotPriority.STREAM_FLOOR] * 4, 0, {})  # noqa: SLF001
+    await _assert_narrow_cap_has_zero_floor(pump_repo, tmp_path, monkeypatch, (4, 2, None))
+    await _assert_narrow_cap_has_zero_floor(pump_repo, tmp_path, monkeypatch, (8, 8, 2))
+    for concurrent_promote in (False, True):
+        await _assert_promotable_waiter_external_cancel(
+            pump_repo, tmp_path, monkeypatch, concurrent_promote=concurrent_promote)
+
+
+async def _assert_promotable_waiter_external_cancel(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, concurrent_promote: bool,
+) -> None:
+    """External cancellation stops queued or just-promoted STREAM_CHALLENGE waiters with zero leaked counts."""
+    with _open_review(repo, tmp_path / f"cancel_prom_{concurrent_promote}") as (rev, _):
+        gate, bk = cap.CapacityGate(8), create_backend("claude", model="fake")
+        ctx = streaming.PumpContext(rev, [(f"{c}.py",) for c in "abc"], System1Hooks(None, {}), {}, gate, bk,
+                                    BudgetLedger("ch", limit=40, deadline=clock.monotonic() + 60.0), {},
+                                    has_fast=False)
+        entered, outer = [0], anyio.CancelScope()
+
+        async def _dispatch(slot: AbstractAsyncContextManager[None], *_a: object) -> None:
+            async with slot:
+                entered[0] += 1
+
+        pump = streaming.StreamingChallengePump(ctx, None, _dispatch)
+        if concurrent_promote:
+            orig_promote = pump._promote_queued  # noqa: SLF001
+
+            def _promote_then_cancel() -> None:
+                orig_promote()
+                outer.cancel()
+
+            monkeypatch.setattr(pump, "_promote_queued", _promote_then_cancel)
+
+        async def _drive() -> None:
+            async with anyio.create_task_group() as dg:
+                rels = await _hold_lane(dg, gate, bk, 8, cap.SlotPriority.DISCOVERY)
+                await _admit_pump_claims(rev, ["a.py", "b.py", "c.py"])
+                while len(pump._queued_stream) < 1:  # noqa: SLF001
+                    await anyio.lowlevel.checkpoint()
+                if concurrent_promote:
+                    rels[0].set()
+                    await anyio.sleep_forever()
+                else:
+                    outer.cancel()
+
+        with anyio.fail_after(3.0), outer:
+            await streaming.run_streaming_stage(rev, pump, _drive)
+        assert (outer.cancelled_caught, entered[0], pump._active, pump._floor,  # noqa: SLF001
+                pump._queued_stream, gate._active_total, gate._waiting) == (  # noqa: SLF001
+            True, 1 if concurrent_promote else 0, {}, set(), {}, 0, {})
