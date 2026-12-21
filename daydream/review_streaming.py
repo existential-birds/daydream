@@ -189,8 +189,7 @@ class StreamingChallengePump:
 
     def __init__(self, ctx: PumpContext, recorder: EvidenceRecorder | None, dispatch: SlotDispatch) -> None:
         self._ctx, self._recorder, self._dispatch = ctx, recorder, dispatch
-        self.token, self._drain_on_stop, self._signal, self._worker_done = (
-            secrets.token_hex(16), True, Signal(), Signal())
+        self.token, self._drain_on_stop, self._stopped, self._signal = secrets.token_hex(16), True, False, Signal()
         self.attempted, self.dispatched = set[tuple[str, int]](), list[str]()
         self.unsupported: list[UnsupportedHostedPolicy] = []
         self._active: dict[int, BudgetLedger] = {}
@@ -200,10 +199,8 @@ class StreamingChallengePump:
         self._signal.notify()
 
     def stop(self, *, drain: bool = True) -> None:
-        self._drain_on_stop = self._drain_on_stop and drain
-        self._signal.close()
-        if not self._drain_on_stop:
-            self._worker_done.close()
+        self._stopped, self._drain_on_stop = True, self._drain_on_stop and drain
+        self._signal.notify() if self._drain_on_stop else self._signal.close()
 
     def _ready_pairs(self) -> set[tuple[str, int]]:
         r = self._ctx.review
@@ -231,7 +228,6 @@ class StreamingChallengePump:
         finally:
             self._active.pop(id(worker_budget), None)
             worker_budget.release()
-            self._worker_done.notify()
             if self.unsupported:
                 self.stop(drain=False)
                 if self._workers is not None:
@@ -266,25 +262,19 @@ class StreamingChallengePump:
             self._active[id(worker_budget)] = worker_budget
             workers.start_soon(self._run_worker, attempt_id, worker_budget)
 
-    async def _drain_until_idle(self, workers: anyio.abc.TaskGroup) -> None:
-        while self._drain_on_stop and not self.unsupported and self._ready_pairs():
-            if self._budget_open():
-                before = len(self.dispatched)
-                await self._drain_wave(workers)
-                if len(self.dispatched) == before and (not self._active or self._budget_open()):
-                    break
-            elif not self._active:
-                break
-            else:
-                await self._worker_done.wait_unless(lambda: not self._active or self._budget_open())
-
     async def run(self) -> None:
         """Pump revision-1 micro-challenges until ``stop()`` and all spawned workers finish."""
+        def _wake() -> bool:
+            return (bool(self._ready_pairs()) and self._budget_open()) or (
+                self._stopped and (not self._ready_pairs() or not self._active))
+
         async with anyio.create_task_group() as workers:
             self._workers = workers
-            while await self._signal.wait_unless(lambda: bool(self._ready_pairs()) and self._budget_open()):
+            while await self._signal.wait_unless(_wake) and self._ready_pairs() and self._budget_open():
+                before = len(self.dispatched)
                 await self._drain_wave(workers)
-            await self._drain_until_idle(workers)
+                if self._stopped and len(self.dispatched) == before and (not self._active or self._budget_open()):
+                    break
         self._workers = None
         if self.unsupported:
             raise self.unsupported[0]

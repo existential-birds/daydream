@@ -300,7 +300,7 @@ class CapacityGate:
         self._changed = anyio.Event()
 
     def _higher_waiting(self, priority: int) -> bool:
-        return any(count > 0 and lane < priority for lane, count in self._waiting.items())
+        return any(lane < priority for lane in self._waiting)
 
     def _can_acquire(self, cap: int) -> bool:
         effective = min((self._ceiling, cap, *(active_cap for _, active_cap in self._active.values())))
@@ -327,9 +327,9 @@ class CapacityGate:
             self._waiting[priority] = self._waiting.get(priority, 0) + count
 
     def _release_waiting(self, priority: int, count: int) -> None:
-        if count > 0 and (rem := self._waiting.get(priority, 0) - count) > 0:
+        if (rem := self._waiting.get(priority, 0) - count) > 0:
             self._waiting[priority] = rem
-        elif count > 0:
+        else:
             self._waiting.pop(priority, None)
             self._notify()
 
