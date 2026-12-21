@@ -779,7 +779,7 @@ def operator_policy(tmp_path: Path) -> HostedReviewPolicy:
 
 @pytest.fixture
 def no_native_work(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def native_work(_self: PiBackend) -> None:
+    async def native_work(_self: PiBackend, _deadline: float) -> None:
         raise AssertionError("invalid evidence reached native work")
 
     monkeypatch.setattr(PiBackend, "validate_hosted_policy", native_work)
@@ -1022,7 +1022,7 @@ async def test_immutable_synthetic_bundle_rejects_attested_extra_commit_history(
         assert not operator_policy.output_dir.exists()
 
 
-async def _readiness(_self: PiBackend) -> None:
+async def _readiness(_self: PiBackend, _deadline: float) -> None:
     return None
 
 
@@ -1552,7 +1552,7 @@ async def test_hosted_phase_overrides_dispatch_and_summarize_each_stage(
     validated, providers, real_create = list[Backend](), dict[Backend, str | None](), daydream_backends.create_backend
     credits = set[float | None]()
 
-    async def record_ready(backend: PiBackend) -> None:
+    async def record_ready(backend: PiBackend, _deadline: float) -> None:
         validated.append(backend)
 
     def record_create(name: str, model: str | None = None, *, reasoning_effort: str | None = None,

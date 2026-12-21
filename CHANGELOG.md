@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Pi's `node --version` / `pi --version` check no longer has its own five-second limit. It
+  waits until its caller's deadline: the review's `review_wall_budget_s` deadline when a
+  hosted review binds its backends, and the invocation's budget-ledger deadline at
+  execution. A check that has not answered by then raises a `PiError` with category
+  `TIMEOUT`. Before, it was reported as a version mismatch, so a hosted review failed with
+  `UnsupportedHostedPolicy` when a slow sandbox needed more than five seconds. A wrong
+  version, a non-zero exit and a failure to start are reported as before.
+  `PiBackend.validate_hosted_policy` and `review_planning.validate_hosted` now take that
+  deadline, and `bind_optional_fast_backends` takes `hosted=(inputs, deadline)` in place
+  of `hosted_inputs`.
+
 ## [0.58.0] - 2026-12-21
 
 ### Added

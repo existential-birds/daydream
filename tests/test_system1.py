@@ -13,6 +13,7 @@ import pytest
 from pydantic import ValidationError
 
 from daydream import (
+    clock,
     first_message_context,
     review_system1 as rs1,
     review_system1_hooks as hooks,
@@ -1376,7 +1377,9 @@ async def test_committed_review_system1_all_skipped_pr_needs_no_review_work(
 async def test_hosted_policy_fast_phase_overrides_and_env_fallback(
     decomposed: tuple[Path, str, RunSpec], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Hosted fast overrides beat env vars, route fast/cross phases, and validate env fast fallback fail-closed."""
+    """Hosted fast overrides beat env vars, route fast/cross phases, and validate env fast fallback fail-closed.
+
+    Every phase's readiness check, the env fast tier's included, waits until the review's own wall deadline."""
     repo, base_sha, _spec = decomposed
     agent_dir = (tmp_path / "operator").resolve()
     agent_dir.mkdir()
@@ -1389,11 +1392,10 @@ async def test_hosted_policy_fast_phase_overrides_and_env_fallback(
            "DAYDREAM_SYSTEM1_FAST_ARBITER_MODEL": "env-arb-fast-m",
            "DAYDREAM_SYSTEM1_FAST_ARBITER_EFFORT": "minimal"}
     profile = _profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=48)
+    validated, wall_s, before = dict[str, float](), profile.profile.pipeline.review_wall_budget_s, clock.monotonic()
 
-    validated: list[str] = []
-
-    async def _ready(backend: PiBackend) -> None:
-        validated.append(backend.model)
+    async def _ready(backend: PiBackend, deadline: float) -> None:
+        validated[backend.model] = deadline
 
     monkeypatch.setattr(PiBackend, "validate_hosted_policy", _ready)
     reviewer = _review_agent(monkeypatch, claims_fn=lambda refs: [_claim(refs, "m19.py", 2, "high", "Guard")])
@@ -1411,6 +1413,7 @@ async def test_hosted_policy_fast_phase_overrides_and_env_fallback(
     assert ({d["backend_model"] for d in discovery}, cross["backend_model"], cross["backend_effort"]) == (
         {"base-m", "policy-fast-m"}, "cross-m", "high")
     assert set(validated) == {"base-m", "policy-fast-m", "cross-m", "chal-m", "env-arb-fast-m"}
+    assert before + wall_s <= min(validated.values()) == max(validated.values()) <= clock.monotonic() + wall_s
     assert sealed["settings"]["system1_routing"][cross["attempt_id"]] == "cross_assignment"
     assert sealed["settings"]["hosted_policy"]["phases"]["challenge_fast"] == {
         "provider": "openrouter", "model": "env-arb-fast-m", "reasoning_effort": "minimal"}
