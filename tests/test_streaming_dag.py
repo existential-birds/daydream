@@ -1,4 +1,4 @@
-"""Deterministic contract tests for streaming micro-challenges and overlapping cross-assignment."""
+"""Deterministic contract tests for streaming micro-challenges and concurrent cross-assignment."""
 
 from __future__ import annotations
 
@@ -167,41 +167,52 @@ async def test_streaming_micro_challenges(tmp_path: Path, monkeypatch: pytest.Mo
         True, "complete", 5, 5, [1, 3], 1, 1, True)
 
 
-async def test_lpt_order_and_overlapping_cross(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """LPT launches the largest decoupled batch first while cross_assignment overlaps with pre-inlined pairs."""
+async def test_lpt_order_and_concurrent_cross(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """LPT launches the largest batch first; scoped cross_assignment work takes its capacity before discovery."""
     repo, pad = tmp_path / "lpt_cross", "".join(f"    v_{k} = x + {k}  # pad {k:03d}\n" for k in range(25))
-    imps = [f"from c{i - 1} import fn_{i - 1}\n" if i else "" for i in range(8)]
-    base = ({f"c{i}.py": f"{imps[i]}def fn_{i}(x: int) -> int:\n    return x + 1\n" for i in range(8)}
+    imps = [f"from c{i - 1} import fn_{i - 1}\n" if i else "" for i in range(16)]
+    base = ({f"c{i}.py": f"{imps[i]}def fn_{i}(x: int) -> int:\n    return x + 1\n" for i in range(16)}
             | {f"z{i}.py": f"def big_{i}(x: int) -> int:\n    return x + 1\n" for i in range(4)})
-    feat = ({f"c{i}.py": f"{imps[i]}def fn_{i}(x: int) -> int:\n    return x / 0\n" for i in range(8)}
+    feat = ({f"c{i}.py": f"{imps[i]}def fn_{i}(x: int) -> int:\n    return x / 0\n" for i in range(16)}
             | {f"z{i}.py": f"def big_{i}(x: int) -> int:\n{pad}    return x / 0\n" for i in range(4)})
     seed_feature_branch(repo, base=base, feature=feat)
-    cross_entered, dropped = anyio.Event(), [False]
+    cross_entered, dropped, cross_first = anyio.Event(), [False], list[bool]()
 
     async def disc_hook(_b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
-        if any(t["target_id"].startswith("z") for t in val["targets"]):
-            with anyio.fail_after(5.0):
-                await cross_entered.wait()
-            if not dropped[0] and len(val["targets"]) > 1:
-                dropped[0], val["targets"] = True, val["targets"][:-1]
+        # Five batches on a gate of four: no local attempt can finish unless cross_assignment got a slot first.
+        with anyio.move_on_after(5.0):
+            await cross_entered.wait()
+        cross_first.append(cross_entered.is_set())
+        if not dropped[0] and len(val["targets"]) > 1 and val["targets"][0]["target_id"].startswith("z"):
+            dropped[0], val["targets"] = True, val["targets"][:-1]
         return val
 
     def cross_hook(_b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
         cross_entered.set()
         return val
 
+    async def yielding_gate(*_a: object, **_kw: object) -> bool:
+        for _ in range(100):  # A System 1 round trip yields long enough for any started discovery to take slots.
+            await anyio.lowlevel.checkpoint()
+        return False
+
     reviewer = Reviewer(hooks={"discovery": disc_hook, "cross_assignment": cross_hook})
     install(monkeypatch, reviewer)
+    monkeypatch.setattr("daydream.review_scheduler.FANOUT_CEILING", 4)
+    monkeypatch.setattr(System1Hooks, "cross_gate", yielding_gate)
     value = sealed_of(await run_committed_review(request_for(repo, profile=_profile())))
     first = next(c for c in reviewer.calls if c["kind"] == "discovery" and c["review_stage_scope_id"] == "attempt:1")
-    cross_calls = [c for c in reviewer.calls if c["kind"] == "cross_assignment"]
-    cross_work = assignment_of(cross_calls[0]["prompt"])["work"]
-    assert (value["terminal_result"]["analysis_state"], cross_entered.is_set(), len(cross_calls),
+    cross = [(c, assignment_of(c["prompt"])["work"]) for c in reviewer.calls if c["kind"] == "cross_assignment"]
+    scopes = [work["cross_scope"] for _, work in cross]
+    paired = [(c, work) for c, work in cross if work["advisory_hints"]["coupled_batch_pairs"]]
+    assert (value["terminal_result"]["analysis_state"], all(cross_first),
             all(t.startswith("z") for t in assignment_of(first["prompt"])["work"]["targets"]["ids"]),
-            cross_work["targets"]["ids"], "Focused cross-batch pair excerpt" in cross_calls[0]["prompt"],
-            any(["c4.py", "c3.py"] in p["import_edges"] for p in cross_work["advisory_hints"]["coupled_batch_pairs"]),
+            [work["targets"]["ids"] for _, work in cross], sorted(file for scope in scopes for file in scope),
+            bool(paired), all("Focused cross-batch pair excerpt" in c["prompt"] and all(
+                {*p["files_a"], *p["files_b"]} & set(work["cross_scope"])
+                for p in work["advisory_hints"]["coupled_batch_pairs"]) for c, work in paired),
             any(c["kind"] == "follow_up" for c in reviewer.calls)) == (
-        "complete", True, 1, True, [], True, True, True)
+        "complete", True, True, [[], []], sorted(base), True, True, True)
 
 
 async def test_cluster_chunking_preserves_atomic_clusters_and_splits_oversized(tmp_path: Path) -> None:
@@ -222,8 +233,8 @@ async def test_cluster_chunking_preserves_atomic_clusters_and_splits_oversized(t
             review.plan("challenge", claims=[{uids[2]: 1}, {uids[2]: 1}])
 
 
-def test_budget_isolation_uncommitted_calls_and_carve_isolated() -> None:
-    """Isolated challenge/cross reserves, transfer tracking in uncommitted_calls, and carve_isolated bounds."""
+def test_budget_isolation_and_uncommitted_calls() -> None:
+    """Isolated challenge/cross reserves and transfer tracking in uncommitted_calls."""
     carved = cap.ScheduleBudgets.carve(started=0.0, deadline=120.0, tool_calls=60, batch_count=3)
     assert carved.investigation.limit is not None
     parent = BudgetLedger("committed:challenge", limit=20)
@@ -234,37 +245,16 @@ def test_budget_isolation_uncommitted_calls_and_carve_isolated() -> None:
     cont.cap_remaining(1)
     u_cap = cap.uncommitted_calls(parent, {worker})
     cont.release()
-    tight, inv, ample, t2 = (BudgetLedger(n, limit=k) for n, k in (("t", 6), ("inv", 16), ("ample", 100), ("t2", 2)))
-    t_loc, local, sib = tight.carve("local", limit=4), inv.carve("local", limit=12), ample.carve("sib")
-    t_pool, pool = t_loc.carve_pool("disc", 2, minimum=2), local.carve_pool("disc", 2, minimum=2)
-    assert t_pool is not None
-    assert pool is not None
-    tight_res = (tight.carve_isolated("cx", t_loc, limit=2, reserve=2), t_loc.limit, pool[0].charge())
-    for child in (*t_pool, pool[0]):
-        child.release()
-    cross = inv.carve_isolated("cx", local, limit=4, reserve=2)
-    small = ample.carve_isolated("sm", sib, limit=1, reserve=2)
-    assert cross is not None
-    assert small is not None
-    spent = (cross.limit, local.limit, sum(cross.charge() for _ in range(10)), sum(pool[1].charge() for _ in range(20)))
-    pool[1].release()
     specs = cap.plan_round(["attempt:1", "attempt:2"], "cross_assignment", 2, None, BudgetLedger("cx", limit=10), {})
-    assert (carved.challenge.limit, pre_u, w_ch, mid, u_cap, cap.uncommitted_calls(parent, {worker}), tight_res, spent,
-            inv.remaining_tool_calls, small.limit, sib.limit,
-            t2.carve_isolated("s", t2.carve("sib"), limit=1, reserve=2),
+    assert (carved.challenge.limit, pre_u, w_ch, mid, u_cap, cap.uncommitted_calls(parent, {worker}),
             [s.allocation for s in specs], all(s.budget is None and s.assignment_id is None for s in specs)) == (
-        60 - carved.investigation.limit, 14, True, (True, True, 14), 16, 17, (None, 4, True), (4, 10, 4, 9),
-        2, 1, 97, None, [5, 5], True)
+        60 - carved.investigation.limit, 14, True, (True, True, 14), 16, 17, [5, 5], True)
 
 
-def test_budget_isolation_rejects_negative_reserve_and_foreign_ledgers() -> None:
-    """carve_isolated and uncommitted_calls reject negative reserves and foreign-tree ledgers."""
+def test_uncommitted_calls_rejects_foreign_ledgers() -> None:
+    """uncommitted_calls rejects foreign-tree ledgers."""
     parent, foreign = BudgetLedger("parent", limit=20), BudgetLedger("foreign", limit=20)
     child, foreign_child = parent.carve("child", limit=8), foreign.carve("f_child", limit=8)
-    with pytest.raises(ValueError, match="non-negative reserve"):
-        parent.carve_isolated("cx", child, limit=4, reserve=-1)
-    with pytest.raises(ValueError, match="same-tree sibling"):
-        parent.carve_isolated("cx", foreign_child, limit=4, reserve=2)
     with pytest.raises(ValueError, match="parent reserve tree"):
         cap.uncommitted_calls(parent, [foreign_child])
     child.transferred_to = foreign_child
@@ -272,9 +262,9 @@ def test_budget_isolation_rejects_negative_reserve_and_foreign_ledgers() -> None
         cap.uncommitted_calls(parent, [child])
 
 
-async def test_overlap_cross_reserve_and_tight_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Overlap caps cross_assignment to its X reserve; tight budgets fall back to sequential cross_assignment."""
-    seed_feature_branch(repo := tmp_path / "overlap_followup", base={f"m{i}.py": f"v={i}\n" for i in range(5)},
+async def test_concurrent_cross_reserve_and_tight_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Concurrent cross_assignment is capped to its X reserve; tight budgets run it after local discovery."""
+    seed_feature_branch(repo := tmp_path / "cross_followup", base={f"m{i}.py": f"v={i}\n" for i in range(5)},
                         feature={f"m{i}.py": f"v={i + 1}\n" for i in range(5)})
     state, cross_limits = [7], list[int | None]()
 
@@ -299,15 +289,14 @@ async def test_overlap_cross_reserve_and_tight_fallback(tmp_path: Path, monkeypa
     install(monkeypatch, Reviewer(hooks={"discovery": _drop}))
     tight_s = sealed_of(await run_committed_review(request_for(repo, profile=_profile(12))))
     assert (sealed["terminal_result"]["analysis_state"], sealed["terminal_result"]["targets"]["reviewed"],
-            cross_limits[0], any(hs["kind"] == "follow_up" for hs in sealed["host_stops"]),
-            any(a["kind"] == "cross_assignment" and not a["targets"] for a in sealed["attempts"]),
+            cross_limits[0], any(a["kind"] == "cross_assignment" and not a["targets"] for a in sealed["attempts"]),
             [(len(assignment_of(c["prompt"])["work"]["targets"]["ids"]),
               "Supplied target, as review_source returns it:" in c["prompt"])
              for c in reviewer.calls if c["kind"] == "follow_up"],
             tight_s["terminal_result"]["analysis_state"], tight_s["terminal_result"]["targets"]["reviewed"],
             any(a["kind"] == "cross_assignment" and not a["targets"] for a in tight_s["attempts"]),
             any(a["kind"] == "cross_assignment" and len(a["targets"]) == 1 for a in tight_s["attempts"])) == (
-        "complete", 5, 4, True, True, [(1, True)], "complete", 5, False, True)
+        "complete", 5, 4, True, [(1, True)], "complete", 5, False, True)
 
 
 async def test_challenge_retry_and_stop_once_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -371,30 +360,20 @@ async def test_deferred_challenge_retries_preserved(tmp_path: Path, monkeypatch:
             3, {(uid_u, 1), (uid_p, 1), (uid_s, 1)}, ["confirmed", "confirmed", "confirmed"])
 
 
-async def test_cross_boundaries_hunk_split_two_batch_and_s1_pairs_ready(tmp_path: Path) -> None:
-    """All cross-batch edges (including hunk-splits and >4 edges) plus S1 semantic pairs gate overlap."""
+async def test_cross_boundaries_cover_hunk_splits_and_cap_pairs(tmp_path: Path) -> None:
+    """Cross-batch import pairs include hunk-split targets and stay within the focused-pair cap."""
     files = [*(f"m{i}.py" for i in range(6)), "big.py", "h.py", "tail.py"]
     with _temp_review(tmp_path, "hunk_edges", files) as (rev, _):
         rev.targets["part:big2"] = rev.targets["big.py"].model_copy(update={"target_id": "part:big2"})
         diffs = cast("dict[str, str]", rev.inputs.diffs)
         diffs["part:big2"] = diffs["big.py"]
-        batches, two_b_in = [("big.py",), ("h.py",), ("part:big2",), ("tail.py",)], [("big.py", "tail.py"), ("h.py",)]
-        boundary = streaming.analyze_cross_boundaries(batches, rev, {"big.py": {"h.py"}})
-        _decide(rev, "big.py")
-        _decide(rev, "h.py")
-        two_b = streaming.analyze_cross_boundaries(two_b_in, rev, {"big.py": {"h.py"}})
-        m_batches = [(f"m{i}.py",) for i in range(6)]
-        many = streaming.analyze_cross_boundaries(m_batches, rev, {f"m{i}.py": {f"m{i + 1}.py"} for i in range(5)})
-        semantic_pair = s1t.CoupledBatchPair(0, 5, ("m0.py",), ("m5.py",), (), 0.95, "", "")
-        before_s1 = streaming.cross_pairs_ready((semantic_pair,), m_batches, rev)
-        await _admit_discovery(rev, ["m0.py", "m5.py"], [])
-        after_s1 = streaming.cross_pairs_ready((semantic_pair,), m_batches, rev)
-        assert ({(p.batch_a, p.batch_b) for p in boundary.pairs}, boundary.boundary_targets,
-                boundary.ready_for_overlap(batches, rev), two_b.boundary_targets,
-                two_b.ready_for_overlap(two_b_in, rev), len(many.pairs), many.boundary_targets,
-                before_s1, after_s1) == (
-            {(0, 1), (1, 2)}, frozenset({"big.py", "h.py", "part:big2"}), False,
-            frozenset({"big.py", "h.py"}), True, 4, frozenset(f"m{i}.py" for i in range(6)), False, True)
+        pairs = streaming.analyze_cross_boundaries(
+            [("big.py",), ("h.py",), ("part:big2",), ("tail.py",)], rev, {"big.py": {"h.py"}})
+        many = streaming.analyze_cross_boundaries(
+            [(f"m{i}.py",) for i in range(6)], rev, {f"m{i}.py": {f"m{i + 1}.py"} for i in range(5)})
+        assert ({(p.batch_a, p.batch_b) for p in pairs}, len(many),
+                streaming.analyze_cross_boundaries([("big.py", "h.py")], rev, {"big.py": {"h.py"}})) == (
+            {(0, 1), (1, 2)}, s1t.MAX_FOCUSED_CROSS_PAIRS, ())
 
 
 def _install_gate_recorders(
@@ -517,8 +496,8 @@ async def _assert_challenge_and_single_lanes(tmp_path: Path, monkeypatch: pytest
     await _assert_enrichment_default_lane(tmp_path, monkeypatch)
 
 
-async def test_overlap_recovery_and_single_cross_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Overlap recovery routes via discovery, skips retried solo cap stops, and calls cross_gate once."""
+async def test_recovery_and_single_cross_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Recovery routes via discovery and skips retried solo cap stops; cross_assignment takes the CROSS lane."""
     with _temp_review(tmp_path, "rec_skip", [f"f{i}.py" for i in range(6)]) as (review, diff_path):
         sched = _make_schedule(review, diff_path, [("f0.py", "f1.py"), ("f2.py", "f3.py"), ("f4.py", "f5.py")],
                                cross_backend=create_backend("claude", model="fake-cross"))
@@ -558,29 +537,26 @@ async def test_overlap_recovery_and_single_cross_gate(tmp_path: Path, monkeypatc
         monkeypatch.setattr(sched._gate, "priority_slot", _rec_slot)  # noqa: SLF001
         monkeypatch.setattr(sched, "_slot_dispatch", _step)
         monkeypatch.setattr(sched.system1, "cross_gate", _fake_gate)
-        monkeypatch.setattr(sched._budgets.investigation, "carve_isolated", lambda *_a, **_kw: None)  # noqa: SLF001
-        await sched._run_overlap_recovery(None)  # noqa: SLF001
+        await sched._run_recovery(None)  # noqa: SLF001
         rec_gated = list(gated)
         _decide(review, "f0.py", "manual")
         not_unfin = not review.unfinished()
         review.host_stop("follow_up", led.stop(ReasonCode.INTERRUPTION))
-        r1 = await sched._dispatch_cross([("f0.py",), ("f1.py",)], None, overlap=True)  # noqa: SLF001
-        r2 = await sched._dispatch_cross([("f0.py",), ("f1.py",)], None, overlap=False)  # noqa: SLF001
+        await sched._dispatch_cross([("f0.py",), ("f1.py",)])  # noqa: SLF001
         assert (bool(rec_gated),
                 all(bk is sched.backends["discovery"] and p == cap.SlotPriority.DISCOVERY for bk, p in rec_gated),
                 gated[len(rec_gated):] == [(sched.backends["cross_assignment"], cap.SlotPriority.CROSS)],
                 all(sup and len(t) <= BATCH_MAX_FILES and "f0.py" not in t for t, sup in rounds),
-                not_unfin, review.unfinished(), r1, r2, gate_calls[0]) == (
-            True, True, True, True, True, True, False, True, 1)
+                not_unfin, review.unfinished(), gate_calls[0]) == (True, True, True, True, True, True, 1)
     await _assert_challenge_and_single_lanes(tmp_path, monkeypatch)
 
 
-async def test_overlap_recovery_host_stop_on_exhausted_investigation_budget(tmp_path: Path) -> None:
-    """Overlap recovery records a follow_up HostStop when investigation budget runs out."""
+async def test_recovery_host_stop_on_exhausted_investigation_budget(tmp_path: Path) -> None:
+    """Recovery records a follow_up HostStop when investigation budget runs out."""
     with _temp_review(tmp_path, "rec_stop", ["x0.py", "x1.py"]) as (rev, diff):
         sched = _make_schedule(rev, diff, [("x0.py",), ("x1.py",)], tool_calls=4)
         sched._budgets.investigation.charge()  # noqa: SLF001
-        await sched._run_overlap_recovery(None)  # noqa: SLF001
+        await sched._run_recovery(None)  # noqa: SLF001
         assert [(e.kind, e.stop.code) for e in rev.log if isinstance(e, crm.HostStop)] == [
             ("follow_up", ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION)]
 
@@ -588,31 +564,25 @@ async def test_overlap_recovery_host_stop_on_exhausted_investigation_budget(tmp_
 async def test_dispatch_cross_expired_ledger_refuses_without_planning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock,
 ) -> None:
-    """Pre-plan _dispatch_cross returns False on expired overlap and records HostStop on non-overlap."""
+    """_dispatch_cross records a HostStop without planning when the ledger expires during its gate."""
     with _temp_review(tmp_path, "cross_exp", ["x0.py", "x1.py"]) as (rev, diff):
         sched = _make_schedule(rev, diff, [("x0.py",), ("x1.py",)])
-        planned, gate_calls, orig_plan = list[str](), 0, rev.plan
+        planned, orig_plan = list[str](), rev.plan
 
         def _spy_plan(kind: crm.AttemptKind, groups: Sequence[Sequence[str]] = ((),)) -> list[str]:
             planned.append(kind)
             return orig_plan(kind, groups)
 
         async def _advancing_gate(*_a: object, **_kw: object) -> bool:
-            nonlocal gate_calls
-            gate_calls += 1
             fake_clock.advance(60.0)
             return False
 
         monkeypatch.setattr(rev, "plan", _spy_plan)
         monkeypatch.setattr(sched.system1, "cross_gate", _advancing_gate)
-        over_during = await sched._dispatch_cross([("x0.py",), ("x1.py",)], None, overlap=True)  # noqa: SLF001
-        over_already = await sched._dispatch_cross([("x0.py",), ("x1.py",)], None, overlap=True)  # noqa: SLF001
-        stops_after_overlap = [e for e in rev.log if isinstance(e, crm.HostStop)]
-        seq = await sched._dispatch_cross([("x0.py",), ("x1.py",)], None, overlap=False)  # noqa: SLF001
+        await sched._dispatch_cross([("x0.py",), ("x1.py",)])  # noqa: SLF001
         stops = [(e.kind, e.stop.code, e.stop.owner) for e in rev.log if isinstance(e, crm.HostStop)]
-        assert (over_during, over_already, seq, gate_calls, planned, stops_after_overlap, stops) == (
-            False, False, False, 1, [], [],
-            [("cross_assignment", ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:investigation")])
+        assert (planned, stops) == (
+            [], [("cross_assignment", ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:investigation")])
 
 
 async def test_unsupported_cancel_and_solo_capacity_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -636,11 +606,9 @@ async def test_unsupported_cancel_and_solo_capacity_retry(tmp_path: Path, monkey
                                     BudgetLedger("c", limit=8, deadline=clock.monotonic() + 30.0), {}, has_fast=False)
         with anyio.fail_after(3.0), pytest.raises(UnsupportedHostedPolicy, match="bad model"):
             await streaming.run_streaming_stage(
-                review, streaming.StreamingChallengePump(ctx, None, _bad), None, lambda: _block("inv"))
+                review, streaming.StreamingChallengePump(ctx, None, _bad), lambda: _block("inv"))
         with anyio.fail_after(3.0), pytest.raises(UnsupportedHostedPolicy, match="bad model"):
-            await streaming.run_with_overlapping_cross(
-                streaming.CrossBoundary((), frozenset()), [["a.py"], ["b.py"]], review, streaming.Signal(),
-                lambda: _block("loc"), _bad)
+            await streaming.run_concurrently(lambda: _block("loc"), _bad)
     seed_feature_branch(repo := tmp_path / "solo_cap",
                         base={f"m{i}.py": f"v={i}\n" for i in range(4)} | {"z.py": "z=1\n"},
                         feature={f"m{i}.py": f"v={i + 1}\n" for i in range(4)} | {"z.py": "z=2\n"})
@@ -706,7 +674,7 @@ async def test_open_attempts_and_pump_min_work_calls(tmp_path: Path, monkeypatch
             pump.stop(drain=False)
             hold.set()
 
-        await streaming.run_streaming_stage(review, pump, None, _stop_after_wave)
+        await streaming.run_streaming_stage(review, pump, _stop_after_wave)
         assert (g0, g1, g2, sorted(a for a in allocs if a is not None), len(pump.attempted), pump_lanes) == (
             [], [(["b0.py"], True)], [(["b1.py"], False)], [2, 3], 2,
             [cap.SlotPriority.STREAM_CHALLENGE, cap.SlotPriority.STREAM_CHALLENGE])
@@ -784,7 +752,7 @@ async def _drive_bounded_wave(
         rest_rel.set()
 
     async with anyio.create_task_group() as group:
-        group.start_soon(streaming.run_streaming_stage, review, pump, None, _investigate)
+        group.start_soon(streaming.run_streaming_stage, review, pump, _investigate)
         group.start_soon(_release_after_stop)
 
 
@@ -814,7 +782,7 @@ async def _assert_exhausted_drain_exits(tmp_path: Path) -> None:
             release.set()
 
         with anyio.fail_after(3.0):
-            await streaming.run_streaming_stage(review, pump, None, _stop_and_release)
+            await streaming.run_streaming_stage(review, pump, _stop_and_release)
         assert (len(pump.dispatched), len(pump._active)) == (1, 0)  # noqa: SLF001
 
 
@@ -907,6 +875,6 @@ async def test_streaming_pump_does_not_stall_when_gate_full_at_admission(tmp_pat
         pump = streaming.StreamingChallengePump(ctx, None, _dispatch)
         with anyio.fail_after(5.0):
             await streaming.run_streaming_stage(
-                review, pump, None, lambda: _admit_while_gate_held(
+                review, pump, lambda: _admit_while_gate_held(
                     ctx, files, pump, (queued_two, chal_entered_one, chal_one_rel, chal_done), entered_count))
         assert (len(pump.dispatched), len(pump.attempted), gate._active_total) == (3, 3, 0)  # noqa: SLF001

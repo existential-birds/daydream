@@ -1,4 +1,4 @@
-"""Streaming micro-challenge pump and cross-batch boundary overlap.
+"""Streaming micro-challenge pump and concurrent cross-assignment.
 
 Dispatches fresh-context 1-3 claim micro-challenges on an isolated challenge budget as soon as
 discovery admits unresolved revision-1 claims, sharing one challenge round token across concurrent
@@ -143,81 +143,31 @@ def _chunk_by_bucket(
     return [chunk for bucket_chunks in chunks.values() for chunk in bucket_chunks]
 
 
-@dataclass(frozen=True)
-class CrossBoundary:
-    """Deterministic cross-batch edges, boundary target set, and pre-inlined focused excerpts."""
-
-    pairs: tuple[CoupledBatchPair, ...]
-    boundary_targets: frozenset[str]
-
-    @property
-    def has_edges(self) -> bool:
-        return bool(self.boundary_targets)
-
-    def ready_for_overlap(self, batches: Sequence[Sequence[str]], review: Review) -> bool:
-        """Whether boundary targets (or a completed batch when decoupled) are decided while trailing work remains."""
-        if not any(t not in review.decisions for batch in batches for t in batch):
-            return False
-        if self.boundary_targets:
-            return all(t in review.decisions for t in self.boundary_targets)
-        return any(bool(batch) and all(t in review.decisions for t in batch) for batch in batches)
-
-
 def analyze_cross_boundaries(
     batches: Sequence[Sequence[str]], review: Review, import_graph: Mapping[str, set[str]],
-) -> CrossBoundary:
-    """Compute cross-batch import boundaries and bounded pre-inlined excerpts for ``cross_assignment``."""
+) -> tuple[CoupledBatchPair, ...]:
+    """The highest-coupling cross-batch import pairs, with bounded pre-inlined excerpts for ``cross_assignment``."""
     if len(batches) < 2:
-        return CrossBoundary((), frozenset())
+        return ()
     from daydream import system1_triage as s1t  # noqa: PLC0415 -- keep System 1 lazy at CLI startup
 
     files = [tuple(dict.fromkeys(review.targets[t].file for t in batch)) for batch in batches]
     edges_by_pair = s1t.find_cross_batch_edges(files, import_graph)
-    if not edges_by_pair:
-        return CrossBoundary((), frozenset())
     excerpts = [truncate_utf8_to_budget("\n".join(review.inputs.diffs[t] for t in batch),
                                         s1t.CROSS_SUMMARY_DIFF_PER_BATCH_BYTES) for batch in batches]
     ranked = sorted(edges_by_pair, key=lambda pair: (-len(edges_by_pair[pair]), pair))[:s1t.MAX_FOCUSED_CROSS_PAIRS]
-    pairs = tuple(s1t.CoupledBatchPair(a, b, files[a], files[b], tuple(edges_by_pair[(a, b)]), 1.0,
-                                       excerpts[a], excerpts[b]) for a, b in ranked)
-    edge_files = {p for edges in edges_by_pair.values() for edge in edges for p in edge}
-    boundary_targets = frozenset(t for b in batches for t in b if review.targets[t].file in edge_files)
-    return CrossBoundary(pairs, boundary_targets)
+    return tuple(s1t.CoupledBatchPair(a, b, files[a], files[b], tuple(edges_by_pair[(a, b)]), 1.0,
+                                      excerpts[a], excerpts[b]) for a, b in ranked)
 
 
-def cross_pairs_ready(
-    pairs: Sequence[CoupledBatchPair], batches: Sequence[Sequence[str]], review: Review,
-) -> bool:
-    """Whether every target participating in *pairs* (edge endpoints, or whole batches if edge-free) is decided."""
-    for pair in pairs:
-        files = {p for edge in pair.import_edges for p in edge}
-        if any(t not in review.decisions and (not files or review.targets[t].file in files)
-               for idx in (pair.batch_a, pair.batch_b) for t in batches[idx]):
-            return False
-    return True
-
-
-async def run_with_overlapping_cross(
-    boundary: CrossBoundary, batches: Sequence[Sequence[str]], review: Review, signal: Signal,
-    run_local: Callable[[], Awaitable[None]], run_cross: Callable[[], Awaitable[bool]],
-) -> bool:
-    """Run local discovery alongside an overlapping cross-assignment once boundary targets settle."""
-    started, unsupported = False, list[UnsupportedHostedPolicy]()
-
-    async def cross_task(scope: anyio.CancelScope) -> None:
-        async def _dispatch() -> None:
-            nonlocal started
-            started = await run_cross()
-
-        if await signal.wait_unless(lambda: boundary.ready_for_overlap(batches, review)):
-            await _run_guarded(_dispatch, unsupported, scope=scope)
-
+async def run_concurrently(*works: Callable[[], Awaitable[None]]) -> None:
+    """Run *works* together; an unsupported hosted policy in one cancels the others and is raised."""
+    unsupported = list[UnsupportedHostedPolicy]()
     async with anyio.create_task_group() as group:
-        group.start_soon(partial(_run_guarded, run_local, unsupported, signal.close, scope=group.cancel_scope))
-        group.start_soon(cross_task, group.cancel_scope)
+        for work in works:
+            group.start_soon(partial(_run_guarded, work, unsupported, scope=group.cancel_scope))
     if unsupported:
         raise unsupported[0]
-    return started
 
 
 @dataclass(frozen=True)
@@ -342,13 +292,11 @@ class StreamingChallengePump:
 
 
 async def run_streaming_stage(
-    review: Review, pump: StreamingChallengePump, decision_signal: Signal | None,
-    investigate: Callable[[], Awaitable[None]],
+    review: Review, pump: StreamingChallengePump, investigate: Callable[[], Awaitable[None]],
 ) -> None:
-    """Bind ``Review`` admission callbacks and run investigation concurrently with the challenge pump."""
+    """Bind the ``Review`` admission callback and run investigation concurrently with the challenge pump."""
     unsupported: list[UnsupportedHostedPolicy] = []
     review.on_claims_admitted = pump.notify
-    review.on_decisions_admitted = None if decision_signal is None else decision_signal.notify
     try:
         async with anyio.create_task_group() as group:
             group.start_soon(partial(_run_guarded, investigate, unsupported,
@@ -356,6 +304,5 @@ async def run_streaming_stage(
             group.start_soon(partial(_run_guarded, pump.run, unsupported, scope=group.cancel_scope))
     finally:
         review.on_claims_admitted = None
-        review.on_decisions_admitted = None
     if unsupported:
         raise unsupported[0]

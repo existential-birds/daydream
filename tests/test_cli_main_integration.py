@@ -80,7 +80,7 @@ def test_cli_main_only_fix_selects_fixing(
     monkeypatch.chdir(tiny_diff_target / "src/routes")
     code = _cli_main_exit(monkeypatch)
     assert (
-        code, "### 1. Sample issue" in (tiny_diff_target / ".review-output.md").read_text(),
+        code, "### 2. Sample issue" in (tiny_diff_target / ".review-output.md").read_text(),
         [question for question in asked if "Apply fixes" in question],
         git(tiny_diff_target, "status", "--porcelain", "--untracked-files=no"),
     ) == (0, True, [], "")

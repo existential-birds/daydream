@@ -108,9 +108,7 @@ def _phases(
     investigated = review.investigated() or all(d.status in crm.HOST_STATUSES for d in review.decisions.values())
     discovery_complete = covered and investigated and not unrecovered_discovery_attempt(review)
     cross_needed = decomposed and review.cross_noop is None
-    cross_accepted = not cross_needed or any(
-        isinstance(e, crm.AttemptRecord) and e.kind == "cross_assignment" and e.accepted and e.stop is None
-        for e in review.log)
+    cross_accepted = not cross_needed or review.cross_accepted() is True
     settled = all(_claim_settled(claim) for claim in review.claims.values())
     challenged = "challenge" in review.executed() or all(claim.host_judged() for claim in review.claims.values())
     challenge_own_complete = not unrecovered_challenge_attempt(review) and settled and challenged

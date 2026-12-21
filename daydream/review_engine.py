@@ -154,7 +154,6 @@ class Review(ReviewTables):
         self.diagram: DiagramResult | None = None
         self.sealed, self.provenance, self.navigator = False, ClaimProvenance(), Navigator(self, historical or {})
         self.on_claims_admitted: Callable[[], None] | None = None
-        self.on_decisions_admitted: Callable[[], None] | None = None
         self._check_lock = threading.Lock()
         self._inflight: tuple[threading.Event, list[BaseException]] | None = None
         self._sources = FrozenSourceCache(self.subject, self.root, self.inputs.captured,
@@ -266,7 +265,7 @@ class Review(ReviewTables):
         self._export.release(uid)
 
     def record_cross_noop(self, meta: JsonObject) -> None:
-        """Host System 1 verified decoupled batches: cross_assignment is complete without a dispatch."""
+        """Nothing spans unseen work, so ``cross_assignment`` is complete without a dispatch."""
         if self.unfinished_target_count() or any(a.kind == "cross_assignment" for a in self.attempts.values()):
             raise ValueError("cross_assignment can be skipped only after every local target is covered")
         self.cross_noop = meta
@@ -355,8 +354,6 @@ class Review(ReviewTables):
         attempt.progress += len(batch.decisions) + len(revised) + len(settled)
         if revised and self.on_claims_admitted is not None:
             self.on_claims_admitted()
-        if batch.decisions and self.on_decisions_admitted is not None:
-            self.on_decisions_admitted()
         undecided = [t for t in attempt.targets if t not in self.decisions]
         return {"assignment": attempt.kind, "attempt_id": attempt.attempt_id, "final": final,
                 "admitted": {"decisions": len(batch.decisions) or len(batch.verdicts),
@@ -392,12 +389,17 @@ class Review(ReviewTables):
         return next((entry.stop for entry in self.log
                      if isinstance(entry, AttemptRecord) and entry.attempt_id == attempt_id), None)
 
+    def cross_accepted(self) -> bool | None:
+        """Whether every finished ``cross_assignment`` attempt was accepted without a stop; ``None`` before any."""
+        cross = [e.accepted and e.stop is None for e in self.log
+                 if isinstance(e, AttemptRecord) and e.kind == "cross_assignment"]
+        return all(cross) if cross else None
+
     def unfinished(self) -> bool:
         """Whether pending claims, uncovered targets, unrecovered attempts, or non-exempt HostStops remain."""
-        cross = [e for e in self.log if isinstance(e, AttemptRecord) and e.kind == "cross_assignment"]
         return bool(self.pending() or self.unfinished_target_count() or unrecovered_discovery_attempt(self)
                     or unrecovered_challenge_attempt(self)
-                    or (self.cross_noop is None and cross and not any(e.accepted and e.stop is None for e in cross))
+                    or (self.cross_noop is None and self.cross_accepted() is False)
                     or any(isinstance(e, HostStop)
                            and (e.kind != "follow_up" or e.stop.code == ReasonCode.INTERRUPTION) for e in self.log))
 

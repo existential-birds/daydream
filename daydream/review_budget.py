@@ -301,22 +301,6 @@ class BudgetLedger:
             for ledger in self._chain():
                 ledger.reserve.subtree += count * minimum
             return siblings
-    def carve_isolated(self, owner: str, sibling: BudgetLedger, *, limit: int, reserve: int) -> BudgetLedger | None:
-        """Atomically cap *sibling* and carve a non-overlapping child (keeping *reserve*), or None if tight."""
-        if reserve < 0 or sibling.reserve.lock is not self.reserve.lock:
-            raise ValueError("carve_isolated requires non-negative reserve and same-tree sibling")
-        with self.reserve.lock:
-            self.anchor()
-            if limit <= 0:
-                return None
-            if (avail := self._spendable()) is None:
-                return self._child(owner, limit=limit, limit_owner=None)
-            if (alloc := min(limit, avail - reserve)) <= 0 or alloc < min(limit, reserve):
-                return None
-            cap = sibling.charged + sibling.reserve.subtree + (avail - alloc - reserve)
-            if sibling.limit is None or cap < sibling.limit:
-                sibling.limit, sibling.limit_owner = cap, sibling
-            return self._child(owner, limit=alloc, limit_owner=None)
     def cap_remaining(self, max_remaining: int) -> None:
         """Tighten an unpooled ledger's limit so at most *max_remaining* calls remain."""
         with self.reserve.lock:

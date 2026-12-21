@@ -138,22 +138,33 @@ def _supplies_targets(review: Review, attempt: Attempt, *, supply: bool) -> bool
             and review.inputs.fits_inline_batch(attempt.targets, by_id=review.targets))
 
 
+def _advisory(
+    system1: System1Hooks, attempt: Attempt, cross_pairs: Sequence[CoupledBatchPair], scope: Sequence[str],
+) -> tuple[dict[str, JsonValue] | None, Sequence[CoupledBatchPair]]:
+    """Advisory hints and focused pairs; one of several cross-assignment shares keeps the pairs touching its files."""
+    hints, pairs = system1.advisory(attempt)
+    if attempt.kind != "cross_assignment" or not (pairs := pairs or cross_pairs):
+        return hints, pairs
+    kept = [pair for pair in pairs if not scope or not {*pair.files_a, *pair.files_b}.isdisjoint(scope)]
+    # Every sibling of a focused round carries the key, so their standing instructions stay identical.
+    return {**(hints or {}), "coupled_batch_pairs": [pair.advisory_entry() for pair in kept]}, kept
+
+
 async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch inputs once
     review: Review, settings: Settings, system1: System1Hooks, attempt: Attempt, token: str,
     diff_by_file: Mapping[str, str], *, supply: bool, incremental: bool, one_shot: bool = False,
     precompiled: VerifiedPrecompiledContext | None = None, operator: OperatorInstructions | None = None,
     preinlined: Sequence[tuple[JsonObject, str]] | None = None, captured_root: str = VIRTUAL_WORKSPACE_ROOT,
-    cross_pairs: Sequence[CoupledBatchPair] = (),
+    cross_pairs: Sequence[CoupledBatchPair] = (), cross_scope: Sequence[str] = (),
 ) -> tuple[str, str]:
     """Compose constant standing instructions and the token-framed first user message for one dispatch."""
     kind, supplied = attempt.kind, _supplies_targets(review, attempt, supply=supply)
     context = review.context(attempt.attempt_id)
-    hints, pairs = system1.advisory(attempt)
-    if kind == "cross_assignment" and not pairs and cross_pairs:
-        pairs = cross_pairs
-        hints = {**(hints or {}), "coupled_batch_pairs": [p.advisory_entry() for p in pairs]}
+    hints, pairs = _advisory(system1, attempt, cross_pairs, cross_scope)
     if hints is not None:
         context["advisory_hints"] = hints
+    if cross_scope:
+        context["cross_scope"] = list(cross_scope[:256])
     claims = [c for c in review.pending() if attempt.claims.get(c.uid) == c.revision]
     assignment: JsonValue = {
         "kind": kind, "run_id": review.run_id, "analyzed_revision": review.subject.model_dump(),
@@ -162,7 +173,7 @@ async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch 
         "profile": _assignment_profile(settings, incremental=incremental)}
     strategy = section(settings, "strategies")["challenge" if kind == "challenge" else "discovery"]
     options = DispatchPromptOptions(
-        supplied=supplied, incremental_admission=incremental, focused_cross=bool(pairs),
+        supplied=supplied, incremental_admission=incremental, focused_cross="coupled_batch_pairs" in (hints or {}),
         advisory_hints=hints is not None or (kind == "discovery" and system1.hints is not None),
         precompiled_context=_has_precompiled(precompiled, kind=kind, supplied=supplied, has_claims=bool(claims)),
         one_shot=one_shot, operator=operator, repository_rules=attempt.repository_rules)
