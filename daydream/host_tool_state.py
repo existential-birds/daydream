@@ -128,17 +128,6 @@ def arguments_key(arguments: object, *, max_bytes: int) -> str:
     return encoded
 
 
-def consecutive_rejection_fatal(limit: int, rejection_error: HostToolRejected) -> HostToolFatal:
-    """Fail closed after *limit* consecutive rejected mutating submissions."""
-    fatal = HostToolFatal(
-        f"{limit} consecutive submissions were rejected; ending attempt with incomplete evidence. "
-        f"Rejected submission: {rejection_error}",
-        code="evidence_incomplete", preacceptance=True,
-    )
-    fatal.__cause__ = rejection_error
-    return fatal
-
-
 def bounded_json_result(value: object, extra: JsonObject, *, max_bytes: int) -> JsonObject | None:
     """Canonicalize and size-bound a callback result dict, or return ``None`` if invalid/oversized."""
     if not isinstance(value, dict):

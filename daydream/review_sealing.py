@@ -77,9 +77,9 @@ def _unrecovered_phases_for_entry(
 
 def _unrecovered_phase_stops(
     review: Review, *, discovery_complete: bool, cross_accepted: bool, challenge_complete: bool,
-) -> tuple[dict[str, list[StopRecord]], list[StopRecord]]:
+) -> tuple[dict[str, list[StopRecord]], list[crm.AttemptRecord | crm.HostStop]]:
     by_phase: dict[str, list[StopRecord]] = {"discovery": [], "cross_assignment": [], "challenge": []}
-    ordered: list[StopRecord] = []
+    ordered: list[crm.AttemptRecord | crm.HostStop] = []
     for entry in review.log:
         if entry.stop is None:
             continue
@@ -89,7 +89,7 @@ def _unrecovered_phase_stops(
         if phases:
             for phase in phases:
                 by_phase[phase].append(entry.stop)
-            ordered.append(entry.stop)
+            ordered.append(entry)
     return by_phase, ordered
 
 
@@ -100,12 +100,13 @@ def _outcome(*, complete: bool, stops: list[StopRecord]) -> PhaseOutcome:
 
 
 def _phases(
-    review: Review, *, decomposed: bool, global_stops: list[StopRecord],
-) -> tuple[dict[str, PhaseOutcome], list[StopRecord]]:
+    review: Review, *, decomposed: bool, global_stops: list[crm.HostStop],
+) -> tuple[dict[str, PhaseOutcome], list[crm.AttemptRecord | crm.HostStop]]:
     if not review.targets:
         return {"no_diff": PhaseOutcome(status="complete", noop=True)}, []
     covered = review.unfinished_target_count() == 0
-    discovery_complete = covered and not unrecovered_discovery_attempt(review)
+    investigated = review.investigated() or all(d.status in crm.HOST_STATUSES for d in review.decisions.values())
+    discovery_complete = covered and investigated and not unrecovered_discovery_attempt(review)
     cross_needed = decomposed and review.cross_noop is None
     cross_accepted = not cross_needed or any(
         isinstance(e, crm.AttemptRecord) and e.kind == "cross_assignment" and e.accepted and e.stop is None
@@ -116,22 +117,23 @@ def _phases(
     by_phase, ordered = _unrecovered_phase_stops(
         review, discovery_complete=discovery_complete, cross_accepted=cross_accepted,
         challenge_complete=challenge_own_complete)
+    global_stop_records = [entry.stop for entry in global_stops]
     phases = {
         "discovery": _outcome(complete=discovery_complete and not global_stops,
-                              stops=[*by_phase["discovery"], *global_stops]),
+                              stops=[*by_phase["discovery"], *global_stop_records]),
         "cross_assignment": (
             _outcome(complete=cross_accepted and not global_stops,
-                     stops=[*by_phase["cross_assignment"], *global_stops])
+                     stops=[*by_phase["cross_assignment"], *global_stop_records])
             if cross_needed else PhaseOutcome(status="complete", noop=True)),
     }
     upstream = [stop for name, outcome in phases.items() if outcome.status != "complete" for stop in by_phase[name]]
     phases["challenge"] = _outcome(
         complete=all(o.status == "complete" for o in phases.values()) and challenge_own_complete and not global_stops,
-        stops=[*by_phase["challenge"], *upstream, *global_stops])
+        stops=[*by_phase["challenge"], *upstream, *global_stop_records])
     return phases, ordered
 
 
-def _close(review: Review) -> list[StopRecord]:
+def _close(review: Review) -> list[crm.HostStop]:
     """Close every attempt's authority for good, record undecided targets, and return the run-wide stops."""
     if review.sealed:
         raise ValueError("Review is already sealed")
@@ -141,65 +143,57 @@ def _close(review: Review) -> list[StopRecord]:
     review.sealed = True
     for target_id in review.undecided():
         review.decisions[target_id] = crm.NotReviewedDecision(reason=UNDECIDED_REASON)
-    global_stops = [entry.stop for entry in review.log if isinstance(entry, crm.HostStop) and entry.kind not in
-                    {"discovery", "follow_up", "cross_assignment", "challenge"}]
-    if review.targets and not review.investigated() and not global_stops and any(
-            d.status not in crm.HOST_STATUSES for d in review.decisions.values()):
-        global_stops.append(StopRecord(code=ReasonCode.EVIDENCE_INCOMPLETE, owner="investigation"))
-    return global_stops
-
-
-def _is_unsupported_policy(stop: StopRecord) -> bool:
-    return stop.error is not None and stop.error.get("type") == "UnsupportedHostedPolicy"
+    return [entry for entry in review.log if isinstance(entry, crm.HostStop) and entry.kind not in
+            {"discovery", "follow_up", "cross_assignment", "challenge"}]
 
 
 def _cancelled_cause(
-    review: Review, global_stops: list[StopRecord], unrecovered_phase_stops: list[StopRecord],
+    review: Review, global_stops: list[crm.HostStop],
+    unrecovered_phase_entries: list[crm.AttemptRecord | crm.HostStop],
 ) -> StopRecord | None:
     host = [e.stop for e in review.log if isinstance(e, crm.HostStop) and e.stop.code == ReasonCode.INTERRUPTION]
     if host:
         return host[-1]
-    if unsupported := [s for s in (*global_stops, *unrecovered_phase_stops) if _is_unsupported_policy(s)]:
+    if unsupported := [e.stop for e in (*global_stops, *unrecovered_phase_entries)
+                       if e.stop is not None and e.stop.error is not None
+                       and e.stop.error.get("type") == "UnsupportedHostedPolicy"]:
         return unsupported[-1]
     attempt = [e.stop for e in review.log if isinstance(e, crm.AttemptRecord)
                and e.stop is not None and e.stop.code == ReasonCode.INTERRUPTION]
     return attempt[-1] if attempt else None
 
 
-def _global_cause(review: Review, global_stops: list[StopRecord], *, cleanup: bool) -> StopRecord | None:
-    recorded_ids = {id(e.stop) for e in review.log if isinstance(e, crm.HostStop)}
-    cleanup_ids = {id(e.stop) for e in review.log if isinstance(e, crm.HostStop) and e.kind == "cleanup"}
-    matched = [s for s in global_stops
-               if id(s) in recorded_ids and (id(s) in cleanup_ids or s.owner == "cleanup") is cleanup]
+def _global_cause(global_stops: list[crm.HostStop], *, cleanup: bool) -> StopRecord | None:
+    matched = [e for e in global_stops if (e.kind == "cleanup" or e.stop.owner == "cleanup") is cleanup]
     if cleanup or not matched:
-        return matched[-1] if matched else None
-    integrity_ids = {id(e.stop) for e in review.log if isinstance(e, crm.HostStop) and e.kind == "source_integrity"}
-    integrity = [s for s in matched if id(s) in integrity_ids or s.owner == "source_integrity"]
-    return integrity[-1] if integrity else matched[-1]
+        return matched[-1].stop if matched else None
+    integrity = [e for e in matched if e.kind == "source_integrity" or e.stop.owner == "source_integrity"]
+    return integrity[-1].stop if integrity else matched[-1].stop
 
 
-def _phase_cause(review: Review, unrecovered_phase_stops: list[StopRecord]) -> StopRecord:
-    if budget := [s for s in unrecovered_phase_stops if s.code in BUDGET_REASON_CODES]:
-        host_ids = {id(e.stop) for e in review.log if isinstance(e, crm.HostStop)}
-        attempt_budget = [s for s in budget if id(s) not in host_ids]
-        return attempt_budget[-1] if attempt_budget else budget[-1]
-    return unrecovered_phase_stops[-1]
+def _phase_cause(unrecovered_phase_entries: list[crm.AttemptRecord | crm.HostStop]) -> StopRecord:
+    entries = [(e, s) for e in unrecovered_phase_entries if (s := e.stop) is not None]
+    if budget := [(e, s) for e, s in entries if s.code in BUDGET_REASON_CODES]:
+        attempt_budget = [s for e, s in budget if isinstance(e, crm.AttemptRecord)]
+        return attempt_budget[-1] if attempt_budget else budget[-1][1]
+    return entries[-1][1]
 
 
 def _select_cause(
-    review: Review, pipeline: Pipeline, global_stops: list[StopRecord], unrecovered_phase_stops: list[StopRecord],
+    review: Review, pipeline: Pipeline, global_stops: list[crm.HostStop],
+    unrecovered_phase_entries: list[crm.AttemptRecord | crm.HostStop],
 ) -> StopRecord | None:
     if pipeline == "completed":
         return None
     if pipeline == "cancelled" and (
-        interrupt := _cancelled_cause(review, global_stops, unrecovered_phase_stops)
+        interrupt := _cancelled_cause(review, global_stops, unrecovered_phase_entries)
     ) is not None:
         return interrupt
-    if global_cause := _global_cause(review, global_stops, cleanup=False):
+    if global_cause := _global_cause(global_stops, cleanup=False):
         return global_cause
-    if unrecovered_phase_stops:
-        return _phase_cause(review, unrecovered_phase_stops)
-    return _global_cause(review, global_stops, cleanup=True)
+    if unrecovered_phase_entries:
+        return _phase_cause(unrecovered_phase_entries)
+    return _global_cause(global_stops, cleanup=True)
 
 
 def seal(review: Review, settings: crm.Settings, *, projection_valid: bool, requested: frozenset[str],
@@ -207,14 +201,14 @@ def seal(review: Review, settings: crm.Settings, *, projection_valid: bool, requ
     """Called after native contexts and host callbacks have quiesced; current evidence decides completion."""
     global_stops = _close(review)
     policy = settings.get("assignment_policy")
-    phases, unrecovered_stops = _phases(
+    phases, unrecovered_entries = _phases(
         review, decomposed=isinstance(policy, dict) and policy.get("decomposed") is True,
         global_stops=global_stops)
     stops = [entry.stop for entry in review.log if entry.stop is not None]
     pipeline: Pipeline = ("cancelled" if any(stop.code == ReasonCode.INTERRUPTION for stop in stops)
                           else "failed" if global_stops or any(o.status != "complete" for o in phases.values())
                           else "completed")
-    cause = _select_cause(review, pipeline, global_stops, unrecovered_stops)
+    cause = _select_cause(review, pipeline, global_stops, unrecovered_entries)
     terminal = _terminal(review, phases, pipeline, global_stops=global_stops,
                          projection_valid=projection_valid, cause=cause)
     confidence, risk, summary = _enrichments(review, terminal, requested)
@@ -228,14 +222,14 @@ def seal(review: Review, settings: crm.Settings, *, projection_valid: bool, requ
 
 
 def _terminal(review: Review, phases: dict[str, PhaseOutcome], pipeline: Pipeline, *,
-              global_stops: list[StopRecord], projection_valid: bool, cause: StopRecord | None) -> TerminalResult:
+              global_stops: list[crm.HostStop], projection_valid: bool, cause: StopRecord | None) -> TerminalResult:
     """Aggregate state and reasons; failed when the projection is invalid or no validated evidence was retained."""
     decisions = review.decisions.values()
     usable = (not review.targets or bool(review.claims)
               or any(d.status == "reviewed" for d in decisions)
               or all(d.status in crm.HOST_STATUSES for d in decisions))
     reasons = {reason for outcome in phases.values() for reason in outcome.reason_codes}
-    reasons |= {ReasonCode(stop.code) for stop in global_stops}
+    reasons |= {ReasonCode(entry.stop.code) for entry in global_stops}
     reasons |= {code for code, hit in ((ReasonCode.MALFORMED_ARTIFACT, not projection_valid),
                                        (ReasonCode.INTERRUPTION, pipeline == "cancelled"),
                                        (ReasonCode.COVERAGE_UNKNOWN, not usable)) if hit}
