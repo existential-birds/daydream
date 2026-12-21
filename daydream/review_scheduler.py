@@ -85,6 +85,8 @@ class Schedule:
             async with slot, maybe_fork(recorder, f"committed-{attempt_id}"):
                 if on_enter is not None:
                     on_enter()
+                if dispatch.ready is not None:
+                    await dispatch.ready.wait()
                 if not await self._try_one_shot(self.review.attempts[attempt_id], dispatch):
                     await self._dispatch_multi(attempt_id, dispatch)
         except asyncio.CancelledError:
@@ -138,15 +140,17 @@ class Schedule:
             await self._local(local_ids, recorder)
             await self._dispatch_cross(ordered_batches)
             return
-        # Nothing is finished, so the gate only adds focus; awaited first, it cannot let discovery fill the capacity
-        # before cross_assignment reserves its own. That work holds no targets (HOSTED_PI_SINGLE_BATCH_TOOLS).
-        await self.system1.cross_gate(self.review, ordered_batches, b.investigation, self.settings)
-        cross_ids = self._plan_concurrent_cross(limit)
-        # Local work is limited to I - X from the start, so the X calls carved here are cross_assignment's alone.
+        focused, cross_ids = anyio.Event(), self._plan_concurrent_cross(limit)
+
+        async def focus() -> None:  # Nothing is finished, so the gate only adds focus to the cross_assignment prompts.
+            await self.system1.cross_gate(self.review, ordered_batches, b.investigation, self.settings)
+            focused.set()
+        # Local work is limited to I - X from the start, so the X calls carved here are cross_assignment's alone. It
+        # holds no targets (HOSTED_PI_SINGLE_BATCH_TOOLS), reserves its slots first and awaits the focus inside them.
         budget = b.investigation.carve("committed:cross_assignment", limit=b.cross_calls)
         await streaming.run_concurrently(
-            lambda: self._round(cross_ids, recorder, budget, b.cross_reserves, concurrent=True),
-            lambda: self._local(local_ids, recorder))
+            lambda: self._round(cross_ids, recorder, budget, b.cross_reserves, ready=focused),
+            lambda: self._local(local_ids, recorder), focus)
         await self._run_recovery(recorder)
 
     def _recovery_groups(self) -> list[tuple[list[str], bool]]:
@@ -297,16 +301,17 @@ class Schedule:
             raise unsupported[0]
 
     async def _round(self, attempt_ids: list[str], recorder: EvidenceRecorder | None, parent: BudgetLedger,
-                     reserves: Reserves, *, supplies: Sequence[bool] | None = None, concurrent: bool = False) -> None:
+                     reserves: Reserves, *, supplies: Sequence[bool] | None = None,
+                     ready: anyio.Event | None = None) -> None:
         kind = self.review.attempts[attempt_ids[0]].kind
         backend = (self.backends.get(kind, self.backends["discovery"])
                    if kind in {"challenge", "cross_assignment"} else self.backends["discovery"])
         flags = list(supplies) if supplies is not None else [True] * len(attempt_ids)
-        if len(attempt_ids) == 1 and not concurrent:  # alone, it needs no evidence fork or carved share
+        if len(attempt_ids) == 1 and ready is None:  # alone, it needs no evidence fork or carved share
             slot = self._gate.priority_slot(backend, priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY))
             await self._slot_dispatch(slot, attempt_ids[0], DispatchSpec(parent, reserves, supply=flags[0]))
             return
-        dispatches = [replace(spec, supply=flag) for spec, flag in zip(cap.plan_round(
+        dispatches = [replace(spec, supply=flag, ready=ready) for spec, flag in zip(cap.plan_round(
             attempt_ids, kind, self._gate.limit(backend), recorder, parent, reserves), flags, strict=True)]
         try:
             await self._run_batch(attempt_ids, dispatches, kind, backend, recorder)

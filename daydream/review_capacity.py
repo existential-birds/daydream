@@ -90,6 +90,7 @@ class DispatchSpec:
     budget: BudgetLedger | None = None
     assignment_id: str | None = None
     supply: bool = True
+    ready: anyio.Event | None = None  # set once the attempt may dispatch from the slot it already holds
 
 
 @dataclass(frozen=True)

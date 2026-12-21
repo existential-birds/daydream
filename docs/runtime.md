@@ -685,7 +685,8 @@ allowance is spent, the remaining follow-ups are refused with a host stop. On sp
 [`review_streaming.py`](../daydream/review_streaming.py) pre-inlines deterministic cross-batch
 boundary excerpts (`coupled_batch_pairs`) and `cross_assignment` runs beside local discovery from
 the start, on its protected `X` calls and holding no targets. It reserves its capacity before
-discovery fills the gate. One attempt covers the change for every four planned batches, up to half
+discovery fills the gate and waits in its slots for the System 1 cross-gate's focus, which is
+computed while local discovery runs. One attempt covers the change for every four planned batches, up to half
 the backend's concurrency while each keeps `2 * MIN_WORK_CALLS`; they share `X` evenly and one
 framing token. With more than one, `work.cross_scope` gives each its share of the changed files
 and it receives only the focused pairs touching that share: it searches for spanning defects that

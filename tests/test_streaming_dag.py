@@ -170,16 +170,18 @@ async def test_streaming_micro_challenges(tmp_path: Path, monkeypatch: pytest.Mo
 async def test_concurrent_cross_takes_capacity_first_with_scoped_shares(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Scoped cross_assignment shares take their capacity before discovery and divide the changed files."""
+    """Scoped cross_assignment shares take their capacity before discovery, which runs while System 1 computes
+    their focus, and divide the changed files."""
     imps = [f"from c{i - 1} import fn_{i - 1}\n" if i else "" for i in range(36)]
     base = {f"c{i}.py": f"{imps[i]}def fn_{i}(x: int) -> int:\n    return x + 1\n" for i in range(36)}
     feat = {f"c{i}.py": f"{imps[i]}def fn_{i}(x: int) -> int:\n    return x / 0\n" for i in range(36)}
     seed_feature_branch(repo := tmp_path / "concurrent_cross", base=base, feature=feat)
-    cross_entered, cross_first = anyio.Event(), list[bool]()
+    disc_entered, cross_entered, cross_first, during_gate = anyio.Event(), anyio.Event(), list[bool](), list[bool]()
 
     async def disc_hook(_b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
         # Nine batches on a gate of four (two cross_assignment shares, not the three that one per four batches
         # would plan): no local attempt can finish unless cross_assignment got its slots first.
+        disc_entered.set()
         with anyio.move_on_after(5.0):
             await cross_entered.wait()
         cross_first.append(cross_entered.is_set())
@@ -189,26 +191,27 @@ async def test_concurrent_cross_takes_capacity_first_with_scoped_shares(
         cross_entered.set()
         return val
 
-    async def yielding_gate(*_a: object, **_kw: object) -> bool:
-        for _ in range(100):  # A System 1 round trip yields long enough for any started discovery to take slots.
-            await anyio.lowlevel.checkpoint()
+    async def gate(*_a: object, **_kw: object) -> bool:
+        with anyio.move_on_after(5.0):  # Local discovery starts during the gate; cross_assignment waits for it.
+            await disc_entered.wait()
+        during_gate.append(disc_entered.is_set() and not cross_entered.is_set())
         return False
 
     reviewer = Reviewer(hooks={"discovery": disc_hook, "cross_assignment": cross_hook})
     install(monkeypatch, reviewer)
     monkeypatch.setattr("daydream.review_scheduler.FANOUT_CEILING", 4)
-    monkeypatch.setattr(System1Hooks, "cross_gate", yielding_gate)
+    monkeypatch.setattr(System1Hooks, "cross_gate", gate)
     value = sealed_of(await run_committed_review(request_for(repo, profile=_profile())))
     cross = [(c, assignment_of(c["prompt"])["work"]) for c in reviewer.calls if c["kind"] == "cross_assignment"]
     scopes = [work["cross_scope"] for _, work in cross]
     paired = [(c, work, work["advisory_hints"]["coupled_batch_pairs"]) for c, work in cross]
-    assert (value["terminal_result"]["analysis_state"], all(cross_first),
+    assert (value["terminal_result"]["analysis_state"], all(cross_first), during_gate,
             [work["targets"]["ids"] for _, work in cross], sorted(file for scope in scopes for file in scope),
             sorted(tuple(e) for _, _, pairs in paired for p in pairs for e in p["import_edges"]),
             all("Focused cross-batch pair excerpt" in c["prompt"] and all(
                 {*p["files_a"], *p["files_b"]} & set(work["cross_scope"]) for p in pairs)
                 for c, work, pairs in paired if pairs)) == (
-        "complete", True, [[], []], sorted(base),  # the pair that straddles both shares goes to each
+        "complete", True, [True], [[], []], sorted(base),  # the pair that straddles both shares goes to each
         [("c12.py", "c11.py"), ("c16.py", "c15.py"), ("c20.py", "c19.py"), ("c20.py", "c19.py"), ("c24.py", "c23.py")],
         True)
 
