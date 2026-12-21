@@ -285,7 +285,7 @@ def _payload(artifact: object) -> bytes:
     return (json.dumps(artifact, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def _worst_case_terminal_result(run_id: str, subject: AnalyzedSubject, target_count: int) -> JsonObject:
+def _worst_case_terminal_result(run_id: str, subject: AnalyzedSubject) -> JsonObject:
     all_reasons = sorted(ReasonCode)
     phases = {name: PhaseOutcome(status="incomplete", reason_codes=list(all_reasons), noop=False)
               for name in ("discovery", "cross_assignment", "challenge")}
@@ -298,27 +298,25 @@ def _worst_case_terminal_result(run_id: str, subject: AnalyzedSubject, target_co
         "expired_stage": "preterminal_stream", "returncode": -2147483648, "stdout_eof": False,
         "lines": 999_999_999_999, "elapsed_s": 1.2345678901234567e+100, "retry_suppressed": "possibly_accepted",
     })
-    count = max(target_count, 999_999_999)
     return TerminalResult(
         run_id=run_id, analyzed_revision=subject, analysis_state="incomplete", pipeline_state="cancelled",
         reason_codes=list(all_reasons), projection_valid=False, cause=cause, phases=phases,
-        targets=dict.fromkeys(("reviewed", "not_reviewed", *HOST_STATUSES), count),
+        targets=dict.fromkeys(("reviewed", "not_reviewed", *HOST_STATUSES), 999_999_999),
     ).model_dump(mode="json")
 
 
 def committed_export_envelope_bytes(
     run_id: str, subject: AnalyzedSubject, *, immutable_input: JsonObject | None = None,
-    include_rule_id: bool = False, target_count: int = 0, terminal_result: JsonObject | None = None,
+    include_rule_id: bool = False,
 ) -> int:
-    """UTF-8 size for immutable envelopes, or worst-case bound when ``immutable_input``/``terminal_result`` vary."""
+    """Worst-case UTF-8 byte size of the ``findings.json`` envelope."""
     version = _artifact_version(immutable=immutable_input is not None, has_rules=include_rule_id)
     prov = validate_immutable_input(immutable_input)["provenance"] if immutable_input is not None else None
     repo, pr_number, head_sha = ((prov["repository"], prov["pr_number"], prov["head_sha"]) if prov is not None else
                                  ("o" * 127 + "/" + "r" * 128, 999_999_999, subject.head_sha))
     return len(_payload({
         "schema_version": version, "repo": repo, "pr_number": pr_number, "head_sha": head_sha,
-        "terminal_result": (_worst_case_terminal_result(run_id, subject, target_count)
-                            if terminal_result is None else terminal_result),
+        "terminal_result": _worst_case_terminal_result(run_id, subject),
         "run_info": f"Committed review {run_id}" if prov is not None else "r" * 2048,
         "review_warnings": ([] if prov is not None else [
             f"{n}: {', '.join(sorted(ReasonCode))}" for n in ("challenge", "cross_assignment", "discovery")]),
@@ -326,16 +324,13 @@ def committed_export_envelope_bytes(
     }))
 
 
-def committed_finding_export_bytes(
-    claim: Claim, *, include_rule_id: bool = False, placement: FindingPlacement | None = None,
-) -> int:
-    """Exact 4-space-indented UTF-8 bytes of one claim's ``findings.json`` entry (worst-case inline when unplaced)."""
-    if placement is None:
-        if (finding := ReviewFinding.from_item(committed_finding_item(claim))) is None:
-            return 0
-        posted = 99_999_999 if finding.line != 99_999_999 else 100_000_000
-        placement = InlineComment(finding=finding, posted_line=posted)
-    dumped = json.dumps(placement_entry(placement, include_rule_id=include_rule_id), indent=2, ensure_ascii=False)
+def committed_finding_export_bytes(claim: Claim, *, include_rule_id: bool = False) -> int:
+    """Worst-case 4-space-indented UTF-8 bytes of one claim's ``findings.json`` entry."""
+    if (finding := ReviewFinding.from_item(committed_finding_item(claim))) is None:
+        return 0
+    posted = 99_999_999 if finding.line != 99_999_999 else 100_000_000
+    dumped = json.dumps(placement_entry(InlineComment(finding=finding, posted_line=posted),
+                                        include_rule_id=include_rule_id), indent=2, ensure_ascii=False)
     return len(("    " + dumped.replace("\n", "\n    ")).encode("utf-8"))
 
 

@@ -779,23 +779,16 @@ def _exercise_non_last_read_and_reset(binding: HostToolBinding) -> None:
             binding.capacity()["consecutive_submission_rejections"]) == (0, 0, 0)
 
 
-async def _assert_three_rejections_then_accept(*, protected_last: bool) -> None:
-    installed: list[Json] = []
-
+def _rejection_binding(installed: list[Json], *, protected_last: bool) -> HostToolBinding:
     def admit_batch(value: Json) -> Json:
         if value.get("verdict") == "bad":
             raise HostToolRejected("bad batch")
         return {"ok": True}
 
-    def accept(value: Json) -> Json:
-        if value == _INVALID:
-            raise HostToolRejected("bad final")
-        installed.append(value)
-        return value
-
     binding = HostToolBinding(
-        budget=BudgetLedger("reset", deadline=110.0, limit=1 if protected_last else 20),
-        accept=accept, protected_submission=protected_last,
+        budget=BudgetLedger("rej", deadline=110.0, limit=1 if protected_last else 20),
+        accept=_acceptor(installed, reject=lambda v: "bad final" if v == _INVALID else None),
+        protected_submission=protected_last,
         host_tools={
             "review_admit": HostTool(_SCHEMA, admit_batch, mutating=True),
             "review_source": HostTool(
@@ -806,6 +799,12 @@ async def _assert_three_rejections_then_accept(*, protected_last: bool) -> None:
         },
     )
     binding.configure_schema(_SCHEMA)
+    return binding
+
+
+async def _assert_three_rejections_then_accept(*, protected_last: bool) -> None:
+    installed: list[Json] = []
+    binding = _rejection_binding(installed, protected_last=protected_last)
     async with binding.attempt(HostToolEndpoint):
         if not protected_last:
             _exercise_non_last_read_and_reset(binding)
@@ -825,14 +824,7 @@ async def test_consecutive_submission_rejection_limit_bounds_retries_and_resets_
     assert policy.CONSECUTIVE_SUBMISSION_REJECTION_LIMIT == 4
     protected_last = mode == "protected-last"
     await _assert_three_rejections_then_accept(protected_last=protected_last)
-    fail_binding = HostToolBinding(
-        budget=BudgetLedger("fail", deadline=110.0, limit=1 if protected_last else 20),
-        accept=lambda _v: (_ for _ in ()).throw(HostToolRejected("bad final")),
-        protected_submission=protected_last,
-        host_tools={"review_admit": HostTool(
-            _SCHEMA, lambda _v: (_ for _ in ()).throw(HostToolRejected("bad batch")), mutating=True)},
-    )
-    fail_binding.configure_schema(_SCHEMA)
+    fail_binding = _rejection_binding([], protected_last=protected_last)
     async with fail_binding.attempt(HostToolEndpoint):
         if not protected_last:
             fail_binding.admit("ra-0", "review_admit", None)
@@ -848,8 +840,9 @@ async def test_consecutive_submission_rejection_limit_bounds_retries_and_resets_
         assert (fatal.value.code, fatal.value.preacceptance, reason_for_exception(fatal.value),
                 fail_binding.authority_open, fail_binding.possibly_accepted) == (
             "evidence_incomplete", True, ReasonCode.EVIDENCE_INCOMPLETE, False, False)
-    malformed = HostToolBinding(budget=BudgetLedger("malformed", deadline=110.0, limit=10), accept=lambda v: v)
-    malformed.configure_schema(_SCHEMA)
+    if protected_last:
+        return
+    malformed = _rejection_binding([], protected_last=False)
     async with malformed.attempt(HostToolEndpoint):
         for idx in range(3):
             with pytest.raises(HostToolRejected):

@@ -441,7 +441,7 @@ async def test_active_claims_export_capacity_allows_verdicts_and_reclaims_reject
 
     # Measure exact envelope + one claim, then set CLAIMS_MAX_BYTES to fit exactly two such claims.
     env_bytes = committed_export_envelope_bytes(
-        review.run_id, review.subject, immutable_input=None, include_rule_id=False, target_count=len(review.targets))
+        review.run_id, review.subject, immutable_input=None, include_rule_id=False)
     async with _attempt(review, "cross_assignment") as binding:
         accepted = _submit(binding, {"targets": [], "claims": [_claim(review, claim="First active " + "a" * 300)]})
     u1 = accepted["admitted"]["claims"][0]["uid"]
