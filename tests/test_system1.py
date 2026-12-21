@@ -908,9 +908,11 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
     bodies = {"a.py": "import b\n", "b.py": "x = 1\n", "pkg/mod.py": "from .util import helper\n",
               "pkg/util.py": "def helper(): pass\n", "notes.txt": "no grammar\n", "a.ts": 'import { b } from "./b"\n',
               "b.ts": "export const b = 1;\n", "a.go": 'package a\nimport "b"\n', "b.go": "package b\n",
+              "ui/kit/c.tsx": 'import { b } from "../../b.js"\nimport { a } from "../../a.ts"\nimport "../../../x"\n',
               "a.rs": "use b::c;\n", "b.rs": "pub fn c() {}\n"}
     _write(tmp_path, bodies)
-    edges = {"a.py": {"b.py"}, "pkg/mod.py": {"pkg/util.py"}, "a.ts": {"b.ts"}, "a.go": {"b.go"}, "a.rs": {"b.rs"}}
+    edges = {"a.py": {"b.py"}, "pkg/mod.py": {"pkg/util.py"}, "a.ts": {"b.ts"}, "ui/kit/c.tsx": {"a.ts", "b.ts"},
+             "a.go": {"b.go"}, "a.rs": {"b.rs"}}
     assert build_import_graph_with_status(list(bodies), tmp_path) == (
         {name: edges.get(name, set()) for name in bodies}, False)
     assert build_import_graph_with_status([name for name in bodies if name != "notes.txt"], tmp_path)[1] is True

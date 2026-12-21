@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every prior decision was rejected with `graph_incomplete`. Such a file is now a neighbor
   of every target: nothing is reused once it changes or carries an open claim, and it is
   never reused itself. The `graph_incomplete` rejection reason is removed.
+- The import graph now resolves TypeScript imports that name an extension (`./x.js`, `./x.ts`)
+  and imports that climb more than one directory (`../../x`). Before, neither produced an edge,
+  so batching missed the coupling and a reused prior decision could survive a change to a file
+  its target imports.
 
 ## [0.59.0] - 2026-12-21
 
