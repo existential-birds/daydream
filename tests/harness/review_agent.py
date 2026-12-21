@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
-from daydream import review_enrichments, review_scheduler
+from daydream import review_attempt_dispatch, review_enrichments
 from daydream.host_tools import HostToolBinding, HostToolEndpoint
 from tests.harness.backend import scripted_agent
 from tests.harness.stub_backend import judge_answer, judge_packet
@@ -92,5 +92,5 @@ class Reviewer:
 
 def install(monkeypatch: pytest.MonkeyPatch, reviewer: Reviewer) -> None:
     fake = scripted_agent(reviewer)
-    monkeypatch.setattr(review_scheduler, "agent", fake)
+    monkeypatch.setattr(review_attempt_dispatch, "agent", fake)
     monkeypatch.setattr(review_enrichments, "agent", fake)

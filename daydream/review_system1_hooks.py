@@ -409,7 +409,8 @@ class System1Hooks:
         return self.challenge.plan_challenge_groups(available, allowances, sizes, max_bytes=max_bytes,
                                                     has_fast_backend=has_fast)
 
-    def route(self, attempt: Attempt, backends: Mapping[str, Backend]) -> tuple[str, Backend]:
+    def route(self, attempt: Attempt, backends: Mapping[str, Backend], *,
+              allow_fast: bool = True) -> tuple[str, Backend]:
         """Route to a dedicated cross-assignment or fast-tier backend when configured; else the default."""
         if attempt.kind == "challenge":
             base, fast = "challenge", self.challenge is not None and self.challenge.is_fast_challenge_group(
@@ -419,7 +420,7 @@ class System1Hooks:
         else:
             base, fast = "discovery", attempt.kind != "cross_assignment" and self.hints is not None and (
                 self.hints.is_fast_tier_group(attempt.targets))
-        route = f"{base}_fast" if fast and f"{base}_fast" in backends else base
+        route = f"{base}_fast" if allow_fast and fast and f"{base}_fast" in backends else base
         if self.routed:
             self.routes[attempt.attempt_id] = route
         return route, backends[route]
