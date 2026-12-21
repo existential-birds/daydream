@@ -2,6 +2,6 @@
 
 B rationale
 
-<sub>🧙 Posted by [daydream v0.57.0](https://github.com/existential-birds/daydream)</sub>
+<sub>🧙 Posted by [daydream v0.58.0](https://github.com/existential-birds/daydream)</sub>
 
 <!-- daydream-finding: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->

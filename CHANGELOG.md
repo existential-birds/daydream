@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.58.0] - 2026-12-21
+
 ### Added
 
 - `ReviewSummary` schema version `2` (`review-summary.json`): phase `reasoning_tokens` and `cache_write_tokens`, target skip counts (`host_binary`, `host_non_behavioral`, `host_cached_unchanged`, `system1_skipped`) and `duplicate` claim counts, and a bounded, sanitized `runtime_telemetry` section with whole-review token totals and `cost_source` (`reported`/`estimated`/`mixed`/`none`), total and per-phase timing, cumulative retry backoff, observed streaming `ttft_ns` median/max, compaction count, one-shot escalation counts by bounded reason, a System 1 call/error/latency/triage summary, and redacted enrichment/System 1 warning codes. `System1Client` emits bounded `system1_call` evidence and `daydream.system1.call` span events; enrichment and System 1 failures emit `diagnostic_warning` events and redact logged exception text ([#2181](https://github.com/existential-birds/daydream/issues/2181)).
@@ -4554,7 +4556,8 @@ Initial release of Daydream - an automated code review and fix loop using the Cl
 - `rich` - Terminal UI components
 - `pyfiglet` - ASCII art header generation
 
-[unreleased]: https://github.com/existential-birds/daydream/compare/v0.57.0...HEAD
+[unreleased]: https://github.com/existential-birds/daydream/compare/v0.58.0...HEAD
+[0.58.0]: https://github.com/existential-birds/daydream/compare/v0.57.0...v0.58.0
 [0.57.0]: https://github.com/existential-birds/daydream/compare/v0.56.0...v0.57.0
 [0.56.0]: https://github.com/existential-birds/daydream/compare/v0.55.2...v0.56.0
 [0.55.2]: https://github.com/existential-birds/daydream/compare/v0.55.1...v0.55.2
