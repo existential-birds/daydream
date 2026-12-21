@@ -60,7 +60,7 @@ def exhausted_code(ledger: BudgetLedger, *, limit: int | None = None) -> ReasonC
     """Return wall or tool-budget exhaustion when *ledger* (capped by *limit*) cannot fund another attempt."""
     remaining = ledger.remaining_tool_calls
     avail = limit if remaining is None else remaining if limit is None else min(remaining, limit)
-    return ledger.refusal_code(avail=avail, start_floor=ledger.start_floor)
+    return ledger.refusal_code(avail=avail, start_floor=max(1, ledger.start_floor))
 
 
 def stop_if_exhausted(budget: BudgetLedger, *, error: BaseException | None = None) -> StopRecord | None:

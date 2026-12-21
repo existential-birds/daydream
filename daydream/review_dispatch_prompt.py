@@ -54,7 +54,7 @@ def cross_exhausted(review: Review, inv: BudgetLedger, *, overlap: bool) -> bool
     """Refuse fallback cross assignment and return True when *inv* cannot fund cross work."""
     if (code := exhausted_code(inv)) is None:
         return False
-    if not overlap:
+    if not overlap and inv.stopped is None:
         record_stop(stop := inv.stop(code))
         review.host_stop("cross_assignment", stop)
     return True

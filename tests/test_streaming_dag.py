@@ -631,7 +631,7 @@ async def test_dispatch_cross_expired_ledger_refuses_without_planning(
             return False
         monkeypatch.setattr(rev_t, "plan", lambda *_a, **_kw: _raise(AssertionError("unexpected plan")))
         monkeypatch.setattr(s_t.system1, "cross_gate", _drain)
-        assert (await s_t._dispatch_cross([("x0.py",), ("x1.py",)], None, overlap=False), await s_t._dispatch_cross([("x0.py",), ("x1.py",)], None, overlap=False), g[0], [(e.kind, e.stop.code) for e in rev_t.log if isinstance(e, crm.HostStop)]) == (False, False, 1, [("cross_assignment", ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION)] * 2)  # noqa: E501,SLF001
+        assert (await s_t._dispatch_cross([("x0.py",), ("x1.py",)], None, overlap=False), await s_t._dispatch_cross([("x0.py",), ("x1.py",)], None, overlap=False), g[0], [(e.kind, e.stop.code) for e in rev_t.log if isinstance(e, crm.HostStop)]) == (False, False, 1, [("cross_assignment", ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION)])  # noqa: E501,SLF001
     with _temp_review(tmp_path, "cross_ov", ["x0.py", "x1.py"]) as (rev_o, diff_o):
         s_o, res_ov = _make_schedule(rev_o, diff_o, [("x0.py",), ("x1.py",)]), list[bool]()
         s_o._gate, s_o.system1.cross = cap.CapacityGate(1), s1t.CrossAssignmentPlan()  # noqa: SLF001
@@ -1110,6 +1110,8 @@ async def test_post_setup_refusals_and_pre_agent_stop(tmp_path: Path, fake_clock
                 (review, "check", lambda: None, lambda: _os(cfg, review, review.plan("discovery", [("a.py",)])[0], b_tool_os), None)])  # noqa: E501
             hw, ht, it, bf, mo = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, ReasonCode.INTERRUPTION, ReasonCode.BACKEND_FAILURE, ReasonCode.MISSING_OUTPUT  # noqa: E501
             existing_stop = (b_stopped := _led()).stop(mo)
+            b_zero = BudgetLedger("committed:discovery", limit=1)
+            assert (telemetry.exhausted_code(b_zero), b_zero.charge(), telemetry.exhausted_code(b_zero)) == (None, True, ht)  # noqa: E501
             assert (sched._one_shot.get() is not None, out.escalate, b_open.stopped, out_hard.escalate, out_hard.stop and out_hard.stop.code, out_exp.escalate, out_exp.stop and out_exp.stop.code, out_exp.stop and out_exp.stop.error and out_exp.stop.error.get("type"), out_ret.escalate, out_ret.stop and out_ret.stop.code, out_tool.escalate, out_tool.stop and out_tool.stop.code, telemetry.pre_agent_stop_if(b_stopped, RuntimeError("x"), hard=True) is existing_stop) == (True, True, None, False, hw, False, hw, "RuntimeError", False, hw, False, ht, True)  # noqa: E501,SLF001
             extra_ids = await _assert_pre_and_entered_stops(sched, review, cfg, fake_clock, monkeypatch)
             recs, o = {e.attempt_id: e for e in review.log if isinstance(e, crm.AttemptRecord)}, "one_shot"
