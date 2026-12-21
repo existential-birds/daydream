@@ -870,3 +870,21 @@ async def test_budget_ledger_refusal_code(tmp_path: Path, fake_clock: FakeClock)
     outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.REVIEW, budget=ledger, host_tools=binding)
     stop = stop_of(outcome)
     assert (None if stop is None else stop.code, backend.call_count, binding.closed) == (WALL, 0, True)
+    deadline = fake_clock.monotonic_value + 100.0
+    root = BudgetLedger("committed", deadline=deadline, started=950.0)
+    equal_child = root.carve("child:eq", deadline=deadline)
+    tight_child = root.carve("child:tight", deadline=deadline - 10.0)
+    eq_wall = root.carve("child:eq_wall")
+    eq_wall.wall_s = deadline - fake_clock.monotonic_value
+    eq_wall.anchor()
+    tight_wall = root.carve("child:tight_wall")
+    tight_wall.wall_s = 10.0
+    tight_wall.anchor()
+    future_stop = BudgetLedger("future", deadline=fake_clock.monotonic_value + 50.0,
+                               started=fake_clock.monotonic_value + 10.0).stop(WALL)
+    fake_clock.advance(100.0)
+    eq_stop = equal_child.stop(WALL)
+    assert (equal_child.deadline_owner is root, tight_child.deadline_owner is tight_child,
+            eq_wall.deadline_owner is root, tight_wall.deadline_owner is tight_wall,
+            (future_stop.limit, future_stop.spent), (eq_stop.bound, eq_stop.limit, eq_stop.spent)) == (
+        True, True, True, True, (40.0, 0.0), ("committed", 160.0, 160.0))

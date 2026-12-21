@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `ScheduleBudgets.carve()` now gives every review phase (`investigation`, `local`, `challenge`) the single productive window deadline `D` (aliasing `local` to `investigation` when unsplit and removing the `3W/8` / `W/2` sub-deadlines and dead `challenge_s`, `cross_assignment_s`, `protected_challenge_s` reserve fields), `BudgetLedger._child()` and `anchor()` require `<` rather than `<=` to claim `deadline_owner`, and `BudgetLedger(..., started=started)` eliminates pre-carve clock-anchor drift with `spent` clamped at `0.0` (Part of [#2136](https://github.com/existential-birds/daydream/issues/2136)).
+
 ## [0.58.0] - 2026-12-21
 
 ### Added

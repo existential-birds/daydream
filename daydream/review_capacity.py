@@ -110,24 +110,20 @@ class ScheduleBudgets:
 
     @classmethod
     def carve(cls, *, started: float, deadline: float, tool_calls: int, batch_count: int) -> ScheduleBudgets:
-        ledger = BudgetLedger("committed", deadline=deadline, limit=tool_calls, start_floor=1)
+        ledger = BudgetLedger("committed", deadline=deadline, limit=tool_calls, start_floor=1, started=started)
         investigation_calls = tool_calls // 2
         cross_calls = max(MIN_WORK_CALLS, investigation_calls // 4)
         decompose = batch_count >= 2 and (investigation_calls - cross_calls >= MIN_WORK_CALLS * batch_count)
         span = deadline - started
-        cross_deadline, local_deadline = started + span / 2, started + span * (3 / 8 if decompose else 1 / 2)
-        investigation = ledger.carve("committed:investigation", limit=investigation_calls, deadline=cross_deadline)
-        local = investigation.carve("committed:local", deadline=local_deadline,
-                                    limit=investigation_calls - (cross_calls if decompose else 0))
-        challenge = ledger.carve("committed:challenge", limit=tool_calls - investigation_calls, deadline=deadline)
+        investigation = ledger.carve("committed:investigation", limit=investigation_calls)
+        local = (investigation.carve("committed:local", limit=investigation_calls - cross_calls)
+                 if decompose else investigation)
+        challenge = ledger.carve("committed:challenge", limit=tool_calls - investigation_calls)
         cross_reserves: Reserves = {"challenge_tool_calls": tool_calls - investigation_calls,
-                                    "challenge_s": round(deadline - cross_deadline, 3),
                                     "finalization_s": FINALIZATION_S}
-        local_reserves: Reserves = ({"cross_assignment_tool_calls": cross_calls,
-                                     "cross_assignment_s": round(cross_deadline - local_deadline, 3), **cross_reserves}
+        local_reserves: Reserves = ({"cross_assignment_tool_calls": cross_calls, **cross_reserves}
                                     if decompose else cross_reserves)
         limits = {"effective_investigation_s": span, "protected_finalization_s": FINALIZATION_S,
-                  "protected_challenge_s": deadline - cross_deadline,
                   "protected_challenge_tool_calls": tool_calls - investigation_calls}
         return cls(ledger=ledger, investigation=investigation, local=local, challenge=challenge, span=span,
                    cross_calls=cross_calls, decompose=decompose, cross_reserves=cross_reserves,

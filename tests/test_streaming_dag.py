@@ -590,15 +590,15 @@ async def test_dispatch_cross_expired_ledger_refuses_without_planning(
             return orig_plan(kind, groups)
 
         async def _advancing_gate(*_a: object, **_kw: object) -> bool:
-            fake_clock.advance(60.0)
+            fake_clock.advance(120.0)
             return False
 
         monkeypatch.setattr(rev, "plan", _spy_plan)
         monkeypatch.setattr(sched.system1, "cross_gate", _advancing_gate)
         await sched._dispatch_cross([("x0.py",), ("x1.py",)])  # noqa: SLF001
-        stops = [(e.kind, e.stop.code, e.stop.owner) for e in rev.log if isinstance(e, crm.HostStop)]
+        stops = [(e.kind, e.stop.code, e.stop.owner, e.stop.bound) for e in rev.log if isinstance(e, crm.HostStop)]
         assert (planned, stops) == (
-            [], [("cross_assignment", ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:investigation")])
+            [], [("cross_assignment", ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:investigation", "committed")])
 
 
 async def test_unsupported_cancel_and_solo_capacity_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
