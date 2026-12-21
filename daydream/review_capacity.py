@@ -19,7 +19,7 @@ from daydream.review_budget import BudgetLedger
 from daydream.review_oneshot import PreparedAcceleration, ReviewAcceleration
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from daydream.backends import Backend
@@ -143,22 +143,6 @@ def remaining_calls(ledger: BudgetLedger) -> int:
     return calls
 
 
-def uncommitted_calls(parent: BudgetLedger, active: Iterable[BudgetLedger]) -> int:
-    """Remaining calls on *parent* minus unspent own limits on unpooled *active* ledgers, following transfers."""
-    with parent.reserve.lock:
-        committed, seen = 0, {id(parent)}
-        for budget in active:
-            cur = budget
-            while cur.reserve.lock is parent.reserve.lock and cur.transferred_to is not None:
-                cur = cur.transferred_to
-            if cur.reserve.lock is not parent.reserve.lock:
-                raise ValueError("active ledger must belong to parent reserve tree")
-            if id(cur) not in seen and not cur.reserve.released and not cur.pooled:
-                seen.add(id(cur))
-                committed += max(0, (cur.limit or 0) - cur.charged)
-        return max(0, remaining_calls(parent) - committed)
-
-
 def _unverdicted_pending(review: Review, uid: str, rev: int) -> bool:
     claim = review.claims.get(uid)
     return (claim is not None and claim.revision == rev and claim.disposition == "unresolved"
@@ -205,10 +189,10 @@ def emit_review_plan(recorder: EvidenceRecorder | None, budgets: ScheduleBudgets
 
 def plan_round(attempt_ids: list[str], kind: str, concurrency_limit: int, recorder: EvidenceRecorder | None,
                parent: BudgetLedger, reserves: Reserves) -> list[DispatchSpec]:
-    """Allocate fixed challenge/cross-assignment shares or a pooled local budget and emit ``work_round``."""
+    """Allocate fixed cross-assignment shares or a pooled local budget and emit ``work_round``."""
     base_event: JsonObject = {"kind": kind, "attempt_ids": list(attempt_ids), "concurrency_limit": concurrency_limit,
                               "wall_remaining_s": round_seconds(parent.remaining_s())}
-    if kind in {"challenge", "cross_assignment"}:
+    if kind == "cross_assignment":
         allocations = split_calls(remaining_calls(parent), len(attempt_ids))
         emit_schedule_event(recorder, kind, "work_round", {**base_event, "allocations": list(allocations)})
         return [DispatchSpec(parent, reserves, allocation=alloc) for alloc in allocations]

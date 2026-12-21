@@ -700,29 +700,32 @@ dispatch (uid, revision, title, file, line, disposition, without their text) wit
 counting the rest; no tool returns more, and beside discovery the page starts empty. With one broad
 assignment the `cross_assignment` phase is a recorded host no-op.
 
-Streaming micro-challenges ([`review_streaming.py`](../daydream/review_streaming.py)) run
-concurrently with investigation on the shared `CapacityGate` (bounding active `StreamingChallengePump`
+Continuous challenge execution ([`review_streaming.py`](../daydream/review_streaming.py)) runs
+concurrently with investigation in one `TaskGroup` on the shared `CapacityGate` (bounding active
 workers to `gate.limit(backend)` so `Review.owners` and budgets are never pinned ahead of gate
-capacity, queuing up to that limit into `priority_slot` without waiting for free gate slots) and
-the isolated challenge reserve
-(`T' - I`): as soon as discovery admits unresolved revision-1 claims, the host dispatches
-fresh-context micro-challenges of 1–3 claims (bucketed by batch, keeping System 1 duplicate
-clusters together and sharing one round-1 framing token) while enforcing strict `uid@rev`
-ownership locking via `Review.owners` so no `(uid, rev)` is ever double-challenged. After
-discovery and `cross_assignment` settle, a final challenge pass handles any remaining, newly
-admitted, or revised claims on the full remaining review ledger (System 1 pre-challenge triage runs
-incrementally per round on newly arrived or revised unowned pending claims; re-dispatching only for
-new revisions, progress, or once after a failure; a claim whose challenge failed stays unresolved
-and unfinished, never a finding), followed by the fast confirmed-set deduplication pass
-(`host:dedup`). Each challenge's `work.other_pending` summarizes, in one page, the pending claims
-other challenges judge, so a restatement split across challenges can be marked `duplicate`. A round
-refused because the review's calls or time are spent is a host stop.
+capacity, queuing up to that limit into `priority_slot` without waiting for free gate slots):
+during investigation, the pool carves workers from the isolated challenge reserve (`T' - I`) via
+`BudgetLedger.carve_pool(minimum=2, limit=12)` at `SlotPriority.STREAM_CHALLENGE`, dispatching
+single-revision 1–3 claim micro-challenges (bucketed by batch, keeping System 1 duplicate clusters
+together, and sharing one framing token per claim revision) as soon as claims arrive, alongside
+inline revisions (`rev >= 2`) and inline retries (`progressed`, or once after a stop) under
+strict `uid@rev` ownership locking (`Review.owners`). When discovery and `cross_assignment` settle,
+the pool promotes new carving to the full review ledger (`carve_pool(minimum=1, limit=None)`) and
+`SlotPriority.CHALLENGE` without draining active workers or mutating any child ledger's parent
+(small unsplit reviews `not decompose and targets <= 16` enter directly in final mode). System 1
+pre-challenge triage runs incrementally before each dispatch; workers stop dispatching at
+`budget.expired()` and never declare exhaustion or exit while active workers remain—emitting one
+`challenge` `HostStop` only at zero active workers when exhausted with eligible claims
+remaining—followed by confirmed-set deduplication (`host:dedup`) strictly after all workers exit.
+Each challenge's `work.other_pending` summarizes, in one page, the pending claims other challenges
+judge, so a restatement split across challenges can be marked `duplicate`.
 
 The sealed result keeps one `AttemptRecord` per dispatch in execution order: `attempt_id`,
 `kind` (`discovery`, `follow_up`, `cross_assignment` or `challenge`), the `targets` and
 `claims` it held, `accepted`, `settled`, `cleanup_complete`, its `stop` (the
-[stop record](#budget-ledger) or `null`), its tool-call `allocation` (`null` on pooled
-discovery and follow-up dispatches, integer on unpooled dispatches and older records) and, with System 1 or
+[stop record](#budget-ledger) or `null`), its tool-call `allocation` (`null` on pooled discovery, follow-up, and uncapped final challenge
+dispatches, `12` on streaming challenges, `<= 6` on `challenge_fast`, integer on fixed dispatches
+and older records) and, with System 1 or
 one-shot routing (`"one_shot"` / `"one_shot_escalated"`), its `route`. Claims carry `attempt_id`/`revised_by` and verdicts `attempt_id`. A
 refused dispatch or a run-wide host failure (`cleanup`, `source_integrity`) is a
 `HostStop` (`kind`, `stop`, `cleanup_complete`). A phase left unfinished names only unrecovered
@@ -748,9 +751,11 @@ work" in the report, and on the `deep` flow in the console outcome line, the rep
 
 All work draws on one [budget ledger](#budget-ledger) for the review window. Parallel
 `discovery` and `follow_up` rounds share the local ledger's remaining calls while reserving
-`MIN_WORK_CALLS = 2` starts per original assignment (including queued work); single
-dispatches, `cross_assignment` and `challenge` (including fast challenge) each run on their
-own fixed child ledger carved from it.
+`MIN_WORK_CALLS = 2` starts per original assignment (including queued work); continuous
+`challenge` workers share `T' - I` via `carve_pool(minimum=2, limit=12)` during investigation and
+the full remaining review ledger via `carve_pool(minimum=1, limit=None)` once promoted (or on
+small unsplit reviews, with `challenge_fast` capped at 6); single dispatches and `cross_assignment`
+run on their own fixed child ledger.
 Its limits come from the review profile's `[pipeline]` keys and the size of the change:
 
 ```text

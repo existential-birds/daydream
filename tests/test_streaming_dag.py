@@ -137,10 +137,39 @@ def _tokens_by_rev(calls: list[dict[str, Any]]) -> dict[int, set[str]]:
     return tokens
 
 
+def _spy_micro_challenge_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[int], list[int], anyio.Event, list[int], list[list[tuple[object, int | None]]]]:
+    active, at_promote, promoted, at_dedup, gated_runs = (
+        [0], list[int](), anyio.Event(), list[int](), list[list[tuple[object, int | None]]]())
+    orig_init, orig_prom, orig_dedup = (
+        Schedule.__init__, streaming.StreamingChallengePump.promote_to_final, System1Hooks.dedup_confirmed_claims)
+
+    def _init(self: Schedule, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+        orig_init(self, *args, **kwargs)
+        gated_runs.append(_install_gate_recorders(monkeypatch, self._gate)[0])
+
+    def _prom(self: streaming.StreamingChallengePump, ledger: BudgetLedger | None = None) -> None:
+        at_promote.append(active[0])
+        orig_prom(self, ledger)
+        promoted.set()
+
+    async def _dedup(self: System1Hooks, rev: Review, led: BudgetLedger) -> None:
+        at_dedup.append(active[0])
+        await orig_dedup(self, rev, led)
+
+    monkeypatch.setattr(Schedule, "__init__", _init)
+    monkeypatch.setattr(streaming.StreamingChallengePump, "promote_to_final", _prom)
+    monkeypatch.setattr(System1Hooks, "dedup_confirmed_claims", _dedup)
+    return active, at_promote, promoted, at_dedup, gated_runs
+
+
 async def test_streaming_micro_challenges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Micro-challenges start before slow discovery finishes, share rev-1 token, and never double-challenge."""
+    """Micro-challenges start during discovery, promote without draining, share rev tokens, and dedup at 0 active."""
     _seed_batches(repo := tmp_path / "streaming_dag", [1, 1])
     entered, pairs, sizes, revised = anyio.Event(), list[tuple[str, int]](), list[int](), [False]
+    active, at_promote, promoted, at_dedup, gated_runs = _spy_micro_challenge_pool(monkeypatch)
+    parents_limits: list[tuple[str | None, int | None]] = []
 
     async def disc_hook(_b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
         if any(t["target_id"].startswith("b01_") for t in val["targets"]):
@@ -148,29 +177,41 @@ async def test_streaming_micro_challenges(tmp_path: Path, monkeypatch: pytest.Mo
                 await entered.wait()
         return val
 
-    async def chal_hook(_b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
-        entered.set()
-        verdicts = val["verdicts"]
-        if verdicts and verdicts[0]["revision"] == 1:
-            sizes.append(len(verdicts))
-        pairs.extend((v["uid"], v["revision"]) for v in verdicts)
-        if not revised[0] and verdicts and verdicts[0]["revision"] == 1:
-            revised[0] = True
-            c0 = next(c for call in reviewer.calls if call["kind"] == "challenge"
-                      for c in call["work"]["claims"] if c["uid"] == verdicts[0]["uid"])
-            refs = [{k: r[k] for k in ("source_id", "basis", "source_range")} for r in c0["payload"]["evidence_refs"]]
-            verdicts[0] |= {"verdict": "rejected", "grounds": "Superseded."}
-            val["claims"] = [{"uid": c0["uid"], "revision": 1, "title": "Revised div0",
-                              "payload": {**c0["payload"], "claim": "Revised division.", "evidence_refs": refs}}]
-        return val
+    async def chal_hook(b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
+        active[0] += 1
+        try:
+            parents_limits.append((None if b.budget.parent is None else b.budget.parent.owner, b.budget.limit))
+            entered.set()
+            verdicts = val["verdicts"]
+            if verdicts and verdicts[0]["revision"] == 1:
+                sizes.append(len(verdicts))
+            pairs.extend((v["uid"], v["revision"]) for v in verdicts)
+            if not revised[0] and verdicts and verdicts[0]["revision"] == 1:
+                revised[0] = True
+                with anyio.fail_after(5.0):
+                    await promoted.wait()
+                c0 = next(c for call in reviewer.calls if call["kind"] == "challenge"
+                          for c in call["work"]["claims"] if c["uid"] == verdicts[0]["uid"])
+                refs = [{k: r[k] for k in ("source_id", "basis", "source_range")}
+                        for r in c0["payload"]["evidence_refs"]]
+                verdicts[0] |= {"verdict": "rejected", "grounds": "Superseded."}
+                val["claims"] = [{"uid": c0["uid"], "revision": 1, "title": "Revised div0",
+                                  "payload": {**c0["payload"], "claim": "Revised division.", "evidence_refs": refs}}]
+            return val
+        finally:
+            active[0] -= 1
 
     reviewer = Reviewer(claimed=lambda p: p.startswith("b00_"), hooks={"discovery": disc_hook, "challenge": chal_hook})
     install(monkeypatch, reviewer)
     value = sealed_of(await run_committed_review(request_for(repo, profile=_profile())))
     tokens = _tokens_by_rev(reviewer.calls)
+    chal_lanes = [p for _, p in gated_runs[0] if p in {cap.SlotPriority.STREAM_CHALLENGE, cap.SlotPriority.CHALLENGE}]
     assert (entered.is_set(), value["terminal_result"]["analysis_state"], len(pairs), len(set(pairs)),
-            sorted(sizes), len(tokens[1]), len(tokens[2]), tokens[1] != tokens[2]) == (
-        True, "complete", 5, 5, [1, 3], 1, 1, True)
+            sorted(sizes), len(tokens[1]), len(tokens[2]), tokens[1] != tokens[2],
+            at_promote[0] >= 1, at_dedup, parents_limits[0], parents_limits[-1],
+            chal_lanes[0], chal_lanes[-1]) == (
+        True, "complete", 5, 5, [1, 3], 1, 1, True, True, [0], ("committed:challenge", 12), ("committed", None),
+        cap.SlotPriority.STREAM_CHALLENGE, cap.SlotPriority.CHALLENGE)
 
 
 async def test_concurrent_cross_takes_capacity_first_with_scoped_shares(
@@ -240,33 +281,14 @@ async def test_cluster_chunking_preserves_atomic_clusters_and_splits_oversized(t
             review.plan("challenge", claims=[{uids[2]: 1}, {uids[2]: 1}])
 
 
-def test_budget_isolation_and_uncommitted_calls() -> None:
-    """Isolated challenge/cross reserves and transfer tracking in uncommitted_calls."""
+def test_budget_isolation_and_cross_round_splits() -> None:
+    """Isolated challenge reserves and cross_assignment round splits."""
     carved = cap.ScheduleBudgets.carve(started=0.0, deadline=120.0, tool_calls=60, batch_count=3)
     assert carved.investigation.limit is not None
-    parent = BudgetLedger("committed:challenge", limit=20)
-    worker, dup_w, to_p = parent.carve("w", limit=6), parent.carve("d", limit=4), parent.carve("p", limit=3)
-    pre_u, w_ch, cont = cap.uncommitted_calls(parent, {worker}), worker.charge(), worker.transfer("committed:challenge")
-    dup_w.transferred_to, to_p.transferred_to = cont, parent
-    mid = (cont.charge(), cont.charge(), cap.uncommitted_calls(parent, [worker, dup_w, to_p]))
-    cont.cap_remaining(1)
-    u_cap = cap.uncommitted_calls(parent, {worker})
-    cont.release()
     specs = cap.plan_round(["attempt:1", "attempt:2"], "cross_assignment", 2, None, BudgetLedger("cx", limit=10), {})
-    assert (carved.challenge.limit, pre_u, w_ch, mid, u_cap, cap.uncommitted_calls(parent, {worker}),
-            [s.allocation for s in specs], all(s.budget is None and s.assignment_id is None for s in specs)) == (
-        60 - carved.investigation.limit, 14, True, (True, True, 14), 16, 17, [5, 5], True)
-
-
-def test_uncommitted_calls_rejects_foreign_ledgers() -> None:
-    """uncommitted_calls rejects foreign-tree ledgers."""
-    parent, foreign = BudgetLedger("parent", limit=20), BudgetLedger("foreign", limit=20)
-    child, foreign_child = parent.carve("child", limit=8), foreign.carve("f_child", limit=8)
-    with pytest.raises(ValueError, match="parent reserve tree"):
-        cap.uncommitted_calls(parent, [foreign_child])
-    child.transferred_to = foreign_child
-    with pytest.raises(ValueError, match="parent reserve tree"):
-        cap.uncommitted_calls(parent, [child])
+    assert (carved.challenge.limit, [s.allocation for s in specs],
+            all(s.budget is None and s.assignment_id is None for s in specs)) == (
+        60 - carved.investigation.limit, [5, 5], True)
 
 
 async def test_concurrent_cross_reserve_and_tight_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -333,7 +355,10 @@ async def test_challenge_retry_and_stop_once_guard(tmp_path: Path, monkeypatch: 
 
         install(monkeypatch, Reviewer(hooks={"challenge": _hook}))
         sched = _make_schedule(review, diff_path, [("m0.py",), ("m1.py",)])
-        await sched._challenge(None, attempted={(uid_a, 1), (uid_c, 1)}, last=[aid_a, aid_c])  # noqa: SLF001
+        pool = sched._new_challenge_pool(None, sched._budgets.ledger, final_mode=True)  # noqa: SLF001
+        pool.attempted.update({(uid_a, 1), (uid_c, 1)})
+        pool.fold_retries([aid_a, aid_c])
+        await pool.run()
         flat = [p for batch in history for p in batch]
         assert ((uid_a, 1) not in flat, len(review.claims[uid_a].verdicts), flat.count((uid_c, 1)),
                 (uid_b, 2) in flat, review.claims[uid_b].disposition) == (True, 1, 1, True, "confirmed")
@@ -361,7 +386,10 @@ async def test_deferred_challenge_retries_preserved(tmp_path: Path, monkeypatch:
         sched = _make_schedule(review, diff_path, [("b0.py",), ("b1.py",), ("b2.py",)], tool_calls=6)
         for _ in range(3):
             sched._budgets.ledger.charge()  # noqa: SLF001
-        await sched._challenge(None, attempted={(uid_p, 1), (uid_s, 1)}, last=[aid_p, aid_s])  # noqa: SLF001
+        pool = sched._new_challenge_pool(None, sched._budgets.ledger, final_mode=True)  # noqa: SLF001
+        pool.attempted.update({(uid_p, 1), (uid_s, 1)})
+        pool.fold_retries([aid_p, aid_s])
+        await pool.run()
         assert (len(rounds), {p for r in rounds for p in r},
                 [review.claims[u].disposition for u in (uid_u, uid_p, uid_s)]) == (
             3, {(uid_u, 1), (uid_p, 1), (uid_s, 1)}, ["confirmed", "confirmed", "confirmed"])
@@ -463,30 +491,21 @@ async def _assert_enrichment_default_lane(repo: Path, tmp_path: Path, monkeypatc
             {cap.SlotPriority.BACKGROUND: 1}, ["STREAM_CHALLENGE", "ENRICHMENT"], [disc_bk, sum_bk, disc_bk])
 
 
-async def _assert_challenge_and_single_lanes(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    with _open_review(repo, tmp_path / "chal_state") as (rev, diff):
-        sched = _make_schedule(rev, diff, [("f0.py",), ("f1.py",), ("f2.py",), ("f3.py",)])
+async def _assert_discovery_and_single_lanes(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with _open_review(repo, tmp_path / "disc_state") as (rev, diff):
+        sched = _make_schedule(rev, diff, [("f0.py",), ("f1.py",)])
         disc_bk = sched.backends["discovery"]
-        sched.backends["challenge"] = (chal_bk := create_backend("claude", model="fake-chal"))
         gated, batched = _install_gate_recorders(monkeypatch, sched._gate)  # noqa: SLF001
 
-        async def _enter_chal(slot: AbstractAsyncContextManager[None], aid: str, *_a: object, **_kw: object) -> None:
+        async def _enter_disc(slot: AbstractAsyncContextManager[None], aid: str, *_a: object, **_kw: object) -> None:
             async with slot:
                 rev.close(aid)
 
-        monkeypatch.setattr(sched, "_slot_dispatch", _enter_chal)
-        await _admit_discovery(rev, ["f0.py", "f1.py"], [
-            _claim("Bug0", "f0.py", _ref(rev, "f0.py")),
-            _claim("Bug1", "f1.py", _ref(rev, "f1.py"), desc=("Crash.", "x", "Dead."))])
-        u0, u1 = list(rev.claims)
-        await sched._round(rev.plan("challenge", claims=[{u0: 1}]), None, sched._budgets.challenge, {})  # noqa: SLF001
-        await sched._round(rev.plan("challenge", claims=[{u0: 1}, {u1: 1}]),  # noqa: SLF001
-                           None, sched._budgets.challenge, {})  # noqa: SLF001
-        await sched._round(rev.plan("discovery", [("f2.py",), ("f3.py",)]),  # noqa: SLF001
+        monkeypatch.setattr(sched, "_slot_dispatch", _enter_disc)
+        await sched._round(rev.plan("discovery", [("f0.py",), ("f1.py",)]),  # noqa: SLF001
                            None, sched._budgets.local, {})  # noqa: SLF001
         assert (gated, batched) == (
-            [(chal_bk, cap.SlotPriority.CHALLENGE)] * 3 + [(disc_bk, cap.SlotPriority.DISCOVERY)] * 2,
-            [(chal_bk, 2, cap.SlotPriority.CHALLENGE), (disc_bk, 2, cap.SlotPriority.DISCOVERY)])
+            [(disc_bk, cap.SlotPriority.DISCOVERY)] * 2, [(disc_bk, 2, cap.SlotPriority.DISCOVERY)])
 
     with _open_review(repo, tmp_path / "single_state") as (rev, diff):
         sched = _make_schedule(rev, diff, [("f0.py",)])
@@ -570,7 +589,7 @@ async def test_recovery_and_cross_lanes(tmp_path: Path, monkeypatch: pytest.Monk
                 all(sup and len(t) <= BATCH_MAX_FILES and "f0.py" not in t for t, sup in rounds),
                 not_unfin, review.unfinished()) == (True, True, True, True, True, True)
     await _assert_one_slot_discovery_keeps_cross_serial(tmp_path / "rec_skip", tmp_path, monkeypatch)
-    await _assert_challenge_and_single_lanes(tmp_path / "rec_skip", tmp_path, monkeypatch)
+    await _assert_discovery_and_single_lanes(tmp_path / "rec_skip", tmp_path, monkeypatch)
 
 
 async def test_recovery_host_stop_on_exhausted_investigation_budget(tmp_path: Path) -> None:
@@ -649,53 +668,66 @@ async def test_unsupported_cancel_and_solo_capacity_retry(tmp_path: Path, monkey
         {"inv": True, "loc": True}, "complete", [False, True])
 
 
-async def test_open_attempts_and_pump_min_work_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """follow_up_groups ignores open attempts; StreamingChallengePump enforces MIN_WORK_CALLS."""
-    with _temp_review(tmp_path, "open_pump", ["b0.py", "b1.py", "b2.py"]) as (review, _):
-        (a_prog, a_cap) = review.plan("discovery", [["b0.py"], ["b1.py"]])
+async def test_open_attempts_and_pump_min_work_calls(
+    pump_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """follow_up_groups ignores open attempts; pool enforces MIN_WORK_CALLS and reaches full 5-slot concurrency."""
+    files = ["a.py", "b.py", "c.py", "d.py", "e.py"]
+    with _open_review(pump_repo, tmp_path / "open_pump") as (review, _):
+        (a_prog, a_cap), followed, unsup = review.plan("discovery", [["a.py"], ["b.py"]]), set[str](), set[str]()
         led = BudgetLedger("loc", limit=20, deadline=clock.monotonic() + 60.0)
         review.open(a_prog, budget=led, reserves=None, incremental=True)
         review.open(a_cap, budget=led, reserves=None, incremental=False)
         review.attempts[a_prog].progress = 1
         review.attempts[a_cap].bound().state = Failed(HostToolFatal("cap", code="native_capacity"))
-        followed, unsup = set[str](), set[str]()
         g0 = cap.follow_up_groups(review, System1Hooks(None, {}), followed, unsup)
         review.close(a_prog)
         g1 = cap.follow_up_groups(review, System1Hooks(None, {}), followed, unsup)
         review.close(a_cap)
         g2 = cap.follow_up_groups(review, System1Hooks(None, {}), followed, unsup)
 
-        await _admit_discovery(review, ["b0.py", "b1.py", "b2.py"], [
-            _claim(t, f"b{i}.py", _ref(review, f"b{i}.py"), desc=(c, tr, co))
-            for i, (t, c, tr, co) in enumerate(_DISTINCT[:3])])
-        allocs, two_started, hold = list[int | None](), anyio.Event(), anyio.Event()
+        await _admit_pump_claims(review, files[:3])
+        allocs, target_n, ready, hold, bk = (
+            list[int | None](), [2], [anyio.Event()], [anyio.Event()], create_backend("claude", model="fake"))
 
-        async def _dispatch(_slot: AbstractAsyncContextManager[None], _aid: str, spec: DispatchSpec, _tok: str) -> None:
+        async def _dispatch(slot: AbstractAsyncContextManager[None], _aid: str, spec: DispatchSpec, _tok: str) -> None:
             allocs.append(None if spec.budget is None else spec.budget.limit)
-            if len(allocs) == 2:
-                two_started.set()
-            await hold.wait()
+            async with slot:
+                if len(allocs) == target_n[0]:
+                    ready[0].set()
+                await hold[0].wait()
 
         gated, _ = _install_gate_recorders(monkeypatch, pump_gate := cap.CapacityGate(4))
-        ctx = streaming.PumpContext(review, [("b0.py",), ("b1.py",), ("b2.py",)], System1Hooks(None, {}), {},
-                                    pump_gate, create_backend("claude", model="fake"),
-                                    BudgetLedger("ch", limit=5, deadline=clock.monotonic() + 30.0), {}, has_fast=False)
+        ctx = streaming.PumpContext(review, [(f,) for f in files[:3]], System1Hooks(None, {}), {},
+                                    pump_gate, bk, BudgetLedger("ch", limit=5, deadline=clock.monotonic() + 30.0),
+                                    {}, has_fast=False)
         pump = streaming.StreamingChallengePump(ctx, None, _dispatch)
 
-        async def _stop_after_wave() -> None:
+        async def _stop_after_wave(abort: streaming.StreamingChallengePump | None = None) -> None:
             with anyio.fail_after(3.0):
-                await two_started.wait()
-            pump.stop(drain=False)
-            hold.set()
+                await ready[0].wait()
+            if abort is not None:
+                abort.stop()
+            hold[0].set()
 
-        await streaming.run_streaming_stage(review, pump, _stop_after_wave)
+        await streaming.run_streaming_stage(review, pump, lambda: _stop_after_wave(pump))
         assert (g0, g1, g2, sorted(a for a in allocs if a is not None), len(pump.attempted), [p for _, p in gated]) == (
-            [], [(["b0.py"], True)], [(["b1.py"], False)], [2, 3], 2,
+            [], [(["a.py"], True)], [(["b.py"], False)], [12, 12], 2,
             [cap.SlotPriority.STREAM_CHALLENGE, cap.SlotPriority.STREAM_CHALLENGE])
+
+    with _open_review(pump_repo, tmp_path / "tight_pool") as (tight_rev, _):
+        await _admit_pump_claims(tight_rev, files)
+        allocs[:], target_n[0], ready[0], hold[0] = [], 5, anyio.Event(), anyio.Event()
+        tight_ctx = streaming.PumpContext(
+            tight_rev, [(f,) for f in files], System1Hooks(None, {}), {}, cap.CapacityGate(5), bk,
+            BudgetLedger("committed:challenge", limit=40, deadline=clock.monotonic() + 60.0), {}, has_fast=False)
+        await streaming.run_streaming_stage(tight_rev, streaming.StreamingChallengePump(tight_ctx, None, _dispatch),
+                                            _stop_after_wave)
+        assert allocs == [12] * 5
 
 
 async def test_challenge_loop_retriages_revised_claims(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Schedule._challenge invokes incremental challenge_triage again when round 1 creates revision 2."""
+    """Schedule._challenge invokes incremental challenge_triage again when rev 1 creates revision 2."""
     with _temp_review(tmp_path, "retriage", ["m0.py", "m1.py"]) as (review, diff):
         await _admit_discovery(review, ["m1.py"], [_claim("Bug 1", "m1.py", _ref(review, "m1.py"))])
         uid1, triage_revs, rounds = next(iter(review.claims)), list[int](), [0]
@@ -703,17 +735,17 @@ async def test_challenge_loop_retriages_revised_claims(tmp_path: Path, monkeypat
         async def _track_triage(rev: Review, *_args: object) -> None:
             triage_revs.extend(c.revision for c in rev.pending())
 
-        async def _fake_round(aids: list[str], *_args: object, **_kw: object) -> None:
-            rounds[0] += 1
-            for aid in aids:
+        async def _fake_dispatch(slot: AbstractAsyncContextManager[None], aid: str, *_args: object) -> None:
+            async with slot:
+                rounds[0] += 1
                 upd: dict[str, object] = {"revision": 2} if rounds[0] == 1 else {"disposition": "confirmed"}
                 review.claims[uid1] = review.claims[uid1].model_copy(update=upd)
                 review.close(aid)
-                review.finish(aid, None, settled=True, allocation=4)
+                review.finish(aid, None, settled=True, allocation=None)
 
         sched = _make_schedule(review, diff, [("m0.py",), ("m1.py",)], tool_calls=20)
         monkeypatch.setattr(sched.system1, "challenge_triage", _track_triage)
-        monkeypatch.setattr(sched, "_round", _fake_round)
+        monkeypatch.setattr(sched, "_dispatch_challenge", _fake_dispatch)
         await sched._challenge(None)  # noqa: SLF001
         assert triage_revs == [1, 2]
 
@@ -774,18 +806,19 @@ async def _drive_bounded_wave(
     events: tuple[anyio.Event, anyio.Event, anyio.Event, anyio.Event, anyio.Event],
 ) -> None:
     wave1_full, w1_rel, w1_done, w3_entered, rest_rel = events
-    orig_open, orig_stop, budget_checks, stopped_ev = pump._budget_open, pump.stop, [0], anyio.Event()  # noqa: SLF001
+    orig_open, orig_promote, budget_checks, promoted_ev = (
+        pump._budget_open, pump.promote_to_final, [0], anyio.Event())  # noqa: SLF001
 
     def _count_open() -> bool:
         budget_checks[0] += 1
         return orig_open()
 
-    def _track_stop(*, drain: bool = True) -> None:
-        orig_stop(drain=drain)
-        stopped_ev.set()
+    def _track_promote(ledger: BudgetLedger | None = None) -> None:
+        orig_promote(ledger)
+        promoted_ev.set()
 
     monkeypatch.setattr(pump, "_budget_open", _count_open)
-    monkeypatch.setattr(pump, "stop", _track_stop)
+    monkeypatch.setattr(pump, "promote_to_final", _track_promote)
 
     async def _investigate() -> None:
         await wave1_full.wait()
@@ -799,15 +832,15 @@ async def _drive_bounded_wave(
         await w3_entered.wait()
         assert len(pump._active) == 2  # noqa: SLF001
 
-    async def _release_after_stop() -> None:
-        await stopped_ev.wait()
+    async def _release_after_promote() -> None:
+        await promoted_ev.wait()
         await anyio.lowlevel.checkpoint()
         rest_rel.set()
 
     with anyio.fail_after(5.0):
         async with anyio.create_task_group() as group:
             group.start_soon(streaming.run_streaming_stage, review, pump, _investigate)
-            group.start_soon(_release_after_stop)
+            group.start_soon(_release_after_promote)
 
 
 async def test_streaming_pump_bounds_workers_no_spin_and_drains_on_stop(
@@ -1018,3 +1051,81 @@ async def test_post_escalation_continuation_refuses_in_dispatch_multi(
         cont_id = sched._escalated_to[aid]  # noqa: SLF001
         assert (res, seen, parent.stopped, cont_id in rev.closed_attempts, rev.owners, _stop_fact(rev, cont_id)) == (
             True, [f"ann:{aid}", f"msg:{aid}"], None, True, {}, (_W, "committed:discovery", None, False))
+
+
+async def test_continuous_pool_straggler_inline_revision_and_retry(
+    pump_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Revision 2 and retryable failures run and finish immediately behind a straggler."""
+    files = ["a.py", "b.py", "c.py"]
+    with _open_review(pump_repo, tmp_path / "straggler") as (review, diff):
+        await _admit_pump_claims(review, files)
+        u1, u2, u3 = list(review.claims)
+        straggler_release, rev2_done, retry_done = anyio.Event(), anyio.Event(), anyio.Event()
+        pairs, u3_tries = list[tuple[str, int]](), [0]
+
+        async def _hook(_b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
+            c0 = val["verdicts"][0]
+            pairs.append(pair := (c0["uid"], c0["revision"]))
+            if pair[0] == u1:
+                await straggler_release.wait()
+            elif pair == (u2, 1):
+                return {"verdicts": [{**c0, "verdict": "rejected", "grounds": "Revise."}],
+                        "claims": [_claim("Rev 2", "b.py", _ref(review, "b.py"), uid=u2, rev=1)]}
+            elif pair == (u2, 2):
+                rev2_done.set()
+            elif pair == (u3, 1):
+                u3_tries[0] += 1
+                if u3_tries[0] == 1:
+                    raise RuntimeError("transient stop")
+                retry_done.set()
+            return val
+
+        install(monkeypatch, Reviewer(hooks={"challenge": _hook}))
+        sched = _make_schedule(review, diff, [(f,) for f in files], tool_calls=30)
+
+        async def _drive() -> None:
+            await rev2_done.wait()
+            await retry_done.wait()
+            assert not straggler_release.is_set()
+            straggler_release.set()
+
+        with anyio.fail_after(3.0):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(sched._challenge, None)  # noqa: SLF001
+                tg.start_soon(_drive)
+        assert (len(pairs), [review.claims[u].disposition for u in (u1, u2, u3)]) == (5, ["confirmed"] * 3)
+
+
+async def test_final_pool_expiry_waits_for_active_and_emits_single_host_stop(
+    pump_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock,
+) -> None:
+    """Final mode waits for active workers before declaring exhaustion and emits one HostStop at budget.expired()."""
+    files = ["a.py", "b.py"]
+    with _open_review(pump_repo, tmp_path / "exp_wait") as (rev, diff):
+        await _admit_pump_claims(rev, files)
+        entered, release = anyio.Event(), anyio.Event()
+
+        async def _slow_chal(_b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
+            entered.set()
+            await release.wait()
+            return val
+
+        install(monkeypatch, Reviewer(hooks={"challenge": _slow_chal}))
+        sched = _make_schedule(rev, diff, [(f,) for f in files], tool_calls=2)
+        sched._gate = cap.CapacityGate(1)  # noqa: SLF001
+
+        async def _expire_while_active() -> None:
+            await entered.wait()
+            fake_clock.advance(120.0)
+            await anyio.lowlevel.checkpoint()
+            assert not any(isinstance(e, crm.HostStop) for e in rev.log)
+            release.set()
+
+        with anyio.fail_after(3.0):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(sched._challenge, None)  # noqa: SLF001
+                tg.start_soon(_expire_while_active)
+        stops = [(e.kind, e.stop.code) for e in rev.log if isinstance(e, crm.HostStop)]
+        chal_attempts = [e for e in rev.log if isinstance(e, crm.AttemptRecord) and e.kind == "challenge"]
+        assert (len(chal_attempts), stops) == (1, [("challenge", ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)])
