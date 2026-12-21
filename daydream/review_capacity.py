@@ -264,7 +264,7 @@ def shared_round_tokens(round_tokens: dict[str, str], kind: str, attempt_ids: Se
 class SlotPriority(IntEnum):
     """Strict total order of CapacityGate priority lanes (lowest integer enters first)."""
 
-    CROSS, DISCOVERY, CHALLENGE, STREAM_CHALLENGE, BACKGROUND = range(5)
+    CROSS, STREAM_FLOOR, DISCOVERY, CHALLENGE, STREAM_CHALLENGE, BACKGROUND = range(6)
 
 
 class CapacityGate:

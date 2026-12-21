@@ -214,7 +214,7 @@ class Schedule:
             resolve=self._resolved)
         return streaming.StreamingChallengePump(
             ctx, recorder, lambda slot, aid, spec, tok: self._dispatch_challenge(slot, aid, spec, tok, recorder),
-            final_mode=final_mode)
+            final_mode=final_mode, discovery_backend=self.backends["discovery"])
 
     async def _investigate_streaming(self, recorder: EvidenceRecorder | None) -> None:
         b = self._budgets

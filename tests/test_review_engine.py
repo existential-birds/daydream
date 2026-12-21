@@ -1470,7 +1470,8 @@ async def _assert_lane_order_and_default() -> None:
     lanes: tuple[tuple[str, SlotPriority | None], ...] = (
         ("DEFAULT", None), ("BACKGROUND", SlotPriority.BACKGROUND),
         ("STREAM_CHALLENGE", SlotPriority.STREAM_CHALLENGE), ("CHALLENGE", SlotPriority.CHALLENGE),
-        ("DISCOVERY", SlotPriority.DISCOVERY), ("CROSS", SlotPriority.CROSS))
+        ("DISCOVERY", SlotPriority.DISCOVERY), ("STREAM_FLOOR", SlotPriority.STREAM_FLOOR),
+        ("CROSS", SlotPriority.CROSS))
     with anyio.fail_after(2):
         async with anyio.create_task_group() as group:
             group.start_soon(_hold_slot, gate, backend, SlotPriority.BACKGROUND, release_hold, held.set)
@@ -1481,8 +1482,8 @@ async def _assert_lane_order_and_default() -> None:
                 await started.wait()
             await anyio.lowlevel.checkpoint()
             release_hold.set()
-    assert (order[:4], set(order[4:])) == (["CROSS", "DISCOVERY", "CHALLENGE", "STREAM_CHALLENGE"],
-                                            {"DEFAULT", "BACKGROUND"})
+    assert (order[:5], set(order[5:])) == (
+        ["CROSS", "STREAM_FLOOR", "DISCOVERY", "CHALLENGE", "STREAM_CHALLENGE"], {"DEFAULT", "BACKGROUND"})
 
 
 async def _enter_lanes(group: anyio.abc.TaskGroup, gate: CapacityGate, backend: Backend,
@@ -1613,6 +1614,45 @@ async def _assert_no_barging_or_narrow_starvation() -> None:
     assert entered == ["CROSS", "BACKGROUND"]
 
 
+async def _assert_mixed_lanes_no_deadlock() -> None:
+    """Mixed queued lanes across narrow/wide backends, batch skips, and spare waiters drain without deadlock."""
+    gate, narrow, wide = CapacityGate(4), cast("Backend", _CapBackend(2)), cast("Backend", _CapBackend(4))
+    rels, entered, order = [anyio.Event() for _ in range(4)], [0], list[str]()
+    all_held, ready, spare_done = (anyio.Event() for _ in range(3))
+    ready.set()
+
+    def _on_hold() -> None:
+        entered[0] += 1
+        if entered[0] == 4:
+            all_held.set()
+
+    async def _spare() -> None:
+        await gate.acquire_spare(wide, ready)
+        order.append("SPARE")
+        spare_done.set()
+        gate.release_spare(wide)
+
+    queued = ((wide, SlotPriority.BACKGROUND, "BACKGROUND"), (wide, SlotPriority.STREAM_CHALLENGE, "STREAM_CHALLENGE"),
+              (wide, SlotPriority.CHALLENGE, "CHALLENGE"), (wide, SlotPriority.DISCOVERY, "DISCOVERY"),
+              (wide, SlotPriority.STREAM_FLOOR, "STREAM_FLOOR"), (narrow, SlotPriority.CROSS, "CROSS"))
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as group:
+            for rel in rels:
+                group.start_soon(_hold_slot, gate, wide, SlotPriority.BACKGROUND, rel, _on_hold)
+            await all_held.wait()
+            with gate.priority_batch(wide, 2, priority=SlotPriority.DISCOVERY) as batch:
+                for bk, lane, name in queued:
+                    group.start_soon(_wait_slot, gate, bk, lane, st := anyio.Event(), anyio.Event(), (order, name))
+                    await st.wait()
+                group.start_soon(_spare)
+                await anyio.lowlevel.checkpoint()
+                batch.skip(2)
+                for rel in rels:
+                    rel.set()
+            await spare_done.wait()
+    assert order == ["CROSS", "STREAM_FLOOR", "DISCOVERY", "CHALLENGE", "STREAM_CHALLENGE", "BACKGROUND", "SPARE"]
+
+
 async def test_capacity_gate_enforces_aggregate_cap_priority_and_cancellation() -> None:
     """Distinct backends share review-wide cap and priority without leaking counts on cancellation."""
     assert await _run_distinct_gate_fanout(10, 2, 2, 5) == (2, 2, 5, 4)
@@ -1628,6 +1668,7 @@ async def test_capacity_gate_enforces_aggregate_cap_priority_and_cancellation() 
     await _assert_batch_lanes_and_close()
     await _assert_cancel_wakes_next_lane()
     await _assert_no_barging_or_narrow_starvation()
+    await _assert_mixed_lanes_no_deadlock()
 
 
 def _tracking_event_cls(expected_waiters: int, all_waiters: threading.Event) -> type[threading.Event]:
