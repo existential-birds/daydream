@@ -613,16 +613,17 @@ async def test_unrecovered_challenge_attempt_seals_incomplete_and_preserves_reco
 
 
 async def test_unrecovered_cross_assignment_attempt_makes_review_unfinished(tmp_path: Path) -> None:
-    """An unaccepted or stopped cross_assignment attempt marks unfinished until a clean attempt succeeds."""
+    """An unaccepted or stopped cross_assignment attempt marks unfinished, even beside a clean attempt."""
     rev = _make_review(tmp_path / "cross-unrec")
     await _discover(rev)
     (xa_bad,) = rev.plan("cross_assignment")
     rev.close(xa_bad)
     rev.finish(xa_bad, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION), settled=False, allocation=10)
-    assert rev.unfinished() is True
     async with _attempt(rev, "cross_assignment") as binding:
         _submit(binding, {"targets": [], "claims": []})
-    assert rev.unfinished() is False
+    phase = _seal_terminal(rev, decomposed=True).phases["cross_assignment"]
+    assert (rev.unfinished(), phase.status, phase.reason_codes) == (
+        True, "incomplete", [ReasonCode.HOST_WALL_BUDGET_EXHAUSTION])
 
 
 def _lookup(nav: Navigator, **selector: str | None) -> dict[str, Any]:
@@ -848,7 +849,7 @@ async def test_seal_keeps_unrecovered_incremental_discovery_and_isolates_cross_a
     assert (t_inc.phases["discovery"].status, t_inc.phases["discovery"].reason_codes) == (
         "incomplete", [ReasonCode.BACKEND_FAILURE])
 
-    # Overlapping cross_assignment (targets=[]) stop never leaks into phases["discovery"].reason_codes.
+    # Concurrent cross_assignment (targets=[]) stop never leaks into phases["discovery"].reason_codes.
     cross = _make_review(tmp_path / "cross")
     await _discover(cross)
     (cross_id,) = cross.plan("cross_assignment", [()])

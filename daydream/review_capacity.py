@@ -90,6 +90,7 @@ class DispatchSpec:
     budget: BudgetLedger | None = None
     assignment_id: str | None = None
     supply: bool = True
+    ready: anyio.Event | None = None  # set once the attempt may dispatch from the slot it already holds
 
 
 @dataclass(frozen=True)
@@ -262,11 +263,9 @@ def follow_up_groups(review: Review, system1: System1Hooks, followed: set[str], 
 
 @contextmanager
 def shared_round_tokens(round_tokens: dict[str, str], kind: str, attempt_ids: Sequence[str]) -> Iterator[None]:
-    """Bind one shared framing token across sibling discovery or challenge attempts."""
-    if kind not in {"discovery", "challenge"}:
-        yield
-        return
-    round_tokens.update(dict.fromkeys(attempt_ids, secrets.token_hex(16)))
+    """Bind one shared framing token across the sibling attempts of a round; follow-ups keep their own."""
+    if kind != "follow_up":
+        round_tokens.update(dict.fromkeys(attempt_ids, secrets.token_hex(16)))
     try:
         yield
     finally:

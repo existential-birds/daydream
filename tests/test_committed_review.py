@@ -1289,7 +1289,7 @@ def _bundle_reviewer(mode: str, source: Path, running: list[asyncio.Future[objec
 
     reviewer = Reviewer(claimed=lambda file: file in {"m00.py", "m16.py"},
                         hooks={"challenge": _interrupting(running)} if mode == "interrupted" else {},
-                        after={"cross_assignment": change_source} if mode == "caller-change" else {})
+                        after={"challenge": change_source} if mode == "caller-change" else {})
     if mode == "complete":
         reviewer.hooks.update({"discovery": _defer_two_discovery_targets,
                                "challenge": _revise_first_challenge_round(reviewer)})
@@ -1297,15 +1297,14 @@ def _bundle_reviewer(mode: str, source: Path, running: list[asyncio.Future[objec
 
 
 def _assert_decomposed_prompt_hygiene(reviewer: Reviewer, source: Path, *, complete: bool) -> None:
-    """Sibling discovery/challenge rounds share system instructions; follow-ups, cross and new rounds rotate."""
+    """Sibling discovery, cross and challenge rounds share system instructions; follow-ups and new rounds rotate."""
     _assert_canonical_captured_root(reviewer.calls, source)
     discoveries = [call for call in reviewer.calls if call["kind"] == "discovery"]
     discovery_token = _assert_shared_round(discoveries)
     profile = discoveries[0]["work"]["profile"]
     assert {"strategies", "native_contexts", "hosted_policy"}.isdisjoint(profile)
     assert {"navigation", "limits", "assignment_policy", "historical_context", "operator_instructions"} <= set(profile)
-    (cross,) = [call for call in reviewer.calls if call["kind"] == "cross_assignment"]
-    cross_token = cross["prompt"].split(" ", 1)[0]
+    cross_token = _assert_shared_round([call for call in reviewer.calls if call["kind"] == "cross_assignment"])
     assert cross_token != discovery_token
     if not complete:
         return
@@ -1971,7 +1970,7 @@ async def _assert_insufficient_capacity_and_followup_refusal(split: Path, monkey
 
 def _seed_spanning_split_repo(repo: Path, *, caller_line: str) -> Path:
     importers = {f"b{i:02d}.py": "from a_callee import compute\n\nVAL = compute(0)\n" for i in range(4)}
-    filler = {f"m{i:02d}.py": "VALUE = 1\n" for i in range(11)}
+    filler = {f"m{i:02d}.py": "VALUE = 1\n" for i in range(10)}  # four batches: one cross_assignment
     base = {"a_callee.py": "def compute(x: int) -> int:\n    return x + 1\n",
             **importers, **filler, "z_caller.py": "from a_callee import compute\n\nRESULT = compute(0)\n"}
     feature = {"a_callee.py": "def compute(x: int, *, strict: bool) -> int:\n    return x * 2 if strict else x\n",
@@ -2055,10 +2054,12 @@ async def test_cross_assignment_batched_lookups_spanning_defect_and_clean_twin(
     defect_repo = _seed_spanning_split_repo(tmp_path / "defect", caller_line="RESULT = compute(1)")
     clean_repo = _seed_spanning_split_repo(tmp_path / "clean", caller_line="RESULT = compute(1, strict=True)")
     guidance = "When two or more read-only lookups are already known and independent"
+    # Cross-assignment runs beside discovery on its protected quarter of the investigation calls.
+    profile = _profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=160)
 
     defect_reviewer = Reviewer(claimed=lambda _: False, hooks={"cross_assignment": _run_batched_cross_hook})
     install(monkeypatch, defect_reviewer)
-    defect_res = await run_committed_review(request_for(defect_repo))
+    defect_res = await run_committed_review(request_for(defect_repo, profile=profile))
     defect_sealed = sealed_of(defect_res)
     batches = [set(call["work"]["work"]["targets"]["ids"])
                for call in defect_reviewer.calls if call["kind"] == "discovery"]
@@ -2079,7 +2080,7 @@ async def test_cross_assignment_batched_lookups_spanning_defect_and_clean_twin(
                                                                      for v in val["verdicts"]]}},
     )
     install(monkeypatch, unresolved_reviewer)
-    unresolved_res = await run_committed_review(request_for(defect_repo))
+    unresolved_res = await run_committed_review(request_for(defect_repo, profile=profile))
     unresolved_sealed = sealed_of(unresolved_res)
     assert (unresolved_res.complete, unresolved_sealed["terminal_result"]["analysis_state"],
             [c["disposition"] for c in unresolved_sealed["claims"]], unresolved_sealed["findings"]) == (
@@ -2096,7 +2097,7 @@ async def test_cross_assignment_batched_lookups_spanning_defect_and_clean_twin(
 
     clean_reviewer = Reviewer(claimed=lambda _: False, hooks={"cross_assignment": sequential_clean_cross})
     install(monkeypatch, clean_reviewer)
-    clean_res = await run_committed_review(request_for(clean_repo))
+    clean_res = await run_committed_review(request_for(clean_repo, profile=profile))
     clean_sealed = sealed_of(clean_res)
     assert (clean_res.complete, clean_reviewer.kinds().count("cross_assignment"),
             clean_reviewer.kinds().count("challenge"), clean_sealed["claims"], clean_sealed["findings"]) == (

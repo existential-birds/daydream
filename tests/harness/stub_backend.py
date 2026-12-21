@@ -148,7 +148,7 @@ class StubBackend:
         if wanted is None:
             wanted = [{"title": "Sample issue", "file": targets[0]["file"], "line": None}] if targets else []
         claims = []
-        for claim in wanted:
+        for claim in (claim for claim in wanted if any(target["file"] == claim["file"] for target in targets)):
             option = next(option for target in targets if target["file"] == claim["file"]
                           for option in target["source_options"] if option["side"] == claim.get("side", "new"))
             line = claim["line"]
