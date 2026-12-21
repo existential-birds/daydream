@@ -46,14 +46,16 @@ is reverted rather than layering redundant or masked test scaffolding.
 
 ### Enforceable contracts only
 
-Unenforceable contracts are prohibited. Never rely on code comments, ADRs, or
-prose documents to define or guard a contract or invariant. Enforce every
-contract—including cross-service boundaries, rolling-deploy compatibility, and
-concurrency or lock ordering—mechanically through types, database constraints,
-shared versioned schemas, CI guards, or deterministic tests. Read the live code,
-schemas, and tests as the source of truth rather than writing comments to explain
-code or guard invariants, and do not author new ADRs or amend existing ADRs
-unless explicitly requested by the user.
+Every contract and invariant—including cross-service boundaries, rolling-deploy
+compatibility, and concurrency or lock ordering—must be mechanically enforced
+by types, database constraints, shared versioned schemas, static/CI guards, or
+deterministic tests. Never rely on comments, docstrings, ADRs, or prose docs as
+the sole enforcement mechanism for a contract or invariant: where module
+docstrings or reference docs (such as the subsystem references below) summarize
+architecture for orientation, live code, schemas, guards, and tests remain
+authoritative and must enforce the rule directly. Do not write comments solely
+to guard an invariant or restate code, and do not author new ADRs or amend
+existing ADRs unless explicitly requested by the user.
 
 ## Validation
 
