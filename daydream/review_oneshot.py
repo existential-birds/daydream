@@ -48,7 +48,7 @@ if TYPE_CHECKING:
 __all__ = [
     "OneShotOutcome", "PreparedAcceleration", "ReviewAcceleration", "build_context_resolver",
     "claims_all_preinlined", "create_one_shot_backend", "is_one_shot_eligible", "plan_one_shot_fallback",
-    "preinlined_for_attempt", "prepare_review_acceleration", "record_one_shot_settings",
+    "preinlined_for_attempt", "prepare_review_acceleration", "prompt_within_limit", "record_one_shot_settings",
     "run_one_shot_attempt", "validate_acceleration", "validate_one_shot_config",
 ]
 
@@ -211,6 +211,18 @@ def is_one_shot_eligible(
     if attempt.kind == "challenge":
         return config.challenge and bool(attempt.claims) and not has_omitted_claims
     return False
+
+
+def prompt_within_limit(config: OneShotConfig, instructions: str, prompt: str, *,
+                        remaining_calls: int | None = None, pooled: bool = False) -> bool:
+    """Whether ``agent._compose()`` output fits ``config.max_prompt_bytes``."""
+    if config.max_prompt_bytes is None:
+        return True
+    from daydream.agent import composed_prompt_bytes  # noqa: PLC0415 -- keep agent/httpx lazy until needed
+    from daydream.backends.openai_compat import ONE_SHOT_SEARCH_GUIDANCE  # noqa: PLC0415
+
+    return composed_prompt_bytes(prompt, instructions, remaining_calls=remaining_calls, pooled=pooled,
+                                 guidance=ONE_SHOT_SEARCH_GUIDANCE) <= config.max_prompt_bytes
 
 
 def _hard_stop(stop: StopRecord | None, binding: HostToolBinding, budget: BudgetLedger) -> StopRecord | None:

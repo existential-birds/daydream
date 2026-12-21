@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import anyio
+import httpx
 import pytest
 
 from daydream import (
@@ -14,6 +16,8 @@ from daydream import (
     clock,
     committed_review_model as crm,
     review_capacity as cap,
+    review_dispatch_prompt,
+    review_engine,
     review_oneshot as oneshot,
     review_scheduler as sched_mod,
     review_streaming as streaming,
@@ -32,9 +36,10 @@ from daydream.review_system1_hooks import System1Hooks
 from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import seed_feature_branch
 from tests.harness.review_agent import Reviewer, assignment_of, install
-from tests.test_committed_review import request_for, sealed_of
+from tests.test_committed_review import GROUNDED, LAYERED, _oneshot_http_response, request_for, sealed_of
 from tests.test_decomposed_dispatch import _seed_batches
 from tests.test_deep_orchestrator import _profile_with_pipeline
+from tests.test_review_diagram import _install_diagram_routing
 from tests.test_review_oneshot import _review_from_repo
 
 if TYPE_CHECKING:
@@ -1050,7 +1055,7 @@ async def test_post_escalation_continuation_refuses_in_dispatch_multi(
                                          cap.DispatchSpec(parent, {}))
         cont_id = sched._escalated_to[aid]  # noqa: SLF001
         assert (res, seen, parent.stopped, cont_id in rev.closed_attempts, rev.owners, _stop_fact(rev, cont_id)) == (
-            True, [f"ann:{aid}", f"msg:{aid}"], None, True, {}, (_W, "committed:discovery", None, False))
+            True, [f"msg:{aid}", f"ann:{aid}"], None, True, {}, (_W, "committed:discovery", None, False))
 
 
 async def test_continuous_pool_straggler_inline_revision_and_retry(
@@ -1129,3 +1134,64 @@ async def test_final_pool_expiry_waits_for_active_and_emits_single_host_stop(
         stops = [(e.kind, e.stop.code) for e in rev.log if isinstance(e, crm.HostStop)]
         chal_attempts = [e for e in rev.log if isinstance(e, crm.AttemptRecord) and e.kind == "challenge"]
         assert (len(chal_attempts), stops) == (1, [("challenge", ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)])
+
+
+async def test_one_shot_prompt_size_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Oversized one-shot prompts skip HTTP, cache context, preserve round tokens, and leave diagram unaffected."""
+    repo, prof = tmp_path / "gate_repo", _profile()
+    workers = {f"worker/job_{i}.py": f"def run_job_{i}(x: int) -> int:\n    return x + 1\n" for i in range(6)}
+    seed_feature_branch(repo, base={**dict.fromkeys(LAYERED, "# placeholder\n"), **workers},
+                        feature={**LAYERED, **{k: v.replace("x + 1", "x / 0") for k, v in workers.items()}})
+    counts = dict.fromkeys(("files_with_all", "supplied_target_context", "preinlined_claim_blocks"), 0)
+
+    def _spy(attr: str, *objs: object) -> None:
+        orig = getattr(objs[0], attr)
+        def _wrap(*args: object, **kwargs: object) -> object:
+            counts[attr] += 1
+            return orig(*args, **kwargs)
+        for obj in objs:
+            monkeypatch.setattr(obj, attr, _wrap)
+
+    _spy("files_with_all", review_engine.Review)
+    _spy("supplied_target_context", review_dispatch_prompt)
+    _spy("preinlined_claim_blocks", review_dispatch_prompt, oneshot)
+    def _claimed(path: str) -> bool:
+        return path in {"worker/job_0.py", "api/handlers.py"}
+    install(monkeypatch, Reviewer(claimed=_claimed, hooks={"diagram": lambda *_: GROUNDED}))
+    await run_committed_review(request_for(repo, profile=prof, diagram=True, one_shot=None))
+    base_counts, http_bodies = dict(counts), list[dict[str, Any]]()
+    counts.update(dict.fromkeys(counts, 0))
+
+    def _http(req: httpx.Request) -> httpx.Response:
+        b = json.loads(req.content)
+        if "coordinate_skeleton" in (msg := b["messages"][1]["content"]):
+            http_bodies.append(b)
+            return _oneshot_http_response(GROUNDED)
+        is_chal, a = "verdicts" in b["response_format"]["json_schema"]["schema"]["properties"], assignment_of(msg)
+        rows = ([{"uid": c["uid"], "revision": c["revision"], "verdict": "confirmed", "duplicate_of": None,
+                  "grounds": "Ok.", "evidence_refs": []} for c in a["claims"]] if is_chal else
+                [{"target_id": t, "status": "reviewed", "reason": "", "evidence_refs": []}
+                 for t in a["work"]["targets"]["ids"]])
+        return _oneshot_http_response({("verdicts" if is_chal else "targets"): rows,
+                                       "claims": [], "need_more_context": None})
+
+    def _cfg(limit: int | None) -> OneShotConfig:
+        return OneShotConfig(endpoint_url="https://api.example.test/v1", model="deepseek/deepseek-v4.1-flash-1214",
+                             max_prompt_bytes=limit, transport=httpx.MockTransport(_http))
+
+    _install_diagram_routing(monkeypatch, reviewer := Reviewer(claimed=_claimed))
+    sealed = sealed_of(await run_committed_review(request_for(repo, profile=prof, diagram=True, one_shot=_cfg(8_000))))
+    gated_counts, disc_calls = dict(counts), [c for c in reviewer.calls if c["kind"] == "discovery"]
+    gated_os = json.loads((repo / ".daydream/review-summary.json").read_text())["runtime_telemetry"]["one_shot"]
+    install(monkeypatch, Reviewer())
+    uncapped = sealed_of(await run_committed_review(request_for(repo, profile=prof, one_shot=_cfg(None))))
+    assert (gated_counts == base_counts and all(v > 0 for v in base_counts.values()), len(http_bodies),
+            "coordinate_skeleton" in http_bodies[0]["messages"][1]["content"], "one_shot" not in sealed["settings"],
+            sealed["terminal_result"]["analysis_state"], sealed["diagram"]["kind"], len(disc_calls) >= 2,
+            len({c["prompt"].split(" ", 1)[0] for c in disc_calls}),
+            any(c["kind"] == "challenge" for c in reviewer.calls), gated_os,
+            any(a["route"] == "one_shot_escalated" for a in sealed["attempts"]),
+            uncapped["terminal_result"]["analysis_state"], uncapped["settings"]["one_shot"]["settled"] >= 2,
+            uncapped["settings"]["one_shot"]["escalations"]) == (
+        True, 1, True, True, "complete", "sequence", True, 1, True,
+        {"attempts": None, "settled": None, "escalations": None, "by_reason": {}}, False, "complete", True, 0)
