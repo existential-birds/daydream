@@ -1,4 +1,4 @@
-"""Backend-failure classification, the bounded retry ladder's delay policy and the run's outage circuit.
+"""Backend-failure classification, the bounded retry ladder's delay policy and wait credit, and the outage circuit.
 
 Explicit permanent conditions take precedence over transient message hints; exception
 text goes through the shared safe conversion. Only retries consult the circuit, so
@@ -12,7 +12,7 @@ import math
 import random
 import re
 from collections import deque
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from contextvars import copy_context
 from dataclasses import dataclass
 from enum import StrEnum
@@ -23,7 +23,7 @@ from daydream.diagnostics import exception_text
 from daydream.json_utils import extract_json
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterator, Mapping
     from contextvars import Context
 
 type RetrySuppression = Literal["possibly_accepted", "fatal_error", "outage_circuit"]
@@ -82,24 +82,28 @@ class RetryDecision:
 
 @dataclass(frozen=True)
 class RetryPolicy:
-    """Complete retry settings owned by one constructed backend; invalid settings refuse dispatch."""
+    """Complete retry settings owned by one constructed backend; invalid settings refuse dispatch.
+
+    ``wait_credit_s`` is the most backoff wait credited back to one budget tree's deadlines; None is uncapped."""
     attempts: int
     base_delay_s: float
     max_delay_s: float
+    wait_credit_s: float | None = None
 
     def __post_init__(self) -> None:
-        delays = (self.base_delay_s, self.max_delay_s)
+        delays = (self.base_delay_s, self.max_delay_s, self.wait_credit_s or 0.0)
         if self.attempts < 0 or not all(math.isfinite(value) and value >= 0 for value in delays):
-            raise ValueError("retry attempts and delays must be finite and >= 0")
+            raise ValueError("retry attempts, delays and wait credit must be finite and >= 0")
         if self.base_delay_s > self.max_delay_s:
             raise ValueError(f"retry_base_delay_s ({self.base_delay_s}) must not exceed "
                              f"retry_max_delay_s ({self.max_delay_s})")
 
 
 def retry_policy_from_environment(environment: Mapping[str, str], *, backend: str) -> RetryPolicy:
-    """Read the operator's attempt count; delays are fixed per backend."""
+    """Read the operator's attempt count and wait-credit allowance (unset or malformed: uncapped); delays are fixed."""
     raw = environment.get("DAYDREAM_PI_RETRY_ATTEMPTS", "20")
-    return RetryPolicy(int(raw) if raw.isdigit() else 20, 10.0 if backend == "pi" else 2.0, 120.0)
+    return RetryPolicy(int(raw) if raw.isdigit() else 20, 10.0 if backend == "pi" else 2.0, 120.0,
+                       decode_retry_seconds(environment.get("DAYDREAM_RETRY_WAIT_CREDIT_S")))
 
 
 def message_category(message: str) -> str:
@@ -172,12 +176,38 @@ def sample_retry_delay(cap: float) -> float:
 
 def plan_retry_delay(policy: RetryPolicy, *, attempt: int, deadline_remaining_s: float | None,
                      hint: float | None) -> float | None:
-    """A hint is waited in full unless it outlasts the deadline (None); otherwise capped jitter."""
+    """Capped exponential jitter, never below a server hint; None when the hint outlasts the deadline."""
     remaining = math.inf if deadline_remaining_s is None else deadline_remaining_s
-    if hint is not None:
-        return None if hint > remaining else hint
+    if hint is not None and hint > remaining:
+        return None
     cap = max(min(policy.base_delay_s * (2 ** attempt), policy.max_delay_s, remaining), 0.0)
-    return float(min(sample_retry_delay(cap), cap))
+    return float(max(min(sample_retry_delay(cap), cap), hint or 0.0))
+
+
+class WaitCredit:
+    """Backoff wall time credited back to one budget tree's deadlines; callers supply the clock.
+
+    Time counts once while any wait is in progress, however many siblings wait together, so every waiter regains
+    at least its own wait; ``cap`` bounds the total (None is uncapped).
+    """
+
+    def __init__(self) -> None:
+        self.seconds, self._waiting, self._marked, self._lock = 0.0, 0, 0.0, RLock()
+
+    @contextmanager
+    def wait(self, now: Callable[[], float], cap: float | None) -> Iterator[None]:
+        self._mark(now(), 1, cap)
+        try:
+            yield
+        finally:
+            self._mark(now(), -1, cap)
+
+    def _mark(self, now: float, step: int, cap: float | None) -> None:
+        """Credit the time since the last mark if a wait was in progress, then enter or leave one."""
+        with self._lock:
+            gained = now - self._marked if self._waiting else 0.0
+            self.seconds += gained if cap is None else min(gained, max(0.0, cap - self.seconds))
+            self._marked, self._waiting = now, self._waiting + step
 
 
 @dataclass(frozen=True)

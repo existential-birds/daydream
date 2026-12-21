@@ -31,7 +31,7 @@ from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
 from daydream.git.snapshot import capture_source
 from daydream.non_behavioral import detect_non_behavioral_targets
-from daydream.review_budget import ReasonCode, StopRecord, review_scale_for_diff
+from daydream.review_budget import ReasonCode, StopRecord
 from daydream.review_engine import SUBMISSION_MAX_BYTES, Review
 from daydream.review_oneshot import prepare_review_acceleration
 from daydream.review_prior import build_import_graph
@@ -222,6 +222,14 @@ async def bind_optional_fast_backends(models: ModelPolicy, settings: crm.Setting
                 (kind, label), spec, settings, source, effective_env=effective_env, hosted_inputs=hosted_inputs)
 
 
+def _scale_for_diff(diff: str) -> int:
+    """Give large changes room to finish without slowing modest reviews."""
+    lines = diff.count("\n") + bool(diff and not diff.endswith("\n"))
+    size_kib = len(diff.encode("utf-8")) / 1024
+    return next((scale for scale, max_lines, max_kib in ((9, 10_000, 512), (6, 5_000, 256), (3, 1_000, 64))
+                 if lines > max_lines or size_kib > max_kib), 1)
+
+
 @dataclass
 class ReviewProgram:
     """Planned review work on a caller-owned workspace, artifact session, recorder and backends."""
@@ -230,7 +238,6 @@ class ReviewProgram:
     schedule: Schedule
     settings: crm.Settings
     backends: dict[str, Backend]
-    finish: float
     immutable_input: JsonObject | None = None
 
     async def dispatch(self, recorder: EvidenceRecorder | None) -> None:
@@ -298,7 +305,7 @@ async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dic
     undecided = review.undecided()
     batches = inputs.batches(undecided, graph)
     # Both allowances grow with the active change; only the default profile's wall grows, with the diff tier.
-    tier = review_scale_for_diff("".join(inputs.diffs[t] for t in undecided)) if undecided else 1
+    tier = _scale_for_diff("".join(inputs.diffs[t] for t in undecided)) if undecided else 1
     scale = max(tier, math.ceil(len(batches) / REVIEWER_BATCHES_PER_ALLOWANCE))
     tool_calls = pipeline.reviewer_tool_call_budget * scale
     crm.section(settings, "limits").update(scale=scale, effective_tool_calls=tool_calls)
@@ -312,4 +319,4 @@ async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dic
         settings["repository_rules"] = dict(rules.descriptor)
     schedule = Schedule(review, backends, settings, replace(plan, prepared=prepared), system1,
                         Window(plan.started, finish - FINALIZATION_S, tool_calls, batches))
-    return ReviewProgram(review, schedule, settings, backends, finish, immutable)
+    return ReviewProgram(review, schedule, settings, backends, immutable)

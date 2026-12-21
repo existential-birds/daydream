@@ -70,6 +70,12 @@ class Schedule:
         while attempt_id in self._escalated_to:
             attempt_id = self._escalated_to[attempt_id]
         return attempt_id
+    @property
+    def finish(self) -> float:
+        """When finalization must end: its allowance after the review ledger's deadline, which credited waits move."""
+        deadline = self._budgets.ledger.deadline
+        assert deadline is not None
+        return deadline + FINALIZATION_S
     @cached_property
     def diff_by_file(self) -> dict[str, str]:
         by_file: dict[str, str] = {}

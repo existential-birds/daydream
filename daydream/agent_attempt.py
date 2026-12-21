@@ -1,11 +1,11 @@
 """The attempt ladder behind ``run_agent``: dispatch, event consumption, stops and retries.
 
 Each attempt owns and closes its stream. A retry after a retryable provider failure
-refunds that attempt's tool charges only once it dispatches; elapsed time is never
-refunded. A deadline/tool/veto stop returns partial output with bounded cleanup; a
-pre-dispatch or pre-backoff stop discards failed partials. Every stop, returned or
-raised, is recorded once on the ledger with the last backend failure and the last
-attempt's progress.
+refunds that attempt's tool charges only once it dispatches, and its backoff wait is
+credited back to the ledger tree; running time is never refunded. A deadline/tool/veto
+stop returns partial output with bounded cleanup; a pre-dispatch or pre-backoff stop
+discards failed partials. Every stop, returned or raised, is recorded once on the ledger
+with the last backend failure and the last attempt's progress.
 """
 
 from __future__ import annotations
@@ -100,12 +100,12 @@ def _retry_suffix(call: Call, remaining: int | None) -> str:
         if call.budget.pooled:
             suffix += (f"\n\n{prefix}Retry dispatch-time snapshot (supersedes the earlier snapshot): "
                        f"current spendable balance: {remaining} tool calls (shared pool across sibling assignments). "
-                       "Failed-attempt calls were refunded, elapsed time was not; future-stage reserves and sibling "
-                       "minimums remain excluded.")
+                       "Failed-attempt calls were refunded, its running time was not; future-stage reserves and "
+                       "sibling minimums remain excluded.")
         else:
             suffix += (f"\n\n{prefix}Retry dispatch-time snapshot (supersedes the earlier invocation allocation): "
                        f"current invocation allocation: {remaining} tool calls. Failed-attempt calls were refunded, "
-                       "elapsed time was not; future-stage reserves remain excluded.")
+                       "its running time was not; future-stage reserves remain excluded.")
     if call.host_tools is not None and call.host_tools.retry_context is not None:
         suffix += call.host_tools.retry_context()
     return suffix
@@ -400,12 +400,14 @@ class AttemptLadder:
         if delay is None:
             self._record_stop(_WALL)
             return False
-        note = " (server-advertised wait)" if hint is not None else ""
+        note = " (server-advertised wait)" if hint is not None and delay <= hint else ""
         await display.retry(f"Backend error ({type(exc).__name__}), retrying attempt {attempt + 2}/{cap + 1} "
                             f"after {delay:.1f}s{note}...")
         display.discard()
         self._record_retry_backoff(attempt, delay, exc)
-        await anyio.sleep(delay)
+        # Nothing runs during the wait: it must fit the remaining budget, and is then credited back to it.
+        with budget.wait_credit.wait(clock.monotonic, self.policy.wait_credit_s):
+            await anyio.sleep(delay)
         # A sibling may have opened the circuit during backoff; a granted half-open probe is not consumed twice.
         if opened_here or not isinstance(state, Closed) or circuit.admit_retry(clock.monotonic())[0]:
             return True

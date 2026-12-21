@@ -14,20 +14,12 @@ from pydantic import ConfigDict, Field, WithJsonSchema, with_config
 
 from daydream import clock
 from daydream.repo_config import StrictModel
-from daydream.retry import FailureClass, RetrySuppression, classify_failure
+from daydream.retry import FailureClass, RetrySuppression, WaitCredit, classify_failure
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from pydantic import JsonValue
-
-
-def review_scale_for_diff(diff: str) -> int:
-    """Give large changes room to finish without slowing modest reviews."""
-    lines = diff.count("\n") + bool(diff and not diff.endswith("\n"))
-    size_kib = len(diff.encode("utf-8")) / 1024
-    return next((scale for scale, max_lines, max_kib in ((9, 10_000, 512), (6, 5_000, 256), (3, 1_000, 64))
-                 if lines > max_lines or size_kib > max_kib), 1)
 
 
 class ReasonCode(StrEnum):
@@ -188,15 +180,16 @@ class _Reserve:
 class BudgetLedger:
     """One budget owner's absolute deadline and charged tool-call count; the host's only authority.
 
-    A relative ``wall_s`` is anchored once, when ``run_agent`` starts. Refused starts are never charged; a
-    retryable provider failure refunds its attempt's charges, never time. A carved child charges its ancestors
-    too and remembers which ledger set its deadline and limit. Pooled siblings share their parent's surplus
-    while protecting ``max(1, minimum - charged)`` starts each until released or transferred. ``start_floor``
-    refuses a dispatch whose remaining calls cannot fit minimum work.
+    A relative ``wall_s`` is anchored once, when ``run_agent`` starts. Refused starts are never charged; a retryable
+    provider failure refunds its attempt's charges and its backoff wait (``wait_credit`` moves the tree's deadlines),
+    never running time. A carved child charges its ancestors too and remembers which ledger set its deadline and limit.
+    Pooled siblings share their parent's surplus while protecting ``max(1, minimum - charged)`` starts each until
+    released or transferred. ``start_floor`` refuses a dispatch whose remaining calls cannot fit minimum work.
     """
 
     def __init__(self, owner: str, *, deadline: float | None = None, limit: int | None = None,
                  wall_s: float | None = None, start_floor: int = 0, parent: BudgetLedger | None = None) -> None:
+        self.wait_credit: WaitCredit = WaitCredit() if parent is None else parent.wait_credit
         self.owner, self.deadline, self.limit, self.wall_s = owner, deadline, limit, wall_s
         self.start_floor, self.parent = start_floor, parent
         self.charged = self.attempts = 0
@@ -207,6 +200,13 @@ class BudgetLedger:
         self.reserve: _Reserve = _Reserve(threading.RLock() if parent is None else parent.reserve.lock)
     def __repr__(self) -> str:
         return f"BudgetLedger({self.owner!r}, deadline={self.deadline}, limit={self.limit}, charged={self.charged})"
+    @property
+    def deadline(self) -> float | None:
+        """The absolute deadline, moved out by the retry waits credited to this tree."""
+        return None if self._deadline is None else self._deadline + self.wait_credit.seconds
+    @deadline.setter
+    def deadline(self, value: float | None) -> None:
+        self._deadline = None if value is None else value - self.wait_credit.seconds
     @property
     def pooled(self) -> bool:
         """Whether this ledger draws from a shared parent pool with protected minimum starts."""

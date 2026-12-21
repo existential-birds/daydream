@@ -1250,7 +1250,18 @@ stay charged.
 Renewal rule: compaction or summarization never renews a budget. When a retryable
 provider failure leads to a retry, the failed attempt's tool calls are refunded when
 the retry dispatches, because it is a fresh native conversation that must redo the
-lost work; a retry stopped before dispatch refunds nothing. Elapsed time is never refunded. Retries stay bounded by the
+lost work; a retry stopped before dispatch refunds nothing. Running time is never refunded.
+The backoff before a retry is [capped exponential jitter](../daydream/retry.py), never
+shorter than a server `Retry-After`; a wait must fit the remaining budget, so a hint that
+outlasts it stops the invocation instead. Nothing runs during the wait, so it is then
+credited back: every deadline of the ledger tree, the finalization allowance included,
+moves out by the time waited. Overlapping waits count once, so each waiter regains at least
+its own wait and the tree never more than the wall time it spent waiting. An attempt
+already running keeps the deadline it dispatched with, and a stop record's wall `limit`
+includes the credit. `DAYDREAM_RETRY_WAIT_CREDIT_S` caps one tree's credit in seconds (`0`
+credits nothing; unset or malformed is uncapped). A [hosted](#hosted-operator-policy)
+review credits only what its operator environment sets there, because its supervisor's
+execution deadline is fixed outside the review. Retries stay bounded by the
 attempt count, the absolute deadline and the outage circuit; a failure after possible
 host acceptance still permits no retry. A Pi, Claude, Codex or Antigravity turn that completes with nothing
 accepted (`UnsubmittedTurn`, classified as `FailureClass.MISSING_OUTPUT` with category
