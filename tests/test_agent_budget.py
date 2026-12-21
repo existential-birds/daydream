@@ -721,28 +721,25 @@ async def test_retry_unsubmitted_false_raises_once_with_no_suppression_and_retai
     schema: dict[str, JsonValue] = {"type": "object"}
     ledger = BudgetLedger("stage", deadline=fake_clock.monotonic_value + 60.0, limit=10, start_floor=1)
     fast_binding = HostToolBinding(budget=ledger, accept=lambda payload: payload, retry_unsubmitted=False)
-    calls = 0
-
-    async def unsubmitted_stream(_cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent]:
-        nonlocal calls
-        calls += 1
-        host = request.host_tools
-        assert host is not None
-        host.configure_schema(schema)
-        async with host.attempt(HostToolEndpoint):
-            yield RequestEvent(prompt="review", controls=RequestControls("pi"), output_schema=schema)
-            raise UnsubmittedTurn("prose only")
-
+    unsubmitted = ScriptedBackend(
+        events=[UnsubmittedTurn("prose only")], supports_host_tools=True,
+        retry_policy=RetryPolicy(attempts=2, base_delay_s=0.0, max_delay_s=0.0),
+    )
     with pytest.raises(UnsubmittedTurn):
-        await run_agent(_host_backend(monkeypatch, unsubmitted_stream, attempts=2), tmp_path, "review",
-                        phase=DaydreamPhase.REVIEW, budget=ledger, output_schema=schema,
-                        host_tools=fast_binding, review_system_instructions="Assignment")
+        await run_agent(unsubmitted, tmp_path, "review", phase=DaydreamPhase.REVIEW, budget=ledger,
+                        output_schema=schema, host_tools=fast_binding, review_system_instructions="Assignment")
     stop = ledger.stopped
     assert stop is not None
     assert stop.error is not None
-    assert (calls, stop.attempts, stop.code, stop.retry_suppressed,
+    assert (unsubmitted.call_count, stop.attempts, stop.code, stop.retry_suppressed,
             stop.error["category"], "retry_suppressed" in stop.to_dict()) == (
         1, 1, ReasonCode.MISSING_OUTPUT, None, "MISSING_OUTPUT", False)
+    fast_binding.fail(HostToolFatal("host failed", code="callback_failed"))
+    with pytest.raises(UnsubmittedTurn):
+        await run_agent(unsubmitted, tmp_path, "review", phase=DaydreamPhase.REVIEW, budget=ledger,
+                        output_schema=schema, host_tools=fast_binding, review_system_instructions="Assignment")
+    assert ledger.stopped is not None
+    assert (unsubmitted.call_count, ledger.stopped.retry_suppressed) == (2, None)
     transient_ledger = BudgetLedger("stage", deadline=fake_clock.monotonic_value + 60.0, limit=10, start_floor=1)
     transient_binding = HostToolBinding(budget=transient_ledger, accept=lambda payload: payload,
                                         retry_unsubmitted=False)
@@ -828,38 +825,23 @@ def test_carve_pool_validates_limit_and_preserves_uncapped_pool() -> None:
     assert (eq_parent.charged, eq_parent.remaining_tool_calls) == (2, 8)
 
 
-async def test_carve_pool_limit_caps_children_and_shares_parent_pool() -> None:
+def test_carve_pool_optional_limit() -> None:
     """Bounded pooled children share a parent without upfront limit locking, release surplus, and attribute bounds."""
     parent = BudgetLedger("stage:pool40", limit=40)
     children = parent.carve_pool("stage:pool40/w", 4, minimum=2, limit=12)
     assert children is not None
     assert all((c.limit, c.limit_owner is c, c.remaining_tool_calls) == (12, True, 12) for c in children)
     assert uncommitted_calls(parent, children) == 32
-    step1, step2, step3, done_charging = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event()
-
-    async def worker(idx: int, calls: int, wait_for: anyio.Event | None, signal: anyio.Event | None) -> None:
-        if wait_for is not None:
-            await wait_for.wait()
+    for idx, calls in ((0, 2), (1, 3), (2, 1), (3, 12)):
         assert all(children[idx].charge() for _ in range(calls))
-        if signal is not None:
-            signal.set()
-            await done_charging.wait()
-        else:
-            assert (children[3].charge(), children[3].admit_start(), children[3].remaining_tool_calls) == (
-                False, "exhausted", 0)
-            children[3].refund(10)
-            assert children[3].remaining_tool_calls == 2
-            assert all(children[3].charge() for _ in range(2))
-            assert (parent.charged, parent.remaining_tool_calls, uncommitted_calls(parent, children)) == (18, 19, 19)
-            done_charging.set()
-        children[idx].release()
-
-    with anyio.fail_after(5):
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(worker, 0, 2, None, step1)
-            tg.start_soon(worker, 1, 3, step1, step2)
-            tg.start_soon(worker, 2, 1, step2, step3)
-            tg.start_soon(worker, 3, 12, step3, None)
+    assert (children[3].charge(), children[3].admit_start(), children[3].remaining_tool_calls) == (
+        False, "exhausted", 0)
+    children[3].refund(10)
+    assert children[3].remaining_tool_calls == 2
+    assert all(children[3].charge() for _ in range(2))
+    assert (parent.charged, parent.remaining_tool_calls, uncommitted_calls(parent, children)) == (18, 19, 19)
+    for child in children:
+        child.release()
     cap_stop = children[3].stop(TOOL)
     assert (cap_stop.bound, cap_stop.limit, cap_stop.spent) == ("stage:pool40/w", 12, 12)
     assert (parent.charged, parent.remaining_tool_calls, uncommitted_calls(parent, children)) == (18, 22, 22)

@@ -78,7 +78,6 @@ class UnsubmittedTurn(Exception):
     failure_class = FailureClass.MISSING_OUTPUT
     category = "MISSING_OUTPUT"
     max_retries = 1
-    reason_code = "missing_output"
 
 
 @dataclass(frozen=True)
