@@ -495,8 +495,27 @@ async def _assert_challenge_and_single_lanes(tmp_path: Path, monkeypatch: pytest
     await _assert_enrichment_default_lane(tmp_path, monkeypatch)
 
 
+async def _assert_one_slot_discovery_keeps_cross_serial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with _temp_review(tmp_path, "one_slot", [f"g{i}.py" for i in range(4)]) as (review, diff_path):
+        # A discovery backend limited to one invocation cannot share the gate, so cross_assignment follows local
+        # work even though its own backend could run two beside it.
+        sched = _make_schedule(review, diff_path, [("g0.py", "g1.py"), ("g2.py", "g3.py")],
+                               cross_backend=create_backend("claude", model="fake-cross"))
+        discovery, order = sched.backends["discovery"], list[str]()
+        monkeypatch.setattr(discovery, "capabilities", replace(discovery.capabilities, fanout_concurrency=1))
+
+        async def _mark(name: str) -> None:
+            order.append(name)
+
+        for name in ("_local", "_dispatch_cross", "_round"):
+            monkeypatch.setattr(sched, name, lambda *_a, _n=name, **_k: _mark(_n))
+        await sched._investigate_decomposed([["g0.py", "g1.py"], ["g2.py", "g3.py"]], None)  # noqa: SLF001
+        assert order == ["_local", "_dispatch_cross"]
+
+
 async def test_recovery_and_cross_lanes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Recovery routes via discovery and skips retried solo cap stops; cross_assignment takes the CROSS lane."""
+    """Recovery routes via discovery and skips retried solo cap stops; cross_assignment takes the CROSS lane, after
+    local work when discovery has a single slot."""
     with _temp_review(tmp_path, "rec_skip", [f"f{i}.py" for i in range(6)]) as (review, diff_path):
         sched = _make_schedule(review, diff_path, [("f0.py", "f1.py"), ("f2.py", "f3.py"), ("f4.py", "f5.py")],
                                cross_backend=create_backend("claude", model="fake-cross"))
@@ -541,6 +560,7 @@ async def test_recovery_and_cross_lanes(tmp_path: Path, monkeypatch: pytest.Monk
                 gated[len(rec_gated):] == [(sched.backends["cross_assignment"], cap.SlotPriority.CROSS)],
                 all(sup and len(t) <= BATCH_MAX_FILES and "f0.py" not in t for t, sup in rounds),
                 not_unfin, review.unfinished()) == (True, True, True, True, True, True)
+    await _assert_one_slot_discovery_keeps_cross_serial(tmp_path, monkeypatch)
     await _assert_challenge_and_single_lanes(tmp_path, monkeypatch)
 
 
