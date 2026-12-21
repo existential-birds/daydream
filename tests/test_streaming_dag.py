@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
@@ -14,10 +14,13 @@ from daydream import (
     clock,
     committed_review_model as crm,
     review_capacity as cap,
+    review_oneshot as oneshot,
+    review_scheduler as sched_mod,
     review_streaming as streaming,
     system1_triage as s1t,
 )
 from daydream.backends import BackendExecutionInput, create_backend
+from daydream.backends.openai_compat import OneShotConfig
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review import run_committed_review
 from daydream.host_tool_state import Failed
@@ -40,6 +43,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from daydream.backends import Backend
+    from daydream.evidence.recorder import EvidenceRecorder
+    from daydream.review_admission import Attempt
     from daydream.review_capacity import DispatchSpec
     from daydream.review_engine import Review
     from daydream.review_profile import ResolvedProfile
@@ -51,6 +56,7 @@ _DISTINCT = (
     ("Unbounded alloc", "Malformed payload allocates gigabytes.", "Pass huge header.", "OOM kill."),
     ("Silent wrap", "Overflow wraps signed integer.", "Pass max int value.", "Wrong balance."),
 )
+_W = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
 
 
 @pytest.fixture(autouse=True)
@@ -889,3 +895,126 @@ async def test_streaming_pump_does_not_stall_when_gate_full_at_admission(pump_re
         with anyio.fail_after(5.0):
             await streaming.run_streaming_stage(review, pump, _admit_while_gate_held)
         assert (len(pump.dispatched), len(pump.attempted), gate._active_total) == (3, 3, 0)  # noqa: SLF001
+
+
+def _stop_fact(rev: Review, aid: str) -> tuple[object, object, object, bool]:
+    rec = next(e for e in rev.log if isinstance(e, crm.AttemptRecord) and e.attempt_id == aid)
+    return (rec.stop.code, rec.stop.owner, rec.stop.error, rec.settled) if rec.stop else (None, None, "err", False)
+
+
+def _spy_rec[T](log: list[str], tag: str, *, ret: T) -> T:
+    log.append(tag)
+    return ret
+
+
+async def _spy_aret[T](log: list[str], tag: str, ret: T) -> T:
+    log.append(tag)
+    return ret
+
+
+async def _hold_bg(gate: cap.CapacityGate, bk: Backend, ev: anyio.Event, rel: anyio.Event | None = None,
+                   prio: int = cap.SlotPriority.BACKGROUND) -> None:
+    async with gate.priority_slot(bk, priority=prio):
+        ev.set()
+        if rel is not None:
+            await rel.wait()
+
+
+async def _assert_preslot_skip(rev: Review, sched: Schedule, mp: pytest.MonkeyPatch, fc: FakeClock) -> None:
+    sched._gate, bk = (gate := cap.CapacityGate(2)), sched.backends["discovery"]  # noqa: SLF001
+    gated, _ = _install_gate_recorders(mp, gate)
+    a0, a1 = rev.plan("discovery", [("a.py",), ("b.py",)])
+    exp_p, live_p = (BudgetLedger("l", deadline=clock.monotonic() + d, limit=10) for d in (10, 60))
+    fc.advance(15.0)
+    r1, r2, chal_in, a1_in = (anyio.Event() for _ in range(4))
+    async def _fake_multi(aid: str, _d: DispatchSpec) -> None:
+        if aid == a1:
+            a1_in.set()
+            await chal_in.wait()
+    mp.setattr(sched, "_dispatch_multi", _fake_multi)
+    with anyio.fail_after(3.0):
+        async with anyio.create_task_group() as group:
+            for rel in (r1, r2):
+                group.start_soon(_hold_bg, gate, bk, held := anyio.Event(), rel)
+                await held.wait()
+            group.start_soon(_hold_bg, gate, bk, chal_in, None, cap.SlotPriority.CHALLENGE)
+            while cap.SlotPriority.CHALLENGE not in gate._waiting:  # noqa: SLF001
+                await anyio.lowlevel.checkpoint()
+            group.start_soon(sched._run_batch, [a0, a1],  # noqa: SLF001
+                             [cap.DispatchSpec(exp_p, {}), cap.DispatchSpec(live_p, {})], "discovery", bk, None)
+            while a0 not in rev.closed_attempts:
+                await anyio.lowlevel.checkpoint()
+            r1.set()
+            await a1_in.wait()
+            r2.set()
+    assert ([p for _, p in gated].count(cap.SlotPriority.DISCOVERY), chal_in.is_set(), gate._waiting,  # noqa: SLF001
+            exp_p.stopped, _stop_fact(rev, a0)) == (1, True, {}, None, (_W, "committed:discovery", None, False))
+
+
+async def test_preslot_skip_and_mid_await_expired_dispatch_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock, recorder: EvidenceRecorder) -> None:
+    with _temp_review(tmp_path, "guards_ab", ["a.py", "b.py"]) as (rev, diff):
+        sched, mp = _make_schedule(rev, diff, [("a.py",), ("b.py",)]), monkeypatch
+        await _assert_preslot_skip(rev, sched, mp, fake_clock)
+        sched._gate, bk = (gate := cap.CapacityGate(1)), sched.backends["discovery"]  # noqa: SLF001
+        aid, cross_id = rev.plan("discovery", [("a.py",)])[0], rev.plan("cross_assignment", [()])[0]
+        parent, cross_p = (BudgetLedger("l", deadline=clock.monotonic() + d, limit=10) for d in (10.0, 25.0))
+        events, results = list[str](), list[bool]()
+        for name in ("maybe_fork", "phase_scope"):
+            mp.setattr(sched_mod, name, lambda *_a, _t=name, **_k: _spy_rec(events, _t, ret=nullcontext()))
+        for obj, attr, ret in ((sched, "_try_one_shot", False),
+                               (sched, "_first_message", ("", "")), (bk, "execute", None)):
+            mp.setattr(obj, attr, lambda *_a, _t=attr, _r=ret, **_kw: _spy_aret(events, _t, _r))
+        focused, cross_in = anyio.Event(), anyio.Event()
+        async def _call_slot() -> None:
+            slot = gate.priority_slot(bk, priority=cap.SlotPriority.DISCOVERY)
+            results.append(await sched._slot_dispatch(slot, aid, cap.DispatchSpec(parent, {}),  # noqa: SLF001
+                                                    recorder=recorder, on_enter=lambda: events.append("on_enter")))
+        async def _call_cross() -> None:
+            slot = gate.priority_slot(bk, priority=cap.SlotPriority.CROSS)
+            results.append(await sched._slot_dispatch(slot, cross_id, cap.DispatchSpec(cross_p, {}, ready=focused),  # noqa: SLF001
+                                                    recorder=recorder, on_enter=cross_in.set))
+        with anyio.fail_after(3.0):
+            async with anyio.create_task_group() as group:
+                group.start_soon(_hold_bg, gate, bk, held := anyio.Event(), rel := anyio.Event())
+                await held.wait()
+                group.start_soon(_call_slot)
+                while cap.SlotPriority.DISCOVERY not in gate._waiting:  # noqa: SLF001
+                    await anyio.lowlevel.checkpoint()
+                fake_clock.advance(15.0)
+                rel.set()
+            async with anyio.create_task_group() as group:
+                group.start_soon(_call_cross)
+                await cross_in.wait()
+                fake_clock.advance(15.0)
+                focused.set()
+        ok_end = any(e.get("status") == "succeeded" for e in recorder.phase_event_summaries())
+        assert (results, events, parent.stopped, cross_p.stopped, ok_end,
+                _stop_fact(rev, aid), _stop_fact(rev, cross_id)) == (
+            [False, False], ["on_enter"], None, None, False,
+            (_W, "committed:discovery", None, False), (_W, "committed:cross_assignment", None, False))
+
+
+async def test_post_escalation_continuation_refuses_in_dispatch_multi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock) -> None:
+    with _temp_review(tmp_path, "post_esc", ["a.py"]) as (rev, diff):
+        sched, mp, seen = _make_schedule(rev, diff, [("a.py",)]), monkeypatch, list[str]()
+        sched.plan = replace(sched.plan, prepared=oneshot.PreparedAcceleration(
+            one_shot=OneShotConfig(endpoint_url="https://x", model="m")))
+        aid, parent = rev.plan("discovery", [("a.py",)])[0], BudgetLedger("x", limit=10, deadline=clock.monotonic() + 9)
+        async def _fake_one_shot(_c: OneShotConfig, r: Review, a: Attempt, **_k: object) -> oneshot.OneShotOutcome:
+            r.finish(a.attempt_id, None, settled=False, allocation=10, route="one_shot_escalated")
+            fake_clock.advance(120.0)
+            return oneshot.OneShotOutcome(
+                settled=False, escalate=True, reason="need", stop=None, remaining_targets=a.targets)
+        mp.setattr(sched.system1, "route", lambda _a, b: _spy_rec(seen, "route", ret=("discovery", b["discovery"])))
+        mp.setattr(sched, "_announce", lambda a, *_a, **_k: _spy_rec(seen, f"ann:{a.attempt_id}", ret=False))
+        mp.setattr(sched, "_first_message", lambda a, *_a, **_k: _spy_aret(seen, f"msg:{a.attempt_id}", ("i", "p")))
+        mp.setattr(agent, "run_agent", lambda *_a, **_kw: _spy_aret(seen, "run_agent", None))
+        mp.setattr(oneshot, "run_one_shot_attempt", _fake_one_shot)
+        mp.setattr(sched._one_shot, "get", lambda: None)  # noqa: SLF001
+        res = await sched._slot_dispatch(sched._gate.priority_slot(sched.backends["discovery"]), aid,  # noqa: SLF001
+                                         cap.DispatchSpec(parent, {}))
+        cont_id = sched._escalated_to[aid]  # noqa: SLF001
+        assert (res, seen, parent.stopped, cont_id in rev.closed_attempts, rev.owners, _stop_fact(rev, cont_id)) == (
+            True, [f"ann:{aid}", f"msg:{aid}"], None, True, {}, (_W, "committed:discovery", None, False))

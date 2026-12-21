@@ -1241,6 +1241,7 @@ any inline continuation finish, fail or are cancelled (including queued cancella
 one-shot continuations transfer ownership, net charges, reservation and deadline atomically
 before releasing the old attempt. Both dispatch snapshots and `capacity()` report the live
 spendable balance at observation time. `start_floor` refuses a dispatch whose remaining calls cannot fit its minimum work.
+Scheduled dispatches whose ledger is already wall-expired before slot entry, immediately after slot acquisition (before trajectory forking or prompt/one-shot setup), or before an escalated multi-turn continuation are refused directly as an attempt-owned `AttemptRecord` (`owner="committed:<kind>"`, `settled=False`, `host_wall_budget_exhaustion`) without mutating a shared parent's `stopped`, and pre-skipped `PriorityBatch` reservations are released via `PriorityBatch.skip()` so lower-priority lanes do not stall.
 Without host tools,
 `run_agent` charges each observed tool start; a `HostToolBinding` atomically checks and charges the same
 ledger when it admits a native start (Pi's `/admit`, Claude's PreToolUse hook) before
