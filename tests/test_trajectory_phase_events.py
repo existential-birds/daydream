@@ -9,9 +9,11 @@ from typing import TYPE_CHECKING, Any
 import anyio
 import pytest
 
-from daydream.evidence.lifecycle import phase_scope
+from daydream.evidence.lifecycle import finish_phase_for_stop, phase_scope
 from daydream.evidence.models import DaydreamPhase, LifecycleReasonCode, LifecycleStatus
+from daydream.host_tools import HostToolFatal
 from daydream.remote_ci import Limits
+from daydream.review_budget import BudgetExhausted, ReasonCode, StopRecord
 from daydream.review_output import phase_wall_seconds
 from daydream.run_spec import FixLoopMode, PinnedPRTarget, PinnedRepo, RunSpec
 from daydream.runner import run
@@ -62,6 +64,36 @@ async def test_phase_scope_id_rejects_second_or_post_close_decision(tmp_path: Pa
             observe_text_and_result(inv, "seed")
     terminal = read_trajectory(rec.path)["extra"]["phase_events"][1]
     assert (terminal["status"], terminal["reason_code"]) == ("partial", "some_children_failed")
+
+
+async def test_phase_scope_exception_terminal_and_finish_for_stop_ok() -> None:
+    """Escaping wall exhaustion maps to TIMED_OUT; finish_phase_for_stop(..., ok=False) maps None to DOMAIN_FAILURE."""
+    async with phase_scope(DaydreamPhase.REVIEW) as ok_handle:
+        finish_phase_for_stop(ok_handle, None)
+    assert (ok_handle.status, ok_handle.reason_code) == (LifecycleStatus.SUCCEEDED, None)
+
+    async with phase_scope(DaydreamPhase.REVIEW) as fail_handle:
+        finish_phase_for_stop(fail_handle, None, ok=False)
+    assert (fail_handle.status, fail_handle.reason_code) == (
+        LifecycleStatus.FAILED, LifecycleReasonCode.DOMAIN_FAILURE)
+
+    async with phase_scope(DaydreamPhase.REVIEW) as wall_stop_handle:
+        finish_phase_for_stop(
+            wall_stop_handle, StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="t"), ok=False)
+    assert (wall_stop_handle.status, wall_stop_handle.reason_code) == (
+        LifecycleStatus.TIMED_OUT, LifecycleReasonCode.TIMED_OUT)
+
+    for exc, expected in (
+        (anyio.get_cancelled_exc_class()(), (LifecycleStatus.CANCELLED, LifecycleReasonCode.CANCELLED)),
+        (BudgetExhausted("wall"), (LifecycleStatus.TIMED_OUT, LifecycleReasonCode.TIMED_OUT)),
+        (HostToolFatal("deadline", code="deadline_expired"),
+         (LifecycleStatus.TIMED_OUT, LifecycleReasonCode.TIMED_OUT)),
+        (RuntimeError("boom"), (LifecycleStatus.FAILED, LifecycleReasonCode.UNCAUGHT_EXCEPTION)),
+    ):
+        with pytest.raises(type(exc)):
+            async with phase_scope(DaydreamPhase.REVIEW) as exc_handle:
+                raise exc
+        assert (exc_handle.status, exc_handle.reason_code) == expected
 
 
 def _assert_api_fix_child(root: dict[str, Any], target: Path) -> list[dict[str, Any]]:

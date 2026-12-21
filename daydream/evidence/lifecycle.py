@@ -69,6 +69,8 @@ def _exception_terminal(exc: BaseException) -> tuple[LifecycleStatus, LifecycleR
     """Classify an escaping body exception without retaining its text."""
     if isinstance(exc, anyio.get_cancelled_exc_class()):
         return LifecycleStatus.CANCELLED, LifecycleReasonCode.CANCELLED
+    if getattr(exc, "reason_code", None) == ReasonCode.HOST_WALL_BUDGET_EXHAUSTION:
+        return LifecycleStatus.TIMED_OUT, LifecycleReasonCode.TIMED_OUT
     return LifecycleStatus.FAILED, LifecycleReasonCode.UNCAUGHT_EXCEPTION
 
 
@@ -104,11 +106,11 @@ class PhaseScopeHandle(_Terminal):
     stop_reason: str = "completed"
 
 
-def finish_phase_for_stop(phase: PhaseScopeHandle, stop: StopRecord | None) -> None:
-    """Record a non-raising stop outcome on *phase* before it closes."""
-    if stop is None:
+def finish_phase_for_stop(phase: PhaseScopeHandle, stop: StopRecord | None, *, ok: bool = True) -> None:
+    """Record a non-raising stop or unaccepted outcome on *phase* before it closes."""
+    if stop is None and ok:
         return
-    if stop.code == ReasonCode.HOST_WALL_BUDGET_EXHAUSTION:
+    if stop is not None and stop.code == ReasonCode.HOST_WALL_BUDGET_EXHAUSTION:
         phase.finish(LifecycleStatus.TIMED_OUT, LifecycleReasonCode.TIMED_OUT)
     else:
         phase.finish(LifecycleStatus.FAILED, LifecycleReasonCode.DOMAIN_FAILURE)

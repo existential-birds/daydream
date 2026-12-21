@@ -1927,85 +1927,52 @@ async def test_one_shot_escalation_reason_is_released_when_untaken_binding_is_co
         await backend.cancel()
 
 
-async def test_one_shot_evidence_incomplete_fatal_fails_closed_without_escalating(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    review, _ = _make_review(tmp_path)
-    (attempt_id,) = review.plan("discovery", [("api.py", "caller.py")])
-
-    async def fail_run_agent(*_args: Any, host_tools: HostToolBinding, **_kwargs: Any) -> object:  # noqa: ANN401
-        raise host_tools.fail(HostToolFatal(
-            "4 consecutive rejected submissions", code="evidence_incomplete", preacceptance=True))
-
-    monkeypatch.setattr("daydream.agent.run_agent", fail_run_agent)
-    cfg = _config(httpx.MockTransport(lambda _req: httpx.Response(500)))
-    outcome = await run_one_shot_attempt(
-        cfg, review, review.attempts[attempt_id], instructions="Discover.", prompt="Check.",
-        budget=_budget(), reserves={},
-    )
-    assert (outcome.settled, outcome.escalate, outcome.reason) == (False, False, "evidence_incomplete")
-    assert outcome.stop is not None
-    assert outcome.stop.code == ReasonCode.EVIDENCE_INCOMPLETE
-
-
 async def test_one_shot_phase_scope_records_stop_and_deadline_expired_outcomes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     review, _ = _make_review(tmp_path)
     cfg = _config(httpx.MockTransport(lambda _req: httpx.Response(500)))
-    cases: tuple[tuple[object, str, str, bool, ReasonCode | None], ...] = (
+    cases: tuple[tuple[object, str, str, bool, ReasonCode | None, str], ...] = (
         (Stopped(StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="oneshot")),
-         "timed_out", "timed_out", False, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION),
+         "timed_out", "timed_out", False, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "host_wall_budget_exhaustion"),
         (Stopped(StopRecord(code=ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="oneshot")),
-         "failed", "domain_failure", False, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION),
+         "failed", "domain_failure", False, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "host_tool_budget_exhaustion"),
         (HostToolFatal("deadline expired", code="deadline_expired", preacceptance=False),
-         "timed_out", "timed_out", False, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION),
+         "timed_out", "timed_out", False, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "host_wall_budget_exhaustion"),
         (HostToolFatal("incomplete", code="evidence_incomplete", preacceptance=True),
-         "failed", "uncaught_exception", False, ReasonCode.EVIDENCE_INCOMPLETE),
-        (Completed("no-submit"), "failed", "domain_failure", True, None),
+         "failed", "uncaught_exception", False, ReasonCode.EVIDENCE_INCOMPLETE, "evidence_incomplete"),
+        (Completed("no-submit"), "failed", "domain_failure", True, None, "other"),
+        ("cleanup_failed", "failed", "domain_failure", False, ReasonCode.BACKEND_FAILURE, "backend_failure"),
     )
     next_result: list[object] = [None]
-    accept_cleanup_fail = [False]
 
     async def fake_run_agent(*_args: Any, host_tools: HostToolBinding, **_kwargs: Any) -> object:  # noqa: ANN401
-        if accept_cleanup_fail[0]:
+        if (result := next_result[0]) == "cleanup_failed":
             payload: dict[str, Any] = {"targets": _reviewed("api.py", "caller.py"), "claims": []}
             async with host_tools.attempt(HostToolEndpoint):
                 host_tools.admit("c1", "structured_output", payload, terminal=True)
                 host_tools.submit("c1", payload)
-            host_tools.native_settled = True
-            host_tools.cleanup_complete = False
+            host_tools.native_settled, host_tools.cleanup_complete = True, False
             return Completed("accepted-without-cleanup")
-        if isinstance(result := next_result[0], HostToolFatal):
+        if isinstance(result, HostToolFatal):
             raise host_tools.fail(result)
         return result
 
     monkeypatch.setattr("daydream.agent.run_agent", fake_run_agent)
     async with make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW) as recorder:
-        for index, (result, expected_status, expected_reason, expected_escalate, expected_stop) in enumerate(cases):
+        for index, (result, expected_status, expected_reason, expected_escalate,
+                    expected_stop, expected_outcome_reason) in enumerate(cases):
             next_result[0] = result
             (attempt_id,) = review.plan("discovery", [("api.py", "caller.py")])
             outcome = await run_one_shot_attempt(
                 cfg, review, review.attempts[attempt_id], instructions="Discover.", prompt="Check.",
                 budget=_budget(), reserves={},
             )
-            assert (outcome.settled, outcome.escalate) == (False, expected_escalate)
+            assert (outcome.settled, outcome.escalate, outcome.reason) == (
+                False, expected_escalate, expected_outcome_reason)
             assert (None if outcome.stop is None else outcome.stop.code) == expected_stop
             ends = [e for e in recorder.phase_event_summaries() if e["event"] == "phase_end"]
             assert len(ends) == index + 1
             assert (ends[-1]["status"], ends[-1]["reason_code"]) == (expected_status, expected_reason)
-        accept_cleanup_fail[0] = True
-        (cleanup_aid,) = review.plan("discovery", [("api.py", "caller.py")])
-        cleanup_outcome = await run_one_shot_attempt(
-            cfg, review, review.attempts[cleanup_aid], instructions="Discover.", prompt="Check.",
-            budget=_budget(), reserves={},
-        )
-        assert (cleanup_outcome.settled, cleanup_outcome.escalate) == (False, False)
-        assert cleanup_outcome.stop is not None
-        assert cleanup_outcome.stop.code == ReasonCode.BACKEND_FAILURE
-        ends = [e for e in recorder.phase_event_summaries() if e["event"] == "phase_end"]
-        assert len(ends) == len(cases) + 1
-        assert (ends[-1]["status"], ends[-1]["reason_code"]) == ("failed", "domain_failure")
     persisted = [e for e in read_trajectory(recorder.path)["extra"]["phase_events"] if e["event"] == "phase_end"]
-    expected_pairs = [*((s, r) for _, s, r, _, _ in cases), ("failed", "domain_failure")]
-    assert [(e["status"], e["reason_code"]) for e in persisted] == expected_pairs
+    assert [(e["status"], e["reason_code"]) for e in persisted] == [(s, r) for _, s, r, _, _, _ in cases]
