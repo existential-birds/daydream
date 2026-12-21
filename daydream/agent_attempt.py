@@ -368,7 +368,8 @@ class AttemptLadder:
             await display.retry(f"Backend turn unsubmitted ({type(exc).__name__}), "
                                 f"retrying attempt {attempt + 2}/{cap + 1} with 0.0s backoff...")
             display.discard()
-        elif not await self._backoff(exc, attempt, cap, display):
+        elif not await self._backoff(exc, attempt, cap, display,
+                                     metered=decision.failure_class is FailureClass.RATE_LIMIT):
             return "raise"
         self.pending_refund += self.call.budget.charged - self.refund_point
         self.retry_class = decision.failure_class.value
@@ -387,11 +388,16 @@ class AttemptLadder:
             with suppress(Exception):  # recording never interrupts retry recovery
                 record("daydream.retry.backoff", {f"daydream.retry.{key}": value for key, value in metadata.items()})
 
-    async def _backoff(self, exc: Exception, attempt: int, cap: int, display: AgentDisplay) -> bool:
-        """Pass the outage circuit, wait the planned delay, and pass it again; False re-raises."""
+    async def _backoff(self, exc: Exception, attempt: int, cap: int, display: AgentDisplay, *, metered: bool) -> bool:
+        """Pass the outage circuit, wait the planned delay, and pass it again; False re-raises.
+
+        A ``metered`` failure is a rate limit: the provider answering, not an outage. It only waits, neither
+        counted by the circuit nor refused by it.
+        """
         budget, circuit = self.call.budget, self.context.outage_circuit
-        allowed, state = circuit.admit_retry(clock.monotonic())
-        opened_here = not (allowed and isinstance(state, HalfOpen)) and circuit.record_failure(clock.monotonic())
+        allowed, state = (True, None) if metered else circuit.admit_retry(clock.monotonic())
+        opened_here = (not metered and not (allowed and isinstance(state, HalfOpen))
+                       and circuit.record_failure(clock.monotonic()))
         if not allowed:
             self.retry_suppressed = "outage_circuit"
             return False
@@ -409,7 +415,7 @@ class AttemptLadder:
         with budget.wait_credit.wait(clock.monotonic, self.policy.wait_credit_s):
             await anyio.sleep(delay)
         # A sibling may have opened the circuit during backoff; a granted half-open probe is not consumed twice.
-        if opened_here or not isinstance(state, Closed) or circuit.admit_retry(clock.monotonic())[0]:
+        if metered or opened_here or not isinstance(state, Closed) or circuit.admit_retry(clock.monotonic())[0]:
             return True
         self.retry_suppressed = "outage_circuit"
         return False

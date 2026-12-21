@@ -1262,7 +1262,9 @@ includes the credit. `DAYDREAM_RETRY_WAIT_CREDIT_S` caps one tree's credit in se
 credits nothing; unset or malformed is uncapped). A [hosted](#hosted-operator-policy)
 review credits only what its operator environment sets there, because its supervisor's
 execution deadline is fixed outside the review. Retries stay bounded by the
-attempt count, the absolute deadline and the outage circuit; a failure after possible
+attempt count, the absolute deadline and the outage circuit. A rate limit is the provider
+answering, not an outage: its retries only back off, neither counted by the circuit nor
+refused by it. A failure after possible
 host acceptance still permits no retry. A Pi, Claude, Codex or Antigravity turn that completes with nothing
 accepted (`UnsubmittedTurn`, classified as `FailureClass.MISSING_OUTPUT` with category
 `MISSING_OUTPUT` rather than stream truncation) is retried under this rule with zero
