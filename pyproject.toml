@@ -26,7 +26,7 @@ classifiers = [
 ]
 requires-python = ">=3.14"
 dependencies = [
-    "claude-agent-sdk==0.2.191",
+    "claude-agent-sdk==0.2.200",
     # Claude and Codex host tools serve lowlevel MCP 2.x Server constructor handlers (`on_list_tools`/`on_call_tool`)
     # and read per-call `params.meta` for Claude tool-call correlation.
     "mcp>=2.3.0,<3",
@@ -69,7 +69,7 @@ dev = [
     "actionlint-py==1.7.12.25",
     "twine==7.0.0",
     # Exact pin: the ATIF export contract test validates against this Harbor release's own validator and usage reader.
-    "harbor==0.28.0",
+    "harbor==0.30.0",
     "daydream-atif",
     "daydream-backend-antigravity",
     "daydream-improve",
