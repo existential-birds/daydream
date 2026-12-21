@@ -30,6 +30,7 @@ from daydream.findings import (
     build_findings_artifact,
     committed_export_envelope_bytes,
     committed_finding_export_bytes,
+    committed_finding_item,
     committed_findings_array_overhead,
     load_findings_artifact,
     write_findings_artifact,
@@ -46,9 +47,9 @@ from daydream.review_diagram import UnavailableDiagram
 from daydream.review_engine import Review
 from daydream.review_enrichment_models import UnavailableChangeSummary, UnratedRisk, UnscoredConfidence
 from daydream.review_planning import seal
-from daydream.review_publish.models import PRInfo, ReviewFinding, render_run_info
+from daydream.review_publish.models import FindingPlacement, InlineComment, PRInfo, ReviewFinding, render_run_info
 from daydream.review_publish.placement import place_findings
-from daydream.review_result import PhaseOutcome, TerminalResult, analyzed_subject
+from daydream.review_result import AnalyzedSubject, PhaseOutcome, TerminalResult, analyzed_subject
 from daydream.review_stage_inputs import StageInputs
 from tests.harness.git_helpers import git, seed_feature_branch
 from tests.harness.review_result import findings_artifact, terminal_result
@@ -283,10 +284,39 @@ def test_rule_id_schemas_and_earlier_schema_versions_load_cleanly(tmp_path: Path
     assert (rules_artifact["schema_version"], [entry["rule_id"] for entry in rule_entries]) == (10, ["rule_1", None])
 
 
+def _placement_slack(placement: FindingPlacement) -> int:
+    if isinstance(placement, InlineComment):
+        return 2 * (len("99999999") - len(str(placement.posted_line)))
+    return (len("inline") - len(placement.kind)) + (len("99999999") - len("null"))
+
+
 async def _assert_export_fit_exactness(
-    tmp_path: Path, captured: Any, head: str, base_sha: str, diff_key: str, immutable: dict[str, Any],  # noqa: ANN401
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, captured: Any, subject: AnalyzedSubject,  # noqa: ANN401
+    immutable: dict[str, Any],
 ) -> None:
-    subject = analyzed_subject("immutable", head, base_sha, diff_key)
+    head, base_sha = subject.head_sha, subject.merge_base_sha
+    all_reasons = sorted(ReasonCode)
+    incomplete_tr = TerminalResult.model_validate(
+        terminal_result("incomplete", head_sha=head) | {
+            "run_id": "r", "analyzed_revision": subject.model_dump(mode="json"),
+            "pipeline_state": "cancelled", "projection_valid": False, "reason_codes": list(all_reasons),
+            "phases": {n: PhaseOutcome(status="incomplete", reason_codes=list(all_reasons), noop=False)
+                       .model_dump(mode="json") for n in ("discovery", "cross_assignment", "challenge")},
+            "targets": dict.fromkeys(("reviewed", "not_reviewed", *HOST_STATUSES), 999_999_999),
+            "cause": StopRecord.model_validate({
+                "code": ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "owner": "d" * 64, "bound": "b" * 64,
+                "limit": 120.0, "spent": 120.0, "attempts": 12,
+                "error": {"type": "RateLimitError", "failure_class": "NOT_RETRYABLE",
+                          "category": "RATE_LIMIT", "status": 429, "retryable": False},
+                "progress": {"idle_s": 120.0, "active_tools": 3},
+                "expired_stage": "preterminal_stream", "returncode": -9, "stdout_eof": False,
+                "lines": 42, "elapsed_s": 120.0, "retry_suppressed": "possibly_accepted",
+            }).model_dump(mode="json"),
+        },
+        strict=False,
+    )
+    complete_tr = TerminalResult.model_validate(terminal_result("complete", head_sha=head) | {
+        "run_id": "r", "analyzed_revision": subject.model_dump(mode="json")})
 
     def _mk_claim(idx: int, *, file: str, line: int | None, rule_id: str | None) -> Claim:
         rng = LineRange(start=1, end=8) if file == "a.py" else LineRange(start=1, end=1)
@@ -305,74 +335,47 @@ async def _assert_export_fit_exactness(
         claims = [_mk_claim(1, file="a.py", line=2, rule_id="r-1" if include_rule_id else None),
                   _mk_claim(2, file="b.py", line=None, rule_id=None)]
         settings: dict[str, Any] = {"repository_rules": {"count": 1}} if include_rule_id else {}
+        base_sealed = SealedReview(
+            run_id="r", subject=subject, planned_work_id="0" * 64, targets=[], decisions={}, claims=[],
+            findings=[], attempts=[], host_stops=[], terminal_result=complete_tr,
+            confidence=UnscoredConfidence(reason="scorer_unavailable"),
+            risk=UnratedRisk(reason="not_requested"),
+            change_summary=UnavailableChangeSummary(reason="not_requested"),
+            diagram=UnavailableDiagram(reason="not_requested"),
+            settings=settings, immutable_input=immutable,
+        )
+        default_env = committed_export_envelope_bytes(
+            "r", subject, immutable_input=immutable, include_rule_id=include_rule_id)
+        assert default_env >= _size(build_committed_findings_artifact(
+            captured.git, base_sealed.model_copy(update={"terminal_result": incomplete_tr}),
+            snapshot_diff=captured.diff))
+        with monkeypatch.context() as mp:
+            mp.setattr("daydream.findings._worst_case_terminal_result", lambda *_a: complete_tr.model_dump(mode="json"))
+            exact_env = committed_export_envelope_bytes(
+                "r", subject, immutable_input=immutable, include_rule_id=include_rule_id)
         for count in (0, 1, 2):
             subset = claims[:count]
-            sealed = SealedReview(
-                run_id="r", subject=subject, planned_work_id="0" * 64, targets=[], decisions={}, claims=subset,
-                findings=subset, attempts=[], host_stops=[],
-                terminal_result=TerminalResult.model_validate(terminal_result("complete", head_sha=head) | {
-                    "run_id": "r", "analyzed_revision": subject.model_dump(mode="json")}),
-                confidence=UnscoredConfidence(reason="scorer_unavailable"),
-                risk=UnratedRisk(reason="not_requested"),
-                change_summary=UnavailableChangeSummary(reason="not_requested"),
-                diagram=UnavailableDiagram(reason="not_requested"),
-                settings=settings, immutable_input=immutable,
-            )
+            sealed = base_sealed.model_copy(update={"claims": subset, "findings": subset})
             out = tmp_path / f"findings-{include_rule_id}-{count}.json"
             write_findings_artifact(out, build_committed_findings_artifact(
                 captured.git, sealed, snapshot_diff=captured.diff))
             placements = place_findings(
                 captured.git, head,
-                [f for c in subset if (f := ReviewFinding.from_item({
-                    "id": c.id, "uid": c.uid, "item_uid": c.item_uid, "source_uids": [c.uid],
-                    "file": c.payload.file, "line": c.payload.line, "description": c.title,
-                    "rationale": f"{c.payload.claim}\n\n**Trigger:** {c.payload.trigger}\n\n"
-                                 f"**Consequence:** {c.payload.consequence}\n\n"
-                                 f"**Supporting grounds:** {c.payload.grounds}",
-                    "severity": c.payload.severity, **({"rule_id": c.rule_id} if c.rule_id else {}),
-                }))],
+                [f for c in subset if (f := ReviewFinding.from_item(committed_finding_item(c)))],
                 diff=captured.diff,
             )
             if count >= 1:
                 assert (placements[0].kind, getattr(placements[0], "posted_line", None)) == ("inline", 5)
-                assert all(
-                    committed_finding_export_bytes(c, include_rule_id=include_rule_id)
-                    >= committed_finding_export_bytes(c, include_rule_id=include_rule_id, placement=p)
-                    for c, p in zip(subset, placements, strict=True))
             predicted = (
-                committed_export_envelope_bytes(
-                    "r", subject, immutable_input=immutable, include_rule_id=include_rule_id,
-                    terminal_result=sealed.terminal_result.model_dump(mode="json"))
+                exact_env
                 + committed_findings_array_overhead(len(placements))
-                + sum(committed_finding_export_bytes(c, include_rule_id=include_rule_id, placement=p)
+                + sum(committed_finding_export_bytes(c, include_rule_id=include_rule_id) - _placement_slack(p)
                       for c, p in zip(subset, placements, strict=True))
             )
-            assert len(out.read_bytes()) - predicted == 0
-            all_reasons = sorted(ReasonCode)
-            incomplete_tr = TerminalResult.model_validate(
-                terminal_result("incomplete", head_sha=head) | {
-                    "run_id": "r", "analyzed_revision": subject.model_dump(mode="json"),
-                    "pipeline_state": "cancelled", "projection_valid": False, "reason_codes": list(all_reasons),
-                    "phases": {n: PhaseOutcome(status="incomplete", reason_codes=list(all_reasons), noop=False)
-                               .model_dump(mode="json") for n in ("discovery", "cross_assignment", "challenge")},
-                    "targets": dict.fromkeys(("reviewed", "not_reviewed", *HOST_STATUSES), 999_999_999),
-                    "cause": StopRecord.model_validate({
-                        "code": ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "owner": "d" * 64, "bound": "b" * 64,
-                        "limit": 120.0, "spent": 120.0, "attempts": 12,
-                        "error": {"type": "RateLimitError", "failure_class": "NOT_RETRYABLE",
-                                  "category": "RATE_LIMIT", "status": 429, "retryable": False},
-                        "progress": {"idle_s": 120.0, "active_tools": 3},
-                        "expired_stage": "preterminal_stream", "returncode": -9, "stdout_eof": False,
-                        "lines": 42, "elapsed_s": 120.0, "retry_suppressed": "possibly_accepted",
-                    }).model_dump(mode="json"),
-                },
-                strict=False,
-            )
-            default_env = committed_export_envelope_bytes(
-                "r", subject, immutable_input=immutable, include_rule_id=include_rule_id, target_count=100)
-            assert default_env >= committed_export_envelope_bytes(
-                "r", subject, immutable_input=immutable, include_rule_id=include_rule_id,
-                terminal_result=incomplete_tr.model_dump(mode="json"))
+            actual = len(out.read_bytes())
+            assert actual - predicted == 0
+            assert default_env + committed_findings_array_overhead(len(placements)) + sum(
+                committed_finding_export_bytes(c, include_rule_id=include_rule_id) for c in subset) >= actual
     for include_rules in (False, True):
         rf = ReviewFinding.from_item({
             "id": 1, "uid": "r:claim:1", "item_uid": "r:item:1", "source_uids": ["r:claim:1"],
@@ -385,18 +388,13 @@ async def _assert_export_fit_exactness(
             Handoff(terminal_result("incomplete", head_sha=head), captured.diff,
                     run_info=render_run_info(None), include_rule_id=include_rules),
         )
-        non_imm_bytes = len((json.dumps(non_imm, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
-        non_imm_subj = analyzed_subject("committed", head, base_sha, diff_key)
-        bound = committed_export_envelope_bytes(
-            "r", non_imm_subj, immutable_input=None, include_rule_id=include_rules, target_count=2)
+        non_imm_bytes = _size(non_imm)
+        non_imm_subj = analyzed_subject("committed", head, base_sha, subject.diff_key)
+        bound = committed_export_envelope_bytes("r", non_imm_subj, immutable_input=None, include_rule_id=include_rules)
         non_imm_claim = _mk_claim(1, file="a.py", line=8, rule_id="rule-1" if include_rules else None)
         item_bound = committed_finding_export_bytes(
             non_imm_claim, include_rule_id=include_rules) + committed_findings_array_overhead(1)
         assert bound + item_bound >= non_imm_bytes
-        assert committed_export_envelope_bytes(
-            "r", non_imm_subj, immutable_input=None, include_rule_id=include_rules, target_count=2,
-            terminal_result=non_imm["terminal_result"],  # type: ignore[arg-type]
-        ) + item_bound >= non_imm_bytes
 
 
 async def _assert_over_512kib_review_export(
@@ -465,7 +463,9 @@ async def _assert_over_512kib_review_export(
             isinstance(sealed_big.decisions["a.py"], ReviewedDecision)) == ("complete", 72, True)
 
 
-async def test_committed_export_exact_byte_accounting_and_over_512kib_admission(tmp_path: Path) -> None:
+async def test_committed_export_exact_byte_accounting_and_over_512kib_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Export byte helpers match written findings.json with diff==0 and >512 KiB raw claims export <= 1 MiB."""
     repo = tmp_path / "repo"
     # Line 2 (`    return 1`) has anchor `helper_0` 3 lines above hunk at line 5 (TARGET at line 8) -> snaps 2 -> 5.
@@ -485,5 +485,6 @@ async def test_committed_export_exact_byte_accounting_and_over_512kib_admission(
                             "comparison_base_sha": base_sha, "head_tree_sha": head_tree,
                             "comparison_tree_sha": comp_tree, "review_diff_key": diff_key, "bundle_sha256": None},
     }
-    await _assert_export_fit_exactness(tmp_path, captured, head, base_sha, diff_key, immutable)
+    await _assert_export_fit_exactness(
+        tmp_path, monkeypatch, captured, analyzed_subject("immutable", head, base_sha, diff_key), immutable)
     await _assert_over_512kib_review_export(tmp_path, captured, head, base_sha, diff_key, immutable)

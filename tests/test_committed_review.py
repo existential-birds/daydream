@@ -26,6 +26,7 @@ from daydream import (
     committed_review,
     first_message_context,
     github_app,
+    host_tools,
     review_diagram,
     review_enrichments,
 )
@@ -91,7 +92,7 @@ from tests.harness.trajectory import read_trajectory, root_trajectory
 from tests.test_deep_orchestrator import _profile_with_pipeline
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable
 
     from daydream.committed_review_model import CommittedReviewResult
     from tests.harness.fake_gh import FakeGitHubClient
@@ -153,28 +154,8 @@ def _reject_extra_field(
 
 
 def _summarize_after_rejections(
-    rejections: list[str],
+    rejections: list[str], monkeypatch: pytest.MonkeyPatch,
 ) -> Callable[[HostToolBinding, dict[str, Any], int], dict[str, Any]]:
-    def summarize(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
-        for bad in (
-            {**value, "overview": "é" * 601, "key_changes": ["ok", *(["b" * 241] * 7)],
-             "files": [{**value["files"][0], "description": "d" * 201}] * 12},
-            {**value, "overview": "Breaks <!-- end --> block.", "key_changes": ["   "],
-             "files": [{"path": "invented.py", "description": "bad\u202ebidi"},
-                       value["files"][1], value["files"][1]]},
-            {**value, "unexpected_canary_key": "top", "k" * 1200: "big",
-             "files": [{**value["files"][0], "nested_canary": "nested"}, *value["files"][1:]]},
-        ):
-            rejections.append(_reject_once(binding, f"bad-{len(rejections)}", bad))
-        return {**value, "overview": "Sets zero (sk-secret123456789) " + "é" * 569, "key_changes": ["é" * 240],
-                "files": [{**value["files"][0], "description": "é" * 200}, *value["files"][1:]]}
-    return summarize
-
-
-async def _collect_bounded_summary_rejections(
-    repo: Path, rejections: list[str], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Exercise MAX_REJECTION_BYTES clamping in <=3-rejection batches across fresh Enrichment bindings."""
     bounded: tuple[tuple[int, dict[str, Any], Callable[[str], str] | None], ...] = (
         (50, {"overview": "é" * 601}, None),
         (64, {"overview": "é" * 601, "key_changes": ["b" * 241]}, None),
@@ -184,24 +165,28 @@ async def _collect_bounded_summary_rejections(
         (20, {"overview": "é" * 601}, None),
     )
 
-    def _run_bounded(batch: Sequence[tuple[int, dict[str, Any], Callable[[str], str] | None]]) -> Reviewer:
-        def hook(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
-            for limit, overrides, redactor in batch:
-                bad = {**value, **overrides}
-                with monkeypatch.context() as mp:
-                    mp.setattr(review_enrichments, "MAX_REJECTION_BYTES", limit)
+    def summarize(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
+        with monkeypatch.context() as mp:
+            mp.setattr(host_tools, "CONSECUTIVE_SUBMISSION_REJECTION_LIMIT", 16)
+            for bad in (
+                {**value, "overview": "é" * 601, "key_changes": ["ok", *(["b" * 241] * 7)],
+                 "files": [{**value["files"][0], "description": "d" * 201}] * 12},
+                {**value, "overview": "Breaks <!-- end --> block.", "key_changes": ["   "],
+                 "files": [{"path": "invented.py", "description": "bad\u202ebidi"},
+                           value["files"][1], value["files"][1]]},
+                {**value, "unexpected_canary_key": "top", "k" * 1200: "big",
+                 "files": [{**value["files"][0], "nested_canary": "nested"}, *value["files"][1:]]},
+            ):
+                rejections.append(_reject_once(binding, f"bad-{len(rejections)}", bad))
+            for limit, overrides, redactor in bounded:
+                with monkeypatch.context() as inner:
+                    inner.setattr(review_enrichments, "MAX_REJECTION_BYTES", limit)
                     if redactor is not None:
-                        mp.setattr(review_enrichments, "redact_structured_text", redactor)
-                    rejections.append(_reject_once(binding, f"bounded-{len(rejections)}", bad))
-            return value
-
-        return Reviewer(hooks={"summary": hook})
-
-    for chunk in (bounded[:3], bounded[3:]):
-        install(monkeypatch, _run_bounded(chunk))
-        res = await run_committed_review(request_for(repo, change_summary=True))
-        assert (res.complete, res.capture_state, sealed_of(res)["change_summary"]["total_files"]) == (
-            True, "complete", 3)
+                        inner.setattr(review_enrichments, "redact_structured_text", redactor)
+                    rejections.append(_reject_once(binding, f"bounded-{len(rejections)}", {**value, **overrides}))
+        return {**value, "overview": "Sets zero (sk-secret123456789) " + "é" * 569, "key_changes": ["é" * 240],
+                "files": [{**value["files"][0], "description": "é" * 200}, *value["files"][1:]]}
+    return summarize
 
 
 def _assert_enrichment_rejections(rejections: list[str], extra_rejections: dict[str, str]) -> None:
@@ -264,7 +249,7 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     extra_rejections: dict[str, str] = {}
     reviewer = Reviewer(hooks={
         "discovery": _exhaust,
-        "summary": _summarize_after_rejections(rejections),
+        "summary": _summarize_after_rejections(rejections, monkeypatch),
         "confidence": _reject_extra_field(extra_rejections, "confidence", "confidence_canary_key"),
         "risk": _reject_extra_field(extra_rejections, "risk", "risk_canary_key"),
     })
@@ -302,7 +287,6 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     report = (repo / ".review-output.md").read_text()
     assert all(text in report for text in ("### 1. Zero in api.py", "## Change summary", "Risk: low."))
     _assert_guidance_withheld(reviewer, value, repo)
-    await _collect_bounded_summary_rejections(repo, rejections, monkeypatch)
     _assert_enrichment_rejections(rejections, extra_rejections)
     discovery = next(call for call in reviewer.calls if call["kind"] == "discovery")
     assert "\u2028" not in discovery["prompt"]  # line separators reach the model only JSON-escaped

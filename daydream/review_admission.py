@@ -310,19 +310,16 @@ def _offending_claim(
 ) -> tuple[str, int]:
     new_uids = iter(uid for uid in revised if claims[uid].revision == 1)
     running_over, best_growth, fallback = 0, -1, ("claims[0]", 0)
-    seen = {u: s for u, s in existing_bytes.items() if u not in updates or updates[u] is not None}
-    count = len(seen)
-    entries = [(redact_text(sub.uid or f"claims[{index}]")[:160], sub.uid or next(new_uids))
-               for index, (sub, _) in enumerate(batch.claims)]
-    for label, uid in entries:
+    count = len(existing_bytes) - list(updates.values()).count(None)
+    for index, (sub, _) in enumerate(batch.claims):
+        uid = sub.uid or next(new_uids)
         if (size := updates.get(uid, existing_bytes.get(uid))) is None:
             continue
-        prev_size, new_entry = seen.get(uid, 0), uid not in seen
-        seen[uid] = size
-        new_count = count + int(new_entry)
-        growth = (size - prev_size) + (
+        new_count = count + int(uid not in existing_bytes)
+        growth = (size - existing_bytes.get(uid, 0)) + (
             committed_findings_array_overhead(new_count) - committed_findings_array_overhead(count))
         count = new_count
+        label = redact_text(sub.uid or f"claims[{index}]")[:160]
         if growth > best_growth:
             best_growth, fallback = growth, (label, size)
         running_over += growth
@@ -335,28 +332,29 @@ class ClaimExportTracker:
     """Incremental O(1) active-claim ``findings.json`` byte tracker."""
 
     def __init__(self, run_id: str, subject: AnalyzedSubject, *, immutable_input: JsonObject | None,
-                 include_rule_id: bool, target_count: int) -> None:
+                 include_rule_id: bool) -> None:
         self._envelope = committed_export_envelope_bytes(
-            run_id, subject, immutable_input=immutable_input, include_rule_id=include_rule_id,
-            target_count=target_count)
+            run_id, subject, immutable_input=immutable_input, include_rule_id=include_rule_id)
         self._include_rule_id, self._claims, self._active_bytes = include_rule_id, dict[str, int](), 0
 
     def release(self, uid: str) -> None:
         self._active_bytes -= self._claims.pop(uid, 0)
+
+    def _total(self, count: int, active: int) -> int:
+        return self._envelope + committed_findings_array_overhead(count) + active
 
     def admit(self, kind: AttemptKind, batch: Batch, claims: Mapping[str, Claim], revised: Sequence[str],
               *, limit: int) -> None:
         updates, delta_bytes, delta_count = _export_delta(
             batch, claims, revised, self._claims, include_rule_id=self._include_rule_id)
         before_count, after_active = len(self._claims), self._active_bytes + delta_bytes
-        before_bytes = self._envelope + committed_findings_array_overhead(before_count) + self._active_bytes
-        after_bytes = self._envelope + committed_findings_array_overhead(before_count + delta_count) + after_active
+        before_bytes = self._total(before_count, self._active_bytes)
+        after_bytes = self._total(before_count + delta_count, after_active)
         if batch.claims and after_bytes > before_bytes and after_bytes > limit:
-            freed = {uid: self._claims[uid] for uid, size in updates.items() if size is None and uid in self._claims}
-            base_count = before_count - len(freed)
-            base_bytes = self._envelope + committed_findings_array_overhead(base_count) + (
-                self._active_bytes - sum(freed.values()))
-            oid, obytes = _offending_claim(batch, claims, revised, self._claims, updates, remaining=limit - base_bytes)
+            freed = [self._claims[uid] for uid, size in updates.items() if size is None]
+            base_bytes = self._total(before_count - len(freed), self._active_bytes - sum(freed))
+            oid, obytes = _offending_claim(
+                batch, claims, revised, self._claims, updates, remaining=limit - base_bytes)
             guidance = ("submit verdicts with claims=[]" if kind == "challenge" else
                         "shorten optional prose so the claim fits, or mark affected targets not_reviewed "
                         "(never drop a finding to mark a target reviewed)")
