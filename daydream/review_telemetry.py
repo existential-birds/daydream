@@ -81,8 +81,10 @@ def pre_agent_stop_if(budget: BudgetLedger, exc: BaseException, *, hard: bool) -
 
 
 def pre_agent_stop(budget: BudgetLedger, exc: BaseException) -> StopRecord:
-    """Record a stop for *exc* on *budget* and emit ``daydream.stop`` when *budget* had no stop yet."""
+    """Record a stop for *exc* on *budget* (preserving existing or exhausted stops) and emit ``daydream.stop``."""
     if (stop := budget.stopped) is not None:
+        return stop
+    if not isinstance(exc, asyncio.CancelledError) and (stop := stop_if_exhausted(budget)) is not None:
         return stop
     stop = budget.stop(ReasonCode.INTERRUPTION) if isinstance(exc, asyncio.CancelledError) else budget.fail(exc)
     record_stop(stop)
