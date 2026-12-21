@@ -289,7 +289,7 @@ layers = [
     # flows: deep review, fix loop, committed review, run capture
     "commands : committed_review : deep : fix : review_planning : review_sealing : run_artifacts : run_record",
     # review program, agent runner and workspace
-    "agent : agent_attempt : bot_setup : review_attempt_dispatch : review_capacity : review_dispatch_prompt : review_engine : review_enrichments : review_oneshot : review_scheduler : review_streaming : review_system1 : review_system1_hooks : run_context : run_session : workspace",
+    "agent : agent_attempt : bot_setup : review_attempt_dispatch : review_capacity : review_confirmed_dedup : review_dispatch_prompt : review_engine : review_enrichments : review_oneshot : review_scheduler : review_streaming : review_system1 : review_system1_hooks : run_context : run_session : workspace",
     # evidence, UI, backends and review models
     "agent_stream : artifacts : backends : committed_review_model : committed_review_prompts : context_fulfillment : evidence : findings : first_message_context : hooks : non_behavioral : observability : prompt_budget : reconcile : review_admission : review_diagram : review_diagram_skeleton : review_enrichment_models : review_enrichment_packets : review_enrichment_warnings : review_output : review_precompiled : review_prior : review_publish : review_stage_inputs : review_telemetry : run_result : run_spec : system1 : system1_config : system1_triage : target_context : ui",
     # Git, GitHub, budgets, host tools and retry

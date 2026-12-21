@@ -809,7 +809,13 @@ risk, adds non-authoritative `work.advisory_hints`, and
 routes a group to an optional fast tier (`[phases.review_fast]` / `[phases.arbiter_fast]`
 or `DAYDREAM_SYSTEM1_FAST_REVIEW_*` / `DAYDREAM_SYSTEM1_FAST_ARBITER_*`) only when every
 target or claim of the group qualifies; `settings.system1_routing` records each attempt's
-route. Before challenge it triages pending claims for calibrated severities and duplicate
+route. A fast-tier turn (`*_fast`) that completes unsubmitted (`UnsubmittedTurn`) skips
+fast-tier retry (`retry_unsubmitted=False`), refunds its calls, and fails over immediately
+to the primary route (emitting `fast_tier_failover`); after
+`FAST_MISSING_OUTPUT_THRESHOLD = 2` unsubmitted fast-tier turns on one
+`(backend_type, model)` within a review, both `discovery_fast` and `challenge_fast` are
+disabled for the remainder of the run (emitting one `fast_route_disabled` schedule event).
+Before challenge it triages pending claims for calibrated severities and duplicate
 clusters, which stay in one challenge. System 2 still decides every remaining target and
 judges every remaining claim. Only three opt-in gates let the host act on its own:
 

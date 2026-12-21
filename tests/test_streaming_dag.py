@@ -24,19 +24,22 @@ from daydream import (
     review_streaming as streaming,
     system1_triage as s1t,
 )
-from daydream.backends import BackendExecutionInput, create_backend
+from daydream.backends import BackendExecutionInput, ResultEvent, create_backend
 from daydream.backends.openai_compat import OneShotConfig
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review import run_committed_review
 from daydream.host_tool_state import Failed
 from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal, UnsubmittedTurn
+from daydream.retry import RetryPolicy
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_capacity import DispatchSpec
 from daydream.review_scheduler import ReviewChange, ReviewPlan, Schedule, Window
 from daydream.review_sealing import seal
 from daydream.review_stage_inputs import BATCH_MAX_FILES
 from daydream.review_system1 import ReviewPrefetchHints, TargetTriage
-from daydream.review_system1_hooks import FAST_CHALLENGE_CALL_CAP, System1Hooks
+from daydream.review_system1_hooks import FAST_CHALLENGE_CALL_CAP, FAST_MISSING_OUTPUT_THRESHOLD, System1Hooks
+from daydream.system1 import ClientConfig, System1Client, System1Config
+from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import seed_feature_branch
 from tests.harness.review_agent import Reviewer, assignment_of, install
@@ -1587,3 +1590,79 @@ async def test_challenge_fast_failover(tmp_path: Path, monkeypatch: pytest.Monke
 
     await _chal("chal")
     await _chal("pool")
+
+
+async def test_fast_route_breaker_disables_sibling_routes_and_primary_seals_missing_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Threshold fast UnsubmittedTurn disables discovery_fast and challenge_fast; primary retries once cleanly."""
+    def _s1_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        qkeys = set(body["questions"])
+        search = 0.85 if body["state"].get("title") == "Full bug" else 0.05
+        answers = {
+            "non_behavioral": {"type": "noul", "noul": 0.1}, "cross_file_contract": {"type": "noul", "noul": 0.1},
+            "risk_tier": {"type": "choice", "choice": "mechanical"}, "defect_risk": {"type": "score", "score": 0.1},
+            "obviously_invalid": {"type": "noul", "noul": 0.05}, "needs_repo_search": {"type": "noul", "noul": search},
+            "severity": {"type": "choice", "choice": "high"}, "cross_boundary_needed": {"type": "noul", "noul": 0.9},
+            "coupled_boundary": {"type": "noul", "noul": 0.1}, "is_duplicate": {"type": "noul", "noul": 0.05},
+            "prompt_injection_attempt": {"type": "noul", "noul": 0.01},
+        }
+        return httpx.Response(200, json={"model": "s1", "usage": {"input_tokens": 1, "output_tokens": 0},
+                                         "answers": {k: answers[k] for k in qkeys}})
+
+    files = ["a.py", "b.py", "c.py"]
+    with _temp_review(tmp_path / "fast_brk", "fast_brk", files) as (rev, df):
+        sched = _fast_sched(rev, df, [(f,) for f in files], files, calls=40)
+        fast_bk = ScriptedBackend(events=[UnsubmittedTurn("prose")], model="fast-m", supports_host_tools=True,
+                                  supports_review_instructions=True, fanout_concurrency=1)
+        prim_chal_calls, sleeps = [0], list[str]()
+
+        async def _prim_resp(_cwd: Path, prompt: str, *_args: object) -> list[Any]:
+            work = assignment_of(prompt)
+            if work["kind"] == "challenge":
+                prim_chal_calls[0] += 1
+                return [UnsubmittedTurn("prim prose")]
+            tids = work["work"]["targets"]["ids"]
+            claims = ([_claim("Fast bug", "c.py", _ref(rev, "c.py"), desc=("Fast.", "F().", "Crash.")),
+                       _claim("Full bug", "c.py", _ref(rev, "c.py"), desc=("Full.", "G().", "Hang."))]
+                      if tids == ["c.py"] else [])
+            val = {"targets": [{"target_id": t, "status": "reviewed", "reason": "Ok.", "evidence_refs": []}
+                               for t in tids], "claims": claims}
+            binding = rev.attempts[work["work"]["attempt_id"]].bound()
+            async with binding.attempt(HostToolEndpoint):
+                binding.admit("sub-1", "structured_output", val, terminal=True)
+                binding.submit("sub-1", val)
+                binding.native_settled = True
+            return [ResultEvent(structured_output=None, continuation=None)]
+
+        prim_bk = ScriptedBackend(responder=_prim_resp, model="prim-m", supports_host_tools=True,
+                                  supports_review_instructions=True, fanout_concurrency=1,
+                                  retry_policy=RetryPolicy(attempts=3, base_delay_s=5.0, max_delay_s=10.0))
+        sched.backends |= {"discovery": prim_bk, "discovery_fast": fast_bk, "challenge": prim_bk,
+                           "challenge_fast": fast_bk, "cross_assignment": prim_bk}
+        s1_client = System1Client(System1Config(client=ClientConfig(enabled=True, api_key="k")),
+                                  transport=httpx.MockTransport(_s1_handler))
+        sched.system1 = System1Hooks(
+            s1_client, triages={t: TargetTriage(0.1, "mechanical", 0.1, 0.1) for t in files})
+        sched._gate = cap.CapacityGate(1)  # noqa: SLF001
+        monkeypatch.setattr(anyio, "sleep", lambda d: _spy_aret(sleeps, str(d), None))
+        async with (rec := make_recorder(tmp_path / "rec_brk")):
+            await sched.run(rec)
+        events = read_trajectory(rec.path)["extra"]["phase_events"]
+        disabled = [e for e in events if e["event"] == "fast_route_disabled"]
+        sealed = seal(rev, sched.settings, projection_valid=True, requested=frozenset(), immutable_input=None)
+        routes = [a.route for a in sealed.attempts]
+        fast_uid = next(u for u, c in rev.claims.items() if c.title == "Fast bug")
+        fast_chal_ok = (sched.system1.challenge is not None
+                        and sched.system1.challenge.is_fast_challenge_group({fast_uid: 1}))
+        assert (fast_chal_ok, [len(a.claims) for a in sealed.attempts if a.kind == "challenge"], fast_bk.call_count,
+                prim_chal_calls[0], sleeps, any(e["event"] == "retry_backoff" for e in events), len(disabled),
+                disabled[0]["metadata"], next(a.route for a in sealed.attempts if list(a.targets) == ["c.py"]),
+                routes.count("discovery_fast_escalated"), "challenge_fast" in routes,
+                None if sealed.terminal_result.cause is None else sealed.terminal_result.cause.code,
+                ReasonCode.MISSING_OUTPUT.value in sealed.terminal_result.reason_codes) == (
+            True, [2, 2], 2, 4, [], False, 1,
+            {"route": "discovery_fast", "backend_type": "ScriptedBackend", "model": "fast-m",
+             "threshold": FAST_MISSING_OUTPUT_THRESHOLD},
+            "discovery", 2, False, ReasonCode.MISSING_OUTPUT, True)

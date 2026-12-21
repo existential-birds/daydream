@@ -20,6 +20,7 @@ from daydream.redaction import redact_value
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_capacity import MIN_WORK_CALLS, DispatchSpec, ReviewPlan
 from daydream.review_dispatch_prompt import VIRTUAL_WORKSPACE_ROOT, compose_first_message, prepare_one_shot_attempt
+from daydream.review_system1_hooks import FAST_MISSING_OUTPUT_THRESHOLD
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -31,6 +32,13 @@ if TYPE_CHECKING:
     from daydream.review_result import JsonObject
     from daydream.review_system1_hooks import System1Hooks
     from daydream.system1_triage import CoupledBatchPair
+
+
+def _record_fast_breaker(system1: System1Hooks, attempt: Attempt, route: str, backend: Backend) -> None:
+    if system1.record_fast_missing_output(route, backend):
+        cap.emit_schedule_event(get_current_recorder(), attempt.kind, "fast_route_disabled", {
+            "route": route, "backend_type": type(backend).__name__,
+            "model": redact_value(backend.model), "threshold": FAST_MISSING_OUTPUT_THRESHOLD})
 
 
 def failover_fast_attempt(
@@ -174,6 +182,7 @@ class AttemptDispatch:
         except UnsubmittedTurn as exc:
             stop, cont_id = failover_fast_attempt(review, attempt, route, refund_point, orig_limit, exc)
             if escalated := stop is None:
+                _record_fast_breaker(self.system1, attempt, route, self.backends[route])
                 return cont_id
         except Exception as exc:
             stop = budget.stopped or budget.fail(exc)

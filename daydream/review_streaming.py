@@ -197,7 +197,7 @@ class PumpContext:
     backend: Backend
     budget: BudgetLedger
     diff_by_file: Mapping[str, str]
-    has_fast: bool
+    has_fast: bool | Callable[[], bool]
     resolve: Callable[[str], str] = str
 
 
@@ -345,8 +345,9 @@ class StreamingChallengePump:
         await ctx.system1.challenge_triage(ctx.review, ctx.diff_by_file, self._parent, ctx.settings)
         if not self._budget_open() or not (ready := self._ready_pairs()):
             return
+        has_fast = ctx.has_fast() if callable(ctx.has_fast) else ctx.has_fast
         chunks = chunk_challenge_claims(
-            ctx.review, ctx.batches, ctx.system1, has_fast=ctx.has_fast, allowed_pairs=ready)
+            ctx.review, ctx.batches, ctx.system1, has_fast=has_fast, allowed_pairs=ready)
         avail = self._parent.remaining_tool_calls
         free = max(0, ctx.gate.limit(ctx.backend) - len(self._active))
         limit = None if self._final_mode else STREAM_CHALLENGE_CALL_CAP
