@@ -238,6 +238,10 @@ def _reviewed(*targets: str) -> list[dict[str, Any]]:
         {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "max_discovery_targets": 0},
         {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "max_discovery_targets": True},
         {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "max_discovery_bytes": -1},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "max_prompt_bytes": 0},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "max_prompt_bytes": -1},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "max_prompt_bytes": True},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "max_prompt_bytes": "40960"},
         {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "discovery": 1},
         {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "challenge": 0},
         {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "api_key_env": "  "},
@@ -275,10 +279,14 @@ def test_one_shot_config_allows_https_and_loopback_and_hides_secrets() -> None:
         assert cfg.bind_identity() == {"endpoint_url": url, "model": _MODEL, "provider": "openai-compatible"}
         assert cfg.resolve_api_key({"FALLBACK_KEY": "env-key"}) == "sk-super-secret-value"
 
-    env_cfg = OneShotConfig(endpoint_url="https://api.example.com/v1", model=_MODEL, api_key="", api_key_env="MY_KEY")
+    env_cfg = OneShotConfig(endpoint_url="https://api.example.com/v1", model=_MODEL, api_key="",
+                            api_key_env="MY_KEY", max_prompt_bytes=None)
+    assert env_cfg.max_prompt_bytes is None
     assert env_cfg.resolve_api_key({"MY_KEY": "from-env"}) == "from-env"
     assert env_cfg.resolve_api_key({}) is None
-    assert OneShotConfig(endpoint_url="https://api.example.com/v1", model=_MODEL).resolve_api_key({}) is None
+    default_cfg = OneShotConfig(endpoint_url="https://api.example.com/v1", model=_MODEL)
+    assert default_cfg.max_prompt_bytes == 36 * 1024
+    assert default_cfg.resolve_api_key({}) is None
     assert validate_one_shot_config(None) is None
     assert validate_one_shot_config(env_cfg) is env_cfg
     with pytest.raises(ValueError, match="OneShotConfig"):
@@ -407,7 +415,7 @@ async def test_discovery_one_shot_direct_admission_records_evidence_and_provenan
         outcome = await run_one_shot_attempt(
             cfg, review, review.attempts[attempt_id], instructions=instructions,
             prompt="tok-frame-1 Review api.py and caller.py", budget=_budget(),
-            reserves={"challenge_s": 30.0}, recorded_system_prompt=operator.recorded,
+            reserves={"finalization_s": 120.0}, recorded_system_prompt=operator.recorded,
         )
 
     assert outcome == OneShotOutcome(settled=True, escalate=False, reason=None, stop=None)
@@ -1517,6 +1525,35 @@ def test_fulfill_old_side_word_window_and_frozen_source_cache(tmp_path: Path) ->
             review.inputs.captured.close()
 
 
+async def test_one_shot_catalog_omission_and_prompt_limit(tmp_path: Path) -> None:
+    from daydream.review_dispatch_prompt import compose_first_message  # noqa: PLC0415
+    from daydream.review_oneshot import prompt_within_limit  # noqa: PLC0415
+    from daydream.review_system1_hooks import System1Hooks  # noqa: PLC0415
+    from tests.harness.review_agent import assignment_of  # noqa: PLC0415
+
+    review, _ = _make_review(tmp_path)
+    (disc_id,) = review.plan("discovery", [("api.py", "caller.py")])
+    cfg: Settings = {"strategies": {"discovery": "Find bugs.", "challenge": "Judge."}}
+    diffs = {t.file: review.inputs.diffs[t.target_id] for t in review.inputs.targets}
+    s1, att = System1Hooks(None, {}), review.attempts[disc_id]
+    os_i, os_p = await compose_first_message(review, cfg, s1, att, "a" * 32, diffs,
+                                             supply=True, incremental=False, one_shot=True)
+    mt_i, mt_p = await compose_first_message(review, cfg, s1, att, "a" * 32, diffs,
+                                             supply=True, incremental=False, one_shot=False)
+
+    def _cap(n: int | None) -> OneShotConfig:
+        return OneShotConfig(endpoint_url="https://api.example.com/v1", model=_MODEL, max_prompt_bytes=n)
+    base = len(os_i.encode()) + len(os_p.encode())
+    assert ("catalog" in assignment_of(os_p), "assignment.catalog is omitted" in os_i,
+            "catalog" in assignment_of(mt_p), "assignment.catalog is omitted" in mt_i,
+            prompt_within_limit(_cap(base + 224), os_i, os_p),
+            prompt_within_limit(_cap(base + 225), os_i, os_p),
+            prompt_within_limit(_cap(base + 517), os_i, os_p, remaining_calls=43, pooled=True),
+            prompt_within_limit(_cap(base + 518), os_i, os_p, remaining_calls=43, pooled=True),
+            prompt_within_limit(_cap(None), "x" * 100_000, "y" * 100_000)) == (
+        False, True, True, False, False, True, False, True, True)
+
+
 async def test_one_shot_pool_shares_lazily_and_closes_cleanly(tmp_path: Path) -> None:
     from daydream.review_oneshot import OneShotPool  # noqa: PLC0415
 
@@ -1524,15 +1561,29 @@ async def test_one_shot_pool_shares_lazily_and_closes_cleanly(tmp_path: Path) ->
     empty = OneShotPool(None, review)
     assert empty.get() is None
     await empty.aclose()
+    assert empty.allow_attempt("discovery") is False
 
     cfg = _config(httpx.MockTransport(lambda _req: _chat_response({"targets": [], "claims": []})))
-    pool = OneShotPool(cfg, review)
+    pool, sibling = OneShotPool(cfg, review), OneShotPool(cfg, review)
     first = pool.get()
     assert first is not None
     assert pool.get() is first
+    ok = OneShotOutcome(settled=True, escalate=False, reason=None, stop=None)
+    to = OneShotOutcome(settled=False, escalate=True, reason="timeout", stop=None)
+    wall = OneShotOutcome(settled=False, escalate=False, reason="host_wall_budget_exhaustion",
+                          stop=StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="committed"))
+    wall_to = OneShotOutcome(settled=False, escalate=False, reason="timeout",
+                             stop=StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="committed"))
+    for out in ([to, to, wall_to] + [ok] * 4 + [to] + [wall] * 3 + [wall_to] * 2 + [to, ok, to, ok]):
+        assert pool.record_outcome("discovery", out) is False
+        assert pool.allow_attempt("discovery") is True
+    assert pool.record_outcome("discovery", to) is True
+    assert (pool.allow_attempt("discovery"), pool.record_outcome("discovery", to)) == (False, False)
+    assert (pool.allow_attempt("challenge"), sibling.allow_attempt("discovery")) == (True, True)
     await pool.aclose()
-    assert pool.get() is None
+    assert (pool.get(), pool.allow_attempt("challenge")) == (None, False)
     await pool.aclose()
+    await sibling.aclose()
 
 
 async def _run_backend(

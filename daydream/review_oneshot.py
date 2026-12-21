@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -46,10 +47,10 @@ if TYPE_CHECKING:
     from daydream.review_stage_inputs import StageInputs
 
 __all__ = [
-    "OneShotOutcome", "PreparedAcceleration", "ReviewAcceleration", "build_context_resolver",
+    "OneShotOutcome", "OneShotPool", "PreparedAcceleration", "ReviewAcceleration", "build_context_resolver",
     "claims_all_preinlined", "create_one_shot_backend", "is_one_shot_eligible", "plan_one_shot_fallback",
-    "preinlined_for_attempt", "prepare_review_acceleration", "record_one_shot_settings",
-    "run_one_shot_attempt", "validate_acceleration", "validate_one_shot_config",
+    "preinlined_for_attempt", "prepare_review_acceleration", "prompt_within_limit", "record_one_shot_settings",
+    "remaining_work", "run_one_shot_attempt", "validate_acceleration", "validate_one_shot_config",
 ]
 
 _HARD_STOP_CODES = frozenset({
@@ -213,6 +214,18 @@ def is_one_shot_eligible(
     return False
 
 
+def prompt_within_limit(config: OneShotConfig, instructions: str, prompt: str, *,
+                        remaining_calls: int | None = None, pooled: bool = False) -> bool:
+    """Whether ``agent._compose()`` output fits ``config.max_prompt_bytes``."""
+    if config.max_prompt_bytes is None:
+        return True
+    from daydream.agent import composed_prompt_bytes  # noqa: PLC0415 -- keep agent/httpx lazy until needed
+    from daydream.backends.openai_compat import ONE_SHOT_SEARCH_GUIDANCE  # noqa: PLC0415
+
+    return composed_prompt_bytes(prompt, instructions, remaining_calls=remaining_calls, pooled=pooled,
+                                 guidance=ONE_SHOT_SEARCH_GUIDANCE) <= config.max_prompt_bytes
+
+
 def _hard_stop(stop: StopRecord | None, binding: HostToolBinding, budget: BudgetLedger) -> StopRecord | None:
     fatal = binding.fatal_error
     if stop is not None and stop.code in _HARD_STOP_CODES:
@@ -224,6 +237,14 @@ def _hard_stop(stop: StopRecord | None, binding: HostToolBinding, budget: Budget
     return None
 
 
+def remaining_work(review: Review, attempt: Attempt) -> tuple[tuple[str, ...], dict[str, int]]:
+    """Return undecided targets and still-unresolved assigned claim revisions for *attempt*."""
+    targets = tuple(target_id for target_id in attempt.targets if target_id not in review.decisions)
+    claims = {uid: revision for uid, revision in attempt.claims.items()
+              if review.claims[uid].revision == revision and review.claims[uid].disposition == "unresolved"}
+    return targets, claims
+
+
 def _finalize_attempt(  # noqa: PLR0913 -- one-shot finalization carries ledger, binding and escalation cause
     review: Review, attempt: Attempt, budget: BudgetLedger, binding: HostToolBinding, stop: StopRecord | None, *,
     escalation_reason: str | None = None, keep_ownership: bool = False,
@@ -233,12 +254,7 @@ def _finalize_attempt(  # noqa: PLR0913 -- one-shot finalization carries ledger,
         review.close(attempt.attempt_id)
         review.finish(attempt.attempt_id, hard, settled=native_settled, allocation=budget.limit, route="one_shot")
         return OneShotOutcome(settled=False, escalate=False, reason=str(hard.code), stop=hard)
-    remaining_targets = tuple(target_id for target_id in attempt.targets if target_id not in review.decisions)
-    remaining_claims = {
-        uid: revision
-        for uid, revision in attempt.claims.items()
-        if review.claims[uid].revision == revision and review.claims[uid].disposition == "unresolved"
-    }
+    remaining_targets, remaining_claims = remaining_work(review, attempt)
     if accepted and not remaining_targets and not remaining_claims:
         review.close(attempt.attempt_id)
         review.finish(attempt.attempt_id, None, settled=True, allocation=budget.limit, route="one_shot")
@@ -377,21 +393,18 @@ def record_one_shot_settings(
     entry["model"] = str(identity["model"])
     if "reasoning_effort" in identity:
         entry["reasoning_effort"] = str(identity["reasoning_effort"])
-    entry["attempts"] = _counter(entry, "attempts") + 1
-    entry["settled"] = _counter(entry, "settled") + int(outcome.settled)
-    entry["escalations"] = _counter(entry, "escalations") + int(outcome.escalate)
     raw_by_kind = entry.get("by_kind")
     by_kind: JsonObject = raw_by_kind if isinstance(raw_by_kind, dict) else {}
     entry["by_kind"] = by_kind
     raw_bucket = by_kind.get(kind)
     bucket: JsonObject = raw_bucket if isinstance(raw_bucket, dict) else {}
     by_kind[kind] = bucket
-    bucket["attempts"] = _counter(bucket, "attempts") + 1
-    bucket["settled"] = _counter(bucket, "settled") + int(outcome.settled)
-    bucket["escalations"] = _counter(bucket, "escalations") + int(outcome.escalate)
-    if outcome.escalate:
-        reason = bounded_escalation_reason(outcome.reason)
-        for target in (entry, bucket):
+    for target in (entry, bucket):
+        target["attempts"] = _counter(target, "attempts") + 1
+        target["settled"] = _counter(target, "settled") + int(outcome.settled)
+        target["escalations"] = _counter(target, "escalations") + int(outcome.escalate)
+        if outcome.escalate:
+            reason = bounded_escalation_reason(outcome.reason)
             raw_reasons = target.get("by_reason")
             reasons: JsonObject = raw_reasons if isinstance(raw_reasons, dict) else {}
             target["by_reason"] = reasons
@@ -399,12 +412,29 @@ def record_one_shot_settings(
 
 
 class OneShotPool:
-    """Lazily owns one shared ``OneShotHttpBackend`` across a review and closes it cleanly on teardown."""
+    """Lazily owns one shared ``OneShotHttpBackend`` and per-kind timeout breaker across a review."""
 
     def __init__(self, config: OneShotConfig | None, review: Review, env: Mapping[str, str] | None = None) -> None:
         self._config, self._review, self._env = config, review, env
         self._backend: OneShotHttpBackend | None = None
         self._closed = False
+        self._windows, self._open_circuits = dict[str, deque[bool]](), set[str]()
+
+    def allow_attempt(self, kind: str) -> bool:
+        return not self._closed and kind not in self._open_circuits
+
+    def record_outcome(self, kind: str, outcome: OneShotOutcome) -> bool:
+        if kind in self._open_circuits:
+            return False
+        window = self._windows.setdefault(kind, deque(maxlen=6))
+        window.append(outcome.escalate and outcome.reason == "timeout")
+        if tripped := sum(window) >= 3:
+            self._open_circuits.add(kind)
+        return tripped
+
+    def record_attempt(self, settings: Settings, config: OneShotConfig, outcome: OneShotOutcome, kind: str) -> bool:
+        record_one_shot_settings(settings, config, outcome, kind)
+        return self.record_outcome(kind, outcome)
 
     def get(self) -> OneShotHttpBackend | None:
         if self._closed or self._config is None:

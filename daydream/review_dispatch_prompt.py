@@ -16,14 +16,16 @@ from daydream.committed_review_prompts import (
     instruction_json,
 )
 from daydream.first_message_context import historical_context_preview, preinlined_claim_blocks, supplied_target_context
+from daydream.review_oneshot import is_one_shot_eligible, preinlined_for_attempt, prompt_within_limit
 from daydream.review_precompiled import PRECOMPILED_CONTEXT_LABEL, VerifiedPrecompiledContext, render_precompiled_blocks
 from daydream.target_context import CALLER_SCAN_WALL_BUDGET_S
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from pydantic import JsonValue
 
+    from daydream.backends.openai_compat import OneShotConfig
     from daydream.host_tool_state import JsonObject
     from daydream.review_admission import Attempt
     from daydream.review_engine import Review
@@ -69,39 +71,41 @@ def _claim_precompiled_targets(claims: Sequence[Claim]) -> list[str]:
     return seen
 
 
-async def _build_attempt_blocks(
-    review: Review,
-    targets: Sequence[str],
-    claims: Sequence[Claim],
-    diff_by_file: Mapping[str, str],
-    *,
-    precompiled: VerifiedPrecompiledContext | None,
-    preinlined: Sequence[tuple[JsonObject, str]] | None = None,
+async def collect_supplied_context(
+    review: Review, targets: Sequence[str], diff_by_file: Mapping[str, str],
+) -> list[tuple[JsonObject, str]]:
+    """Collect bounded target context off-loop once for reuse across one-shot gating and multi-turn fallback."""
+    if not targets:
+        return []
+    return await anyio.to_thread.run_sync(lambda: supplied_target_context(
+        review.root, [(review.targets[t], review.inputs.diffs[t]) for t in targets], diff_by_file.keys(),
+        read_side=review.source_text, caller_deadline=time.monotonic() + CALLER_SCAN_WALL_BUDGET_S,
+        find_files=lambda words, timeout: review.files_with_all("new", words, timeout=timeout)))
+
+
+async def _build_attempt_blocks(  # noqa: PLR0913 -- carries immutable dispatch inputs once
+    review: Review, targets: Sequence[str], claims: Sequence[Claim], diff_by_file: Mapping[str, str], *,
+    precompiled: VerifiedPrecompiledContext | None, preinlined: Sequence[tuple[JsonObject, str]] | None = None,
+    supplied: Sequence[tuple[JsonObject, str]] | None = None,
 ) -> list[tuple[str, JsonValue, str]]:
     """Build supplied targets, head/base context, pre-inlined claim blocks and verified precompiled blocks."""
     blocks: list[tuple[str, JsonValue, str]] = []
-    def _collect_supplied() -> list[tuple[JsonObject, str]]:
-        deadline = time.monotonic() + CALLER_SCAN_WALL_BUDGET_S
-        return supplied_target_context(
-            review.root, [(review.targets[t], review.inputs.diffs[t]) for t in targets], diff_by_file.keys(),
-            read_side=review.source_text, caller_deadline=deadline,
-            find_files=lambda words, timeout: review.files_with_all("new", words, timeout=timeout),
-        )
-
-    supplied = await anyio.to_thread.run_sync(_collect_supplied) if targets else []
+    target_context: Sequence[tuple[JsonObject, str]] = (
+        () if not targets else supplied if supplied is not None
+        else await collect_supplied_context(review, targets, diff_by_file))
     for target in targets:
         returned = review.navigator.lookup({"target_id": target, "path": None, "historical_context": None,
                                             "cursor": None})
         blocks.append(("Supplied target, as review_source returns it:", returned, str(returned.pop("content"))))
         blocks.extend(("Supplied target context (untrusted repository bytes):", meta, body)
-                      for meta, body in supplied if meta["target_id"] == target)
-    claim_blocks = preinlined if preinlined is not None else await anyio.to_thread.run_sync(
+                      for meta, body in target_context if meta["target_id"] == target)
+    claim_blocks = preinlined if preinlined is not None else () if not claims else await anyio.to_thread.run_sync(
         lambda: preinlined_claim_blocks(
             review.root, [c.model_dump(mode="json") for c in claims], diff_by_file, read_side=review.source_text))
     label = "Pre-inlined claim context (untrusted repository bytes):"
     blocks.extend((label, meta, body) for meta, body in claim_blocks)
     if targets:
-        _append_precompiled_blocks(blocks, precompiled, targets, supplied)
+        _append_precompiled_blocks(blocks, precompiled, targets, target_context)
     elif claims:
         _append_precompiled_blocks(blocks, precompiled, _claim_precompiled_targets(claims), ())
     return blocks
@@ -154,11 +158,13 @@ async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch 
     review: Review, settings: Settings, system1: System1Hooks, attempt: Attempt, token: str,
     diff_by_file: Mapping[str, str], *, supply: bool, incremental: bool, one_shot: bool = False,
     precompiled: VerifiedPrecompiledContext | None = None, operator: OperatorInstructions | None = None,
-    preinlined: Sequence[tuple[JsonObject, str]] | None = None, captured_root: str = VIRTUAL_WORKSPACE_ROOT,
-    cross_pairs: Sequence[CoupledBatchPair] = (), cross_scope: Sequence[str] = (),
+    preinlined: Sequence[tuple[JsonObject, str]] | None = None,
+    supplied: Sequence[tuple[JsonObject, str]] | None = None,
+    captured_root: str = VIRTUAL_WORKSPACE_ROOT, cross_pairs: Sequence[CoupledBatchPair] = (),
+    cross_scope: Sequence[str] = (),
 ) -> tuple[str, str]:
     """Compose constant standing instructions and the token-framed first user message for one dispatch."""
-    kind, supplied = attempt.kind, _supplies_targets(review, attempt, supply=supply)
+    kind, supplies = attempt.kind, _supplies_targets(review, attempt, supply=supply)
     context = review.context(attempt.attempt_id)
     hints, pairs = _advisory(system1, attempt, cross_pairs, cross_scope)
     if hints is not None:
@@ -168,25 +174,47 @@ async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch 
     claims = [c for c in review.pending() if attempt.claims.get(c.uid) == c.revision]
     assignment: JsonValue = {
         "kind": kind, "run_id": review.run_id, "analyzed_revision": review.subject.model_dump(),
-        "captured_root": captured_root, "catalog": review.navigator.catalog(), "work": context,
-        "claims": [c.model_dump(mode="json") for c in claims],
+        "captured_root": captured_root, **({} if one_shot else {"catalog": review.navigator.catalog()}),
+        "work": context, "claims": [c.model_dump(mode="json") for c in claims],
         "profile": _assignment_profile(settings, incremental=incremental)}
     strategy = section(settings, "strategies")["challenge" if kind == "challenge" else "discovery"]
     options = DispatchPromptOptions(
-        supplied=supplied, incremental_admission=incremental, focused_cross="coupled_batch_pairs" in (hints or {}),
+        supplied=supplies, incremental_admission=incremental, focused_cross="coupled_batch_pairs" in (hints or {}),
         advisory_hints=hints is not None or (kind == "discovery" and system1.hints is not None),
-        precompiled_context=_has_precompiled(precompiled, kind=kind, supplied=supplied, has_claims=bool(claims)),
+        precompiled_context=_has_precompiled(precompiled, kind=kind, supplied=supplies, has_claims=bool(claims)),
         one_shot=one_shot, operator=operator, repository_rules=attempt.repository_rules)
     instructions = build_dispatch_instructions(kind, str(strategy), token, options)
     lead = _dispatch_lead(kind, incremental=incremental, one_shot=one_shot)
     prompt = f"{token} {lead}\n{token} Committed review assignment: {instruction_json(assignment)}\n"
     if supply and (preview := historical_context_preview(review.navigator.historical)) is not None:
         prompt += f"{token} {HISTORICAL_PREVIEW_LABEL} {instruction_json(preview)}\n"
-    blocks = await _build_attempt_blocks(
-        review, attempt.targets if supplied else (), claims, diff_by_file,
-        precompiled=precompiled, preinlined=preinlined)
+    blocks = await _build_attempt_blocks(review, attempt.targets if supplies else (), claims, diff_by_file,
+                                         precompiled=precompiled, preinlined=preinlined, supplied=supplied)
     blocks.extend(("Focused cross-batch pair excerpt (untrusted repository bytes):", pair.advisory_entry(),
                    f"{pair.excerpt_a}\n{pair.excerpt_b}") for pair in pairs)
     for label, meta, body in blocks:
         prompt += f"\n{token} {label}\n{token} {instruction_json(meta)}\n{body}"
     return instructions, prompt
+
+
+async def prepare_one_shot_attempt(  # noqa: PLR0913 -- gates one-shot eligibility, size cap, and fallback cache
+    config: OneShotConfig, review: Review, attempt: Attempt, diff_by_file: Mapping[str, str], *, supply: bool,
+    cached_blocks: dict[str, tuple[list[tuple[JsonObject, str]] | None, list[tuple[JsonObject, str]] | None]],
+    compose: Callable[[list[tuple[JsonObject, str]] | None, list[tuple[JsonObject, str]] | None],
+                      Awaitable[tuple[str, str]]],
+    budget_preview: tuple[int | None, bool] = (None, False),
+) -> tuple[str, str] | None:
+    """Gate one-shot eligibility and composed prompt size, caching pre-computed blocks on fallback."""
+    if not is_one_shot_eligible(config, attempt, review, supply=supply, incremental=False, has_omitted_claims=False):
+        return None
+    preinlined, has_omitted = await preinlined_for_attempt(review, attempt, diff_by_file)
+    supplied = (await collect_supplied_context(review, attempt.targets, diff_by_file)
+                if not has_omitted and attempt.kind == "discovery" else None)
+    if not has_omitted:
+        instructions, prompt = await compose(preinlined, supplied)
+        if prompt_within_limit(config, instructions, prompt,
+                               remaining_calls=budget_preview[0], pooled=budget_preview[1]):
+            return instructions, prompt
+    if preinlined is not None or supplied is not None:
+        cached_blocks[attempt.attempt_id] = (preinlined, supplied)
+    return None

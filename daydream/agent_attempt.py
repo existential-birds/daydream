@@ -337,20 +337,20 @@ class AttemptLadder:
         self.stop = self._record_stop(code)
         await display.aborted(code)
 
-    def _effective_cap(self, exc: Exception, decision: RetryDecision, attempt: int, *, missing_output: bool) -> int:
-        host, circuit = self.call.host_tools, self.context.outage_circuit
+    def _effective_cap(self, exc: Exception, decision: RetryDecision, attempt: int) -> int:
+        host = self.call.host_tools
+        if decision.failure_class is FailureClass.MISSING_OUTPUT:
+            # A completed turn that only lacks its output is the provider answering, not an outage.
+            self.context.outage_circuit.record_success()
+            if host is not None and not host.retry_unsubmitted:
+                return 0
         # A terminal host failure, or a callback that may have installed state, is never replayed.
         normal_cap = min(self.policy.attempts, getattr(exc, "max_retries", self.policy.attempts))
-        host_suppression = _host_retry_suppression(host)
-        cap = 0 if host_suppression is not None else normal_cap
-        if host_suppression is not None and decision.retries_allowed and attempt < normal_cap:
+        if (host_suppression := _host_retry_suppression(host)) is None:
+            return normal_cap
+        if decision.retries_allowed and attempt < normal_cap:
             self.retry_suppressed = host_suppression
-        if missing_output:
-            # A completed turn that only lacks its output is the provider answering, not an outage.
-            circuit.record_success()
-            if host is not None and not host.retry_unsubmitted:
-                cap = 0
-        return cap
+        return 0
 
     async def _recover(self, exc: Exception, attempt: int,
                        display: AgentDisplay) -> Literal["retry", "stop", "raise"]:
@@ -358,13 +358,12 @@ class AttemptLadder:
         await display.flush()
         self.last_error = observed_failure(exc, self.call.host_tools)
         decision = classify_failure(exc)
-        missing_output = decision.failure_class is FailureClass.MISSING_OUTPUT
-        cap = self._effective_cap(exc, decision, attempt, missing_output=missing_output)
+        cap = self._effective_cap(exc, decision, attempt)
         if decision.retries_allowed and cap > 0 and self.call.budget.expired():
             return "stop"
         if not decision.retries_allowed or attempt >= cap:
             return "raise"
-        if missing_output:
+        if decision.failure_class is FailureClass.MISSING_OUTPUT:
             await display.retry(f"Backend turn unsubmitted ({type(exc).__name__}), "
                                 f"retrying attempt {attempt + 2}/{cap + 1} with 0.0s backoff...")
             display.discard()

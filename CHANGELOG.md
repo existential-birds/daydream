@@ -20,6 +20,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deadline, and `bind_optional_fast_backends` takes `hosted=(inputs, deadline)` in place
   of `hosted_inputs`.
 
+## [0.59.0] - 2026-12-21
+
+### Changed
+
+- **Streaming challenge floor lane:** Added `SlotPriority.STREAM_FLOOR` (`CROSS < STREAM_FLOOR < DISCOVERY < CHALLENGE < STREAM_CHALLENGE < BACKGROUND`) in `daydream/review_capacity.py` and updated `StreamingChallengePump` (`daydream/review_streaming.py`) so up to `min(2, min(gate.limit(challenge), gate.limit(discovery)) // 4)` active streaming challenge workers run at `STREAM_FLOOR` during discovery backlogs, promoting queued workers as floor slots free and yielding `0` when either backend has `cap < 4` (Closes [#2136](https://github.com/existential-birds/daydream/issues/2136)).
+- **Barrierless continuous challenge pool:** Replaced the discovery-to-challenge drain barrier, lockstep `Schedule._challenge` rounds, and `uncommitted_calls()` with one event-driven continuous pool (`daydream/review_streaming.py`) using `BudgetLedger.carve_pool` (`minimum=2, limit=12` streaming on `SlotPriority.STREAM_CHALLENGE`; `minimum=1, limit=None` after promoting to final on `SlotPriority.CHALLENGE` without draining active workers or mutating `.parent`), dispatching single-revision inline revisions and worker retries immediately with per-revision framing tokens and running `dedup_confirmed_claims` only after all workers exit ([#2204](https://github.com/existential-birds/daydream/issues/2204)).
+
+### Fixed
+
+- Added a per-review `(backend_type, model)` fast-route circuit breaker (`FAST_MISSING_OUTPUT_THRESHOLD = 2`) on `System1Hooks` that disables both `discovery_fast` and `challenge_fast` with one `fast_route_disabled` schedule event once threshold `UnsubmittedTurn` failovers occur, while querying live `fast_available("challenge_fast", ...)` availability in `StreamingChallengePump` and `Schedule` ([#2202](https://github.com/existential-birds/daydream/issues/2202)).
+- Added pool-safe fast-tier `UnsubmittedTurn` failover (`daydream/review_attempt_dispatch.py`) so unsubmitted `discovery_fast` and `challenge_fast` turns refund unspent calls, restore uncapped limits and pooled sibling reserves (`BudgetLedger.cap_remaining`), and escalate cleanly to the primary route on remaining work (Part of [#2202](https://github.com/existential-birds/daydream/issues/2202)).
+- Added a per-review, per-`kind` (`discovery` vs. `challenge`) 6-outcome sliding-window timeout circuit breaker on `OneShotPool` that trips at 3 per-call timeout escalations (excluding `deadline_expired` hard stops), emits one `one_shot_circuit_open` schedule event, and bypasses `OneShotHttpBackend` for subsequent dispatches of that `kind` ([#2205](https://github.com/existential-birds/daydream/issues/2205)).
+- Omitted unused `assignment.catalog` metadata from stateless one-shot prompts and gated prompts exceeding `OneShotConfig.max_prompt_bytes` (`36 * 1024`, `None` disables) in `prepare_one_shot_attempt` before budget carving, dispatch announcement, or HTTP POST, caching supplied target context for multi-turn fallback (Part of [#2205](https://github.com/existential-birds/daydream/issues/2205)).
+- `ScheduleBudgets.carve()` now gives every review phase (`investigation`, `local`, `challenge`) the single productive window deadline `D` (aliasing `local` to `investigation` when unsplit and removing the `3W/8` / `W/2` sub-deadlines and dead `challenge_s`, `cross_assignment_s`, `protected_challenge_s` reserve fields), `BudgetLedger._child()` and `anchor()` require `<` rather than `<=` to claim `deadline_owner`, and `BudgetLedger(..., started=started)` eliminates pre-carve clock-anchor drift with `spent` clamped at `0.0` (Part of [#2136](https://github.com/existential-birds/daydream/issues/2136)).
+- Wall-expired committed-review dispatches are now refused via attempt-owned `committed:<kind>` `AttemptRecord`s before slot entry, trajectory forking / prompt setup, and post-one-shot multi-turn continuation without mutating shared parent ledgers, and pre-skipped `PriorityBatch` reservations are released via `PriorityBatch.skip()` so lower-priority lanes do not stall ([#2203](https://github.com/existential-birds/daydream/issues/2203)).
+
 ## [0.58.0] - 2026-12-21
 
 ### Added
@@ -4569,7 +4585,8 @@ Initial release of Daydream - an automated code review and fix loop using the Cl
 - `rich` - Terminal UI components
 - `pyfiglet` - ASCII art header generation
 
-[unreleased]: https://github.com/existential-birds/daydream/compare/v0.58.0...HEAD
+[unreleased]: https://github.com/existential-birds/daydream/compare/v0.59.0...HEAD
+[0.59.0]: https://github.com/existential-birds/daydream/compare/v0.58.0...v0.59.0
 [0.58.0]: https://github.com/existential-birds/daydream/compare/v0.57.0...v0.58.0
 [0.57.0]: https://github.com/existential-birds/daydream/compare/v0.56.0...v0.57.0
 [0.56.0]: https://github.com/existential-birds/daydream/compare/v0.55.2...v0.56.0

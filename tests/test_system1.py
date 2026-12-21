@@ -36,8 +36,10 @@ from daydream.evidence.recorder import EvidenceRecorder
 from daydream.first_message_context import claim_context, extract_claim_enclosing_source, preinlined_claim_blocks
 from daydream.repo_config import RepoConfig
 from daydream.repository_paths import path_is_hard_denied
+from daydream.review_admission import Attempt
 from daydream.run_spec import FrozenAuthorDescription, ModelChoice, ModelPolicy, ReviewOptions, RunSpec
 from daydream.tree_sitter_index import build_import_graph_with_status, index_for_path
+from tests.harness.backend import ScriptedBackend
 from tests.harness.git_helpers import git, seed_feature_branch
 from tests.harness.review_agent import Hook, Reviewer, assignment_of, install, lookup
 from tests.harness.trajectory import read_trajectory
@@ -47,6 +49,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Sequence
     from pathlib import Path
 
+    from daydream.backends import Backend
     from daydream.host_tools import HostToolBinding
     from daydream.review_engine import Review
 
@@ -1547,3 +1550,53 @@ async def test_incremental_challenge_triage_pairs_cross_wave_claims_and_evicts_s
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
+
+
+def test_system1_hooks_fast_route_circuit_breaker() -> None:
+    """Per-run (backend_type, model) breaker trips once at threshold across routes and falls back to primary."""
+    class _AltBackend(ScriptedBackend):
+        pass
+
+    primary = ScriptedBackend(model="full-m")
+    fast_a = ScriptedBackend(model="fast-m")
+    fast_diff_model = ScriptedBackend(model="fast-other")
+    fast_diff_type = _AltBackend(model="fast-m")
+    backends: dict[str, Backend] = {
+        "discovery": primary, "challenge": primary,
+        "discovery_fast": fast_a, "challenge_fast": fast_a,
+    }
+    hints = rs1.ReviewPrefetchHints(target_triages={"t1": rs1.TargetTriage(risk_score=0.5, risk_tier="low")})
+    plan = tri.ChallengeTriagePlan(triages={"c1": tri.ClaimTriage(revision=1, p_invalid=0.1, p_needs_repo_search=0.05)})
+    s1_hooks = hooks.System1Hooks(_s1_client(lambda _r: _s1_response({})), hints=hints, challenge=plan)
+    disc_attempt = Attempt(attempt_id="a1", kind="discovery", targets=("t1",), claims={})
+    chal_attempt = Attempt(attempt_id="a2", kind="challenge", targets=(), claims={"c1": 1})
+
+    # Non-_fast routes never count toward or trip the breaker; allow_fast=False forces primary while healthy.
+    assert not s1_hooks.record_fast_missing_output("discovery", fast_a)
+    assert not s1_hooks.record_fast_missing_output("challenge", fast_a)
+    assert s1_hooks.fast_available("discovery_fast", backends)
+    assert s1_hooks.fast_available("challenge_fast", backends)
+    assert not s1_hooks.fast_available("unbound_fast", backends)
+    assert s1_hooks.route(disc_attempt, backends, allow_fast=False) == ("discovery", primary)
+    assert s1_hooks.route(disc_attempt, backends) == ("discovery_fast", fast_a)
+    assert s1_hooks.route(chal_attempt, backends, allow_fast=False) == ("challenge", primary)
+    assert s1_hooks.route(chal_attempt, backends) == ("challenge_fast", fast_a)
+
+    # First fast failure stays below threshold; second (on sibling fast route with same type+model) trips once.
+    assert not s1_hooks.record_fast_missing_output("discovery_fast", fast_a)
+    assert s1_hooks.fast_available("discovery_fast", backends)
+    assert s1_hooks.record_fast_missing_output("challenge_fast", fast_a)
+    assert not s1_hooks.record_fast_missing_output("discovery_fast", fast_a)
+    assert not s1_hooks.fast_available("discovery_fast", backends)
+    assert not s1_hooks.fast_available("challenge_fast", backends)
+    assert s1_hooks.route(disc_attempt, backends, allow_fast=True) == ("discovery", primary)
+    assert s1_hooks.route(chal_attempt, backends, allow_fast=True) == ("challenge", primary)
+
+    # Different model or different backend class remains enabled.
+    alt_backends: dict[str, Backend] = {
+        **backends, "discovery_fast": fast_diff_model, "challenge_fast": fast_diff_type,
+    }
+    assert s1_hooks.fast_available("discovery_fast", alt_backends)
+    assert s1_hooks.fast_available("challenge_fast", alt_backends)
+    assert s1_hooks.route(disc_attempt, alt_backends) == ("discovery_fast", fast_diff_model)
+    assert s1_hooks.route(chal_attempt, alt_backends) == ("challenge_fast", fast_diff_type)

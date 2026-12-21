@@ -644,7 +644,13 @@ only when it is a non-incremental single-batch `discovery` (`config.discovery=Tr
 at most `<= 16` and `max_discovery_targets` targets, diff bytes within `max_discovery_bytes`
 [default 32 KiB], and no current or pre-rename (`diff_old_paths`) `path_is_hard_denied` file) or a
 non-incremental `challenge` (`config.challenge=True`, `1..16` assigned claims, all pre-inlined with
-no `omitted_claims` marker). Turn 1 sends a strict `json_schema` completion with zero tools and
+no `omitted_claims` marker), and that `kind`'s per-review timeout circuit breaker in `OneShotPool`
+is closed. `OneShotPool` tracks an isolated 6-outcome sliding `deque[bool]` per `kind` (`discovery` vs.
+`challenge`) and trips permanently for that `kind` in the review when `>= 3` outcomes in the
+window are per-call timeout escalations (`outcome.escalate and outcome.reason == "timeout"`,
+explicitly excluding `deadline_expired` hard stops where `escalate=False`), emitting one
+`one_shot_circuit_open` schedule event and bypassing `OneShotHttpBackend` (zero further HTTP calls)
+while leaving the other `kind` and concurrent reviews unaffected. Turn 1 sends a strict `json_schema` completion with zero tools and
 `ONE_SHOT_SEARCH_GUIDANCE`, streaming up to `ONE_SHOT_MAX_RESPONSE_BYTES` (512 KiB) and recording
 `daydream.run.v6` evidence (`RequestEvent`, per-turn `UsageEvent`, `ToolStartEvent`/`ToolResultEvent`,
 `DiagnosticEvent`, `TurnEndEvent`, `ResultEvent`). When Turn 1 returns `need_more_context` with
@@ -700,29 +706,36 @@ dispatch (uid, revision, title, file, line, disposition, without their text) wit
 counting the rest; no tool returns more, and beside discovery the page starts empty. With one broad
 assignment the `cross_assignment` phase is a recorded host no-op.
 
-Streaming micro-challenges ([`review_streaming.py`](../daydream/review_streaming.py)) run
-concurrently with investigation on the shared `CapacityGate` (bounding active `StreamingChallengePump`
+Continuous challenge execution ([`review_streaming.py`](../daydream/review_streaming.py)) runs
+concurrently with investigation in one `TaskGroup` on the shared `CapacityGate` (bounding active
 workers to `gate.limit(backend)` so `Review.owners` and budgets are never pinned ahead of gate
-capacity, queuing up to that limit into `priority_slot` without waiting for free gate slots) and
-the isolated challenge reserve
-(`T' - I`): as soon as discovery admits unresolved revision-1 claims, the host dispatches
-fresh-context micro-challenges of 1–3 claims (bucketed by batch, keeping System 1 duplicate
-clusters together and sharing one round-1 framing token) while enforcing strict `uid@rev`
-ownership locking via `Review.owners` so no `(uid, rev)` is ever double-challenged. After
-discovery and `cross_assignment` settle, a final challenge pass handles any remaining, newly
-admitted, or revised claims on the full remaining review ledger (System 1 pre-challenge triage runs
-incrementally per round on newly arrived or revised unowned pending claims; re-dispatching only for
-new revisions, progress, or once after a failure; a claim whose challenge failed stays unresolved
-and unfinished, never a finding), followed by the fast confirmed-set deduplication pass
-(`host:dedup`). Each challenge's `work.other_pending` summarizes, in one page, the pending claims
-other challenges judge, so a restatement split across challenges can be marked `duplicate`. A round
-refused because the review's calls or time are spent is a host stop.
+capacity, queuing up to that limit into `priority_slot` without waiting for free gate slots):
+during investigation, the pool carves workers from the isolated challenge reserve (`T' - I`) via
+`BudgetLedger.carve_pool(minimum=2, limit=12)`—giving the first
+`min(2, min(gate.limit(challenge), gate.limit(discovery)) // 4)` active streaming workers
+`SlotPriority.STREAM_FLOOR` (`CROSS < STREAM_FLOOR < DISCOVERY`, yielding `0` floor slots when either
+backend has `cap < 4` so discovery is never starved) and remaining streaming workers
+`SlotPriority.STREAM_CHALLENGE`—dispatching
+single-revision 1–3 claim micro-challenges (bucketed by batch, keeping System 1 duplicate clusters
+together, and sharing one framing token per claim revision) as soon as claims arrive, alongside
+inline revisions (`rev >= 2`) and inline retries (`progressed`, or once after a stop) under
+strict `uid@rev` ownership locking (`Review.owners`). When discovery and `cross_assignment` settle,
+the pool promotes new carving to the full review ledger (`carve_pool(minimum=1, limit=None)`) and
+`SlotPriority.CHALLENGE` without draining active workers or mutating any child ledger's parent
+(small unsplit reviews `not decompose and targets <= 16` enter directly in final mode). System 1
+pre-challenge triage runs incrementally before each dispatch; workers stop dispatching at
+`budget.expired()` and never declare exhaustion or exit while active workers remain—emitting one
+`challenge` `HostStop` only at zero active workers when exhausted with eligible claims
+remaining—followed by confirmed-set deduplication (`host:dedup`) strictly after all workers exit.
+Each challenge's `work.other_pending` summarizes, in one page, the pending claims other challenges
+judge, so a restatement split across challenges can be marked `duplicate`.
 
 The sealed result keeps one `AttemptRecord` per dispatch in execution order: `attempt_id`,
 `kind` (`discovery`, `follow_up`, `cross_assignment` or `challenge`), the `targets` and
 `claims` it held, `accepted`, `settled`, `cleanup_complete`, its `stop` (the
-[stop record](#budget-ledger) or `null`), its tool-call `allocation` (`null` on pooled
-discovery and follow-up dispatches, integer on unpooled dispatches and older records) and, with System 1 or
+[stop record](#budget-ledger) or `null`), its tool-call `allocation` (`null` on pooled discovery, follow-up, and uncapped final challenge
+dispatches, `12` on streaming challenges, `<= 6` on `challenge_fast`, integer on fixed dispatches
+and older records) and, with System 1 or
 one-shot routing (`"one_shot"` / `"one_shot_escalated"`), its `route`. Claims carry `attempt_id`/`revised_by` and verdicts `attempt_id`. A
 refused dispatch or a run-wide host failure (`cleanup`, `source_integrity`) is a
 `HostStop` (`kind`, `stop`, `cleanup_complete`). A phase left unfinished names only unrecovered
@@ -748,9 +761,11 @@ work" in the report, and on the `deep` flow in the console outcome line, the rep
 
 All work draws on one [budget ledger](#budget-ledger) for the review window. Parallel
 `discovery` and `follow_up` rounds share the local ledger's remaining calls while reserving
-`MIN_WORK_CALLS = 2` starts per original assignment (including queued work); single
-dispatches, `cross_assignment` and `challenge` (including fast challenge) each run on their
-own fixed child ledger carved from it.
+`MIN_WORK_CALLS = 2` starts per original assignment (including queued work); continuous
+`challenge` workers share `T' - I` via `carve_pool(minimum=2, limit=12)` during investigation and
+the full remaining review ledger via `carve_pool(minimum=1, limit=None)` once promoted (or on
+small unsplit reviews, with `challenge_fast` capped at 6); single dispatches and `cross_assignment`
+run on their own fixed child ledger.
 Its limits come from the review profile's `[pipeline]` keys and the size of the change:
 
 ```text
@@ -773,14 +788,14 @@ shared remaining `I - X` local balance with `MIN_WORK_CALLS = 2` reserved per or
 assignment (`work_round` records `shared_calls`, `minimum_per_assignment` and
 `allocations: []`; pooled `work_dispatch` events and sealed `AttemptRecord`s record
 `allocation: null`, with `assignment_id` carrying the original attempt ID including inline
-one-shot continuations) and run until 3/8 of the window,
-cross-assignment until 1/2 and challenge for the rest; otherwise discovery receives `I`
-and runs until 1/2. A follow-up round whose remaining local calls cannot fit
+one-shot continuations); otherwise discovery receives `I`. Every phase inherits the
+single productive review deadline (`finish - FINALIZATION_S`, attributing wall stops to
+root `committed`). A follow-up round whose remaining local calls cannot fit
 `2 * len(groups)` is refused as a whole, preserving incomplete coverage. Work the deadline cuts short closes with
 `host_wall_budget_exhaustion` and keeps what it admitted. Earlier work cannot spend later
 reserves; unspent capacity carries forward. `settings.limits` records `tool_calls`,
 `investigation_s`, `finalization_s`, `scale`, `effective_tool_calls` (`T'`),
-`effective_investigation_s` (`W`) and the protected challenge reserves. For example, 134
+`effective_investigation_s` (`W`), `protected_finalization_s`, and `protected_challenge_tool_calls`. For example, 134
 batches under the default profile (120 calls, 2,400 s, wall 4,500 s) in the highest tier
 have scale 34: 4,080 tool calls, 134 pooled local attempts sharing 1,530 calls (2 protected
 per assignment), 510 for cross-assignment, 2,040 for challenge and a 40,380 s window.
@@ -794,7 +809,13 @@ risk, adds non-authoritative `work.advisory_hints`, and
 routes a group to an optional fast tier (`[phases.review_fast]` / `[phases.arbiter_fast]`
 or `DAYDREAM_SYSTEM1_FAST_REVIEW_*` / `DAYDREAM_SYSTEM1_FAST_ARBITER_*`) only when every
 target or claim of the group qualifies; `settings.system1_routing` records each attempt's
-route. Before challenge it triages pending claims for calibrated severities and duplicate
+route. A fast-tier turn (`*_fast`) that completes unsubmitted (`UnsubmittedTurn`) skips
+fast-tier retry (`retry_unsubmitted=False`), refunds its calls, and fails over immediately
+to the primary route (emitting `fast_tier_failover`); after
+`FAST_MISSING_OUTPUT_THRESHOLD = 2` unsubmitted fast-tier turns on one
+`(backend_type, model)` within a review, both `discovery_fast` and `challenge_fast` are
+disabled for the remainder of the run (emitting one `fast_route_disabled` schedule event).
+Before challenge it triages pending claims for calibrated severities and duplicate
 clusters, which stay in one challenge. System 2 still decides every remaining target and
 judges every remaining claim. Only three opt-in gates let the host act on its own:
 
@@ -1245,6 +1266,7 @@ any inline continuation finish, fail or are cancelled (including queued cancella
 one-shot continuations transfer ownership, net charges, reservation and deadline atomically
 before releasing the old attempt. Both dispatch snapshots and `capacity()` report the live
 spendable balance at observation time. `start_floor` refuses a dispatch whose remaining calls cannot fit its minimum work.
+Scheduled dispatches whose ledger is already wall-expired before slot entry, immediately after slot acquisition (before trajectory forking or prompt/one-shot setup), or before an escalated multi-turn continuation are refused directly as an attempt-owned `AttemptRecord` (`owner="committed:<kind>"`, `settled=False`, `host_wall_budget_exhaustion`) without mutating a shared parent's `stopped`, and pre-skipped `PriorityBatch` reservations are released via `PriorityBatch.skip()` so lower-priority lanes do not stall.
 Without host tools,
 `run_agent` charges each observed tool start; a `HostToolBinding` atomically checks and charges the same
 ledger when it admits a native start (Pi's `/admit`, Claude's PreToolUse hook) before
@@ -1274,14 +1296,14 @@ execution deadline is fixed outside the review. Retries stay bounded by the
 attempt count, the absolute deadline and the outage circuit. A rate limit is the provider
 answering, not an outage: its retries only back off, neither counted by the circuit nor
 refused by it. A failure after possible
-host acceptance still permits no retry. A Pi, Claude, Codex or Antigravity turn that completes with nothing
-accepted (`UnsubmittedTurn`, classified as `FailureClass.MISSING_OUTPUT` with category
-`MISSING_OUTPUT` rather than stream truncation) is retried under this rule with zero
-backoff (no `retry_backoff` wait) only as the invocation's first retry unless
-`HostToolBinding(..., retry_unsubmitted=False)` disables that retry, while the outage
-circuit records it as a completed turn, never as a failure
-([Pi](#pi-host-tool-lifetime-and-limits), [Claude](#claude-host-tools),
-[Codex](#codex-host-tools) and [Antigravity host tools](#antigravity-host-tools)).
+host acceptance still permits no retry. A host-tool turn ([Pi](#pi-host-tool-lifetime-and-limits),
+[Claude](#claude-host-tools), [Codex](#codex-host-tools) or [Antigravity](#antigravity-host-tools))
+that completes with nothing accepted and no host failure (`UnsubmittedTurn`, classified as
+`FailureClass.MISSING_OUTPUT` with category `MISSING_OUTPUT` rather than stream truncation)
+is retried under this rule with zero backoff (no `retry_backoff` wait) only as the invocation's
+first retry unless `HostToolBinding(..., retry_unsubmitted=False)` disables that retry; the
+outage circuit records it as a completed turn, never as a failure, and an invocation that still
+ends unsubmitted keeps `missing_output` unless a budget or deadline limit stops it first.
 Apart from that rejected submission, paths that do not retry are never refunded,
 including a committed challenge re-dispatch. Committed
 batches admitted before a provider failure stay installed while that attempt's starts
@@ -1376,12 +1398,9 @@ recaptures changed bytes under earlier judgments. Unknown callback failures are
 indeterminate, even when raised as `ValueError`; never infer safe replay from a
 native error flag or missing receipt.
 
-Ordinary transient preacceptance retries follow the [renewal rule](#budget-ledger). A Pi turn
-that settles and exits zero with nothing accepted and no host failure is classified as
-`MISSING_OUTPUT`, not a stream truncation: as on [Codex](#codex-host-tools), it gets one
-zero-backoff fresh conversation as the invocation's first retry (when `retry_unsubmitted=True`),
-and `missing_output` if it ends unsubmitted without another retry. A
-stream that ends before it settles is still a retryable truncation. Attempt
+Ordinary transient preacceptance retries and a Pi turn that settles and exits zero with
+nothing accepted and no host failure (`UnsubmittedTurn`) follow the [renewal rule](#budget-ledger);
+a stream that ends before it settles is still a retryable truncation. Attempt
 closure revokes its endpoint before cleanup; only an unaccepted, nonfatal binding
 with completed cleanup may open another attempt. Explicit capability closure is
 permanent. A retired endpoint cannot revoke or mutate a later attempt. The
@@ -1481,10 +1500,7 @@ under the same platform bound as Codex's; the first message reaches the CLI on s
   sibling call admitted before acceptance is refused without failing the assignment.
 - Settlement: a successful result after acceptance settles; a native error keeps the
   admission and usage and is not retried. A successful result with nothing accepted and
-  no host fatal is classified as `MISSING_OUTPUT` (not a stream truncation), recovered as on
-  [Codex](#codex-host-tools): one zero-backoff fresh conversation as the invocation's first
-  retry under the [renewal rule](#budget-ledger) (when `retry_unsubmitted=True`), and
-  `missing_output` if it ends unsubmitted without another retry. A host fatal interrupts the conversation,
+  no host fatal follows the unsubmitted-turn [renewal rule](#budget-ledger). A host fatal interrupts the conversation,
   which is not an instant stop. Every exit, including cancellation, closes the attempt
   before its own client disconnects; consumer closure also interrupts and drains that
   client first. Disconnecting closes the SDK bridge within its 5 s grace, and a retired
@@ -1570,14 +1586,7 @@ refused before any process or server starts, and the disposable read-only checko
   failure keeps the admission and is not retried; Codex reports usage only with a
   completed turn. Authority closes before the process is torn down, and the server is
   released after it. A turn that completes and exits zero with no accepted submission
-  is classified as `MISSING_OUTPUT` (not a stream truncation). As the invocation's first retry
-  (when `retry_unsubmitted=True`) it gets one zero-backoff fresh attempt
-  under the [renewal rule](#budget-ledger): admitted target decisions stay installed and
-  the attempt's starts are refunded, and the retry is told what the attempt admitted. It is
-  not retried after an earlier retryable provider failure. It is the provider answering, so
-  the outage circuit records a completed turn, not a failure. An assignment that ends unsubmitted
-  keeps the reason `missing_output` unless a budget or deadline limit stops it first;
-  that limit's reason is then sealed.
+  follows the unsubmitted-turn [renewal rule](#budget-ledger).
 - Not offered: resuming a native conversation with host tools or a capacity preflight.
 
 On each [supported build](extensions.md#invocation-scoped-host-tools), a real provider
@@ -1639,8 +1648,8 @@ environment becomes the child's `HOME`.
   Codex-owned ones are.
 - Settlement: the result is the host-accepted submission. It settles only after a
   terminal `result` with `status: "SUCCESS"`, stdout EOF, an observed zero exit and
-  cleanup; a completed turn with nothing accepted or failed is the same `MISSING_OUTPUT`
-  outcome as on Codex. A `denied_actions` entry for an MCP call before acceptance
+  cleanup; a completed turn with nothing accepted or failed follows the unsubmitted-turn
+  [renewal rule](#budget-ledger). A `denied_actions` entry for an MCP call before acceptance
   fails the turn.
 - Results and usage: without host tools, `--json-schema` supplies the structured result
   through `agy`'s `finish` tool, which the agent's `tools:` list names only for such a

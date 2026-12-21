@@ -19,7 +19,7 @@ from daydream.review_budget import BudgetLedger
 from daydream.review_oneshot import PreparedAcceleration, ReviewAcceleration
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from daydream.backends import Backend
@@ -92,6 +92,15 @@ class DispatchSpec:
     supply: bool = True
     ready: anyio.Event | None = None  # set once the attempt may dispatch from the slot it already holds
 
+    def preview_calls(self) -> tuple[int | None, bool]:
+        """Return ``(remaining_tool_calls, pooled)`` the child dispatch ledger carries without carving."""
+        if self.budget is not None:
+            return self.budget.remaining_tool_calls, self.budget.pooled
+        parent_rem = self.parent.remaining_tool_calls
+        if parent_rem is None or self.allocation is None:
+            return (self.allocation if parent_rem is None else parent_rem), False
+        return min(parent_rem, self.allocation), False
+
 
 @dataclass(frozen=True)
 class ScheduleBudgets:
@@ -110,24 +119,20 @@ class ScheduleBudgets:
 
     @classmethod
     def carve(cls, *, started: float, deadline: float, tool_calls: int, batch_count: int) -> ScheduleBudgets:
-        ledger = BudgetLedger("committed", deadline=deadline, limit=tool_calls, start_floor=1)
+        ledger = BudgetLedger("committed", deadline=deadline, limit=tool_calls, start_floor=1, started=started)
         investigation_calls = tool_calls // 2
         cross_calls = max(MIN_WORK_CALLS, investigation_calls // 4)
         decompose = batch_count >= 2 and (investigation_calls - cross_calls >= MIN_WORK_CALLS * batch_count)
         span = deadline - started
-        cross_deadline, local_deadline = started + span / 2, started + span * (3 / 8 if decompose else 1 / 2)
-        investigation = ledger.carve("committed:investigation", limit=investigation_calls, deadline=cross_deadline)
-        local = investigation.carve("committed:local", deadline=local_deadline,
-                                    limit=investigation_calls - (cross_calls if decompose else 0))
-        challenge = ledger.carve("committed:challenge", limit=tool_calls - investigation_calls, deadline=deadline)
+        investigation = ledger.carve("committed:investigation", limit=investigation_calls)
+        local = (investigation.carve("committed:local", limit=investigation_calls - cross_calls)
+                 if decompose else investigation)
+        challenge = ledger.carve("committed:challenge", limit=tool_calls - investigation_calls)
         cross_reserves: Reserves = {"challenge_tool_calls": tool_calls - investigation_calls,
-                                    "challenge_s": round(deadline - cross_deadline, 3),
                                     "finalization_s": FINALIZATION_S}
-        local_reserves: Reserves = ({"cross_assignment_tool_calls": cross_calls,
-                                     "cross_assignment_s": round(cross_deadline - local_deadline, 3), **cross_reserves}
+        local_reserves: Reserves = ({"cross_assignment_tool_calls": cross_calls, **cross_reserves}
                                     if decompose else cross_reserves)
         limits = {"effective_investigation_s": span, "protected_finalization_s": FINALIZATION_S,
-                  "protected_challenge_s": deadline - cross_deadline,
                   "protected_challenge_tool_calls": tool_calls - investigation_calls}
         return cls(ledger=ledger, investigation=investigation, local=local, challenge=challenge, span=span,
                    cross_calls=cross_calls, decompose=decompose, cross_reserves=cross_reserves,
@@ -147,31 +152,14 @@ def remaining_calls(ledger: BudgetLedger) -> int:
     return calls
 
 
-def uncommitted_calls(parent: BudgetLedger, active: Iterable[BudgetLedger]) -> int:
-    """Remaining calls on *parent* minus unspent own limits on unpooled *active* ledgers, following transfers."""
-    with parent.reserve.lock:
-        committed, seen = 0, {id(parent)}
-        for budget in active:
-            cur = budget
-            while cur.reserve.lock is parent.reserve.lock and cur.transferred_to is not None:
-                cur = cur.transferred_to
-            if cur.reserve.lock is not parent.reserve.lock:
-                raise ValueError("active ledger must belong to parent reserve tree")
-            if id(cur) not in seen and not cur.reserve.released and not cur.pooled:
-                seen.add(id(cur))
-                committed += max(0, (cur.limit or 0) - cur.charged)
-        return max(0, remaining_calls(parent) - committed)
-
-
 def _unverdicted_pending(review: Review, uid: str, rev: int) -> bool:
     claim = review.claims.get(uid)
     return (claim is not None and claim.revision == rev and claim.disposition == "unresolved"
             and not any(v.revision == rev for v in claim.verdicts))
 
 
-def retryable_claims(review: Review, prev: Sequence[str], resolve: Callable[[str], str], *,
-                     retried_stops: Collection[tuple[str, int]] = (),
-                     ) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
+def retryable_claims(review: Review, prev: Sequence[str], resolve: Callable[[str], str],
+    *, retried_stops: Collection[tuple[str, int]] = ()) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
     """Return ``(progressed, stopped)`` unverdicted pending claim revisions from *prev* attempts."""
     prog, stopped = set[tuple[str, int]](), set[tuple[str, int]]()
     for aid in prev:
@@ -210,10 +198,10 @@ def emit_review_plan(recorder: EvidenceRecorder | None, budgets: ScheduleBudgets
 
 def plan_round(attempt_ids: list[str], kind: str, concurrency_limit: int, recorder: EvidenceRecorder | None,
                parent: BudgetLedger, reserves: Reserves) -> list[DispatchSpec]:
-    """Allocate fixed challenge/cross-assignment shares or a pooled local budget and emit ``work_round``."""
+    """Allocate fixed cross-assignment shares or a pooled local budget and emit ``work_round``."""
     base_event: JsonObject = {"kind": kind, "attempt_ids": list(attempt_ids), "concurrency_limit": concurrency_limit,
                               "wall_remaining_s": round_seconds(parent.remaining_s())}
-    if kind in {"challenge", "cross_assignment"}:
+    if kind == "cross_assignment":
         allocations = split_calls(remaining_calls(parent), len(attempt_ids))
         emit_schedule_event(recorder, kind, "work_round", {**base_event, "allocations": list(allocations)})
         return [DispatchSpec(parent, reserves, allocation=alloc) for alloc in allocations]
@@ -276,7 +264,7 @@ def shared_round_tokens(round_tokens: dict[str, str], kind: str, attempt_ids: Se
 class SlotPriority(IntEnum):
     """Strict total order of CapacityGate priority lanes (lowest integer enters first)."""
 
-    CROSS, DISCOVERY, CHALLENGE, STREAM_CHALLENGE, BACKGROUND = range(5)
+    CROSS, STREAM_FLOOR, DISCOVERY, CHALLENGE, STREAM_CHALLENGE, BACKGROUND = range(6)
 
 
 class CapacityGate:
@@ -300,7 +288,7 @@ class CapacityGate:
         self._changed = anyio.Event()
 
     def _higher_waiting(self, priority: int) -> bool:
-        return any(count > 0 and lane < priority for lane, count in self._waiting.items())
+        return any(lane < priority for lane in self._waiting)
 
     def _can_acquire(self, cap: int) -> bool:
         effective = min((self._ceiling, cap, *(active_cap for _, active_cap in self._active.values())))
@@ -327,9 +315,9 @@ class CapacityGate:
             self._waiting[priority] = self._waiting.get(priority, 0) + count
 
     def _release_waiting(self, priority: int, count: int) -> None:
-        if count > 0 and (rem := self._waiting.get(priority, 0) - count) > 0:
+        if (rem := self._waiting.get(priority, 0) - count) > 0:
             self._waiting[priority] = rem
-        elif count > 0:
+        else:
             self._waiting.pop(priority, None)
             self._notify()
 
@@ -389,10 +377,13 @@ class PriorityBatch:
         async with self._gate.priority_slot(self._backend, priority=self._priority, pre_reserved=pre_reserved):
             yield
 
+    def skip(self, count: int = 1) -> None:
+        if (release := min(self._unentered, max(0, count))) > 0:
+            self._unentered -= release
+            self._gate._release_waiting(self._priority, release)  # noqa: SLF001 -- owned friend helper
+
     def close(self) -> None:
-        if self._unentered > 0:
-            self._gate._release_waiting(self._priority, self._unentered)  # noqa: SLF001 -- owned friend helper
-            self._unentered = 0
+        self.skip(self._unentered)
 
 
 @dataclass

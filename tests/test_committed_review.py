@@ -291,11 +291,11 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     discovery = next(call for call in reviewer.calls if call["kind"] == "discovery")
     assert "\u2028" not in discovery["prompt"]  # line separators reach the model only JSON-escaped
     _assert_canonical_captured_root(reviewer.calls, discovery["cwd"])
-    # The challenge sees only the claim it judges, in its own dispatch, with the whole protected reserve.
+    # The challenge sees only the claim it judges, in its own dispatch, pooled on the remaining review ledger.
     challenge = next(call for call in reviewer.calls if call["kind"] == "challenge")
-    assert (challenge["budget"].limit, [c["uid"] for c in challenge["work"]["claims"]],
-            challenge["prompt"].count(SUPPLIED)) == (
-        value["settings"]["limits"]["protected_challenge_tool_calls"], [finding["uid"]], 0)
+    assert (challenge["budget"].limit, challenge["budget"].reserve.minimum,
+            [c["uid"] for c in challenge["work"]["claims"]], challenge["prompt"].count(SUPPLIED)) == (
+        None, 1, [finding["uid"]], 0)
 
 
 async def _assert_summary_order(repo: Path, monkeypatch: pytest.MonkeyPatch, order: str) -> None:
@@ -497,8 +497,10 @@ async def test_the_host_ledger_refuses_work_past_its_deadline_and_credits_backof
             ["discovery", "challenge", "confidence", "risk"], [], "complete", True, None)
         return
     assert reviewer.kinds() == ["discovery"]
-    assert [(s["kind"], s["stop"]["code"]) for s in value["host_stops"]] == [
-        ("challenge", "host_wall_budget_exhaustion")]
+    assert [(s["kind"], s["stop"]["code"], s["stop"]["bound"], s["stop"]["limit"])
+            for s in value["host_stops"]] == [
+        ("challenge", "host_wall_budget_exhaustion", "committed",
+         round(value["settings"]["limits"]["effective_investigation_s"], 3))]
     terminal = value["terminal_result"]
     assert (terminal["analysis_state"], terminal["pipeline_state"], terminal["phases"]["challenge"]["reason_codes"]
             ) == ("incomplete", "failed", ["host_wall_budget_exhaustion"])
@@ -1206,14 +1208,17 @@ def _assert_root_evidence(line: bytes, reviewer: Reviewer, telemetry: RunTelemet
     disc_round, chal_round = rounds_by_kind["discovery"], rounds_by_kind["challenge"]
     assert (disc_round["allocations"], disc_round["minimum_per_assignment"], type(disc_round["shared_calls"]),
             disc_round["shared_calls"] >= 2 * len(disc_round["attempt_ids"]),
-            bool(chal_round["allocations"]), "shared_calls" not in chal_round) == ([], 2, int, True, True, True)
+            chal_round["allocations"], chal_round["minimum_per_assignment"] in {1, 2},
+            type(chal_round["shared_calls"])) == ([], 2, int, True, [], True, int)
     assert len(events["work_dispatch"]) == len(reviewer.calls) - reviewer.kinds().count("summary")
     assert all(type(d["queue_wait_ns"]) is int and d["queue_wait_ns"] >= 0 and d["trajectory_id"] and d["route"]
                for d in events["work_dispatch"])
     pooled = [d for d in events["work_dispatch"] if d["kind"] in {"discovery", "follow_up"}]
-    fixed = [d for d in events["work_dispatch"] if d["kind"] not in {"discovery", "follow_up"}]
+    cross = [d for d in events["work_dispatch"] if d["kind"] == "cross_assignment"]
+    chal = [d for d in events["work_dispatch"] if d["kind"] == "challenge"]
     assert all(d["allocation"] is None and d["assignment_id"] == d["attempt_id"] for d in pooled)
-    assert all(type(d["allocation"]) is int and "assignment_id" not in d for d in fixed)
+    assert all(type(d["allocation"]) is int and "assignment_id" not in d for d in cross)
+    assert all((d["allocation"] is None or type(d["allocation"]) is int) and "assignment_id" not in d for d in chal)
 
 
 TELEMETRY = RunTelemetryIdentity(
@@ -1384,9 +1389,10 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
         return
     assert (value["terminal_result"]["analysis_state"], len(value["findings"]),
             all(a["allocation"] is None for a in value["attempts"] if a["kind"] in {"discovery", "follow_up"}),
-            all(type(a["allocation"]) is int for a in value["attempts"]
-                if a["kind"] not in {"discovery", "follow_up"})) == (
-        "complete", 2, True, True)
+            all(type(a["allocation"]) is int for a in value["attempts"] if a["kind"] == "cross_assignment"),
+            all(a["allocation"] is None or type(a["allocation"]) is int
+                for a in value["attempts"] if a["kind"] == "challenge")) == (
+        "complete", 2, True, True, True)
     # Omitting phase overrides preserves single-model thinking="high" across every hosted stage.
     _assert_default_hosted_phases(value, result, operator_policy, reviewer)
     # Hosted reviews have no reviewer-model fallback for confidence or risk; the summary judge runs on Pi.
