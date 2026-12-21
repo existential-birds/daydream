@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Annotated
 
 from pydantic import JsonValue, StringConstraints, TypeAdapter, ValidationError
 
-from daydream import clock
+from daydream import clock, host_tools as host_policy
 from daydream.backends import (
     AgentEvent,
     AgentRequest,
@@ -247,12 +247,12 @@ class PiBackend:
                 raise UnsupportedHostedPolicy("Hosted Pi operator configuration changed after review binding")
             raise PiError("Pi configuration changed after review binding; start a new run", category="AUTH_CONFIG")
 
-    async def validate_hosted_policy(self, deadline: float) -> None:
-        """Verify the installed supported native baseline before review work begins, waiting until *deadline*."""
+    async def validate_hosted_policy(self) -> None:
+        """Verify the installed supported native baseline before review work begins."""
         if not self._settings.hosted_read_only or self._context is None:
             raise UnsupportedHostedPolicy("Hosted Pi preflight requires an operator-bound review context")
         self._check_context()
-        await self._require_versions(deadline, self._context.source)
+        await self._require_versions(clock.monotonic() + host_policy.SETUP_TIMEOUT_S, self._context.source)
 
     async def _require_versions(self, deadline: float, cwd: Path) -> None:
         """Pin the fail-closed extension loader (and Node, when hosted) before host authority is used."""
@@ -268,22 +268,20 @@ class PiBackend:
 
     async def _mismatch(self, command: str, expected: str, env: dict[str, str], cwd: Path,
                         deadline: float) -> str | None:
-        """What ``command --version`` reported, unless exactly *expected*; raise when nothing answers by *deadline*."""
+        """What ``command --version`` reported, unless exactly *expected*."""
         key = _version_cache_key(command, env)
         if key is not None and (cached := _VERSION_CACHE.get(key)) is not None:
             return None if cached == expected else repr(cached[:64])
-        timeout = max(0.0, deadline - clock.monotonic())
+        timeout = max(0.0, min(host_policy.SETUP_TIMEOUT_S, deadline - clock.monotonic()))
         try:
             code, lines = await self._driver.probe([command, "--version"], env, cwd=cwd, timeout_s=timeout)
         except (OSError, ValueError) as exc:
             return f"failed to start ({type(exc).__name__})"
-        if code is None:
-            raise PiError(f"`{command} --version` did not answer before the deadline", category="TIMEOUT")
         if code == 0 and lines == [expected]:
             if key is not None:
                 _VERSION_CACHE[key] = expected
             return None
-        return f"exit {code}" if code else repr(" ".join(lines)[:64])
+        return "timed out" if code is None else f"exit {code}" if code else repr(" ".join(lines)[:64])
 
     def _selection(self, cwd: Path) -> tuple[list[str], str | None, str | None]:
         """Model/provider/thinking argv and the selected provider and thinking level."""

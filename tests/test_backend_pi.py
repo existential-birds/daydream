@@ -31,7 +31,7 @@ from daydream.backends import (
     TurnEndEvent,
     UsageEvent,
 )
-from daydream.backends.driver import StreamStalledError, SubprocessJsonlDriver
+from daydream.backends.driver import StreamStalledError
 from daydream.backends.pi import PiBackend, PiError
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy, check_hosted_request
 from daydream.committed_review_prompts import DispatchPromptOptions, build_dispatch_instructions
@@ -51,7 +51,6 @@ from tests.harness.fake_cli_process import (
     patch_stall_when_blocked,
     replay_process,
 )
-from tests.harness.fake_clock import FakeClock
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 if TYPE_CHECKING:
@@ -605,16 +604,16 @@ async def _assert_shim_and_relative_path_cache_behavior(
     (shim_bin / "pi").symlink_to(shim)
     probed.clear()
     pi_replies[:] = [(0, PI_VERSION)]
-    shim_backend, deadline = _bound_hosted_pi(tmp_path, shim_bin), clock.monotonic() + 60
-    await shim_backend.validate_hosted_policy(deadline)
-    await shim_backend.validate_hosted_policy(deadline)
+    shim_backend = _bound_hosted_pi(tmp_path, shim_bin)
+    await shim_backend.validate_hosted_policy()
+    await shim_backend.validate_hosted_policy()
     assert probed == ["node", "pi"]
     monkeypatch.chdir(shim_bin)
     probed.clear()
     pi_replies[:] = [(0, PI_VERSION), (0, PI_VERSION)]
     rel_backend = _bound_hosted_pi(tmp_path, Path())
-    await rel_backend.validate_hosted_policy(deadline)
-    await rel_backend.validate_hosted_policy(deadline)
+    await rel_backend.validate_hosted_policy()
+    await rel_backend.validate_hosted_policy()
     assert probed == ["node", "pi", "node", "pi"]
 
 
@@ -640,21 +639,21 @@ async def test_version_probe_cache_keys_on_binary_stat_and_never_caches_failures
         return proc
 
     monkeypatch.setattr(_SPAWN, fake_exec)
-    backend, deadline = _bound_hosted_pi(tmp_path, bindir), clock.monotonic() + 60
-    await backend.validate_hosted_policy(deadline)
-    await backend.validate_hosted_policy(deadline)
+    backend = _bound_hosted_pi(tmp_path, bindir)
+    await backend.validate_hosted_policy()
+    await backend.validate_hosted_policy()
     assert probed == ["node", "pi"]
     stat = real_pi.stat()
     real_pi.write_text("#!/bin/sh\n# updated binary\n")
     os.utime(real_pi, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
-    await backend.validate_hosted_policy(deadline)
+    await backend.validate_hosted_policy()
     assert probed == ["node", "pi", "pi"]
     await _assert_shim_and_relative_path_cache_behavior(tmp_path, monkeypatch, probed, pi_replies)
     probed.clear()
     with monkeypatch.context() as scoped:
         scoped.setattr("daydream.backends.pi.PI_VERSION", "9.9.9")
         with pytest.raises(UnsupportedHostedPolicy, match=rf"reported {PI_VERSION!r}; expected 9\.9\.9"):
-            await backend.validate_hosted_policy(deadline)
+            await backend.validate_hosted_policy()
     assert probed == []
     _make_fake_bin(bindir2 := tmp_path / "bin2")
     probed.clear()
@@ -662,27 +661,10 @@ async def test_version_probe_cache_keys_on_binary_stat_and_never_caches_failures
     backend2 = _bound_hosted_pi(tmp_path, bindir2)
     for _ in range(3):
         with pytest.raises(UnsupportedHostedPolicy):
-            await backend2.validate_hosted_policy(deadline)
-    await backend2.validate_hosted_policy(deadline)
-    await backend2.validate_hosted_policy(deadline)
+            await backend2.validate_hosted_policy()
+    await backend2.validate_hosted_policy()
+    await backend2.validate_hosted_policy()
     assert probed == ["node", "pi", "pi", "pi", "pi"]
-
-
-async def test_an_unanswered_version_probe_waits_for_its_callers_deadline_and_is_a_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A probe that reports no exit says nothing about the installed version: no fixed cap, no hosted refusal."""
-    waits: list[float] = []
-
-    async def unanswered(*_args: object, timeout_s: float, **_kwargs: object) -> tuple[None, list[str]]:
-        waits.append(timeout_s)
-        return None, []
-
-    monkeypatch.setattr(SubprocessJsonlDriver, "probe", unanswered)
-    FakeClock(monotonic_value=100.0).install(monkeypatch)
-    with pytest.raises(PiError, match="`node --version` did not answer before the deadline") as timed_out:
-        await _bound_hosted_pi(tmp_path, tmp_path / "absent").validate_hosted_policy(145.0)
-    assert (waits, timed_out.value.category) == ([45.0], "TIMEOUT")
 
 
 async def test_host_tool_packet_marks_only_read_only_tools_parallel(

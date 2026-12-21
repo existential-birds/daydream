@@ -85,7 +85,7 @@ def _rules_from_instructions(instructions: str) -> list[dict[str, Any]] | None:
     return cast("list[dict[str, Any]]", json.loads(lines[0].removeprefix(REPOSITORY_RULES_LINE)))
 
 
-async def _readiness(_self: PiBackend, _deadline: float) -> None:
+async def _readiness(_self: PiBackend) -> None:
     return None
 
 

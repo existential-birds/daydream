@@ -173,22 +173,22 @@ def bind_native_context(settings: crm.Settings, kind: str, phase: str, name: str
     crm.section(settings, "native_contexts")[kind] = {"backend": name, **identity, "phase": phase}
 
 
-async def validate_hosted(backend: Backend, deadline: float) -> None:
+async def validate_hosted(backend: Backend) -> None:
     """Hosted review is Pi-only: its backend must accept the operator policy before any source preparation."""
     from daydream.backends.pi import PiBackend  # noqa: PLC0415 -- adapters stay lazy
 
     if not isinstance(backend, PiBackend):
         raise UnsupportedHostedPolicy("Hosted review supports only Pi")
-    await backend.validate_hosted_policy(deadline)
+    await backend.validate_hosted_policy()
 
 
 async def _bind_one_fast(target: tuple[str, str], spec: tuple[str, str | None, str | None], settings: crm.Settings,
                          source: Path, *, effective_env: Mapping[str, str],
-                         hosted: tuple[Mapping[str, BackendExecutionInput], float] | None) -> Backend:
+                         hosted_inputs: Mapping[str, BackendExecutionInput] | None) -> Backend:
     kind, label = target
     name, model, effort = spec
-    if hosted is not None:
-        execution, resolved = pi_hosted.resolve_hosted_fast(hosted[0], model, kind, effort)
+    if hosted_inputs is not None:
+        execution, resolved = pi_hosted.resolve_hosted_fast(hosted_inputs, model, kind, effort)
         effort = resolved.thinking
     else:
         resolved = None
@@ -198,18 +198,16 @@ async def _bind_one_fast(target: tuple[str, str], spec: tuple[str, str | None, s
             raise ValueError(host_tools_refusal(kind, name)) from None
     backend = create_backend(name, model, reasoning_effort=effort, execution_input=execution, cwd=source)
     bind_native_context(settings, kind, label, name, backend, source)
-    if hosted is not None and resolved is not None:
-        await validate_hosted(backend, hosted[1])
+    if resolved is not None:
+        await validate_hosted(backend)
         pi_hosted.record_hosted_phase(settings, kind, resolved)
     return backend
 
 
 async def bind_optional_fast_backends(models: ModelPolicy, settings: crm.Settings, backends: dict[str, Backend],
                                       source: Path, *, env: Mapping[str, str] | None = None,
-                                      hosted: tuple[Mapping[str, BackendExecutionInput], float] | None = None) -> None:
-    """Bind optional fast discovery/arbiter backends when System 1 tier routing is configured.
-
-    *hosted* pairs the bound hosted phase inputs with the deadline of each fast backend's readiness check."""
+                                      hosted_inputs: Mapping[str, BackendExecutionInput] | None = None) -> None:
+    """Bind optional fast discovery/arbiter backends when System 1 tier routing is configured."""
     effective_env = os.environ if env is None else env
     if not system1_flag_enabled(effective_env):
         return
@@ -219,9 +217,9 @@ async def bind_optional_fast_backends(models: ModelPolicy, settings: crm.Setting
     config = System1Config.from_environment(effective_env)
     for kind, label, phase in _FAST_PHASES:
         if kind not in backends and (spec := resolve_fast_phase_spec(
-                models, config, phase, hosted=hosted is not None)) is not None:
+                models, config, phase, hosted=hosted_inputs is not None)) is not None:
             backends[kind] = await _bind_one_fast(
-                (kind, label), spec, settings, source, effective_env=effective_env, hosted=hosted)
+                (kind, label), spec, settings, source, effective_env=effective_env, hosted_inputs=hosted_inputs)
 
 
 def _scale_for_diff(diff: str) -> int:

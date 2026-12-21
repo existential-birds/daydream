@@ -989,10 +989,6 @@ readers to captured source without promoting project, ancestor or global instruc
 files into system policy. Instructions remain readable review data. Startup
 checks verify the supported versions and exact tool set before provider work;
 `UnsupportedHostedPolicy` identifies unavailable support without switching harnesses.
-A `--version` probe waits until the review's `review_wall_budget_s` deadline at binding
-and the invocation's [budget ledger](#budget-ledger) deadline afterwards; one that has
-not answered by then is a Pi `TIMEOUT`, never unavailable support, because it reports
-nothing about the installed version.
 If native readiness fails during an invocation, already admitted work and partial
 coverage are sealed through the normal output session before that error propagates.
 Every investigation and challenge attempt and retry keeps the same policy

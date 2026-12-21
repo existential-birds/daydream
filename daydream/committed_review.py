@@ -249,7 +249,7 @@ class _Run:
                        evidence=run_spec.EvidenceOptions(telemetry=telemetry))
         return repo, spec, ResolvedProfile(deepcopy(hosted.profile.profile), "operator")
 
-    async def _bind_hosted(self, hosted: HostedReviewPolicy, settings: Settings, finish: float) -> None:
+    async def _bind_hosted(self, hosted: HostedReviewPolicy, settings: Settings) -> None:
         assert self._hosted_resolved is not None
         thinking, resolved = self._hosted_resolved
         settings["hosted_policy"] = pi_hosted.hosted_policy_settings(
@@ -262,14 +262,14 @@ class _Run:
             review_planning.bind_native_context(settings, kind, pi_hosted.HOSTED_PHASE_LABELS.get(kind, kind),
                                                 hosted.backend, backend, self.source)
             self.backends[kind] = backend
-            await review_planning.validate_hosted(backend, finish)
+            await review_planning.validate_hosted(backend)
 
-    async def _bind(self, models: ModelPolicy, settings: Settings, finish: float) -> None:
+    async def _bind(self, models: ModelPolicy, settings: Settings) -> None:
         hosted = self.hosted
-        await (self._bind_standard(models, settings) if hosted is None else self._bind_hosted(hosted, settings, finish))
+        await (self._bind_hosted(hosted, settings) if hosted is not None else self._bind_standard(models, settings))
         await review_planning.bind_optional_fast_backends(
             models, settings, self.backends, self.source, env=None if hosted is None else hosted.environment,
-            hosted=None if hosted is None else (self.inputs, finish))
+            hosted_inputs=None if hosted is None else self.inputs)
 
     async def _bind_standard(self, models: ModelPolicy, settings: Settings) -> None:
         for kind, phase in review_planning.REVIEW_PHASES:
@@ -310,7 +310,7 @@ class _Run:
         models = self.models = ModelPolicy(spec.models, repo)
         bounded_author_description(spec.review.author)
         settings = review_planning.review_settings(profile)
-        await self._bind(models, settings, self.started + profile.profile.pipeline.review_wall_budget_s)
+        await self._bind(models, settings)
         async with AsyncExitStack() as lifetime:
             staged = await self._stage(lifetime, repo, spec, profile, settings)
             try:
