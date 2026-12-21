@@ -15,6 +15,7 @@ from daydream import (
     agent,
     clock,
     committed_review_model as crm,
+    review_attempt_dispatch as attempt_dispatch,
     review_capacity as cap,
     review_dispatch_prompt,
     review_engine,
@@ -28,16 +29,18 @@ from daydream.backends.openai_compat import OneShotConfig
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review import run_committed_review
 from daydream.host_tool_state import Failed
-from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal
+from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal, UnsubmittedTurn
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_capacity import DispatchSpec
 from daydream.review_scheduler import ReviewChange, ReviewPlan, Schedule, Window
+from daydream.review_sealing import seal
 from daydream.review_stage_inputs import BATCH_MAX_FILES
-from daydream.review_system1_hooks import System1Hooks
+from daydream.review_system1 import ReviewPrefetchHints, TargetTriage
+from daydream.review_system1_hooks import FAST_CHALLENGE_CALL_CAP, System1Hooks
 from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import seed_feature_branch
 from tests.harness.review_agent import Reviewer, assignment_of, install
-from tests.harness.trajectory import root_trajectory
+from tests.harness.trajectory import make_recorder, read_trajectory, root_trajectory
 from tests.test_committed_review import GROUNDED, LAYERED, _oneshot_http_response, request_for, sealed_of
 from tests.test_decomposed_dispatch import _seed_batches
 from tests.test_deep_orchestrator import _profile_with_pipeline
@@ -1001,8 +1004,8 @@ async def test_preslot_skip_and_mid_await_expired_dispatch_guards(
         aid, cross_id = rev.plan("discovery", [("a.py",)])[0], rev.plan("cross_assignment", [()])[0]
         parent, cross_p = (BudgetLedger("l", deadline=clock.monotonic() + d, limit=10) for d in (10.0, 25.0))
         events, results = list[str](), list[bool]()
-        for name in ("maybe_fork", "phase_scope"):
-            mp.setattr(sched_mod, name, lambda *_a, _t=name, **_k: _spy_rec(events, _t, ret=nullcontext()))
+        for mod, name in ((sched_mod, "maybe_fork"), (attempt_dispatch, "phase_scope")):
+            mp.setattr(mod, name, lambda *_a, _t=name, **_k: _spy_rec(events, _t, ret=nullcontext()))
         for obj, attr, ret in ((sched, "_try_one_shot", False),
                                (sched, "_first_message", ("", "")), (bk, "execute", None)):
             mp.setattr(obj, attr, lambda *_a, _t=attr, _r=ret, **_kw: _spy_aret(events, _t, _r))
@@ -1483,3 +1486,104 @@ async def test_one_shot_circuit_rechecked_after_async_prompt_prep(
         assert (result, http_calls[0], sched._round_tokens.get(aid), review.log) == (  # noqa: SLF001
             [False], 0, "tok-keep", [])
         await sched._one_shot.aclose()  # noqa: SLF001
+
+
+def _fast_sched(rev: Review, diff: Path, batches: list[tuple[str, ...]], fast: Sequence[str],
+                calls: int = 24) -> Schedule:
+    sched, fs = _make_schedule(rev, diff, batches, tool_calls=calls), set(fast)
+    f_bk, p_bk = create_backend("claude", model="fast-m"), create_backend("claude", model="prim-m")
+    sched.backends |= {"discovery": p_bk, "discovery_fast": f_bk, "challenge": p_bk,
+                       "challenge_fast": f_bk, "cross_assignment": p_bk}
+    triage = {t: TargetTriage(0.1 if t in fs else 3.0, "mechanical", 0.1, 0.1 if t in fs else 0.9) for t in rev.targets}
+    chal = s1t.ChallengeTriagePlan({u: s1t.ClaimTriage(1, 0.0, 0.05) for u in fs}, search_max=0.15)
+    sched.system1 = System1Hooks(None, hints=ReviewPrefetchHints(target_triages=triage), challenge=chal)
+    return sched
+
+
+async def test_fast_discovery_failover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock) -> None:
+    """Pooled discovery_fast fails over, handles partial/full admit, wall expiry, and one_shot chain."""
+    async def _run(name: str, files: Sequence[str], reads: int = 1, admit: int = 0,
+                   cfg: tuple[Any, ...] = ()) -> tuple[Any, ...]:
+        batches, calls, one_shot, on_fast = cfg or (None, 24, None, None)
+        with _temp_review(tmp_path / name, name, files) as (rev, df):
+            sched = _fast_sched(rev, df, batches or [tuple(files)], files[:1] if batches else files, calls)
+            if one_shot is not None:
+                sched.plan = replace(sched.plan, prepared=oneshot.PreparedAcceleration(one_shot=one_shot))
+            def _disc(b: HostToolBinding, val: dict[str, Any], _i: int) -> dict[str, Any]:
+                if rev_agent.calls[-1]["backend"] is sched.backends["discovery_fast"]:
+                    _ = on_fast and on_fast()
+                    for idx in range(reads):
+                        b.admit(f"rd-{idx}", "read", None)
+                    if admit:
+                        rows = val["targets"][:admit]
+                        b.admit("a1", "review_admit", {"targets": rows, "claims": []})
+                        b.call("a1", "review_admit", {"targets": rows, "claims": []})
+                    raise UnsubmittedTurn("prose only")
+                return val
+            install(monkeypatch, rev_agent := Reviewer(claimed=lambda _: False, hooks={"discovery": _disc}))
+            async with (rec := make_recorder(tmp_path / f"rec_{name}")):
+                await sched.run(rec)
+            fc = [c for c in rev_agent.calls if c["backend"] is sched.backends["discovery_fast"]]
+            pc = [c for c in rev_agent.calls if c["backend"] is sched.backends["discovery"]]
+            return (fc, pc, rev, seal(rev, sched.settings, projection_valid=True, requested=frozenset(),
+                    immutable_input=None), [e["event"] for e in read_trajectory(rec.path)["extra"]["phase_events"]])
+
+    fc, pc, _, s1, evs = await _run("pool", ["a.py", "b.py"], 2, 0, ([("a.py",), ("b.py",)], 16, None, None))
+    assert (len(fc), s1.terminal_result.analysis_state, s1.host_stops, "fast_tier_failover" in evs,
+            any(a.route == "discovery_fast_escalated" for a in s1.attempts), s1.terminal_result.targets["reviewed"],
+            any("a.py" in c["work"]["work"]["targets"]["ids"] for c in pc)) == (1, "complete", [], True, True, 2, True)
+    files = [f"f{i:02d}.py" for i in range(18)]
+    for cnt, exp_p, exp_st in ((10, 1, "complete"), (18, 0, "incomplete")):
+        fc, pc, _, sx, evx = await _run(f"admit_{cnt}", files, 0, cnt)
+        assert (len(fc), len(pc), sx.terminal_result.analysis_state, sx.terminal_result.targets["reviewed"],
+                sx.host_stops, "fast_tier_failover" in evx,
+                pc[0]["work"]["work"]["targets"]["ids"] if pc else files[10:]) == (
+            1, exp_p, exp_st, 18, [], cnt == 10, files[10:])
+    fc, pc, rev_e, _, _ = await _run("exp", ["a.py"], 0, 0, (None, 24, None, lambda: fake_clock.advance(125.0)))
+    assert (len(fc), len(pc), rev_e.log[0].stop and rev_e.log[0].stop.code) == (
+        1, 0, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)
+    msg = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "{bad"}}
+    os_cfg = OneShotConfig(endpoint_url="https://x/v1", model="os-m", provider="deepseek", api_key="k",
+                           transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"choices": [msg]})))
+    fc, pc, _, sd, _ = await _run("chain", ["a.py"], 1, 0, (None, 12, os_cfg, None))
+    assert (len(fc), len(pc), sd.terminal_result.analysis_state, [a.route for a in sd.attempts],
+            pc[0]["prompt"].split(" ", 1)[0] == fc[0]["prompt"].split(" ", 1)[0]) == (
+        1, 1, "complete", ["one_shot_escalated", "discovery_fast_escalated", None], True)
+
+
+async def test_challenge_fast_failover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """challenge_fast failover restores uncapped limit/limit_owner and pooled reserve across budget paths."""
+    async def _chal(case: str) -> None:
+        with _temp_review(tmp_path / case, case, ["a.py"]) as (rev, df):
+            await _admit_discovery(rev, ["a.py"], [_claim("Bug", "a.py", _ref(rev, "a.py"))])
+            uid, sib, seen = next(iter(rev.claims)), list[int | None](), list[tuple[Any, ...]]()
+            p_par = BudgetLedger("committed:challenge", deadline=clock.monotonic() + 120.0, limit=14, start_floor=1)
+            ch_a, ch_b = p_par.carve_pool("committed:challenge", 2, minimum=3) or []
+            sched = _fast_sched(rev, df, [("a.py",)], [uid], 40)
+            def _hook(b: HostToolBinding, val: dict[str, Any], _i: int) -> dict[str, Any]:
+                is_fast = rev_agent.calls[-1]["backend"] is sched.backends["challenge_fast"]
+                seen.append((is_fast, b.budget.limit, b.budget.remaining_tool_calls, b.budget.limit_owner.owner))
+                if case == "pool":
+                    sib.append(ch_b.remaining_tool_calls)
+                if is_fast:
+                    b.admit("rd-0", "read", None)
+                    raise UnsubmittedTurn("prose only")
+                for idx in range(FAST_CHALLENGE_CALL_CAP + 2):
+                    b.admit(f"p-{idx}", "read", None)
+                return val
+            install(monkeypatch, rev_agent := Reviewer(hooks={"challenge": _hook}))
+            if case == "pool":
+                monkeypatch.setattr(sched.system1, "fast_challenge_allocation", staticmethod(lambda _b, _f: 2))
+                await sched._dispatch_multi(rev.plan("challenge", claims=[{uid: 1}])[0],  # noqa: SLF001
+                                            cap.DispatchSpec(p_par, {}, budget=ch_a))
+            else:
+                await sched._challenge(None)  # noqa: SLF001
+            ch_a.release()
+            ch_b.release()
+            assert (sib, seen, rev.claims[uid].disposition) == (
+                ([12, 11], [(True, 2, 2, "committed:challenge"), (False, None, 11, "committed:challenge")], "confirmed")
+                if case == "pool" else ([], [(True, FAST_CHALLENGE_CALL_CAP, FAST_CHALLENGE_CALL_CAP,
+                                              "committed:challenge"), (False, None, 40, "committed")], "confirmed"))
+
+    await _chal("chal")
+    await _chal("pool")

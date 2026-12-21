@@ -302,11 +302,12 @@ class BudgetLedger:
                 ledger.reserve.subtree += count * minimum
             return siblings
     def cap_remaining(self, max_remaining: int) -> None:
-        """Tighten an unpooled ledger's limit so at most *max_remaining* calls remain."""
+        """Tighten a ledger's limit so at most *max_remaining* calls remain."""
         with self.reserve.lock:
             capped = self.charged + max(0, max_remaining)
             if self.limit is None or capped < self.limit:
                 self.limit, self.limit_owner = capped, self
+                self._sync_reserved()
     @property
     def remaining_tool_calls(self) -> int | None:
         with self.reserve.lock:
