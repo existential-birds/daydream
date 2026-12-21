@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Added a per-review, per-`kind` (`discovery` vs. `challenge`) 6-outcome sliding-window timeout circuit breaker on `OneShotPool` that trips at 3 per-call timeout escalations (excluding `deadline_expired` hard stops), emits one `one_shot_circuit_open` schedule event, and bypasses `OneShotHttpBackend` for subsequent dispatches of that `kind` ([#2205](https://github.com/existential-birds/daydream/issues/2205)).
 - `ScheduleBudgets.carve()` now gives every review phase (`investigation`, `local`, `challenge`) the single productive window deadline `D` (aliasing `local` to `investigation` when unsplit and removing the `3W/8` / `W/2` sub-deadlines and dead `challenge_s`, `cross_assignment_s`, `protected_challenge_s` reserve fields), `BudgetLedger._child()` and `anchor()` require `<` rather than `<=` to claim `deadline_owner`, and `BudgetLedger(..., started=started)` eliminates pre-carve clock-anchor drift with `spent` clamped at `0.0` (Part of [#2136](https://github.com/existential-birds/daydream/issues/2136)).
 
 ## [0.58.0] - 2026-12-21

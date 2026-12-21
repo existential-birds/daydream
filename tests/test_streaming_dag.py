@@ -30,12 +30,14 @@ from daydream.committed_review import run_committed_review
 from daydream.host_tool_state import Failed
 from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
+from daydream.review_capacity import DispatchSpec
 from daydream.review_scheduler import ReviewChange, ReviewPlan, Schedule, Window
 from daydream.review_stage_inputs import BATCH_MAX_FILES
 from daydream.review_system1_hooks import System1Hooks
 from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import seed_feature_branch
 from tests.harness.review_agent import Reviewer, assignment_of, install
+from tests.harness.trajectory import root_trajectory
 from tests.test_committed_review import GROUNDED, LAYERED, _oneshot_http_response, request_for, sealed_of
 from tests.test_decomposed_dispatch import _seed_batches
 from tests.test_deep_orchestrator import _profile_with_pipeline
@@ -50,7 +52,6 @@ if TYPE_CHECKING:
     from daydream.backends import Backend
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.review_admission import Attempt
-    from daydream.review_capacity import DispatchSpec
     from daydream.review_engine import Review
     from daydream.review_profile import ResolvedProfile
 
@@ -122,15 +123,16 @@ def _temp_review(tmp_path: Path, name: str, names: Sequence[str]) -> Iterator[tu
 
 
 def _make_schedule(review: Review, diff_path: Path, batches: list[tuple[str, ...]], *,
-                   tool_calls: int = 40, cross_backend: Backend | None = None) -> Schedule:
+                   tool_calls: int = 40, cross_backend: Backend | None = None,
+                   prepared: oneshot.PreparedAcceleration | None = None) -> Schedule:
     now, fake = clock.monotonic(), create_backend("claude", model="fake")
     cfg: dict[str, Any] = {"pipeline": {"reviewer_investigation_budget_s": 120,
                                         "reviewer_tool_call_budget": tool_calls},
                            "strategies": {"discovery": "Find.", "challenge": "Judge."}}
     return Schedule(
         review, {"discovery": fake, "challenge": fake, "cross_assignment": cross_backend or fake}, cfg,
-        ReviewPlan(run_id=review.run_id, subject=review.subject,
-                   change=ReviewChange(diff_path, list(review.files)), started=now),
+        ReviewPlan(run_id=review.run_id, subject=review.subject, change=ReviewChange(diff_path, list(review.files)),
+                   started=now, prepared=prepared or oneshot.PreparedAcceleration()),
         System1Hooks(None, {}), Window(started=now, deadline=now + 120.0, tool_calls=tool_calls, batches=batches))
 
 
@@ -1385,3 +1387,99 @@ async def _assert_promotable_waiter_external_cancel(
         assert (outer.cancelled_caught, entered[0], pump._active, pump._floor,  # noqa: SLF001
                 pump._queued_stream, gate._active_total, gate._waiting) == (  # noqa: SLF001
             True, 1 if concurrent_promote else 0, {}, set(), {}, 0, {})
+
+
+async def test_one_shot_circuit_breaker_trips_per_kind_and_ignores_wall_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock,
+) -> None:
+    """3 per-call discovery timeouts trip discovery breaker once without affecting challenge or deadline_expired."""
+    _seed_batches(repo := tmp_path / "breaker", [1, 1, 1, 1, 1])
+    monkeypatch.setenv("DAYDREAM_FANOUT_CONCURRENCY", "1")
+    http_kinds: list[str] = []
+
+    def _timeout_discovery(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        if "verdicts" not in body["response_format"]["json_schema"]["schema"]["properties"]:
+            http_kinds.append("discovery")
+            raise httpx.ReadTimeout("upstream stalled", request=req)
+        http_kinds.append("challenge")
+        claims = assignment_of(body["messages"][1]["content"])["claims"]
+        return _oneshot_http_response({"verdicts": [
+            {"uid": c["uid"], "revision": c["revision"], "verdict": "confirmed", "duplicate_of": None,
+             "grounds": "Confirmed.", "evidence_refs": []} for c in claims], "claims": [], "need_more_context": None})
+
+    cfg = OneShotConfig(endpoint_url="https://api.example.test/v1", model="fast-model",
+                        transport=httpx.MockTransport(_timeout_discovery))
+    install(monkeypatch, Reviewer(claimed=lambda p: p.endswith("_m00.py")))
+    sealed = sealed_of(await run_committed_review(request_for(repo, profile=_profile(), one_shot=cfg)))
+    breaker_events = [
+        e for e in root_trajectory(repo)["extra"]["phase_events"] if e["event"] == "one_shot_circuit_open"]
+    summary = json.loads((repo / ".daydream/review-summary.json").read_text())
+    assert (sealed["terminal_result"]["analysis_state"], http_kinds.count("discovery"),
+            http_kinds.count("challenge"), [e["metadata"] for e in breaker_events],
+            summary["runtime_telemetry"]["one_shot"]) == (
+        "complete", 3, 5, [{"kind": "discovery"}],
+        {"attempts": 8, "settled": 5, "escalations": 3, "by_reason": {"timeout": 3}})
+
+    with _temp_review(tmp_path, "wall_stop_breaker", ["w0.py", "w1.py", "w2.py"]) as (review, diff):
+        wall_calls = 0
+
+        def _wall_timeout(req: httpx.Request) -> httpx.Response:
+            nonlocal wall_calls
+            wall_calls += 1
+            fake_clock.advance(200.0)
+            raise httpx.ReadTimeout("wall expired", request=req)
+
+        wall_cfg = OneShotConfig(endpoint_url="https://api.example.test/v1", model="fast-model", timeout_s=60.0,
+                                 transport=httpx.MockTransport(_wall_timeout))
+        sched = _make_schedule(review, diff, [("w0.py",), ("w1.py",), ("w2.py",)],
+                               prepared=oneshot.PreparedAcceleration(one_shot=wall_cfg))
+        for tid in ("w0.py", "w1.py", "w2.py"):
+            (aid,) = review.plan("discovery", [(tid,)])
+            ledger = BudgetLedger("committed:local", deadline=clock.monotonic() + 50.0, limit=10)
+            assert await sched._try_one_shot(review.attempts[aid], DispatchSpec(ledger, {})) is True  # noqa: SLF001
+        assert (wall_calls, sched._one_shot.allow_attempt("discovery"),  # noqa: SLF001
+                cast("dict[str, Any]", sched.settings)["one_shot"]["escalations"]) == (3, True, 0)
+        await sched._one_shot.aclose()  # noqa: SLF001
+
+
+async def test_one_shot_circuit_rechecked_after_async_prompt_prep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the breaker trips while prepare_one_shot_attempt awaits, _try_one_shot falls back with zero HTTP."""
+    with _temp_review(tmp_path, "recheck_breaker", ["r0.py"]) as (review, diff):
+        http_calls, preparing, tripped = [0], anyio.Event(), anyio.Event()
+        cfg = OneShotConfig(endpoint_url="https://api.example.test/v1", model="fast-model",
+                            transport=httpx.MockTransport(lambda _r: (http_calls.__setitem__(0, http_calls[0] + 1),
+                                                                      _oneshot_http_response({}))[1]))
+        sched = _make_schedule(review, diff, [("r0.py",)], prepared=oneshot.PreparedAcceleration(one_shot=cfg))
+        (aid,) = review.plan("discovery", [("r0.py",)])
+        sched._round_tokens[aid] = "tok-keep"  # noqa: SLF001
+        orig_first = sched._first_message  # noqa: SLF001
+
+        async def _paused_first(*args: object, **kwargs: object) -> tuple[str, str]:
+            preparing.set()
+            await tripped.wait()
+            return await orig_first(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(sched, "_first_message", _paused_first)
+        ledger = BudgetLedger("committed:local", deadline=clock.monotonic() + 50.0, limit=10)
+        result: list[bool] = []
+
+        async def _run_try() -> None:
+            result.append(await sched._try_one_shot(review.attempts[aid], DispatchSpec(ledger, {})))  # noqa: SLF001
+
+        async def _trip_while_preparing() -> None:
+            await preparing.wait()
+            to = oneshot.OneShotOutcome(settled=False, escalate=True, reason="timeout", stop=None)
+            for _ in range(3):
+                sched._one_shot.record_outcome("discovery", to)  # noqa: SLF001
+            tripped.set()
+
+        with anyio.fail_after(3.0):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(_run_try)
+                tg.start_soon(_trip_while_preparing)
+        assert (result, http_calls[0], sched._round_tokens.get(aid), review.log) == (  # noqa: SLF001
+            [False], 0, "tok-keep", [])
+        await sched._one_shot.aclose()  # noqa: SLF001
