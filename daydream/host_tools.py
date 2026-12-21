@@ -154,30 +154,25 @@ class HostToolBinding:
         self.budget.clear_held_terminal()
         return failed.error
 
-    def _fatal(self, message: str, *, code: HostToolFailureCode,
-               preacceptance: bool | None = None) -> HostToolFatal:
+    def _fatal(self, message: str, *, code: HostToolFailureCode, preacceptance: bool | None = None) -> HostToolFatal:
         self.rejections += 1
-        return self.fail(HostToolFatal(message, code=code, preacceptance=(not self.possibly_accepted
-                                                                          if preacceptance is None else preacceptance)))
+        pre = not self.possibly_accepted if preacceptance is None else preacceptance
+        return self.fail(HostToolFatal(message, code=code, preacceptance=pre))
 
     def _exhausted(self, message: str) -> HostToolFatal:
         return self.fail(HostToolCallBudgetExceeded(message, preacceptance=not self.possibly_accepted))
 
-    def _deny_protected(self, message: str) -> HostToolRejected | HostToolFatal:
+    def _deny_protected(self, outcome: str | HostToolRejected) -> HostToolRejected | HostToolFatal:
         self.denied_starts += 1
-        self.rejections += 1
-        if self.denied_starts <= PROTECTED_DENIAL_LIMIT:
-            return HostToolRejected(message, code="capacity_protected")
-        return self._exhausted(f"More than {PROTECTED_DENIAL_LIMIT} starts were denied after the remaining tool start "
-                               "was reserved for structured_output; no further native calls are authorized")
-
-    def _refund_protected(self, rejection: HostToolRejected) -> HostToolRejected | HostToolFatal:
-        self.rejections -= 1  # _deny_protected counts this denial alongside denied_starts
-        if isinstance(outcome := self._deny_protected(str(rejection)), HostToolRejected):
+        if isinstance(outcome, str):
+            self.rejections += 1
+        if self.denied_starts > PROTECTED_DENIAL_LIMIT:
+            return self._exhausted(f"More than {PROTECTED_DENIAL_LIMIT} starts were denied after the remaining tool "
+                                   "start was reserved for structured_output; no further native calls are authorized")
+        if isinstance(outcome, HostToolRejected):
             self.budget.refund_held_terminal()
-            return rejection
-        self.budget.clear_held_terminal()
-        return outcome
+            return outcome
+        return HostToolRejected(outcome, code="capacity_protected")
 
     def _reject(self, rejection: HostToolRejected, *, submission: bool = False) -> HostToolRejected | HostToolFatal:
         self.rejections += 1
@@ -187,9 +182,14 @@ class HostToolBinding:
         if submission:
             self.consecutive_submission_rejections += 1
             if self.consecutive_submission_rejections >= CONSECUTIVE_SUBMISSION_REJECTION_LIMIT:
-                return self.fail(state.consecutive_rejection_fatal(CONSECUTIVE_SUBMISSION_REJECTION_LIMIT, rejection))
+                fatal = self.fail(HostToolFatal(
+                    f"{CONSECUTIVE_SUBMISSION_REJECTION_LIMIT} consecutive submissions were rejected; ending attempt "
+                    f"with incomplete evidence. Rejected submission: {rejection}",
+                    code="evidence_incomplete", preacceptance=True))
+                fatal.__cause__ = rejection
+                return fatal
         if self.protected_submission and self._final_charged and self.budget.has_held_last_terminal:
-            return self._refund_protected(rejection)
+            return self._deny_protected(rejection)
         if self._final_charged:
             self.budget.clear_held_terminal()
         if self.budget.remaining_tool_calls != 0:
@@ -258,12 +258,7 @@ class HostToolBinding:
             self._pending[call_id] = self._arguments_key(arguments)
 
     def observe_start(self, call_id: object, name: object) -> None:
-        """Count once a native start that admits no domain work, such as one refused natively.
-
-        With authority open it is admitted like any start (charged, or denied without charge
-        for a protected start) and an exhausted allowance fails closed. With authority closed,
-        including after acceptance, it is never charged.
-        """
+        """Count once an uncharged native start while authority is open; closed authority never charges it."""
         if self.authority_open and call_id not in self._admitted:
             with suppress(HostToolRejected):
                 self.admit(call_id, name, None)

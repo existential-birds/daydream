@@ -192,11 +192,9 @@ the ids are dropped. A schema rejection, which the binding raises before the rev
 the batch, names its first fault only. Installation rechecks, with no await between its
 last check and the state change, that authority is open and that every decided target is
 still undecided and held by this attempt and every judged or revised claim is still at its
-revision; a sibling conflict is a correctable rejection, closure or deadline is fatal. A
-rejected final `structured_output` keeps its reserved start; on the 4th consecutive rejected
-mutating submission (`review_admit` or `structured_output`) or past 32 denied starts (including refunded final rejections), the
-assignment closes and what it did not admit stays unfinished
-([protected submission](#pi-host-tool-lifetime-and-limits)).
+revision; a sibling conflict is a correctable rejection, closure or deadline is fatal.
+Protected submission, denial, and consecutive-rejection limits close the assignment and leave
+unadmitted work unfinished ([protected submission](#pi-host-tool-lifetime-and-limits)).
 
 Every `evidence_refs` array holds at most four selectors. An assigned selector copies a
 `source:N` id from `source_options` and may only narrow its offered `source_range`; a
@@ -1388,7 +1386,7 @@ content, keeps the start: the charge is refunded and its pooled reservation is a
 restored once, the rejection stays correctable and it counts as one more denied start; ordinary
 invalid submissions (charged with more than one spendable start) stay charged. Only the
 rejection of that protected last submission is refunded, and once: a submission that matches no
-admitted call, or a host tool's call, rejected when no call is left keeps the fatal outcome. Past 32 denied starts (`_deny_protected`) the binding fails closed
+admitted call, or a host tool's call, rejected when no call is left keeps the fatal outcome. Past 32 denied starts the binding fails closed
 with `capacity_exhausted`, and on the 4th consecutive rejected mutating submission (`structured_output` or `review_admit`, reset on any accepted mutating call) it fails closed with `HostToolFatal(code="evidence_incomplete")` (`ReasonCode.EVIDENCE_INCOMPLETE`); the assignment deadline applies throughout, and a binding
 without a protected start keeps the fatal outcome for a rejection on its last start.
 `capacity()` reports `remaining_tool_calls`, `denied_starts`, and `consecutive_submission_rejections`. Pi and Claude deny prospectively at admission,
