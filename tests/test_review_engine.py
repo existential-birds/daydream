@@ -5,8 +5,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import os
+import shutil
 import threading
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import anyio
@@ -23,7 +25,8 @@ from daydream.evidence.models import DaydreamPhase, DaydreamRunFlow
 from daydream.evidence.recorder import get_current_recorder
 from daydream.findings import MAX_ARTIFACT_BYTES, committed_export_envelope_bytes, committed_finding_export_bytes
 from daydream.git.models import TextSource
-from daydream.git.snapshot import capture_source
+from daydream.git.repo import GitRepo
+from daydream.git.snapshot import capture_source, inert_env
 from daydream.host_tool_state import MAX_REJECTION_BYTES
 from daydream.host_tools import NATIVE_SUBMIT, HostToolBinding, HostToolEndpoint, HostToolRejected
 from daydream.json_utils import canonical_json
@@ -67,7 +70,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
-    from daydream.committed_review_model import Claim, Settings, Side
+    from daydream.committed_review_model import AttemptKind, Claim, Settings, Side
     from daydream.first_message_context import Navigator
     from daydream.git.snapshot import IsolatedRepo
     from daydream.review_planning import ReviewProgram
@@ -84,23 +87,43 @@ def _clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
     return FakeClock(monotonic_value=100.0).install(monkeypatch)
 
 
+@pytest.fixture(scope="module")
+def review_template(tmp_path_factory: pytest.TempPathFactory) -> IsolatedRepo:
+    tpl = tmp_path_factory.mktemp("review_template")
+    repo = tpl / "subject"
+    seed_feature_branch(repo, base=BASE, feature=FEATURE)
+    base_sha, head = git(repo, "rev-parse", "main"), git(repo, "rev-parse", "HEAD")
+    captured = capture_source(repo, tpl / "captured", base_sha=base_sha, head_sha=head, local=False, exclude=[])
+    captured.close()
+    return captured
+
+
 def _make_review(tmp_path: Path, base: dict[str, str | bytes] | None = None,
                  feature: dict[str, str | bytes] | None = None,
-                 *, historical: dict[str, str] | None = None, files: list[str] | None = None) -> Review:
-    repo = tmp_path / "subject"
-    seed_feature_branch(repo, base=base or BASE, feature=feature or FEATURE)
-    base_sha, head = git(repo, "rev-parse", "main"), git(repo, "rev-parse", "HEAD")
-    captured = capture_source(repo, tmp_path / "captured", base_sha=base_sha, head_sha=head, local=False, exclude=[])
+                 *, historical: dict[str, str] | None = None, files: list[str] | None = None,
+                 template: IsolatedRepo | None = None) -> Review:
+    if template is not None and base is None and feature is None:
+        captured_dir = tmp_path / "captured"
+        shutil.copytree(template.root, captured_dir, symlinks=True)
+        captured = replace(template, root=captured_dir, git=GitRepo(captured_dir, inert_env(captured_dir)),
+                           _index_cache=[])
+    else:
+        repo = tmp_path / "subject"
+        seed_feature_branch(repo, base=base or BASE, feature=feature or FEATURE)
+        base_sha, head = git(repo, "rev-parse", "main"), git(repo, "rev-parse", "HEAD")
+        captured = capture_source(repo, tmp_path / "captured", base_sha=base_sha, head_sha=head, local=False,
+                                  exclude=[])
     diff_path = tmp_path / "diff.patch"
     diff_path.write_text(captured.diff)
     inputs = StageInputs.capture(diff_path, captured.files if files is None else files, captured)
-    subject = analyzed_subject("committed", head, base_sha, hashlib.sha256(captured.diff.encode()).hexdigest())
+    subject = analyzed_subject("committed", captured.head_sha, captured.base_sha,
+                               hashlib.sha256(captured.diff.encode()).hexdigest())
     return Review(inputs, "run", subject, root=captured.root, historical=historical)
 
 
 @pytest.fixture
-def review(tmp_path: Path) -> Review:
-    return _make_review(tmp_path)
+def review(tmp_path: Path, review_template: IsolatedRepo) -> Review:
+    return _make_review(tmp_path, template=review_template)
 
 
 def _source(review: Review, file: str, side: str = "new") -> str:
@@ -488,142 +511,103 @@ async def test_active_claims_export_capacity_allows_verdicts_and_reclaims_reject
     assert len(canonical_json(review.claims[u1].model_dump()).encode()) > c1_bytes  # verdicts excluded from export cap
 
 
-async def _assert_follow_up_recovery(tmp_path: Path) -> None:
-    recovered2 = _make_review(tmp_path / "recovered2")
-    (aid_1b,) = recovered2.plan("discovery", [("api.py", "caller.py")])
-    recovered2.close(aid_1b)
-    recovered2.finish(aid_1b, None, settled=False, allocation=10)
-    (aid_2,) = recovered2.plan("follow_up", [("api.py", "caller.py")])
-    budget = BudgetLedger("test", deadline=clock.monotonic() + 60, limit=10)
-    binding2, _ = recovered2.open(aid_2, budget=budget, reserves=None, incremental=True)
-    async with binding2.attempt(HostToolEndpoint):
-        _tool(binding2, "review_admit", {"targets": _reviewed("api.py"), "claims": []})
-        _submit(binding2, {"targets": _reviewed("caller.py"), "claims": []})
-    recovered2.close(aid_2)
-    recovered2.finish(aid_2, None, settled=True, allocation=10)
-    assert (unrecovered_discovery_attempt(recovered2), recovered2.unfinished()) == (False, False)
-    sealed_ok = seal(recovered2, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
-    assert (sealed_ok.terminal_result.analysis_state, sealed_ok.terminal_result.phases["discovery"].status) == (
-        "complete", "complete")
+async def _admit_and_stop(  # noqa: PLR0913 -- covers incremental/final admission and stop/settled states
+    review: Review, kind: AttemptKind, scope: tuple[str, ...] | dict[str, int] = (),
+    stop: StopRecord | None = None, *, admit: dict[str, Any] | None = None, final: bool = False,
+    settled: bool = False,
+) -> None:
+    (attempt_id,) = review.plan(kind, claims=[scope]) if isinstance(scope, dict) else review.plan(kind, [scope])
+    if admit is not None:
+        budget = BudgetLedger("test", deadline=clock.monotonic() + 60, limit=40)
+        binding, _ = review.open(attempt_id, budget=budget, reserves=None, incremental=not final)
+        async with binding.attempt(HostToolEndpoint):
+            _submit(binding, admit) if final else _tool(binding, "review_admit", admit)
+    review.close(attempt_id)
+    review.finish(attempt_id, stop, settled=settled, allocation=None)
 
 
-async def test_unrecovered_discovery_attempt_seals_incomplete_and_preserves_recovery(tmp_path: Path) -> None:
-    """An incremental discovery attempt that admits all targets then fails stays incomplete; follow-up recovers."""
-    # Case 1: incremental discovery decides all reviewable targets via review_admit, then stops before acceptance.
-    rev = _make_review(tmp_path / "unrecovered")
+async def test_unrecovered_discovery_attempt_seals_incomplete_and_preserves_recovery(
+    tmp_path: Path, review_template: IsolatedRepo,
+) -> None:
+    """Unrecovered discovery/follow-up/cross attempts stay incomplete until a clean attempt succeeds."""
+    def new(name: str) -> Review:
+        return _make_review(tmp_path / name, template=review_template)
+
+    rev = new("unrecovered")
     async with _attempt(rev, "discovery", ("api.py", "caller.py"), incremental=True) as binding:
         _tool(binding, "review_admit", {"targets": _reviewed("api.py", "caller.py"), "claims": [_claim(rev)]})
-    # Simulate attempt stopping with stop!=None and/or accepted=False before structured_output.
     rev.log[-1] = rev.log[-1].model_copy(
         update={"accepted": True, "stop": _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)})
     assert unrecovered_discovery_attempt(rev) is True
     rev.log[-1] = rev.log[-1].model_copy(update={"accepted": False, "stop": None})
     assert unrecovered_discovery_attempt(rev) is True
     rev.log[-1] = rev.log[-1].model_copy(update={"stop": _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)})
-    assert (unrecovered_discovery_attempt(rev), rev.unfinished()) == (True, True)
-    # Challenge still settles the admitted claim, yet discovery and overall sealing stay incomplete.
+    assert (unrecovered_discovery_attempt(rev), rev.unfinished(), rev.unfinished_target_count()) == (True, True, 0)
     await _challenge(rev, [_verdict(rev.claims["run:claim:1"])])
     sealed = seal(rev, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
     assert (sealed.terminal_result.analysis_state, sealed.terminal_result.phases["discovery"].status,
-            len(sealed.findings)) == ("incomplete", "incomplete", 1)
+            sealed.terminal_result.phases["discovery"].reason_codes, len(sealed.findings)) == (
+        "incomplete", "incomplete", [ReasonCode.HOST_WALL_BUDGET_EXHAUSTION], 1)
+    _assert_cause(sealed.terminal_result, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="committed:discovery")
 
-    # Case 2: normal follow-up / escalated recovery transfers ownership of targets -> seals complete;
-    # host TargetDecision variants (host_binary / not_reviewed with attempt_id=None) never raise AttributeError.
-    recovered = _make_review(tmp_path / "recovered")
-    (aid_1,) = recovered.plan("discovery", [("api.py", "caller.py")])
-    recovered.close(aid_1)
-    recovered.finish(aid_1, None, settled=False, allocation=10)
-    # Also ensure an attempt listing a host-decided target (HostBinaryDecision has no attempt_id) is evaluated first.
+    # Host TargetDecision variants (host_binary / not_reviewed with attempt_id=None) never raise AttributeError.
+    recovered = new("recovered")
+    await _admit_and_stop(recovered, "discovery", ("api.py", "caller.py"))
     recovered.log[-1] = recovered.log[-1].model_copy(update={"targets": ["logo.bin", "api.py", "caller.py"]})
     assert unrecovered_discovery_attempt(recovered) is False
-    # Case 3: unrecovered follow_up attempt that admits remaining targets then stops unaccepted seals incomplete.
-    (aid_bad_fu,) = recovered.plan("follow_up", [("api.py", "caller.py")])
-    b_fu, _ = recovered.open(aid_bad_fu, budget=BudgetLedger("fu", deadline=clock.monotonic() + 60, limit=10),
-                             reserves=None, incremental=True)
-    async with b_fu.attempt(HostToolEndpoint):
-        _tool(b_fu, "review_admit", {"targets": _reviewed("api.py", "caller.py"), "claims": []})
-    recovered.close(aid_bad_fu)
-    recovered.finish(aid_bad_fu, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION), settled=False, allocation=10)
+    await _admit_and_stop(recovered, "follow_up", ("api.py", "caller.py"),
+                          _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION),
+                          admit={"targets": _reviewed("api.py", "caller.py"), "claims": []})
     assert (unrecovered_discovery_attempt(recovered), recovered.unfinished()) == (True, True)
-    sealed_fu = seal(recovered, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
-    assert (sealed_fu.terminal_result.analysis_state, sealed_fu.terminal_result.phases["discovery"].status) == (
-        "incomplete", "incomplete")
-    await _assert_follow_up_recovery(tmp_path)
+    sealed_fu = _seal_terminal(recovered)
+    assert (sealed_fu.analysis_state, sealed_fu.phases["discovery"].status) == ("incomplete", "incomplete")
+
+    recovered2 = new("recovered2")
+    await _admit_and_stop(recovered2, "discovery", ("api.py", "caller.py"))
+    async with _attempt(recovered2, "follow_up", ("api.py", "caller.py"), incremental=True, limit=10) as binding2:
+        _tool(binding2, "review_admit", {"targets": _reviewed("api.py"), "claims": []})
+        _submit(binding2, {"targets": _reviewed("caller.py"), "claims": []})
+    assert (unrecovered_discovery_attempt(recovered2), recovered2.unfinished()) == (False, False)
+    sealed_ok = _seal_terminal(recovered2)
+    assert (sealed_ok.analysis_state, sealed_ok.phases["discovery"].status) == ("complete", "complete")
 
 
-async def _assert_incremental_challenge_recovery(tmp_path: Path) -> None:
-    rec = _make_review(tmp_path / "chal-rec")
+async def test_unrecovered_challenge_attempt_seals_incomplete_and_preserves_recovery(
+    tmp_path: Path, review_template: IsolatedRepo,
+) -> None:
+    """An incremental challenge that admits all verdicts then stops unaccepted seals incomplete; retry recovers."""
+    def new(name: str) -> Review:
+        return _make_review(tmp_path / name, template=review_template)
+
+    rev = new("chal-unrec")
+    uids = await _discover(rev, _claim(rev, claim="First"), _claim(rev, file="caller.py", claim="Second"))
+    await _admit_and_stop(rev, "challenge", dict.fromkeys(uids, 1), _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION),
+                          admit={"verdicts": [_verdict(rev.claims[u]) for u in uids], "claims": []}, settled=True)
+    assert (unrecovered_challenge_attempt(rev), rev.unfinished()) == (True, True)
+    sealed_bad = _seal_terminal(rev)
+    _assert_cause(sealed_bad, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)
+    assert (sealed_bad.analysis_state, sealed_bad.phases["challenge"].status, sealed_bad.reason_codes) == (
+        "incomplete", "incomplete", [ReasonCode.HOST_WALL_BUDGET_EXHAUSTION])
+
+    rec = new("chal-rec")
     ruids = await _discover(rec, _claim(rec, claim="First"), _claim(rec, file="caller.py", claim="Second"))
-    (rcid_1,) = rec.plan("challenge", claims=[dict.fromkeys(ruids, 1)])
-    rb1, _ = rec.open(rcid_1, budget=BudgetLedger("c1", deadline=clock.monotonic() + 60, limit=10),
-                      reserves=None, incremental=True)
-    async with rb1.attempt(HostToolEndpoint):
-        _tool(rb1, "review_admit", {"verdicts": [_verdict(rec.claims[ruids[0]])], "claims": []})
-    rec.close(rcid_1)
-    rec.finish(rcid_1, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION), settled=False, allocation=10)
-    (rcid_2,) = rec.plan("challenge", claims=[{ruids[1]: 1}])
-    rb2, _ = rec.open(rcid_2, budget=BudgetLedger("c2", deadline=clock.monotonic() + 60, limit=10),
-                      reserves=None, incremental=True)
-    async with rb2.attempt(HostToolEndpoint):
+    await _admit_and_stop(rec, "challenge", dict.fromkeys(ruids, 1), _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION),
+                          admit={"verdicts": [_verdict(rec.claims[ruids[0]])], "claims": []})
+    async with _attempt(rec, "challenge", claims={ruids[1]: 1}, incremental=True, limit=10) as rb2:
         _tool(rb2, "review_admit", {"verdicts": [_verdict(rec.claims[ruids[1]])], "claims": []})
         _submit(rb2, {"verdicts": [], "claims": []})
-    rec.close(rcid_2)
-    rec.finish(rcid_2, None, settled=True, allocation=10)
     assert (unrecovered_challenge_attempt(rec), rec.unfinished()) == (False, False)
-    sealed_good = seal(rec, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
-    assert (sealed_good.terminal_result.analysis_state, sealed_good.terminal_result.phases["challenge"].status) == (
-        "complete", "complete")
+    sealed_good = _seal_terminal(rec)
+    assert (sealed_good.analysis_state, sealed_good.phases["challenge"].status) == ("complete", "complete")
 
-
-async def test_unrecovered_challenge_attempt_seals_incomplete_and_preserves_recovery(tmp_path: Path) -> None:
-    """An incremental challenge that admits all verdicts then stops unaccepted seals incomplete; retry recovers."""
-    rev = _make_review(tmp_path / "chal-unrec")
-    uids = await _discover(rev, _claim(rev, claim="First"), _claim(rev, file="caller.py", claim="Second"))
-    (cid_1,) = rev.plan("challenge", claims=[dict.fromkeys(uids, 1)])
-    b1, _ = rev.open(cid_1, budget=BudgetLedger("c1", deadline=clock.monotonic() + 60, limit=10),
-                     reserves=None, incremental=True)
-    async with b1.attempt(HostToolEndpoint):
-        _tool(b1, "review_admit", {"verdicts": [_verdict(rev.claims[u]) for u in uids], "claims": []})
-    rev.close(cid_1)
-    rev.finish(cid_1, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION), settled=True, allocation=10)
-    assert (unrecovered_challenge_attempt(rev), rev.unfinished()) == (True, True)
-    sealed_bad = seal(rev, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
-    assert (sealed_bad.terminal_result.analysis_state, sealed_bad.terminal_result.phases["challenge"].status,
-            sealed_bad.terminal_result.reason_codes,
-            sealed_bad.terminal_result.cause.code if sealed_bad.terminal_result.cause else None) == (
-        "incomplete", "incomplete", [ReasonCode.HOST_WALL_BUDGET_EXHAUSTION],
-        ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)
-
-    await _assert_incremental_challenge_recovery(tmp_path)
-
-    unres = _make_review(tmp_path / "chal-unres")
+    unres = new("chal-unres")
     (u_id,) = await _discover(unres, _claim(unres, claim="Host rejects later"))
-    (ucid,) = unres.plan("challenge", claims=[{u_id: 1}])
-    ub, _ = unres.open(ucid, budget=BudgetLedger("cu", deadline=clock.monotonic() + 60, limit=10),
-                       reserves=None, incremental=True)
-    async with ub.attempt(HostToolEndpoint):
-        _tool(ub, "review_admit", {"verdicts": [_verdict(unres.claims[u_id], "unresolved")], "claims": []})
-    unres.close(ucid)
-    unres.finish(ucid, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION), settled=False, allocation=10)
+    await _admit_and_stop(unres, "challenge", {u_id: 1}, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION),
+                          admit={"verdicts": [_verdict(unres.claims[u_id], "unresolved")], "claims": []})
     assert unres.host_reject_claim(u_id, FastPath("skip", 0.9, 0.1, 0.5)) is True
     assert (unrecovered_challenge_attempt(unres), unres.unfinished()) == (False, False)
-    sealed_u = seal(unres, {}, projection_valid=True, requested=frozenset(), immutable_input=None)
-    assert (sealed_u.terminal_result.analysis_state, sealed_u.terminal_result.phases["challenge"].status) == (
-        "complete", "complete")
-
-
-async def test_unrecovered_cross_assignment_attempt_makes_review_unfinished(tmp_path: Path) -> None:
-    """An unaccepted or stopped cross_assignment attempt marks unfinished, even beside a clean attempt."""
-    rev = _make_review(tmp_path / "cross-unrec")
-    await _discover(rev)
-    (xa_bad,) = rev.plan("cross_assignment")
-    rev.close(xa_bad)
-    rev.finish(xa_bad, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION), settled=False, allocation=10)
-    async with _attempt(rev, "cross_assignment") as binding:
-        _submit(binding, {"targets": [], "claims": []})
-    phase = _seal_terminal(rev, decomposed=True).phases["cross_assignment"]
-    assert (rev.unfinished(), phase.status, phase.reason_codes) == (
-        True, "incomplete", [ReasonCode.HOST_WALL_BUDGET_EXHAUSTION])
+    sealed_u = _seal_terminal(unres)
+    assert (sealed_u.analysis_state, sealed_u.phases["challenge"].status) == ("complete", "complete")
 
 
 def _lookup(nav: Navigator, **selector: str | None) -> dict[str, Any]:
@@ -689,9 +673,11 @@ def _stop(code: ReasonCode, owner: str = "committed:discovery") -> StopRecord:
 
 
 @pytest.mark.parametrize("outcome", ["complete", "incomplete", "host-only"])
-async def test_seal_derives_truthful_coverage_from_typed_evidence(tmp_path: Path, outcome: str) -> None:
+async def test_seal_derives_truthful_coverage_from_typed_evidence(
+    tmp_path: Path, review_template: IsolatedRepo, outcome: str,
+) -> None:
     """Sealing names unfinished work by reason code and keeps admitted findings whatever the outcome."""
-    review = _make_review(tmp_path, files=["logo.bin"] if outcome == "host-only" else None)
+    review = _make_review(tmp_path, files=["logo.bin"] if outcome == "host-only" else None, template=review_template)
     requested = frozenset({"risk", "change_summary"})
     uid = (await _discover(review, _claim(review)))[0] if outcome != "host-only" else ""
     if outcome == "complete":
@@ -734,21 +720,6 @@ async def test_seal_requires_an_accepted_cross_assignment_and_a_valid_projection
         "unrated", "not_requested", "not_requested")
 
 
-async def _admit_and_stop(
-    review: Review, kind: str, targets: tuple[str, ...], stop: StopRecord, *, reviewed: tuple[str, ...] = (),
-    claims: list[dict[str, Any]] | None = None,
-) -> str:
-    (attempt_id,) = review.plan(kind, [targets])  # type: ignore[arg-type]
-    budget = BudgetLedger("test", deadline=clock.monotonic() + 60, limit=40)
-    binding, _ = review.open(attempt_id, budget=budget, reserves=None, incremental=True)
-    async with binding.attempt(HostToolEndpoint):
-        if reviewed or claims:
-            _tool(binding, "review_admit", {"targets": _reviewed(*reviewed), "claims": claims or []})
-    review.close(attempt_id)
-    review.finish(attempt_id, stop, settled=False, allocation=None)
-    return attempt_id
-
-
 def _seal_terminal(review: Review, *, decomposed: bool = False) -> TerminalResult:
     settings: Settings = {"assignment_policy": {"decomposed": True}} if decomposed else {}
     return seal(review, settings, projection_valid=True, requested=frozenset(), immutable_input=None).terminal_result
@@ -765,106 +736,77 @@ def _assert_cause(terminal: TerminalResult, code: ReasonCode | None, *, owner: s
         assert terminal.cause.owner == owner
 
 
-async def _assert_unresolved_and_revised_challenge_stops(tmp_path: Path) -> None:
-    # Challenge UnresolvedVerdict + stop stays unrecovered even though Claim.judged_fresh() returns True on it.
-    unres = _make_review(tmp_path / "unres")
-    (uid3,) = await _discover(unres, _claim(unres))
-    (chal3,) = unres.plan("challenge", claims=[{uid3: 1}])
-    budget3 = BudgetLedger("test", deadline=clock.monotonic() + 60, limit=40)
-    binding3, _ = unres.open(chal3, budget=budget3, reserves=None, incremental=False)
-    async with binding3.attempt(HostToolEndpoint):
-        _submit(binding3, {"verdicts": [_verdict(unres.claims[uid3], "unresolved")], "claims": []})
-    unres.close(chal3)
-    unres.finish(chal3, _stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "committed:challenge"),
-                 settled=False, allocation=None)
-    t3 = _seal_terminal(unres)
-    _assert_cause(t3, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="committed:challenge")
-    assert t3.phases["challenge"].reason_codes == [ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION]
-
-    # Stopped challenge that revises an assigned claim or authors a new claim keeps its stop until settled.
-    rev_chal = _make_review(tmp_path / "rev_chal")
-    (uid4,) = await _discover(rev_chal, _claim(rev_chal))
-    (chal4,) = rev_chal.plan("challenge", claims=[{uid4: 1}])
-    b4, _ = rev_chal.open(chal4, budget=BudgetLedger("c4", deadline=clock.monotonic() + 60, limit=40),
-                          reserves=None, incremental=True)
-    async with b4.attempt(HostToolEndpoint):
-        _tool(b4, "review_admit", {
-            "verdicts": [_verdict(rev_chal.claims[uid4])],
-            "claims": [_claim(rev_chal, uid=uid4, revision=1, grounds="Revised grounds."),
-                       _claim(rev_chal, file="caller.py", title="New defect")]})
-    rev_chal.close(chal4)
-    rev_chal.finish(chal4, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:challenge"),
-                    settled=False, allocation=None)
-    t4 = _seal_terminal(rev_chal)
-    _assert_cause(t4, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="committed:challenge")
-    assert t4.phases["challenge"].reason_codes == [ReasonCode.HOST_WALL_BUDGET_EXHAUSTION]
+@pytest.mark.parametrize(("mode", "code"), [
+    ("unresolved", ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION),
+    ("revised", ReasonCode.HOST_WALL_BUDGET_EXHAUSTION),
+])
+async def test_seal_keeps_unresolved_and_revised_challenge_stops(review: Review, mode: str, code: ReasonCode) -> None:
+    """Challenge UnresolvedVerdict or revised/authored claims with a stop stay unrecovered until settled."""
+    (uid,) = await _discover(review, _claim(review))
+    admit = ({"verdicts": [_verdict(review.claims[uid])],
+              "claims": [_claim(review, uid=uid, revision=1, grounds="Revised grounds."),
+                         _claim(review, file="caller.py", title="New defect")]}
+             if mode == "revised" else {"verdicts": [_verdict(review.claims[uid], "unresolved")], "claims": []})
+    await _admit_and_stop(review, "challenge", {uid: 1}, _stop(code, "committed:challenge"),
+                          admit=admit, final=mode == "unresolved")
+    terminal = _seal_terminal(review)
+    _assert_cause(terminal, code, owner="committed:challenge")
+    assert terminal.phases["challenge"].reason_codes == [code]
 
 
-async def test_seal_filters_recovered_stops_and_keeps_unresolved_challenge_stops(tmp_path: Path) -> None:
-    """Recovered discovery/challenge stops never pollute reason_codes or cause; UnresolvedVerdict stays unrecovered."""
-    # Recovered discovery missing_output + later challenge wall stop -> challenge wall cause, zero missing_output leak.
-    rec_disc = _make_review(tmp_path / "rec_disc")
+async def test_seal_filters_recovered_stops(tmp_path: Path, review_template: IsolatedRepo) -> None:
+    """Recovered discovery and challenge stops never pollute reason_codes or cause."""
+    def new(name: str) -> Review:
+        return _make_review(tmp_path / name, template=review_template)
+
+    rec_disc = new("rec_disc")
     await _admit_and_stop(rec_disc, "discovery", ("api.py", "caller.py"),
-                          _stop(ReasonCode.MISSING_OUTPUT, "committed:discovery"), reviewed=("api.py",))
+                          _stop(ReasonCode.MISSING_OUTPUT, "committed:discovery"),
+                          admit={"targets": _reviewed("api.py"), "claims": []})
     async with _attempt(rec_disc, "follow_up", ("caller.py",)) as binding:
         accepted = _submit(binding, {"targets": _reviewed("caller.py"), "claims": [_claim(rec_disc)]})
-    uid1 = accepted["admitted"]["claims"][0]["uid"]
-    (chal1,) = rec_disc.plan("challenge", claims=[{uid1: 1}])
-    rec_disc.close(chal1)
-    rec_disc.finish(chal1, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:challenge"),
-                    settled=False, allocation=None)
+    await _admit_and_stop(rec_disc, "challenge", {accepted["admitted"]["claims"][0]["uid"]: 1},
+                          _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:challenge"))
     t1 = _seal_terminal(rec_disc)
     _assert_cause(t1, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="committed:challenge")
     assert (t1.phases["discovery"].status, ReasonCode.MISSING_OUTPUT not in t1.reason_codes,
             ReasonCode.MISSING_OUTPUT not in t1.phases["challenge"].reason_codes) == ("complete", True, True)
 
-    # Incomplete discovery + recovered challenge stop -> discovery cause, zero recovered challenge leak.
-    rec_chal = _make_review(tmp_path / "rec_chal")
+    rec_chal = new("rec_chal")
     await _admit_and_stop(rec_chal, "discovery", ("api.py", "caller.py"),
                           _stop(ReasonCode.MISSING_OUTPUT, "committed:discovery"),
-                          reviewed=("api.py",), claims=[_claim(rec_chal)])
+                          admit={"targets": _reviewed("api.py"), "claims": [_claim(rec_chal)]})
     uid2 = next(iter(rec_chal.claims))
-    (chal2,) = rec_chal.plan("challenge", claims=[{uid2: 1}])
-    rec_chal.close(chal2)
-    rec_chal.finish(chal2, _stop(ReasonCode.BACKEND_FAILURE, "committed:challenge"), settled=False, allocation=None)
+    await _admit_and_stop(rec_chal, "challenge", {uid2: 1}, _stop(ReasonCode.BACKEND_FAILURE, "committed:challenge"))
     await _challenge(rec_chal, [_verdict(rec_chal.claims[uid2])])
     t2 = _seal_terminal(rec_chal)
     _assert_cause(t2, ReasonCode.MISSING_OUTPUT, owner="committed:discovery")
     assert ReasonCode.BACKEND_FAILURE not in t2.reason_codes
 
-    await _assert_unresolved_and_revised_challenge_stops(tmp_path)
 
+async def test_seal_isolates_cross_and_followup_stops(tmp_path: Path, review_template: IsolatedRepo) -> None:
+    """targets=[] cross stops stay out of discovery; target-bearing cross stops and follow_up HostStop isolate."""
+    def new(name: str) -> Review:
+        return _make_review(tmp_path / name, template=review_template)
 
-async def test_seal_keeps_unrecovered_incremental_discovery_and_isolates_cross_and_followup_stops(
-    tmp_path: Path,
-) -> None:
-    """Covered failed incremental discovery stays unrecovered; targets=[] cross and follow_up HostStop stay isolated."""
-    # Failed incremental discovery covering all targets via review_admit keeps its stop in discovery and cause.
-    inc = _make_review(tmp_path / "inc")
-    await _admit_and_stop(inc, "discovery", ("api.py", "caller.py"),
-                          _stop(ReasonCode.BACKEND_FAILURE, "committed:discovery"), reviewed=("api.py", "caller.py"))
-    assert inc.unfinished_target_count() == 0
-    t_inc = _seal_terminal(inc)
-    _assert_cause(t_inc, ReasonCode.BACKEND_FAILURE, owner="committed:discovery")
-    assert (t_inc.phases["discovery"].status, t_inc.phases["discovery"].reason_codes) == (
-        "incomplete", [ReasonCode.BACKEND_FAILURE])
-
-    # Concurrent cross_assignment (targets=[]) stop never leaks into phases["discovery"].reason_codes.
-    cross = _make_review(tmp_path / "cross")
+    # An unaccepted/stopped cross_assignment attempt marks unfinished even beside a clean attempt,
+    # and targets=[] cross stops never leak into phases["discovery"].reason_codes.
+    cross = new("cross")
     await _discover(cross)
-    (cross_id,) = cross.plan("cross_assignment", [()])
-    cross.close(cross_id)
-    cross.finish(cross_id, _stop(ReasonCode.MALFORMED_OUTPUT, "committed:cross_assignment"),
-                 settled=False, allocation=None)
+    await _admit_and_stop(cross, "cross_assignment", (),
+                          _stop(ReasonCode.MALFORMED_OUTPUT, "committed:cross_assignment"))
+    async with _attempt(cross, "cross_assignment") as binding:
+        _submit(binding, {"targets": [], "claims": []})
+    assert cross.unfinished() is True
     t_cross = _seal_terminal(cross, decomposed=True)
     _assert_cause(t_cross, ReasonCode.MALFORMED_OUTPUT, owner="committed:cross_assignment")
     assert (t_cross.phases["discovery"].status, t_cross.phases["discovery"].reason_codes,
-            t_cross.phases["cross_assignment"].reason_codes) == ("complete", [], [ReasonCode.MALFORMED_OUTPUT])
+            t_cross.phases["cross_assignment"].status, t_cross.phases["cross_assignment"].reason_codes) == (
+        "complete", [], "incomplete", [ReasonCode.MALFORMED_OUTPUT])
 
-    # Target-bearing cross_assignment stop attributes to both cross_assignment and discovery when targets remain.
-    cross_t = _make_review(tmp_path / "cross_targets")
+    cross_t = new("cross_targets")
     await _admit_and_stop(cross_t, "discovery", ("api.py",), _stop(ReasonCode.MISSING_OUTPUT, "committed:discovery"),
-                          reviewed=("api.py",))
+                          admit={"targets": _reviewed("api.py"), "claims": []})
     await _admit_and_stop(cross_t, "cross_assignment", ("caller.py",),
                           _stop(ReasonCode.BACKEND_FAILURE, "committed:cross_assignment"))
     t_ct = _seal_terminal(cross_t, decomposed=True)
@@ -872,8 +814,7 @@ async def test_seal_keeps_unrecovered_incremental_discovery_and_isolates_cross_a
     assert (ReasonCode.BACKEND_FAILURE in t_ct.phases["discovery"].reason_codes,
             ReasonCode.BACKEND_FAILURE in t_ct.phases["cross_assignment"].reason_codes) == (True, True)
 
-    # Recovered HostStop(kind="follow_up") + global_stops does not resurrect follow_up's stop in reason_codes.
-    fu = _make_review(tmp_path / "fu")
+    fu = new("fu")
     await _discover(fu)
     fu.host_stop("follow_up", _stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "committed:local"))
     fu.host_stop("pipeline", _stop(ReasonCode.UNEXPECTED_ANALYSIS_FAILURE, "pipeline"))
@@ -882,128 +823,105 @@ async def test_seal_keeps_unrecovered_incremental_discovery_and_isolates_cross_a
     assert ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION not in t_fu.reason_codes
 
 
-async def test_seal_cleanup_never_masks_real_failures_but_surfaces_when_alone(tmp_path: Path) -> None:
+async def test_seal_cleanup_never_masks_real_failures_but_surfaces_when_alone(
+    tmp_path: Path, review_template: IsolatedRepo,
+) -> None:
     """Teardown cleanup never masks pipeline, source_integrity, or phase wall stops, yet surfaces on no_diff/clean."""
-    pipe = _make_review(tmp_path / "pipe")
-    await _discover(pipe)
-    pipe.host_stop("cleanup", _stop(ReasonCode.BACKEND_FAILURE, "cleanup"))
-    pipe.host_stop("pipeline", _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "pipeline_earlier"))
-    pipe.host_stop("pipeline", _stop(ReasonCode.UNEXPECTED_ANALYSIS_FAILURE, "pipeline"))
-    t_pipe = _seal_terminal(pipe)
-    _assert_cause(t_pipe, ReasonCode.UNEXPECTED_ANALYSIS_FAILURE, owner="pipeline")
-    assert {ReasonCode.BACKEND_FAILURE, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION}.issubset(t_pipe.reason_codes)
-
-    integ = _make_review(tmp_path / "integ")
-    await _discover(integ)
-    integ.host_stop("cleanup", _stop(ReasonCode.BACKEND_FAILURE, "cleanup"))
-    integ.host_stop("source_integrity", _stop(ReasonCode.EVIDENCE_INCOMPLETE, "source_integrity"))
-    integ.host_stop("pipeline", _stop(ReasonCode.UNEXPECTED_ANALYSIS_FAILURE, "pipeline"))
-    _assert_cause(_seal_terminal(integ), ReasonCode.EVIDENCE_INCOMPLETE, owner="source_integrity")
-
-    wall_clean = _make_review(tmp_path / "wall_clean")
-    await _admit_and_stop(wall_clean, "discovery", ("api.py", "caller.py"),
-                          _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:discovery"))
-    wall_clean.host_stop("cleanup", _stop(ReasonCode.BACKEND_FAILURE, "cleanup"))
-    _assert_cause(_seal_terminal(wall_clean), ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="committed:discovery")
-
-    only_clean = _make_review(tmp_path / "only_clean")
-    await _discover(only_clean)
-    only_clean.host_stop("cleanup", _stop(ReasonCode.BACKEND_FAILURE, "cleanup_earlier"))
-    only_clean.host_stop("cleanup", _stop(ReasonCode.SYNTHESIS_FAILURE, "cleanup"))
-    t_clean = _seal_terminal(only_clean)
-    _assert_cause(t_clean, ReasonCode.SYNTHESIS_FAILURE, owner="cleanup")
-    assert ReasonCode.BACKEND_FAILURE in t_clean.reason_codes
-
-    nd_clean = _make_review(tmp_path / "nd_clean", files=[])
-    nd_clean.host_stop("cleanup", _stop(ReasonCode.BACKEND_FAILURE, "cleanup"))
-    _assert_cause(_seal_terminal(nd_clean), ReasonCode.BACKEND_FAILURE, owner="cleanup")
-
-    nd_multi = _make_review(tmp_path / "nd_multi", files=[])
-    nd_multi.host_stop("cleanup", _stop(ReasonCode.BACKEND_FAILURE, "cleanup"))
-    nd_multi.host_stop("pipeline", _stop(ReasonCode.SYNTHESIS_FAILURE, "pipeline"))
-    t_ndm = _seal_terminal(nd_multi)
-    _assert_cause(t_ndm, ReasonCode.SYNTHESIS_FAILURE, owner="pipeline")
-    assert {ReasonCode.BACKEND_FAILURE, ReasonCode.SYNTHESIS_FAILURE}.issubset(t_ndm.reason_codes)
+    rc = ReasonCode
+    cases: list[tuple[str, list[tuple[str, ReasonCode, str]], tuple[ReasonCode, str], set[ReasonCode]]] = [
+        ("discover", [("cleanup", rc.BACKEND_FAILURE, "cleanup"),
+                      ("pipeline", rc.HOST_WALL_BUDGET_EXHAUSTION, "pipeline_earlier"),
+                      ("pipeline", rc.UNEXPECTED_ANALYSIS_FAILURE, "pipeline")],
+         (rc.UNEXPECTED_ANALYSIS_FAILURE, "pipeline"), {rc.BACKEND_FAILURE, rc.HOST_WALL_BUDGET_EXHAUSTION}),
+        ("discover", [("cleanup", rc.BACKEND_FAILURE, "cleanup"),
+                      ("source_integrity", rc.EVIDENCE_INCOMPLETE, "source_integrity"),
+                      ("pipeline", rc.UNEXPECTED_ANALYSIS_FAILURE, "pipeline")],
+         (rc.EVIDENCE_INCOMPLETE, "source_integrity"), set()),
+        ("disc_wall", [("cleanup", rc.BACKEND_FAILURE, "cleanup")],
+         (rc.HOST_WALL_BUDGET_EXHAUSTION, "committed:discovery"), set()),
+        ("discover", [("cleanup", rc.BACKEND_FAILURE, "cleanup_earlier"), ("cleanup", rc.SYNTHESIS_FAILURE, "cleanup")],
+         (rc.SYNTHESIS_FAILURE, "cleanup"), {rc.BACKEND_FAILURE}),
+        ("no_diff", [("cleanup", rc.BACKEND_FAILURE, "cleanup")], (rc.BACKEND_FAILURE, "cleanup"), set()),
+        ("no_diff", [("cleanup", rc.BACKEND_FAILURE, "cleanup"), ("pipeline", rc.SYNTHESIS_FAILURE, "pipeline")],
+         (rc.SYNTHESIS_FAILURE, "pipeline"), {rc.BACKEND_FAILURE, rc.SYNTHESIS_FAILURE}),
+    ]
+    for i, (setup, stops, (cause_code, cause_owner), expected_reasons) in enumerate(cases):
+        rev = _make_review(tmp_path / f"clean_{i}", files=[] if setup == "no_diff" else None, template=review_template)
+        if setup == "discover":
+            await _discover(rev)
+        elif setup == "disc_wall":
+            await _admit_and_stop(rev, "discovery", ("api.py", "caller.py"),
+                                  _stop(rc.HOST_WALL_BUDGET_EXHAUSTION, "committed:discovery"))
+        for kind, code, owner in stops:
+            rev.host_stop(kind, _stop(code, owner))
+        terminal = _seal_terminal(rev)
+        _assert_cause(terminal, cause_code, owner=cause_owner)
+        assert expected_reasons.issubset(terminal.reason_codes), f"case {i} ({setup})"
 
 
-async def _assert_cancellation_causes(tmp_path: Path) -> None:
-    def unsup_stop(owner: str) -> StopRecord:
-        return StopRecord(code=ReasonCode.BACKEND_FAILURE, owner=owner, error={
+async def test_seal_cancellation_cause_precedence(tmp_path: Path, review_template: IsolatedRepo) -> None:
+    """Cancellation prefers latest HostStop, then UnsupportedHostedPolicy, then latest attempt interruption."""
+    rc = ReasonCode
+    def stop(code: ReasonCode, owner: str, *, unsupported: bool = False) -> StopRecord:
+        return StopRecord(code=code, owner=owner, error={
             "type": "UnsupportedHostedPolicy", "failure_class": "NOT_RETRYABLE", "category": None, "status": None,
-            "retryable": False})
+            "retryable": False} if unsupported else None)
 
-    cancel = _make_review(tmp_path / "cancel")
-    uid_c, uid_cu = await _discover(cancel, _claim(cancel), _claim(cancel, file="caller.py"))
-    (chal_c, chal_cu) = cancel.plan("challenge", claims=[{uid_c: 1}, {uid_cu: 1}])
-    cancel.close(chal_c)
-    cancel.close(chal_cu)
-    cancel.host_stop("schedule", _stop(ReasonCode.INTERRUPTION, "schedule_earlier"))
-    cancel.host_stop("schedule", _stop(ReasonCode.INTERRUPTION, "schedule"))
-    cancel.finish(chal_cu, unsup_stop("committed:challenge_unsup"), settled=False, allocation=None)
-    cancel.finish(chal_c, _stop(ReasonCode.INTERRUPTION, "committed:challenge"), settled=False, allocation=None)
-    t_can = _seal_terminal(cancel)
-    assert t_can.pipeline_state == "cancelled"
-    _assert_cause(t_can, ReasonCode.INTERRUPTION, owner="schedule")
-
-    att_cancel = _make_review(tmp_path / "att_cancel")
-    uid_a, uid_b = await _discover(att_cancel, _claim(att_cancel), _claim(att_cancel, file="caller.py"))
-    (chal_a, chal_b) = att_cancel.plan("challenge", claims=[{uid_a: 1}, {uid_b: 1}])
-    att_cancel.close(chal_a)
-    att_cancel.close(chal_b)
-    att_cancel.finish(chal_a, _stop(ReasonCode.INTERRUPTION, "committed:challenge_1"), settled=False, allocation=None)
-    att_cancel.finish(chal_b, _stop(ReasonCode.INTERRUPTION, "committed:challenge_2"), settled=False, allocation=None)
-    t_att = _seal_terminal(att_cancel)
-    assert t_att.pipeline_state == "cancelled"
-    _assert_cause(t_att, ReasonCode.INTERRUPTION, owner="committed:challenge_2")
-
-    unsup = _make_review(tmp_path / "unsup")
-    uid_u, uid_v = await _discover(unsup, _claim(unsup), _claim(unsup, file="caller.py"))
-    (chal_u, chal_v) = unsup.plan("challenge", claims=[{uid_u: 1}, {uid_v: 1}])
-    unsup.close(chal_u)
-    unsup.close(chal_v)
-    unsup.finish(chal_u, unsup_stop("committed:challenge_1"), settled=False, allocation=None)
-    unsup.finish(chal_v, _stop(ReasonCode.INTERRUPTION, "committed:challenge_2"), settled=False, allocation=None)
-    t_unsup = _seal_terminal(unsup)
-    _assert_cause(t_unsup, ReasonCode.BACKEND_FAILURE, owner="committed:challenge_1")
-    assert ReasonCode.INTERRUPTION in t_unsup.reason_codes
+    cases = [
+        ([("schedule", stop(rc.INTERRUPTION, "schedule_earlier")), ("schedule", stop(rc.INTERRUPTION, "schedule"))],
+         [stop(rc.INTERRUPTION, "committed:challenge"),
+          stop(rc.BACKEND_FAILURE, "committed:challenge_unsup", unsupported=True)],
+         (rc.INTERRUPTION, "schedule")),
+        ([], [stop(rc.INTERRUPTION, "committed:challenge_1"), stop(rc.INTERRUPTION, "committed:challenge_2")],
+         (rc.INTERRUPTION, "committed:challenge_2")),
+        ([], [stop(rc.BACKEND_FAILURE, "committed:challenge_1", unsupported=True),
+              stop(rc.INTERRUPTION, "committed:challenge_2")],
+         (rc.BACKEND_FAILURE, "committed:challenge_1")),
+    ]
+    for i, (host_stops, chal_stops, (cause_code, cause_owner)) in enumerate(cases):
+        rev = _make_review(tmp_path / f"cancel_{i}", template=review_template)
+        uids = await _discover(rev, _claim(rev), _claim(rev, file="caller.py"))
+        for kind, st in host_stops:
+            rev.host_stop(kind, st)
+        for uid, st in zip(uids, chal_stops, strict=True):
+            await _admit_and_stop(rev, "challenge", {uid: 1}, st)
+        terminal = _seal_terminal(rev)
+        assert terminal.pipeline_state == "cancelled", f"case {i}"
+        _assert_cause(terminal, cause_code, owner=cause_owner)
+        assert rc.INTERRUPTION in terminal.reason_codes
 
 
-async def test_seal_picks_latest_wall_or_cancellation_stop_and_none_when_only_recovered_stops(tmp_path: Path) -> None:
-    """Two-phase wall stops pick latest; cancellation prefers latest HostStop; recovered-only failure yields None."""
-    two_wall = _make_review(tmp_path / "two_wall")
+async def test_seal_picks_latest_wall_stop_and_none_when_only_recovered_stops(
+    tmp_path: Path, review_template: IsolatedRepo,
+) -> None:
+    """Two-phase wall stops pick latest; exhausted attempt beats host_stop; recovered-only/unstarted yield None."""
+    def new(name: str) -> Review:
+        return _make_review(tmp_path / name, template=review_template)
+
+    two_wall = new("two_wall")
     await _admit_and_stop(two_wall, "discovery", ("api.py", "caller.py"),
                           _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:discovery"))
-    (cross_w,) = two_wall.plan("cross_assignment", [()])
-    two_wall.close(cross_w)
-    two_wall.finish(cross_w, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:cross_assignment"),
-                    settled=False, allocation=None)
+    await _admit_and_stop(two_wall, "cross_assignment", (),
+                          _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:cross_assignment"))
     _assert_cause(_seal_terminal(two_wall, decomposed=True),
                   ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="committed:cross_assignment")
 
-    await _assert_cancellation_causes(tmp_path)
-
-    rec_only = _make_review(tmp_path / "rec_only")
+    rec_only = new("rec_only")
     await _admit_and_stop(rec_only, "discovery", ("api.py", "caller.py"),
                           _stop(ReasonCode.MISSING_OUTPUT, "committed:discovery"))
     async with _attempt(rec_only, "follow_up", ("api.py", "caller.py")) as binding:
         _submit(binding, {"targets": _reviewed("api.py", "caller.py"), "claims": []})
     t_ro = _seal_terminal(rec_only, decomposed=True)
-    assert (t_ro.pipeline_state, t_ro.cause, t_ro.reason_codes) == (
-        "failed", None, [ReasonCode.EVIDENCE_INCOMPLETE])
+    assert (t_ro.pipeline_state, t_ro.cause, t_ro.reason_codes) == ("failed", None, [ReasonCode.EVIDENCE_INCOMPLETE])
 
-    # Exhausted challenge attempt stop beats a subsequent refused-dispatch HostStop on the root ledger.
-    spent_chal = _make_review(tmp_path / "spent_chal")
+    spent_chal = new("spent_chal")
     (uid_s,) = await _discover(spent_chal, _claim(spent_chal))
-    (chal_s,) = spent_chal.plan("challenge", claims=[{uid_s: 1}])
-    spent_chal.close(chal_s)
-    spent_chal.finish(chal_s, _stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "committed:challenge"),
-                      settled=False, allocation=None)
+    await _admit_and_stop(spent_chal, "challenge", {uid_s: 1},
+                          _stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "committed:challenge"))
     spent_chal.host_stop("challenge", _stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "committed"))
     _assert_cause(_seal_terminal(spent_chal), ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="committed:challenge")
 
-    # Sealing a review with targets before any dispatch leaves cause=None (no synthetic investigation stop).
-    unstarted = _make_review(tmp_path / "unstarted")
-    t_unstarted = _seal_terminal(unstarted)
+    t_unstarted = _seal_terminal(new("unstarted"))
     assert (t_unstarted.pipeline_state, t_unstarted.cause, t_unstarted.reason_codes) == (
         "failed", None, [ReasonCode.COVERAGE_UNKNOWN, ReasonCode.EVIDENCE_INCOMPLETE])
 
