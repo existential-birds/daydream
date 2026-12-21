@@ -427,10 +427,10 @@ class Schedule:
             stop, settled = await self._run_multi_phase(
                 attempt, backend, budget, binding, (schema, instructions, prompt))
         except asyncio.CancelledError as exc:
-            stop = pre_agent_stop(budget, exc, entered=budget.stopped is not None)
+            stop = pre_agent_stop(budget, exc)
             raise
         except Exception as exc:
-            stop = pre_agent_stop(budget, exc, entered=budget.stopped is not None)
+            stop = pre_agent_stop(budget, exc)
             if isinstance(exc, UnsupportedHostedPolicy):
                 raise
         finally:

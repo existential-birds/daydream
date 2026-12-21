@@ -959,36 +959,56 @@ async def _hold_wait(gate: cap.CapacityGate, bk: Backend, waiter: Callable[[], A
         on_wait()
         rel.set()
 
+async def _assert_batch_skip(sched: Schedule, rev: Review, bk: Backend, mp: pytest.MonkeyPatch) -> str:
+    gate, orig_finish = cap.CapacityGate(1), rev.finish
+    sched._gate = gate  # noqa: SLF001
+    entered, skipped, release, chal = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event()
+    a_live, a_skip = rev.plan("discovery", [("a.py",), ("b.py",)])
+    async def _hold(aid: str, _d: DispatchSpec) -> None:
+        if aid == a_live:
+            entered.set()
+            await release.wait()
+    async def _chal() -> None:
+        async with gate.priority_slot(bk, priority=cap.SlotPriority.CHALLENGE):
+            chal.set()
+    def _on_fin(aid: str, *a: Any, **kw: Any) -> None:  # noqa: ANN401
+        orig_finish(aid, *a, **kw)
+        if aid == a_skip:
+            skipped.set()
+    with mp.context() as m, anyio.fail_after(3.0):
+        m.setattr(sched, "_dispatch_multi", _hold)
+        m.setattr(rev, "finish", _on_fin)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(sched._run_batch, [a_live, a_skip], [cap.DispatchSpec(b1 := _led(20.0, 4), {}, budget=b1, supply=False), cap.DispatchSpec(b2 := _led(-1.0, 4), {}, budget=b2)], "discovery", bk, None)  # noqa: E501,SLF001
+            await entered.wait()
+            await skipped.wait()
+            assert not gate._waiting  # noqa: SLF001
+            tg.start_soon(_chal)
+            while not gate._waiting:  # noqa: SLF001
+                await anyio.lowlevel.checkpoint()
+            assert gate._waiting == {cap.SlotPriority.CHALLENGE: 1}  # noqa: SLF001
+            release.set()
+            await chal.wait()
+    with gate.priority_batch(bk, 3, priority=cap.SlotPriority.DISCOVERY) as batch:
+        assert gate._waiting == {cap.SlotPriority.DISCOVERY: 3}  # noqa: SLF001
+        batch.skip(2)
+        assert gate._waiting == {cap.SlotPriority.DISCOVERY: 1}  # noqa: SLF001
+        batch.skip(5)
+        assert not gate._waiting  # noqa: SLF001
+        batch.skip()
+        assert not gate._waiting  # noqa: SLF001
+    return a_skip
+
 async def test_expired_refusals_and_batch_skip_release(tmp_path: Path, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: E501
     """Refuse expired/spent ledgers pre-slot, via PriorityBatch.skip(), and mid-await without mutating parents."""
     with _temp_review(tmp_path, "exp_ref", ["a.py", "b.py", "c.py", "d.py"]) as (rev, diff_path):
         sched = _make_schedule(rev, diff_path, [("a.py",), ("b.py",), ("c.py",)], tool_calls=40)
-        bk, gate = sched.backends["discovery"], cap.CapacityGate(2)
-        sched._gate, entered, release, chal = gate, anyio.Event(), anyio.Event(), anyio.Event()  # noqa: SLF001
-        a_live, a_skip, a_mid, a_pre = rev.plan("discovery", [("a.py",), ("b.py",), ("c.py",), ("d.py",)])
-        async def _hold(aid: str, _d: DispatchSpec) -> None:
-            if aid == a_live:
-                entered.set()
-                await release.wait()
-        async def _chal() -> None:
-            async with gate.priority_slot(bk, priority=cap.SlotPriority.CHALLENGE):
-                chal.set()
-        with monkeypatch.context() as mp, anyio.fail_after(3.0):
-            mp.setattr(sched, "_dispatch_multi", _hold)
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(sched._run_batch, [a_live, a_skip], [cap.DispatchSpec(b1 := _led(20.0, 4), {}, budget=b1, supply=False), cap.DispatchSpec(b2 := _led(-1.0, 4), {}, budget=b2)], "discovery", bk, None)  # noqa: E501,SLF001
-                await entered.wait()
-                tg.start_soon(_chal)
-                await chal.wait()
-                assert not gate._waiting  # noqa: SLF001
-                release.set()
-        with gate.priority_batch(bk, 0, priority=cap.SlotPriority.DISCOVERY) as batch:
-            batch.skip()
-        assert not gate._waiting  # noqa: SLF001
+        bk = sched.backends["discovery"]
+        a_skip = await _assert_batch_skip(sched, rev, bk, monkeypatch)
+        gate, (a_mid, a_pre) = sched._gate, rev.plan("discovery", [("c.py",), ("d.py",)])  # noqa: SLF001
         for obj, attr in ((bk, "execute"), (sched, "_try_one_shot"), (sched, "_first_message")):
             monkeypatch.setattr(obj, attr, lambda *_a, n=attr, **_kw: _raise(AssertionError(f"hit {n}")))
         parent = BudgetLedger("committed:local", deadline=clock.monotonic() + 5.0, limit=10, start_floor=2)
-        gate._ceiling = 1  # noqa: SLF001
         async with make_recorder(tmp_path / "rec_mid") as rec:
             await _hold_wait(gate, bk, lambda: _slot(sched, a_mid, parent, recorder=rec), lambda: fake_clock.advance(6.0))  # noqa: E501
             assert not [e for e in rec.phase_event_summaries() if e["event"] == "phase_end"]
@@ -1020,9 +1040,11 @@ async def _assert_post_setup_guards(sched: Schedule, rev: Review, fc: FakeClock,
         for obj, name in ((agent, "run_agent"), (oneshot, "run_one_shot_attempt")):
             m.setattr(obj, name, lambda *_a, **_kw: _raise(AssertionError("unexpected")))
         await _run_faults(mp, [
-            (rev, "check", lambda: fc.advance(25.0), lambda: sched._dispatch_multi(ids[0], cap.DispatchSpec(_led(20.0, 6), {})), None),  # noqa: E501,SLF001
             (sched, "_first_message", lambda *a, **kw: _adv(orig_msg, *a, **kw), lambda: sched._dispatch_multi(ids[1], cap.DispatchSpec(_led(20.0, 6), {})), None),  # noqa: E501,SLF001
-            (sched, "_first_message", lambda *a, **kw: _adv(orig_msg, *a, **kw), lambda: _slot(sched, ids[3], _led(20.0, 6)), None),  # noqa: E501
+            (sched, "_first_message", lambda *a, **kw: _adv(orig_msg, *a, **kw), lambda: _slot(sched, ids[3], _led(20.0, 6)), None)])  # noqa: E501
+        m.setattr(sched, "_first_message", lambda *_a, **_kw: _raise(AssertionError("unexpected _first_message")))
+        await _run_faults(mp, [
+            (rev, "check", lambda: fc.advance(25.0), lambda: sched._dispatch_multi(ids[0], cap.DispatchSpec(_led(20.0, 6), {})), None),  # noqa: E501,SLF001
             (oneshot, "preinlined_for_attempt", lambda *_a, **_kw: _adv((None, False)), lambda: _slot(sched, ids[2], _led(20.0, 6)), None)])  # noqa: E501
     return ids
 
@@ -1053,13 +1075,14 @@ async def test_post_setup_refusals_and_pre_agent_stop(tmp_path: Path, fake_clock
         sched = _make_schedule(review, diff_path, [("a.py",)], tool_calls=20, one_shot=cfg)
         traces: list[tuple[str, dict[str, object]]] = []
         monkeypatch.setattr(obs_spans, "record_active_event", lambda n, a: traces.append((n, dict(a))))
-        orig_run, orig_fb = agent.run_agent, oneshot.plan_one_shot_fallback
+        orig_run, orig_fb, orig_open = agent.run_agent, oneshot.plan_one_shot_fallback, review.open
         (a_esc,), b_esc, b_open = review.plan("discovery", [("d.py",)]), _led(20.0, 6), _led(30.0, 4, "committed:discovery")  # noqa: E501
         def _fb_expire(*a: Any) -> str | None:  # noqa: ANN401
             fake_clock.advance(40.0)
             return orig_fb(*a)
         with monkeypatch.context() as mp:
             mp.setattr(oneshot, "plan_one_shot_fallback", _fb_expire)
+            mp.setattr(review, "open", lambda aid, **kw: _raise(AssertionError(f"opened {aid}")) if b_esc.expired() else orig_open(aid, **kw))  # noqa: E501
             mp.setattr(agent, "run_agent", lambda *a, **kw: _raise(AssertionError("unexpected")) if b_esc.expired() else orig_run(*a, **kw))  # noqa: E501
             await _slot(sched, a_esc, b_esc)
         guard_ids = await _assert_post_setup_guards(sched, review, fake_clock, monkeypatch)

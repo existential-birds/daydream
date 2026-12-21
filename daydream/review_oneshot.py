@@ -357,14 +357,14 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
             review_stage_scope_id=attempt.attempt_id, host_tools=binding,
             recorded_system_prompt=recorded_system_prompt))
     except asyncio.CancelledError as exc:
-        stop = pre_agent_stop(budget, exc, entered=budget.stopped is not None)
+        stop = pre_agent_stop(budget, exc)
         review.close(attempt.attempt_id)
         review.finish(attempt.attempt_id, stop, settled=False, allocation=budget.limit, route="one_shot")
         raise
     except Exception as exc:  # noqa: BLE001 -- record stops only when fail-closed or post-phase
         if (budget.stopped is not None or reason_for_exception(exc) in _HARD_STOP_CODES
                 or _is_hard_fatal(binding.fatal_error)):
-            stop = pre_agent_stop(budget, exc, entered=budget.stopped is not None)
+            stop = pre_agent_stop(budget, exc)
     finally:
         escalation_reason = active_backend.take_escalation_reason(binding)
         if owned:

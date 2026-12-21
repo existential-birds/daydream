@@ -56,12 +56,12 @@ def bounded_escalation_reason(reason: str | None) -> str:
     return reason if reason is not None and reason in _ESCALATION_REASON_SET else "other"
 
 
-def pre_agent_stop(budget: BudgetLedger, exc: BaseException, *, entered: bool) -> StopRecord:
-    """Record a stop for *exc* on *budget* and emit ``daydream.stop`` when *entered* is False."""
-    stop = budget.stopped or (
-        budget.stop(ReasonCode.INTERRUPTION) if isinstance(exc, asyncio.CancelledError) else budget.fail(exc))
-    if not entered:
-        record_stop(stop)
+def pre_agent_stop(budget: BudgetLedger, exc: BaseException) -> StopRecord:
+    """Record a stop for *exc* on *budget* and emit ``daydream.stop`` when *budget* had no stop yet."""
+    if (stop := budget.stopped) is not None:
+        return stop
+    stop = budget.stop(ReasonCode.INTERRUPTION) if isinstance(exc, asyncio.CancelledError) else budget.fail(exc)
+    record_stop(stop)
     return stop
 
 

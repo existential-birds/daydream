@@ -85,7 +85,7 @@ def finish_unlogged(review: Review, attempt_id: str, dispatch: DispatchSpec, exc
     if not any(isinstance(e, AttemptRecord) and e.attempt_id == attempt_id for e in review.log):
         attempt = review.attempts[attempt_id]
         budget = dispatch.budget or dispatch.parent.carve(f"committed:{attempt.kind}", limit=dispatch.allocation)
-        stop = pre_agent_stop(budget, exc, entered=budget.stopped is not None)
+        stop = pre_agent_stop(budget, exc)
         review.close(attempt_id)
         review.finish(attempt_id, stop, settled=False, allocation=budget.limit, route=route)
 
