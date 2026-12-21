@@ -187,7 +187,8 @@ class Schedule(AttemptDispatch):
     ) -> streaming.StreamingChallengePump:
         ctx = streaming.PumpContext(
             self.review, batches or self.batches, self.system1, self.settings, self._gate,
-            self.backends["challenge"], ledger, self.diff_by_file, "challenge_fast" in self.backends,
+            self.backends["challenge"], ledger, self.diff_by_file,
+            lambda: self.system1.fast_available("challenge_fast", self.backends),
             resolve=self._resolved)
         return streaming.StreamingChallengePump(
             ctx, recorder, lambda slot, aid, spec, tok: self._dispatch_challenge(slot, aid, spec, tok, recorder),
