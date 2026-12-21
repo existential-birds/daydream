@@ -151,9 +151,10 @@ def analyze_cross_boundaries(
 
     files = [tuple(dict.fromkeys(review.targets[t].file for t in batch)) for batch in batches]
     edges_by_pair = s1t.find_cross_batch_edges(files, import_graph)
-    excerpts = [truncate_utf8_to_budget("\n".join(review.inputs.diffs[t] for t in batch),
-                                        s1t.CROSS_SUMMARY_DIFF_PER_BATCH_BYTES) for batch in batches]
     ranked = sorted(edges_by_pair, key=lambda pair: (-len(edges_by_pair[pair]), pair))[:s1t.MAX_FOCUSED_CROSS_PAIRS]
+    excerpts = {index: truncate_utf8_to_budget("\n".join(review.inputs.diffs[t] for t in batches[index]),
+                                               s1t.CROSS_SUMMARY_DIFF_PER_BATCH_BYTES)
+                for index in {index for pair in ranked for index in pair}}
     return tuple(s1t.CoupledBatchPair(a, b, files[a], files[b], tuple(edges_by_pair[(a, b)]), 1.0,
                                       excerpts[a], excerpts[b]) for a, b in ranked)
 

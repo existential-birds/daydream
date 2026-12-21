@@ -688,8 +688,8 @@ the start, on its protected `X` calls and holding no targets. It reserves its ca
 discovery fills the gate. One attempt covers the change for every four planned batches, up to half
 the backend's concurrency while each keeps `2 * MIN_WORK_CALLS`; they share `X` evenly and one
 framing token. With more than one, `work.cross_scope` gives each its share of the changed files
-and it receives only the focused pairs touching that share: it searches for defects spanning its
-share and any other captured source. When `X` is below `2 * MIN_WORK_CALLS`, either backend allows
+and it receives only the focused pairs touching that share: it searches for spanning defects that
+involve at least one file of its share. When `X` is below `2 * MIN_WORK_CALLS`, either backend allows
 fewer than two concurrent invocations, or the opt-in System 1 cross-gate requires all local work
 first, one `cross_assignment` instead runs after local discovery and inherits the undecided targets.
 `cross_assignment` runs over the original captured source and full catalog, searching for defects
