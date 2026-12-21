@@ -1051,20 +1051,20 @@ async def _assert_post_setup_guards(sched: Schedule, rev: Review, fc: FakeClock,
 async def _assert_pre_and_entered_stops(sched: Schedule, rev: Review, cfg: OneShotConfig, mp: pytest.MonkeyPatch) -> list[str]:  # noqa: E501
     g = [("a.py",), ("b.py",), ("c.py",), ("d.py",)]
     a_wait, a_os_pre, a_m_cancel, a_err_pre = rev.plan("discovery", g)
-    parent, sched._gate = _led(name="committed:local"), cap.CapacityGate(1)  # noqa: SLF001
+    parent, sched._gate = _led(limit=40, name="committed:local"), cap.CapacityGate(1)  # noqa: SLF001
     async with anyio.create_task_group() as c_tg:
         c_tg.start_soon(lambda: _hold_wait(sched._gate, sched.backends["discovery"], lambda: _slot(sched, a_wait, parent), c_tg.cancel_scope.cancel))  # noqa: E501,SLF001
-    ce, re, bf = asyncio.CancelledError, RuntimeError, ReasonCode.BACKEND_FAILURE
+    ce, re, mo = asyncio.CancelledError, RuntimeError, ReasonCode.MISSING_OUTPUT
     await _run_faults(mp, [
         (rev, "check", lambda: _raise(ce()), lambda: _os(cfg, rev, a_os_pre, _led()), ce),
-        (rev, "check", lambda: _raise(ce()), lambda: sched._dispatch_multi(a_m_cancel, cap.DispatchSpec(_led(), {})), ce),  # noqa: E501,SLF001
-        (rev, "check", lambda: _raise(re("pre-err")), lambda: sched._dispatch_multi(a_err_pre, cap.DispatchSpec(_led(), {})), None)])  # noqa: E501,SLF001
+        (rev, "check", lambda: _raise(ce()), lambda: sched._dispatch_multi(a_m_cancel, cap.DispatchSpec(parent, {})), ce),  # noqa: E501,SLF001
+        (rev, "check", lambda: _raise(re("pre-err")), lambda: sched._dispatch_multi(a_err_pre, cap.DispatchSpec(parent, {})), None)])  # noqa: E501,SLF001
     a_err_in, a_os_err, a_os_cancel, a_route = rev.plan("discovery", g)
     await _run_faults(mp, [
-        (agent, "run_agent", lambda *_a, budget, **_kw: _raise(re("ag")) if budget.stop(bf) else None, lambda: sched._dispatch_multi(a_err_in, cap.DispatchSpec(_led(), {})), None),  # noqa: E501,SLF001
-        (sched, "_first_message", lambda *_a, **_kw: _raise(re("prompt-err")), lambda: _slot(sched, a_os_err), None),
-        (sched, "_first_message", lambda *_a, **_kw: _raise(ce()), lambda: _slot(sched, a_os_cancel), ce),
-        (sched.system1, "route", lambda *_a, **_kw: _raise(re("route-boom")), lambda: _slot(sched, a_route, supply=False), re)])  # noqa: E501
+        (agent, "run_agent", lambda *_a, budget, **_kw: _raise(re("ag")) if budget.stop(mo) else None, lambda: sched._dispatch_multi(a_err_in, cap.DispatchSpec(parent, {})), None),  # noqa: E501,SLF001
+        (sched, "_first_message", lambda *_a, **_kw: _raise(re("prompt-err")), lambda: _slot(sched, a_os_err, parent), None),  # noqa: E501
+        (sched, "_first_message", lambda *_a, **_kw: _raise(ce()), lambda: _slot(sched, a_os_cancel, parent), ce),
+        (sched.system1, "route", lambda *_a, **_kw: _raise(re("route-boom")), lambda: _slot(sched, a_route, parent, supply=False), re)])  # noqa: E501
     assert parent.stopped is None
     return [a_wait, a_os_pre, a_m_cancel, a_err_pre, a_err_in, a_os_err, a_os_cancel]
 
@@ -1093,6 +1093,6 @@ async def test_post_setup_refusals_and_pre_agent_stop(tmp_path: Path, fake_clock
         assert (sched._one_shot.get() is not None, out.escalate, b_open.stopped, out_hard.escalate, out_hard.stop and out_hard.stop.code) == (True, True, None, False, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)  # noqa: E501,SLF001
         extra_ids = await _assert_pre_and_entered_stops(sched, review, cfg, monkeypatch)
         recs, o = {e.attempt_id: e for e in review.log if isinstance(e, crm.AttemptRecord)}, "one_shot"
-        hw, it, bf = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.INTERRUPTION, ReasonCode.BACKEND_FAILURE
+        hw, it, bf, mo = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.INTERRUPTION, ReasonCode.BACKEND_FAILURE, ReasonCode.MISSING_OUTPUT  # noqa: E501
         assert ([a.get("daydream.stop.code") for n, a in traces if n == "daydream.stop"], len(traces)) == ([*["host_wall_budget_exhaustion"] * 6, *["interruption"] * 3, "backend_failure", "backend_failure", "interruption"], 12)  # noqa: E501
-        assert [None if (s := recs[x].stop) is None else (s.code, recs[x].route) for x in (*guard_ids, sched._escalated_to[a_esc], *extra_ids)] == [(hw, None), (hw, None), (hw, o), (hw, o), (hw, None), (it, None), (it, o), (it, None), (bf, None), (bf, None), (bf, o), (it, o)]  # noqa: E501,SLF001
+        assert [None if (s := recs[x].stop) is None else (s.code, recs[x].route) for x in (*guard_ids, sched._escalated_to[a_esc], *extra_ids)] == [(hw, None), (hw, None), (hw, o), (hw, o), (hw, None), (it, None), (it, o), (it, None), (bf, None), (mo, None), (bf, o), (it, o)]  # noqa: E501,SLF001
