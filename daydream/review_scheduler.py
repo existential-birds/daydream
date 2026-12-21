@@ -334,31 +334,32 @@ class Schedule:
         return not supply or len(attempt.claims if attempt.kind == "challenge" else attempt.targets) > 16
 
     async def _try_one_shot(self, attempt: Attempt, dispatch: DispatchSpec) -> bool:
-        cfg, review = self.plan.prepared.one_shot, self.review
-        if cfg is None or self._is_incremental(attempt, supply=dispatch.supply):
+        if ((cfg := self.plan.prepared.one_shot) is None or not self._one_shot.allow_attempt(kind := attempt.kind)
+                or self._is_incremental(attempt, supply=dispatch.supply)):
             return False
         token = self._round_tokens.get(aid := attempt.attempt_id) or secrets.token_hex(16)
-        if (msg := await prepare_one_shot_attempt(
-                cfg, review, attempt, self.diff_by_file, supply=dispatch.supply, cached_blocks=self._cached_blocks,
-                budget_preview=dispatch.preview_calls(), compose=lambda p, s: self._first_message(
-                    attempt, token, supply=dispatch.supply, incremental=False, preinlined=p, supplied=s))) is None:
+        if ((msg := await prepare_one_shot_attempt(cfg, self.review, attempt, self.diff_by_file,
+                supply=dispatch.supply, cached_blocks=self._cached_blocks, budget_preview=dispatch.preview_calls(),
+                compose=lambda p, s: self._first_message(attempt, token, supply=dispatch.supply,
+                    incremental=False, preinlined=p, supplied=s))) is None or not self._one_shot.allow_attempt(kind)):
             return False
         self._round_tokens.pop(aid, None)
-        budget = dispatch.budget or dispatch.parent.carve(f"committed:{attempt.kind}", limit=dispatch.allocation)
+        budget = dispatch.budget or dispatch.parent.carve(f"committed:{kind}", limit=dispatch.allocation)
         self._announce(attempt, "one_shot", budget, supply=dispatch.supply, assignment_id=dispatch.assignment_id)
-        outcome = await oneshot.run_one_shot_attempt(cfg, review, attempt, instructions=msg[0], prompt=msg[1],
+        outcome = await oneshot.run_one_shot_attempt(cfg, self.review, attempt, instructions=msg[0], prompt=msg[1],
             budget=budget, reserves=dispatch.reserves, env=self.plan.system1_env, backend=self._one_shot.get(),
             recorded_system_prompt=self.plan.guidance.recorded_for(attempt.repository_rules), keep_ownership=True)
-        oneshot.record_one_shot_settings(self.settings, cfg, outcome, attempt.kind)
+        if self._one_shot.record_attempt(self.settings, cfg, outcome, kind):
+            cap.emit_schedule_event(get_current_recorder(), kind, "one_shot_circuit_open", {"kind": kind})
         cont_budget: BudgetLedger | None = None
         try:
-            if (fallback_id := oneshot.plan_one_shot_fallback(review, attempt, outcome)) is not None:
-                self._escalated_to[attempt.attempt_id], self._round_tokens[fallback_id] = fallback_id, token
-                self._followed.add(attempt.attempt_id)
-                cont_budget = budget.transfer(f"committed:{attempt.kind}")
+            if (fallback_id := oneshot.plan_one_shot_fallback(self.review, attempt, outcome)) is not None:
+                self._escalated_to[aid], self._round_tokens[fallback_id] = fallback_id, token
+                self._followed.add(aid)
+                cont_budget = budget.transfer(f"committed:{kind}")
                 await self._dispatch_multi(fallback_id, replace(dispatch, allocation=None, budget=cont_budget))
         finally:
-            review.close(attempt.attempt_id)
+            self.review.close(aid)
             if cont_budget is not None:
                 cont_budget.release()
             budget.release()

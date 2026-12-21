@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -46,7 +47,7 @@ if TYPE_CHECKING:
     from daydream.review_stage_inputs import StageInputs
 
 __all__ = [
-    "OneShotOutcome", "PreparedAcceleration", "ReviewAcceleration", "build_context_resolver",
+    "OneShotOutcome", "OneShotPool", "PreparedAcceleration", "ReviewAcceleration", "build_context_resolver",
     "claims_all_preinlined", "create_one_shot_backend", "is_one_shot_eligible", "plan_one_shot_fallback",
     "preinlined_for_attempt", "prepare_review_acceleration", "prompt_within_limit", "record_one_shot_settings",
     "run_one_shot_attempt", "validate_acceleration", "validate_one_shot_config",
@@ -411,12 +412,29 @@ def record_one_shot_settings(
 
 
 class OneShotPool:
-    """Lazily owns one shared ``OneShotHttpBackend`` across a review and closes it cleanly on teardown."""
+    """Lazily owns one shared ``OneShotHttpBackend`` and per-kind timeout breaker across a review."""
 
     def __init__(self, config: OneShotConfig | None, review: Review, env: Mapping[str, str] | None = None) -> None:
         self._config, self._review, self._env = config, review, env
         self._backend: OneShotHttpBackend | None = None
         self._closed = False
+        self._windows, self._open_circuits = dict[str, deque[bool]](), set[str]()
+
+    def allow_attempt(self, kind: str) -> bool:
+        return not self._closed and kind not in self._open_circuits
+
+    def record_outcome(self, kind: str, outcome: OneShotOutcome) -> bool:
+        if kind in self._open_circuits:
+            return False
+        window = self._windows.setdefault(kind, deque(maxlen=6))
+        window.append(outcome.escalate and outcome.reason == "timeout")
+        if tripped := sum(window) >= 3:
+            self._open_circuits.add(kind)
+        return tripped
+
+    def record_attempt(self, settings: Settings, config: OneShotConfig, outcome: OneShotOutcome, kind: str) -> bool:
+        record_one_shot_settings(settings, config, outcome, kind)
+        return self.record_outcome(kind, outcome)
 
     def get(self) -> OneShotHttpBackend | None:
         if self._closed or self._config is None:

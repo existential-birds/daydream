@@ -1561,15 +1561,29 @@ async def test_one_shot_pool_shares_lazily_and_closes_cleanly(tmp_path: Path) ->
     empty = OneShotPool(None, review)
     assert empty.get() is None
     await empty.aclose()
+    assert empty.allow_attempt("discovery") is False
 
     cfg = _config(httpx.MockTransport(lambda _req: _chat_response({"targets": [], "claims": []})))
-    pool = OneShotPool(cfg, review)
+    pool, sibling = OneShotPool(cfg, review), OneShotPool(cfg, review)
     first = pool.get()
     assert first is not None
     assert pool.get() is first
+    ok = OneShotOutcome(settled=True, escalate=False, reason=None, stop=None)
+    to = OneShotOutcome(settled=False, escalate=True, reason="timeout", stop=None)
+    wall = OneShotOutcome(settled=False, escalate=False, reason="host_wall_budget_exhaustion",
+                          stop=StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="committed"))
+    wall_to = OneShotOutcome(settled=False, escalate=False, reason="timeout",
+                             stop=StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="committed"))
+    for out in ([to, to, wall_to] + [ok] * 4 + [to] + [wall] * 3 + [wall_to] * 2 + [to, ok, to, ok]):
+        assert pool.record_outcome("discovery", out) is False
+        assert pool.allow_attempt("discovery") is True
+    assert pool.record_outcome("discovery", to) is True
+    assert (pool.allow_attempt("discovery"), pool.record_outcome("discovery", to)) == (False, False)
+    assert (pool.allow_attempt("challenge"), sibling.allow_attempt("discovery")) == (True, True)
     await pool.aclose()
-    assert pool.get() is None
+    assert (pool.get(), pool.allow_attempt("challenge")) == (None, False)
     await pool.aclose()
+    await sibling.aclose()
 
 
 async def _run_backend(

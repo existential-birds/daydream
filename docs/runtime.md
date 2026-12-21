@@ -644,7 +644,13 @@ only when it is a non-incremental single-batch `discovery` (`config.discovery=Tr
 at most `<= 16` and `max_discovery_targets` targets, diff bytes within `max_discovery_bytes`
 [default 32 KiB], and no current or pre-rename (`diff_old_paths`) `path_is_hard_denied` file) or a
 non-incremental `challenge` (`config.challenge=True`, `1..16` assigned claims, all pre-inlined with
-no `omitted_claims` marker). Turn 1 sends a strict `json_schema` completion with zero tools and
+no `omitted_claims` marker), and that `kind`'s per-review timeout circuit breaker in `OneShotPool`
+is closed. `OneShotPool` tracks an isolated 6-outcome sliding `deque[bool]` per `kind` (`discovery` vs.
+`challenge`) and trips permanently for that `kind` in the review when `>= 3` outcomes in the
+window are per-call timeout escalations (`outcome.escalate and outcome.reason == "timeout"`,
+explicitly excluding `deadline_expired` hard stops where `escalate=False`), emitting one
+`one_shot_circuit_open` schedule event and bypassing `OneShotHttpBackend` (zero further HTTP calls)
+while leaving the other `kind` and concurrent reviews unaffected. Turn 1 sends a strict `json_schema` completion with zero tools and
 `ONE_SHOT_SEARCH_GUIDANCE`, streaming up to `ONE_SHOT_MAX_RESPONSE_BYTES` (512 KiB) and recording
 `daydream.run.v6` evidence (`RequestEvent`, per-turn `UsageEvent`, `ToolStartEvent`/`ToolResultEvent`,
 `DiagnosticEvent`, `TurnEndEvent`, `ResultEvent`). When Turn 1 returns `need_more_context` with
