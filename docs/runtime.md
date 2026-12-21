@@ -773,14 +773,14 @@ shared remaining `I - X` local balance with `MIN_WORK_CALLS = 2` reserved per or
 assignment (`work_round` records `shared_calls`, `minimum_per_assignment` and
 `allocations: []`; pooled `work_dispatch` events and sealed `AttemptRecord`s record
 `allocation: null`, with `assignment_id` carrying the original attempt ID including inline
-one-shot continuations) and run until 3/8 of the window,
-cross-assignment until 1/2 and challenge for the rest; otherwise discovery receives `I`
-and runs until 1/2. A follow-up round whose remaining local calls cannot fit
+one-shot continuations); otherwise discovery receives `I`. Every phase inherits the
+single productive review deadline (`finish - FINALIZATION_S`, attributing wall stops to
+root `committed`). A follow-up round whose remaining local calls cannot fit
 `2 * len(groups)` is refused as a whole, preserving incomplete coverage. Work the deadline cuts short closes with
 `host_wall_budget_exhaustion` and keeps what it admitted. Earlier work cannot spend later
 reserves; unspent capacity carries forward. `settings.limits` records `tool_calls`,
 `investigation_s`, `finalization_s`, `scale`, `effective_tool_calls` (`T'`),
-`effective_investigation_s` (`W`) and the protected challenge reserves. For example, 134
+`effective_investigation_s` (`W`), `protected_finalization_s`, and `protected_challenge_tool_calls`. For example, 134
 batches under the default profile (120 calls, 2,400 s, wall 4,500 s) in the highest tier
 have scale 34: 4,080 tool calls, 134 pooled local attempts sharing 1,530 calls (2 protected
 per assignment), 510 for cross-assignment, 2,040 for challenge and a 40,380 s window.

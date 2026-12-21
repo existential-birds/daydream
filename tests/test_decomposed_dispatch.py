@@ -12,6 +12,7 @@ from daydream import review_stage_inputs
 from daydream.committed_review import run_committed_review
 from daydream.committed_review_model import HunkTarget
 from daydream.diff_parser import HUNK_HEADER
+from daydream.review_budget import ReasonCode
 from daydream.review_capacity import MIN_WORK_CALLS, ScheduleBudgets, follow_up_groups
 from daydream.review_stage_inputs import BATCH_MAX_BYTES, TARGET_MAX_BYTES, StageInputs, plan_targets
 from daydream.review_system1 import ReviewPrefetchHints
@@ -59,6 +60,9 @@ async def test_b2_to_b4_decomposes_concurrently_while_b1_keeps_single_batch_fast
     assert ScheduleBudgets.carve(started=0.0, deadline=120.0, tool_calls=20, batch_count=4).decompose
     tight = ScheduleBudgets.carve(started=0.0, deadline=120.0, tool_calls=18, batch_count=4)
     assert not tight.decompose
+    assert tight.local is tight.investigation
+    assert (tight.local.deadline, tight.local.deadline_owner is tight.ledger) == (120.0, True)
+    assert set(tight.local_reserves) == {"challenge_tool_calls", "finalization_s"}
     assert tight.investigation.limit is not None
     assert tight.investigation.limit - tight.cross_calls < MIN_WORK_CALLS * 4
 
@@ -408,7 +412,7 @@ def test_batches_keep_coupled_component_targets_together(tmp_path: Path, monkeyp
 
 
 async def test_large_added_file_decomposes_within_batch_cap_and_local_phase_share(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock,
 ) -> None:
     repo = tmp_path / "large_added"
     base = dict.fromkeys(_LARGE_PROD, "VALUE = 0\n")
@@ -430,9 +434,15 @@ async def test_large_added_file_decomposes_within_batch_cap_and_local_phase_shar
         with anyio.fail_after(5.0):
             await entered_test.wait()
             await entered_prod.wait()
+        fake_clock.monotonic_value = max(fake_clock.monotonic_value, 100.0 + 360.0 * 0.45)
         return value
 
-    reviewer = Reviewer(claimed=lambda _: False, hooks={"discovery": concurrent_discovery})
+    def cross_past_half(_binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
+        fake_clock.monotonic_value = max(fake_clock.monotonic_value, 100.0 + 360.0 * 0.75)
+        return value
+
+    reviewer = Reviewer(claimed=lambda _: False,
+                        hooks={"discovery": concurrent_discovery, "cross_assignment": cross_past_half})
     install(monkeypatch, reviewer)
     profile = _profile_with_pipeline(reviewer_investigation_budget_s=120, reviewer_tool_call_budget=120)
     value = sealed_of(await run_committed_review(request_for(repo, profile=profile)))
@@ -444,6 +454,17 @@ async def test_large_added_file_decomposes_within_batch_cap_and_local_phase_shar
             len(discovery), entered_test.is_set(), entered_prod.is_set()) == (
                 True, "complete", len(batches), True, True)
     assert budgets.decompose
-    assert budgets.local.deadline == 100.0 + limits["effective_investigation_s"] * 3 / 8
+    expected_d = 100.0 + limits["effective_investigation_s"]
+    assert (budgets.local.deadline, budgets.investigation.deadline, budgets.challenge.deadline,
+            budgets.local.deadline_owner is budgets.ledger, budgets.investigation.deadline_owner is budgets.ledger,
+            budgets.challenge.deadline_owner is budgets.ledger) == (
+                expected_d, expected_d, expected_d, True, True, True)
+    assert set(budgets.cross_reserves) == {"challenge_tool_calls", "finalization_s"}
+    assert set(budgets.local_reserves) == {"cross_assignment_tool_calls", "challenge_tool_calls", "finalization_s"}
+    assert "protected_challenge_s" not in limits
+    fake_clock.monotonic_value = expected_d
+    wall_stop = budgets.local.stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)
+    assert (wall_stop.bound, wall_stop.limit, wall_stop.spent) == (
+        "committed", round(limits["effective_investigation_s"], 3), round(limits["effective_investigation_s"], 3))
     assert all(set(attempt["targets"]) <= test_targets or not (set(attempt["targets"]) & test_targets)
                for attempt in discovery)

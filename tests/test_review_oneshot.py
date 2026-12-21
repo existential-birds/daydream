@@ -407,7 +407,7 @@ async def test_discovery_one_shot_direct_admission_records_evidence_and_provenan
         outcome = await run_one_shot_attempt(
             cfg, review, review.attempts[attempt_id], instructions=instructions,
             prompt="tok-frame-1 Review api.py and caller.py", budget=_budget(),
-            reserves={"challenge_s": 30.0}, recorded_system_prompt=operator.recorded,
+            reserves={"finalization_s": 120.0}, recorded_system_prompt=operator.recorded,
         )
 
     assert outcome == OneShotOutcome(settled=True, escalate=False, reason=None, stop=None)

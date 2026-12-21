@@ -497,8 +497,10 @@ async def test_the_host_ledger_refuses_work_past_its_deadline_and_credits_backof
             ["discovery", "challenge", "confidence", "risk"], [], "complete", True, None)
         return
     assert reviewer.kinds() == ["discovery"]
-    assert [(s["kind"], s["stop"]["code"]) for s in value["host_stops"]] == [
-        ("challenge", "host_wall_budget_exhaustion")]
+    assert [(s["kind"], s["stop"]["code"], s["stop"]["bound"], s["stop"]["limit"])
+            for s in value["host_stops"]] == [
+        ("challenge", "host_wall_budget_exhaustion", "committed",
+         round(value["settings"]["limits"]["effective_investigation_s"], 3))]
     terminal = value["terminal_result"]
     assert (terminal["analysis_state"], terminal["pipeline_state"], terminal["phases"]["challenge"]["reason_codes"]
             ) == ("incomplete", "failed", ["host_wall_budget_exhaustion"])

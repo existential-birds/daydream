@@ -187,13 +187,13 @@ class BudgetLedger:
     released or transferred. ``start_floor`` refuses a dispatch whose remaining calls cannot fit minimum work.
     """
 
-    def __init__(self, owner: str, *, deadline: float | None = None, limit: int | None = None,
-                 wall_s: float | None = None, start_floor: int = 0, parent: BudgetLedger | None = None) -> None:
+    def __init__(self, owner: str, *, deadline: float | None = None, limit: int | None = None,  # noqa: PLR0913
+                 wall_s: float | None = None, start_floor: int = 0, parent: BudgetLedger | None = None,
+                 started: float | None = None) -> None:
         self.wait_credit: WaitCredit = WaitCredit() if parent is None else parent.wait_credit
         self.owner, self.deadline, self.limit, self.wall_s = owner, deadline, limit, wall_s
-        self.start_floor, self.parent = start_floor, parent
+        self.start_floor, self.parent, self.started = start_floor, parent, started
         self.charged = self.attempts = 0
-        self.started: float | None = None
         self.stopped: StopRecord | None = None
         self.deadline_owner = self.limit_owner = self
         self.transferred_to: BudgetLedger | None = None
@@ -242,7 +242,7 @@ class BudgetLedger:
                     for ledger in self._chain() if ledger.limit is not None), default=None)
     def _child(self, owner: str, *, limit: int | None, limit_owner: BudgetLedger | None,
                deadline: float | None = None, start_floor: int | None = None) -> BudgetLedger:
-        own_deadline = deadline is not None and (self.deadline is None or deadline <= self.deadline)
+        own_deadline = deadline is not None and (self.deadline is None or deadline < self.deadline)
         child = BudgetLedger(owner, deadline=deadline if own_deadline else self.deadline, limit=limit, parent=self,
                              start_floor=self.start_floor if start_floor is None else start_floor)
         child.started = clock.monotonic()
@@ -259,7 +259,7 @@ class BudgetLedger:
         with self.reserve.lock:
             now = clock.monotonic()
             self.started = now if self.started is None else self.started
-            if self.wall_s is not None and (self.deadline is None or now + self.wall_s <= self.deadline):
+            if self.wall_s is not None and (self.deadline is None or now + self.wall_s < self.deadline):
                 self.deadline, self.deadline_owner = now + self.wall_s, self
             self.wall_s = None
             return self
@@ -400,7 +400,7 @@ class BudgetLedger:
                 bound, now = self.deadline_owner, clock.monotonic()
                 started = now if bound.started is None else bound.started
                 limit = None if bound.deadline is None else round(max(0.0, bound.deadline - started), 3)
-                return bound.owner, limit, round(now - started, 3)
+                return bound.owner, limit, round(max(0.0, now - started), 3)
             capped = [(max(0, ledger.limit - ledger.charged - (ledger.reserve.subtree - self.reserve.own)), ledger)
                       for ledger in self._chain() if ledger.limit is not None]
             if code is not ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION or not capped:
