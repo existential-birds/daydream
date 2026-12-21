@@ -21,9 +21,11 @@ Reuse fitting owners, validators and fixtures; consolidate duplicate logic and
 remove superseded code as part of implementation. Add an abstraction only when it
 simplifies callers or enforces a distinct contract.
 
-Before committing or requesting review, check the
-[issue and pull request sizing policy](CONTRIBUTING.md#issue-and-pull-request-sizing)
-and inspect the full base-to-head PR diff, including tests, docs and support
+Before committing or requesting review, consult the
+[issue and pull request sizing guidance](CONTRIBUTING.md#issue-and-pull-request-sizing)
+(PR line counts are soft guidelines, not rigid caps; prefer one cohesive,
+complete slice over artificial splits) and inspect the full base-to-head PR diff,
+including tests, docs and support
 files. Remove redundant plumbing, repeated setup and duplicated prose while
 preserving independent behavior and failure-path proof.
 Keep each documented rule in one authoritative home and link to it elsewhere.
@@ -43,6 +45,19 @@ or silence a review comment—is a pileup: remove the root cause instead. Check
 each constraint once, where it is actually observed, give each fact one owner,
 and prove each contract with a minimal test that fails when the root-cause fix
 is reverted rather than layering redundant or masked test scaffolding.
+
+### Enforceable contracts only
+
+Every contract and invariant—including cross-service boundaries, rolling-deploy
+compatibility, and concurrency or lock ordering—must be mechanically enforced
+by types, database constraints, shared versioned schemas, static/CI guards, or
+deterministic tests. Never rely on comments, docstrings, ADRs, or prose docs as
+the sole enforcement mechanism for a contract or invariant: where module
+docstrings or reference docs (such as the subsystem references below) summarize
+architecture for orientation, live code, schemas, guards, and tests remain
+authoritative and must enforce the rule directly. Do not write comments solely
+to guard an invariant or restate code, and do not author new ADRs or amend
+existing ADRs unless explicitly requested by the user.
 
 ## Validation
 

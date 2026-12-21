@@ -74,20 +74,20 @@ by hand (dispatch the workflow on `main` to retry failures).
 Keep every implementable GitHub issue and pull request scoped to **one cohesive
 concern** so review completes cleanly in 1–2 rounds:
 
-- **Pull requests.** Target `<= 400` net insertions; treat **`600` insertions**
-  (excluding generated lockfiles and recorded fixtures) as a hard ceiling. Check
-  `git diff --stat origin/main...HEAD` (or
-  `git diff --stat "$(git merge-base origin/main HEAD)"` before committing): if
-  a branch exceeds the ceiling or bundles unrelated subsystems, split it into
-  sequential or parallel sub-PRs (`Part of #<issue>`, final slice
-  `Closes #<issue>`) before pushing.
-- **GitHub issues.** Every implementable issue (`ready-for-agent` / task) must
-  scope to one PR-sized slice (one subsystem or defect class, expected `<= 600`
-  insertions). Multi-subsystem work or anything expected to exceed `600`
-  insertions must be filed as a parent tracking issue with linked child
-  sub-issues (one per PR, recording `Part of #<parent>` and `Blocked by: #<n>`).
-  When starting an existing oversized issue, decompose it into sub-PRs (or
-  sub-issues) before implementing rather than shipping a monolith.
+- **Pull requests.** Aim for `<= 400` net insertions and treat **`~600`
+  insertions** (excluding generated lockfiles and recorded fixtures) as a **soft
+  guideline, not a rigid cap**. Check `git diff --stat origin/main...HEAD` (or
+  `git diff --stat "$(git merge-base origin/main HEAD)"` before committing): do
+  not force artificial splits that break cohesion or leave half-wired behavior
+  just to hit a line count, but split a branch into sequential or parallel
+  sub-PRs (`Part of #<issue>`, final slice `Closes #<issue>`) when it mixes
+  unrelated subsystems or cleanly decomposes into standalone slices.
+- **GitHub issues.** Aim to scope each implementable issue (`ready-for-agent` /
+  task) to one cohesive PR-sized slice (roughly `~600` insertions as a soft
+  guideline, not a rigid cap). Multi-subsystem work or large features that
+  naturally span independent slices should be filed as a parent tracking issue
+  with linked child sub-issues (one per PR, recording `Part of #<parent>` and
+  `Blocked by: #<n>`).
 - **Review-loop stop-loss.** If a PR still has `Daydream Code Review` findings
   after **3 rounds**, stop patching in place and split or redesign the change
   instead of grinding incremental commits (follow
