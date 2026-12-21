@@ -1,14 +1,9 @@
 # Agent guidance
 
-AGENTS.md owns repository guidance for coding agents. Keep cross-cutting rules
-here and subsystem detail in the linked documents; update the relevant owner when
-its contract changes. Prefer links to executable configuration over copied inventories.
-
-Before contribution work, read [CONTRIBUTING.md](CONTRIBUTING.md), which owns the
-shared `prepare-implement` → goal prompt → execution workflow, validation,
-SemVer/changelog policy, and PR template/checklist requirements. Read
-[Makefile](Makefile) and [pyproject.toml](pyproject.toml) for current commands,
-settings, and exemptions; use [README.md](README.md) for the product surface.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow,
+validation, SemVer/changelog, and PR/merge gates; read [Makefile](Makefile) and
+[pyproject.toml](pyproject.toml) for current targets/settings, and
+[README.md](README.md) for the product surface.
 
 ## Never bypass Git hooks
 
@@ -35,19 +30,29 @@ Keep each documented rule in one authoritative home and link to it elsewhere.
 Simplicity is part of completion. PR descriptions should explain final behavior
 and validation, with routine cleanup and implementation history left out of the summary.
 
+### Fix causes, not consequences of earlier fixes
+
+Root-cause fixes are mandatory; patches, workarounds, and defensive hacks are
+never acceptable. When a failure, edge case, or review finding traces back to a
+guard, limit, budget, retry, lock, wrapper, or check that an earlier change
+added, ask first whether that mechanism still needs to exist and delete or
+simplify it before adding anything else. A new mechanism whose only purpose is
+to protect, predict, or work around another one—or a speculative cross-module
+wrapper, precedence layer, or extra helper invented to satisfy a file line cap
+or silence a review comment—is a pileup: remove the root cause instead. Check
+each constraint once, where it is actually observed, give each fact one owner,
+and prove each contract with a minimal test that fails when the root-cause fix
+is reverted rather than layering redundant or masked test scaffolding.
+
 ## Validation
 
 ```bash
 make check      # lockcheck + install + static + test + coverage-report (the gate)
-                # static runs lint, deadcode, typecheck, complexity, import-lint, arch-lint, package-check, actionlint, check-naming, test-scripts in parallel
 ```
 
-The pre-push hook checks signatures and runs this gate. Follow
-[CONTRIBUTING.md's setup and focused checks](CONTRIBUTING.md#everyday-commands-and-the-required-gate).
-Local `make check` is necessary but not sufficient for merge: before merging,
-every check on the latest PR HEAD must be green, including `Daydream Code Review`,
-and review findings and threads must be settled — follow
-[CONTRIBUTING.md's merge gate](CONTRIBUTING.md#merge-gate).
+The pre-push hook checks signatures and runs this gate
+([setup and focused checks](CONTRIBUTING.md#everyday-commands-and-the-required-gate));
+merging also requires the full [merge gate](CONTRIBUTING.md#merge-gate).
 Follow [the coverage ratchet](docs/coverage.md) without lowering it.
 Every static ratchet is at zero debt (no Ruff per-file ignores, complexipy snapshot,
 import-linter `ignore_imports`, explicit `Any` in `daydream/`, or architecture-baseline
@@ -91,13 +96,11 @@ or older testing requirements.
 
 ## Architecture
 
-Daydream reviews diffs, applies authorized fixes, validates them, and records agent
-interactions as local OpenTelemetry evidence. Captured records feed the bitemporal corpus
-pipeline in the `daydream-research` workspace package; benchmarks export Harbor-compatible ATIF from that evidence. One reviewer, the committed-review program, reviews the whole change; a review
-that ends with findings is the default, fixing is
-[selected explicitly](docs/runtime.md#validation-and-repair), and review/comment modes stop
-before fixes. Improve is the `daydream-improve` plugin package; it requires Claude for
-every model phase because it needs the snapshot-root tool boundary.
+One committed-review program reviews the whole change (fixing is
+[selected explicitly](docs/runtime.md#validation-and-repair)), recording local
+OpenTelemetry evidence for `daydream-research` and Harbor ATIF export.
+`daydream-improve` requires Claude for every model phase because it needs the
+snapshot-root tool boundary.
 
 ```text
 cli.py / commands/ → RunSpec → runner.run(spec, hooks) → deep/orchestrator.run_review
@@ -216,9 +219,6 @@ and the relevant contracts below.
   invent missing tool calls or invocation-wide coverage warnings.
 
 ## Read before changing a subsystem
-
-Read the relevant row before editing its implementation or contracts. Keep detailed
-rules in these owners rather than expanding this file with defaults and inventories.
 
 | Change | Required reference |
 |--------|--------------------|
