@@ -1270,14 +1270,14 @@ execution deadline is fixed outside the review. Retries stay bounded by the
 attempt count, the absolute deadline and the outage circuit. A rate limit is the provider
 answering, not an outage: its retries only back off, neither counted by the circuit nor
 refused by it. A failure after possible
-host acceptance still permits no retry. A Pi, Claude, Codex or Antigravity turn that completes with nothing
-accepted (`UnsubmittedTurn`, classified as `FailureClass.MISSING_OUTPUT` with category
-`MISSING_OUTPUT` rather than stream truncation) is retried under this rule with zero
-backoff (no `retry_backoff` wait) only as the invocation's first retry unless
-`HostToolBinding(..., retry_unsubmitted=False)` disables that retry, while the outage
-circuit records it as a completed turn, never as a failure
-([Pi](#pi-host-tool-lifetime-and-limits), [Claude](#claude-host-tools),
-[Codex](#codex-host-tools) and [Antigravity host tools](#antigravity-host-tools)).
+host acceptance still permits no retry. A host-tool turn ([Pi](#pi-host-tool-lifetime-and-limits),
+[Claude](#claude-host-tools), [Codex](#codex-host-tools) or [Antigravity](#antigravity-host-tools))
+that completes with nothing accepted and no host failure (`UnsubmittedTurn`, classified as
+`FailureClass.MISSING_OUTPUT` with category `MISSING_OUTPUT` rather than stream truncation)
+is retried under this rule with zero backoff (no `retry_backoff` wait) only as the invocation's
+first retry unless `HostToolBinding(..., retry_unsubmitted=False)` disables that retry; the
+outage circuit records it as a completed turn, never as a failure, and an invocation that still
+ends unsubmitted keeps `missing_output` unless a budget or deadline limit stops it first.
 Apart from that rejected submission, paths that do not retry are never refunded,
 including a committed challenge re-dispatch. Committed
 batches admitted before a provider failure stay installed while that attempt's starts
@@ -1372,12 +1372,9 @@ recaptures changed bytes under earlier judgments. Unknown callback failures are
 indeterminate, even when raised as `ValueError`; never infer safe replay from a
 native error flag or missing receipt.
 
-Ordinary transient preacceptance retries follow the [renewal rule](#budget-ledger). A Pi turn
-that settles and exits zero with nothing accepted and no host failure is classified as
-`MISSING_OUTPUT`, not a stream truncation: as on [Codex](#codex-host-tools), it gets one
-zero-backoff fresh conversation as the invocation's first retry (when `retry_unsubmitted=True`),
-and `missing_output` if it ends unsubmitted without another retry. A
-stream that ends before it settles is still a retryable truncation. Attempt
+Ordinary transient preacceptance retries and a Pi turn that settles and exits zero with
+nothing accepted and no host failure (`UnsubmittedTurn`) follow the [renewal rule](#budget-ledger);
+a stream that ends before it settles is still a retryable truncation. Attempt
 closure revokes its endpoint before cleanup; only an unaccepted, nonfatal binding
 with completed cleanup may open another attempt. Explicit capability closure is
 permanent. A retired endpoint cannot revoke or mutate a later attempt. The
@@ -1477,10 +1474,7 @@ under the same platform bound as Codex's; the first message reaches the CLI on s
   sibling call admitted before acceptance is refused without failing the assignment.
 - Settlement: a successful result after acceptance settles; a native error keeps the
   admission and usage and is not retried. A successful result with nothing accepted and
-  no host fatal is classified as `MISSING_OUTPUT` (not a stream truncation), recovered as on
-  [Codex](#codex-host-tools): one zero-backoff fresh conversation as the invocation's first
-  retry under the [renewal rule](#budget-ledger) (when `retry_unsubmitted=True`), and
-  `missing_output` if it ends unsubmitted without another retry. A host fatal interrupts the conversation,
+  no host fatal follows the unsubmitted-turn [renewal rule](#budget-ledger). A host fatal interrupts the conversation,
   which is not an instant stop. Every exit, including cancellation, closes the attempt
   before its own client disconnects; consumer closure also interrupts and drains that
   client first. Disconnecting closes the SDK bridge within its 5 s grace, and a retired
@@ -1566,14 +1560,7 @@ refused before any process or server starts, and the disposable read-only checko
   failure keeps the admission and is not retried; Codex reports usage only with a
   completed turn. Authority closes before the process is torn down, and the server is
   released after it. A turn that completes and exits zero with no accepted submission
-  is classified as `MISSING_OUTPUT` (not a stream truncation). As the invocation's first retry
-  (when `retry_unsubmitted=True`) it gets one zero-backoff fresh attempt
-  under the [renewal rule](#budget-ledger): admitted target decisions stay installed and
-  the attempt's starts are refunded, and the retry is told what the attempt admitted. It is
-  not retried after an earlier retryable provider failure. It is the provider answering, so
-  the outage circuit records a completed turn, not a failure. An assignment that ends unsubmitted
-  keeps the reason `missing_output` unless a budget or deadline limit stops it first;
-  that limit's reason is then sealed.
+  follows the unsubmitted-turn [renewal rule](#budget-ledger).
 - Not offered: resuming a native conversation with host tools or a capacity preflight.
 
 On each [supported build](extensions.md#invocation-scoped-host-tools), a real provider
@@ -1635,8 +1622,8 @@ environment becomes the child's `HOME`.
   Codex-owned ones are.
 - Settlement: the result is the host-accepted submission. It settles only after a
   terminal `result` with `status: "SUCCESS"`, stdout EOF, an observed zero exit and
-  cleanup; a completed turn with nothing accepted or failed is the same `MISSING_OUTPUT`
-  outcome as on Codex. A `denied_actions` entry for an MCP call before acceptance
+  cleanup; a completed turn with nothing accepted or failed follows the unsubmitted-turn
+  [renewal rule](#budget-ledger). A `denied_actions` entry for an MCP call before acceptance
   fails the turn.
 - Results and usage: without host tools, `--json-schema` supplies the structured result
   through `agy`'s `finish` tool, which the agent's `tools:` list names only for such a
