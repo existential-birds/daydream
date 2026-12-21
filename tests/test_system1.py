@@ -1329,8 +1329,8 @@ async def test_committed_review_system1_decomposed_risk_order_fast_tier_and_cros
     cross, other = sorted(_dispatches(reviewer, "cross_assignment"),
                           key=lambda d: not d["advisory_hints"]["coupled_batch_pairs"])
     assert (cross["backend_model"], routes[cross["attempt_id"]], other["advisory_hints"]["coupled_batch_pairs"],
-            sorted(cross["cross_scope"] + other["cross_scope"])) == (
-        "pi-full-tier", "discovery", [], sorted(t for d in discovery for t in d["targets"]))
+            sorted(cross["cross_scope"] + other["cross_scope"]), cross["system"] == other["system"]) == (
+        "pi-full-tier", "discovery", [], sorted(t for d in discovery for t in d["targets"]), True)
     gate = sealed["settings"]["system1_cross_assignment"]
     assert (gate["action"], gate["cross_batch_edges"] >= 1, bool(cross["advisory_hints"]["coupled_batch_pairs"]),
             "Focused cross-batch pair excerpt (untrusted repository bytes):" in cross["prompt"]) == (

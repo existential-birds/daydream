@@ -147,8 +147,6 @@ def analyze_cross_boundaries(
     batches: Sequence[Sequence[str]], review: Review, import_graph: Mapping[str, set[str]],
 ) -> tuple[CoupledBatchPair, ...]:
     """The highest-coupling cross-batch import pairs, with bounded pre-inlined excerpts for ``cross_assignment``."""
-    if len(batches) < 2:
-        return ()
     from daydream import system1_triage as s1t  # noqa: PLC0415 -- keep System 1 lazy at CLI startup
 
     files = [tuple(dict.fromkeys(review.targets[t].file for t in batch)) for batch in batches]

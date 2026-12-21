@@ -164,7 +164,7 @@ async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch 
     if hints is not None:
         context["advisory_hints"] = hints
     if cross_scope:
-        context["cross_scope"] = list(cross_scope[:256])
+        context["cross_scope"] = list(cross_scope)
     claims = [c for c in review.pending() if attempt.claims.get(c.uid) == c.revision]
     assignment: JsonValue = {
         "kind": kind, "run_id": review.run_id, "analyzed_revision": review.subject.model_dump(),

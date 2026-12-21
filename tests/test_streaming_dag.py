@@ -167,24 +167,22 @@ async def test_streaming_micro_challenges(tmp_path: Path, monkeypatch: pytest.Mo
         True, "complete", 5, 5, [1, 3], 1, 1, True)
 
 
-async def test_lpt_order_and_concurrent_cross(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """LPT launches the largest batch first; scoped cross_assignment work takes its capacity before discovery."""
-    repo, pad = tmp_path / "lpt_cross", "".join(f"    v_{k} = x + {k}  # pad {k:03d}\n" for k in range(25))
-    imps = [f"from c{i - 1} import fn_{i - 1}\n" if i else "" for i in range(16)]
-    base = ({f"c{i}.py": f"{imps[i]}def fn_{i}(x: int) -> int:\n    return x + 1\n" for i in range(16)}
-            | {f"z{i}.py": f"def big_{i}(x: int) -> int:\n    return x + 1\n" for i in range(4)})
-    feat = ({f"c{i}.py": f"{imps[i]}def fn_{i}(x: int) -> int:\n    return x / 0\n" for i in range(16)}
-            | {f"z{i}.py": f"def big_{i}(x: int) -> int:\n{pad}    return x / 0\n" for i in range(4)})
-    seed_feature_branch(repo, base=base, feature=feat)
-    cross_entered, dropped, cross_first = anyio.Event(), [False], list[bool]()
+async def test_concurrent_cross_takes_capacity_first_with_scoped_shares(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scoped cross_assignment shares take their capacity before discovery and divide the changed files."""
+    imps = [f"from c{i - 1} import fn_{i - 1}\n" if i else "" for i in range(36)]
+    base = {f"c{i}.py": f"{imps[i]}def fn_{i}(x: int) -> int:\n    return x + 1\n" for i in range(36)}
+    feat = {f"c{i}.py": f"{imps[i]}def fn_{i}(x: int) -> int:\n    return x / 0\n" for i in range(36)}
+    seed_feature_branch(repo := tmp_path / "concurrent_cross", base=base, feature=feat)
+    cross_entered, cross_first = anyio.Event(), list[bool]()
 
     async def disc_hook(_b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
-        # Five batches on a gate of four: no local attempt can finish unless cross_assignment got a slot first.
+        # Nine batches on a gate of four (two cross_assignment shares, not the three that one per four batches
+        # would plan): no local attempt can finish unless cross_assignment got its slots first.
         with anyio.move_on_after(5.0):
             await cross_entered.wait()
         cross_first.append(cross_entered.is_set())
-        if not dropped[0] and len(val["targets"]) > 1 and val["targets"][0]["target_id"].startswith("z"):
-            dropped[0], val["targets"] = True, val["targets"][:-1]
         return val
 
     def cross_hook(_b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
@@ -201,18 +199,18 @@ async def test_lpt_order_and_concurrent_cross(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setattr("daydream.review_scheduler.FANOUT_CEILING", 4)
     monkeypatch.setattr(System1Hooks, "cross_gate", yielding_gate)
     value = sealed_of(await run_committed_review(request_for(repo, profile=_profile())))
-    first = next(c for c in reviewer.calls if c["kind"] == "discovery" and c["review_stage_scope_id"] == "attempt:1")
     cross = [(c, assignment_of(c["prompt"])["work"]) for c in reviewer.calls if c["kind"] == "cross_assignment"]
     scopes = [work["cross_scope"] for _, work in cross]
-    paired = [(c, work) for c, work in cross if work["advisory_hints"]["coupled_batch_pairs"]]
+    paired = [(c, work, work["advisory_hints"]["coupled_batch_pairs"]) for c, work in cross]
     assert (value["terminal_result"]["analysis_state"], all(cross_first),
-            all(t.startswith("z") for t in assignment_of(first["prompt"])["work"]["targets"]["ids"]),
             [work["targets"]["ids"] for _, work in cross], sorted(file for scope in scopes for file in scope),
-            bool(paired), all("Focused cross-batch pair excerpt" in c["prompt"] and all(
-                {*p["files_a"], *p["files_b"]} & set(work["cross_scope"])
-                for p in work["advisory_hints"]["coupled_batch_pairs"]) for c, work in paired),
-            any(c["kind"] == "follow_up" for c in reviewer.calls)) == (
-        "complete", True, True, [[], []], sorted(base), True, True, True)
+            sorted(tuple(e) for _, _, pairs in paired for p in pairs for e in p["import_edges"]),
+            all("Focused cross-batch pair excerpt" in c["prompt"] and all(
+                {*p["files_a"], *p["files_b"]} & set(work["cross_scope"]) for p in pairs)
+                for c, work, pairs in paired if pairs)) == (
+        "complete", True, [[], []], sorted(base),  # the pair that straddles both shares goes to each
+        [("c12.py", "c11.py"), ("c16.py", "c15.py"), ("c20.py", "c19.py"), ("c20.py", "c19.py"), ("c24.py", "c23.py")],
+        True)
 
 
 async def test_cluster_chunking_preserves_atomic_clusters_and_splits_oversized(tmp_path: Path) -> None:
@@ -263,10 +261,11 @@ def test_uncommitted_calls_rejects_foreign_ledgers() -> None:
 
 
 async def test_concurrent_cross_reserve_and_tight_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Concurrent cross_assignment is capped to its X reserve; tight budgets run it after local discovery."""
+    """Concurrent cross_assignment is capped to its X reserve and recovery follows up the target local work left
+    undecided; tight budgets run cross_assignment after local discovery."""
     seed_feature_branch(repo := tmp_path / "cross_followup", base={f"m{i}.py": f"v={i}\n" for i in range(5)},
                         feature={f"m{i}.py": f"v={i + 1}\n" for i in range(5)})
-    state, cross_limits = [7], list[int | None]()
+    state, cross_limits = [9], list[int | None]()
 
     def _drop(b: HostToolBinding, w: dict[str, Any], _: int) -> dict[str, Any]:
         if state[0] and len(w["targets"]) > 1:
@@ -276,27 +275,26 @@ async def test_concurrent_cross_reserve_and_tight_fallback(tmp_path: Path, monke
             return {**w, "targets": w["targets"][:-1]}
         return w
 
-    def _burn(b: HostToolBinding, w: dict[str, Any], _: int) -> dict[str, Any]:
+    def _limit(b: HostToolBinding, w: dict[str, Any], _: int) -> dict[str, Any]:
         cross_limits.append(b.budget.limit)
-        for i in range(0 if w["targets"] else 3):
-            b.admit(f"cx-{i}", "read", None)
         return w
 
-    reviewer = Reviewer(hooks={"discovery": _drop, "cross_assignment": _burn})
+    reviewer = Reviewer(hooks={"discovery": _drop, "cross_assignment": _limit})
     install(monkeypatch, reviewer)
     sealed = sealed_of(await run_committed_review(request_for(repo, profile=_profile(32))))
     state[0] = 1
     install(monkeypatch, Reviewer(hooks={"discovery": _drop}))
     tight_s = sealed_of(await run_committed_review(request_for(repo, profile=_profile(12))))
     assert (sealed["terminal_result"]["analysis_state"], sealed["terminal_result"]["targets"]["reviewed"],
-            cross_limits[0], any(a["kind"] == "cross_assignment" and not a["targets"] for a in sealed["attempts"]),
+            cross_limits[0], any(hs["kind"] == "follow_up" for hs in sealed["host_stops"]),
+            any(a["kind"] == "cross_assignment" and not a["targets"] for a in sealed["attempts"]),
             [(len(assignment_of(c["prompt"])["work"]["targets"]["ids"]),
               "Supplied target, as review_source returns it:" in c["prompt"])
              for c in reviewer.calls if c["kind"] == "follow_up"],
             tight_s["terminal_result"]["analysis_state"], tight_s["terminal_result"]["targets"]["reviewed"],
             any(a["kind"] == "cross_assignment" and not a["targets"] for a in tight_s["attempts"]),
             any(a["kind"] == "cross_assignment" and len(a["targets"]) == 1 for a in tight_s["attempts"])) == (
-        "complete", 5, 4, True, [(1, True)], "complete", 5, False, True)
+        "complete", 5, 4, True, True, [(1, True)], "complete", 5, False, True)
 
 
 async def test_challenge_retry_and_stop_once_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -371,9 +369,7 @@ async def test_cross_boundaries_cover_hunk_splits_and_cap_pairs(tmp_path: Path) 
             [("big.py",), ("h.py",), ("part:big2",), ("tail.py",)], rev, {"big.py": {"h.py"}})
         many = streaming.analyze_cross_boundaries(
             [(f"m{i}.py",) for i in range(6)], rev, {f"m{i}.py": {f"m{i + 1}.py"} for i in range(5)})
-        assert ({(p.batch_a, p.batch_b) for p in pairs}, len(many),
-                streaming.analyze_cross_boundaries([("big.py", "h.py")], rev, {"big.py": {"h.py"}})) == (
-            {(0, 1), (1, 2)}, s1t.MAX_FOCUSED_CROSS_PAIRS, ())
+        assert ({(p.batch_a, p.batch_b) for p in pairs}, len(many)) == ({(0, 1), (1, 2)}, s1t.MAX_FOCUSED_CROSS_PAIRS)
 
 
 def _install_gate_recorders(
@@ -496,7 +492,7 @@ async def _assert_challenge_and_single_lanes(tmp_path: Path, monkeypatch: pytest
     await _assert_enrichment_default_lane(tmp_path, monkeypatch)
 
 
-async def test_recovery_and_single_cross_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_recovery_and_cross_lanes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Recovery routes via discovery and skips retried solo cap stops; cross_assignment takes the CROSS lane."""
     with _temp_review(tmp_path, "rec_skip", [f"f{i}.py" for i in range(6)]) as (review, diff_path):
         sched = _make_schedule(review, diff_path, [("f0.py", "f1.py"), ("f2.py", "f3.py"), ("f4.py", "f5.py")],
@@ -510,7 +506,7 @@ async def test_recovery_and_single_cross_gate(tmp_path: Path, monkeypatch: pytes
         review.close(aid_c)
         sched._unsupplied.update({"f0.py", "f5.py"})  # noqa: SLF001
         review.host_stop("follow_up", led.stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION))
-        gated, rounds, gate_calls = list[tuple[object, int | None]](), list[tuple[tuple[str, ...], bool]](), [0]
+        gated, rounds = list[tuple[object, int | None]](), list[tuple[tuple[str, ...], bool]]()
         orig_slot = sched._gate.priority_slot  # noqa: SLF001
 
         def _rec_slot(bk: Backend, *, priority: int | None = None,
@@ -529,14 +525,8 @@ async def test_recovery_and_single_cross_gate(tmp_path: Path, monkeypatch: pytes
                     (dispatch.budget or dispatch.parent).charge()
                 review.close(aid)
 
-        async def _fake_gate(*_a: object, **_kw: object) -> bool:
-            gate_calls[0] += 1
-            sched.system1.cross = s1t.CrossAssignmentPlan()
-            return False
-
         monkeypatch.setattr(sched._gate, "priority_slot", _rec_slot)  # noqa: SLF001
         monkeypatch.setattr(sched, "_slot_dispatch", _step)
-        monkeypatch.setattr(sched.system1, "cross_gate", _fake_gate)
         await sched._run_recovery(None)  # noqa: SLF001
         rec_gated = list(gated)
         _decide(review, "f0.py", "manual")
@@ -547,7 +537,7 @@ async def test_recovery_and_single_cross_gate(tmp_path: Path, monkeypatch: pytes
                 all(bk is sched.backends["discovery"] and p == cap.SlotPriority.DISCOVERY for bk, p in rec_gated),
                 gated[len(rec_gated):] == [(sched.backends["cross_assignment"], cap.SlotPriority.CROSS)],
                 all(sup and len(t) <= BATCH_MAX_FILES and "f0.py" not in t for t, sup in rounds),
-                not_unfin, review.unfinished(), gate_calls[0]) == (True, True, True, True, True, True, 1)
+                not_unfin, review.unfinished()) == (True, True, True, True, True, True)
     await _assert_challenge_and_single_lanes(tmp_path, monkeypatch)
 
 

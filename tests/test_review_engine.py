@@ -621,7 +621,9 @@ async def test_unrecovered_cross_assignment_attempt_makes_review_unfinished(tmp_
     rev.finish(xa_bad, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION), settled=False, allocation=10)
     async with _attempt(rev, "cross_assignment") as binding:
         _submit(binding, {"targets": [], "claims": []})
-    assert rev.unfinished() is True
+    phase = _seal_terminal(rev, decomposed=True).phases["cross_assignment"]
+    assert (rev.unfinished(), phase.status, phase.reason_codes) == (
+        True, "incomplete", [ReasonCode.HOST_WALL_BUDGET_EXHAUSTION])
 
 
 def _lookup(nav: Navigator, **selector: str | None) -> dict[str, Any]:
