@@ -32,7 +32,7 @@ from daydream.review_precompiled import (
     validate_precompiled_blocks,
 )
 from daydream.review_prior import PriorReviewDecisions, validate_prior_decisions, verify_prior_decisions
-from daydream.review_telemetry import bounded_escalation_reason, pre_agent_stop
+from daydream.review_telemetry import bounded_escalation_reason, pre_agent_stop, pre_agent_stop_if, stop_if_exhausted
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -292,7 +292,7 @@ def _is_wall_timeout(exc: BaseException) -> bool:
         getattr(exc, "reason_code", None) == ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)
 
 
-async def _check_one_shot_inputs(review: Review, binding: HostToolBinding) -> None:
+async def _check_one_shot_inputs(review: Review, binding: HostToolBinding, budget: BudgetLedger) -> StopRecord | None:
     from daydream.prompt_budget import SanctionedInputUnavailable  # noqa: PLC0415
 
     try:
@@ -300,6 +300,7 @@ async def _check_one_shot_inputs(review: Review, binding: HostToolBinding) -> No
     except SanctionedInputUnavailable as exc:
         raise binding.fail(HostToolFatal(
             "Captured review input is unavailable", code="input_unavailable", preacceptance=True)) from exc
+    return stop_if_exhausted(budget)
 
 
 async def _run_one_shot_phase(
@@ -350,21 +351,20 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
     stage = f"committed-{attempt.kind.replace('_', '-')}-oneshot"
     stop: StopRecord | None = None
     try:
-        await _check_one_shot_inputs(review, binding)
-        stop = await _run_one_shot_phase(phase, stage, budget, binding, lambda: agent.run_agent(
-            active_backend, review.root, prompt, phase=phase, output_schema=schema, read_only=True,
-            persist_session=False, budget=budget, review_system_instructions=instructions,
-            review_stage_scope_id=attempt.attempt_id, host_tools=binding,
-            recorded_system_prompt=recorded_system_prompt))
+        if (stop := await _check_one_shot_inputs(review, binding, budget)) is None:
+            stop = await _run_one_shot_phase(phase, stage, budget, binding, lambda: agent.run_agent(
+                active_backend, review.root, prompt, phase=phase, output_schema=schema, read_only=True,
+                persist_session=False, budget=budget, review_system_instructions=instructions,
+                review_stage_scope_id=attempt.attempt_id, host_tools=binding,
+                recorded_system_prompt=recorded_system_prompt))
     except asyncio.CancelledError as exc:
         stop = pre_agent_stop(budget, exc)
         review.close(attempt.attempt_id)
         review.finish(attempt.attempt_id, stop, settled=False, allocation=budget.limit, route="one_shot")
         raise
     except Exception as exc:  # noqa: BLE001 -- record stops only when fail-closed or post-phase
-        if (budget.stopped is not None or reason_for_exception(exc) in _HARD_STOP_CODES
-                or _is_hard_fatal(binding.fatal_error)):
-            stop = pre_agent_stop(budget, exc)
+        stop = pre_agent_stop_if(
+            budget, exc, hard=reason_for_exception(exc) in _HARD_STOP_CODES or _is_hard_fatal(binding.fatal_error))
     finally:
         escalation_reason = active_backend.take_escalation_reason(binding)
         if owned:

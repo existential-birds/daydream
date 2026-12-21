@@ -56,6 +56,23 @@ def bounded_escalation_reason(reason: str | None) -> str:
     return reason if reason is not None and reason in _ESCALATION_REASON_SET else "other"
 
 
+def stop_if_exhausted(budget: BudgetLedger) -> StopRecord | None:
+    """Record and emit ``daydream.stop`` once when an unstopped *budget* is wall- or tool-exhausted."""
+    if budget.stopped is not None:
+        return budget.stopped
+    if (code := budget.refusal_code(avail=budget.remaining_tool_calls, start_floor=budget.start_floor)) is None:
+        return None
+    record_stop(stop := budget.stop(code))
+    return stop
+
+
+def pre_agent_stop_if(budget: BudgetLedger, exc: BaseException, *, hard: bool) -> StopRecord | None:
+    """Return any recorded/exhausted stop on *budget*, or record *exc* when *hard* is True."""
+    if (stop := stop_if_exhausted(budget)) is not None:
+        return stop
+    return pre_agent_stop(budget, exc) if hard else None
+
+
 def pre_agent_stop(budget: BudgetLedger, exc: BaseException) -> StopRecord:
     """Record a stop for *exc* on *budget* and emit ``daydream.stop`` when *budget* had no stop yet."""
     if (stop := budget.stopped) is not None:

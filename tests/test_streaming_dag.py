@@ -1076,7 +1076,7 @@ async def test_post_setup_refusals_and_pre_agent_stop(tmp_path: Path, fake_clock
         traces: list[tuple[str, dict[str, object]]] = []
         monkeypatch.setattr(obs_spans, "record_active_event", lambda n, a: traces.append((n, dict(a))))
         orig_run, orig_fb, orig_open = agent.run_agent, oneshot.plan_one_shot_fallback, review.open
-        (a_esc,), b_esc, b_open = review.plan("discovery", [("d.py",)]), _led(20.0, 6), _led(30.0, 4, "committed:discovery")  # noqa: E501
+        (a_esc,), b_esc = review.plan("discovery", [("d.py",)]), _led(20.0, 6)
         def _fb_expire(*a: Any) -> str | None:  # noqa: ANN401
             fake_clock.advance(40.0)
             return orig_fb(*a)
@@ -1086,13 +1086,16 @@ async def test_post_setup_refusals_and_pre_agent_stop(tmp_path: Path, fake_clock
             mp.setattr(agent, "run_agent", lambda *a, **kw: _raise(AssertionError("unexpected")) if b_esc.expired() else orig_run(*a, **kw))  # noqa: E501
             await _slot(sched, a_esc, b_esc)
         guard_ids = await _assert_post_setup_guards(sched, review, fake_clock, monkeypatch)
-        a_failopen, a_hard_os = review.plan("discovery", [("a.py",), ("c.py",)])
-        out, out_hard = await _run_faults(monkeypatch, [
+        b_open = _led(30.0, 4, "committed:discovery")
+        a_failopen, a_hard_os, a_exp_err, a_exp_ret = review.plan("discovery", [("a.py",), ("b.py",), ("c.py",), ("d.py",)])  # noqa: E501
+        out, out_hard, out_exp, out_ret = await _run_faults(monkeypatch, [
             (review, "check", lambda: _raise(RuntimeError("transient")), lambda: _os(cfg, review, a_failopen, b_open), None),  # noqa: E501
-            (review, "check", lambda: _raise(BudgetExhausted()), lambda: _os(cfg, review, a_hard_os, _led(30.0, 4, "committed:discovery")), None)])  # noqa: E501
-        assert (sched._one_shot.get() is not None, out.escalate, b_open.stopped, out_hard.escalate, out_hard.stop and out_hard.stop.code) == (True, True, None, False, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)  # noqa: E501,SLF001
+            (review, "check", lambda: _raise(BudgetExhausted()), lambda: _os(cfg, review, a_hard_os, _led(30.0, 4, "committed:discovery")), None),  # noqa: E501
+            (review, "check", lambda: _raise(RuntimeError("transient")), lambda: _os(cfg, review, a_exp_err, _led(-1.0, 4, "committed:discovery")), None),  # noqa: E501
+            (review, "check", lambda: fake_clock.advance(40.0), lambda: _os(cfg, review, a_exp_ret, _led(10.0, 4, "committed:discovery")), None)])  # noqa: E501
+        hw, it, bf, mo = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.INTERRUPTION, ReasonCode.BACKEND_FAILURE, ReasonCode.MISSING_OUTPUT  # noqa: E501
+        assert (sched._one_shot.get() is not None, out.escalate, b_open.stopped, out_hard.escalate, out_hard.stop and out_hard.stop.code, out_exp.escalate, out_exp.stop and out_exp.stop.code, out_ret.escalate, out_ret.stop and out_ret.stop.code) == (True, True, None, False, hw, False, hw, False, hw)  # noqa: E501,SLF001
         extra_ids = await _assert_pre_and_entered_stops(sched, review, cfg, monkeypatch)
         recs, o = {e.attempt_id: e for e in review.log if isinstance(e, crm.AttemptRecord)}, "one_shot"
-        hw, it, bf, mo = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.INTERRUPTION, ReasonCode.BACKEND_FAILURE, ReasonCode.MISSING_OUTPUT  # noqa: E501
-        assert ([a.get("daydream.stop.code") for n, a in traces if n == "daydream.stop"], len(traces)) == ([*["host_wall_budget_exhaustion"] * 6, *["interruption"] * 3, "backend_failure", "backend_failure", "interruption"], 12)  # noqa: E501
+        assert ([a.get("daydream.stop.code") for n, a in traces if n == "daydream.stop"], len(traces)) == ([*["host_wall_budget_exhaustion"] * 8, *["interruption"] * 3, "backend_failure", "backend_failure", "interruption"], 14)  # noqa: E501
         assert [None if (s := recs[x].stop) is None else (s.code, recs[x].route) for x in (*guard_ids, sched._escalated_to[a_esc], *extra_ids)] == [(hw, None), (hw, None), (hw, o), (hw, o), (hw, None), (it, None), (it, o), (it, None), (bf, None), (mo, None), (bf, o), (it, o)]  # noqa: E501,SLF001
