@@ -50,8 +50,8 @@ if TYPE_CHECKING:
     from daydream.host_tools import HostToolBinding
     from daydream.prompt_budget import PreparedSanctionedInputs
 
-__all__ = ["AgentOutcome", "Completed", "InvalidStructuredOutput", "Stopped", "console", "is_environmental_failure",
-           "run_agent", "stop_of"]
+__all__ = ["AgentOutcome", "Completed", "InvalidStructuredOutput", "Stopped", "composed_prompt_bytes",
+           "console", "is_environmental_failure", "run_agent", "stop_of"]
 _logger = logging.getLogger(__name__)
 _SEARCH_PHASES = frozenset({DaydreamPhase.REVIEW, DaydreamPhase.DEEP, DaydreamPhase.VERIFY, DaydreamPhase.CHALLENGE})
 
@@ -110,17 +110,32 @@ def _append_guidance(instructions: str, guidance: str) -> str:
     return f"{instructions}\n\n{guidance}"
 
 
-def _dispatch_snapshot(budget: BudgetLedger, instructions: str) -> str | None:
-    if (remaining := budget.remaining_tool_calls) is None:
+def _dispatch_snapshot(remaining_calls: int | None, *, pooled: bool, instructions: str) -> str | None:
+    if remaining_calls is None:
         return None
     prefix = f"{token} " if (token := host_token(instructions)) else ""
-    if budget.pooled:
-        return (f"{prefix}Reviewer dispatch-time snapshot: current spendable balance: {remaining} tool calls "
+    if pooled:
+        return (f"{prefix}Reviewer dispatch-time snapshot: current spendable balance: {remaining_calls} tool calls "
                 "(shared pool across sibling assignments; future-stage reserves and sibling minimums are "
                 "already excluded; do not subtract them again). Host tool results report live remaining capacity.")
-    return (f"{prefix}Reviewer dispatch-time snapshot: current invocation allocation: {remaining} tool calls. "
+    return (f"{prefix}Reviewer dispatch-time snapshot: current invocation allocation: {remaining_calls} tool calls. "
             "Future-stage reserves are already excluded from this allocation; do not subtract them again. "
             "Host tool results report live remaining capacity.")
+
+
+def _compose_parts(
+    prompt: str, instructions: str | None, *, remaining_calls: int | None, pooled: bool,
+    guidance: str | None, serve_instructions: bool,
+) -> tuple[str, str | None]:
+    if instructions is not None and (snapshot := _dispatch_snapshot(remaining_calls, pooled=pooled,
+                                                                   instructions=instructions)) is not None:
+        prompt += "\n\n" + snapshot
+    if guidance is not None:
+        if instructions is not None and serve_instructions:
+            instructions = _append_guidance(instructions, guidance)
+        else:
+            prompt += "\n\n" + guidance
+    return prompt, instructions
 
 
 def _compose(prompt: str, budget: BudgetLedger, instructions: str | None, guidance: str | None,
@@ -130,14 +145,19 @@ def _compose(prompt: str, budget: BudgetLedger, instructions: str | None, guidan
     if sanctioned_inputs is not None:
         # Callers may already have rendered this suffix; move it after the budget instructions.
         prompt = prompt.removesuffix(sanctioned_inputs.render_prompt("") or "\0")
-    if instructions is not None and (snapshot := _dispatch_snapshot(budget, instructions)) is not None:
-        prompt += "\n\n" + snapshot
-    if guidance is not None:
-        if instructions is not None and serve_instructions:
-            instructions = _append_guidance(instructions, guidance)
-        else:
-            prompt += "\n\n" + guidance
+    prompt, instructions = _compose_parts(
+        prompt, instructions, remaining_calls=budget.remaining_tool_calls, pooled=budget.pooled,
+        guidance=guidance, serve_instructions=serve_instructions)
     return (prompt if sanctioned_inputs is None else sanctioned_inputs.render_prompt(prompt)), instructions
+
+
+def composed_prompt_bytes(prompt: str, instructions: str, *, remaining_calls: int | None, pooled: bool,
+                          guidance: str, serve_instructions: bool = True) -> int:
+    """Exact UTF-8 byte count of ``_compose()`` output before carving a dispatch ledger."""
+    composed_prompt, composed_inst = _compose_parts(
+        prompt, instructions, remaining_calls=remaining_calls, pooled=pooled,
+        guidance=guidance, serve_instructions=serve_instructions)
+    return len((composed_inst or "").encode()) + len(composed_prompt.encode())
 
 
 def _invocation_ledger(backend: Backend, phase: DaydreamPhase, budget: BudgetLedger | None,

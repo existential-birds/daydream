@@ -92,6 +92,15 @@ class DispatchSpec:
     supply: bool = True
     ready: anyio.Event | None = None  # set once the attempt may dispatch from the slot it already holds
 
+    def preview_calls(self) -> tuple[int | None, bool]:
+        """Return ``(remaining_tool_calls, pooled)`` the child dispatch ledger carries without carving."""
+        if self.budget is not None:
+            return self.budget.remaining_tool_calls, self.budget.pooled
+        parent_rem = self.parent.remaining_tool_calls
+        if parent_rem is None or self.allocation is None:
+            return (self.allocation if parent_rem is None else parent_rem), False
+        return min(parent_rem, self.allocation), False
+
 
 @dataclass(frozen=True)
 class ScheduleBudgets:

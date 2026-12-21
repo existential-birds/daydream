@@ -1536,19 +1536,22 @@ async def test_one_shot_catalog_omission_and_prompt_limit(tmp_path: Path) -> Non
     cfg: Settings = {"strategies": {"discovery": "Find bugs.", "challenge": "Judge."}}
     diffs = {t.file: review.inputs.diffs[t.target_id] for t in review.inputs.targets}
     s1, att = System1Hooks(None, {}), review.attempts[disc_id]
-    os_i, os_p = await compose_first_message(review, cfg, s1, att, "t", diffs,
+    os_i, os_p = await compose_first_message(review, cfg, s1, att, "a" * 32, diffs,
                                              supply=True, incremental=False, one_shot=True)
-    mt_i, mt_p = await compose_first_message(review, cfg, s1, att, "t", diffs,
+    mt_i, mt_p = await compose_first_message(review, cfg, s1, att, "a" * 32, diffs,
                                              supply=True, incremental=False, one_shot=False)
 
     def _cap(n: int | None) -> OneShotConfig:
         return OneShotConfig(endpoint_url="https://api.example.com/v1", model=_MODEL, max_prompt_bytes=n)
+    base = len(os_i.encode()) + len(os_p.encode())
     assert ("catalog" in assignment_of(os_p), "assignment.catalog is omitted" in os_i,
             "catalog" in assignment_of(mt_p), "assignment.catalog is omitted" in mt_i,
-            prompt_within_limit(_cap(400), "a" * 100, "é" * 150),
-            prompt_within_limit(_cap(400 + 512), "a" * 100, "é" * 150),
+            prompt_within_limit(_cap(base + 224), os_i, os_p),
+            prompt_within_limit(_cap(base + 225), os_i, os_p),
+            prompt_within_limit(_cap(base + 517), os_i, os_p, remaining_calls=43, pooled=True),
+            prompt_within_limit(_cap(base + 518), os_i, os_p, remaining_calls=43, pooled=True),
             prompt_within_limit(_cap(None), "x" * 100_000, "y" * 100_000)) == (
-        False, True, True, False, False, True, True)
+        False, True, True, False, False, True, False, True, True)
 
 
 async def test_one_shot_pool_shares_lazily_and_closes_cleanly(tmp_path: Path) -> None:

@@ -25,7 +25,6 @@ from daydream.first_message_context import preinlined_claim_blocks
 from daydream.host_tools import HostToolBinding, HostToolFatal
 from daydream.repository_paths import path_is_hard_denied
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
-from daydream.review_dispatch_prompt import collect_supplied_context
 from daydream.review_precompiled import (
     PrecompiledContextBlock,
     VerifiedPrecompiledContext,
@@ -36,7 +35,7 @@ from daydream.review_prior import PriorReviewDecisions, validate_prior_decisions
 from daydream.review_telemetry import bounded_escalation_reason
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+    from collections.abc import Callable, Collection, Mapping, Sequence
     from pathlib import Path
 
     from daydream.backends.openai_compat import ContextNeed, OneShotConfig, OneShotHttpBackend
@@ -49,11 +48,9 @@ if TYPE_CHECKING:
 __all__ = [
     "OneShotOutcome", "PreparedAcceleration", "ReviewAcceleration", "build_context_resolver",
     "claims_all_preinlined", "create_one_shot_backend", "is_one_shot_eligible", "plan_one_shot_fallback",
-    "preinlined_for_attempt", "prepare_one_shot_attempt", "prepare_review_acceleration", "prompt_within_limit",
-    "record_one_shot_settings", "run_one_shot_attempt", "validate_acceleration", "validate_one_shot_config",
+    "preinlined_for_attempt", "prepare_review_acceleration", "prompt_within_limit", "record_one_shot_settings",
+    "run_one_shot_attempt", "validate_acceleration", "validate_one_shot_config",
 ]
-
-_COMPOSE_OVERHEAD_BYTES = 512
 
 _HARD_STOP_CODES = frozenset({
     ReasonCode.INTERRUPTION,
@@ -216,31 +213,16 @@ def is_one_shot_eligible(
     return False
 
 
-def prompt_within_limit(config: OneShotConfig, instructions: str, prompt: str) -> bool:
-    """Whether composed ``instructions + prompt`` UTF-8 bytes plus ``_compose()`` overhead fit ``max_prompt_bytes``."""
-    return (config.max_prompt_bytes is None
-            or len(instructions.encode()) + len(prompt.encode()) + _COMPOSE_OVERHEAD_BYTES <= config.max_prompt_bytes)
+def prompt_within_limit(config: OneShotConfig, instructions: str, prompt: str, *,
+                        remaining_calls: int | None = None, pooled: bool = False) -> bool:
+    """Whether ``agent._compose()`` output fits ``config.max_prompt_bytes``."""
+    if config.max_prompt_bytes is None:
+        return True
+    from daydream.agent import composed_prompt_bytes  # noqa: PLC0415 -- keep agent/httpx lazy until needed
+    from daydream.backends.openai_compat import ONE_SHOT_SEARCH_GUIDANCE  # noqa: PLC0415
 
-
-async def prepare_one_shot_attempt(  # noqa: PLR0913 -- gates one-shot eligibility, size cap, and fallback cache
-    config: OneShotConfig, review: Review, attempt: Attempt, diff_by_file: Mapping[str, str], *, supply: bool,
-    cached_blocks: dict[str, tuple[list[tuple[JsonObject, str]] | None, list[tuple[JsonObject, str]] | None]],
-    compose: Callable[[list[tuple[JsonObject, str]] | None, list[tuple[JsonObject, str]] | None],
-                      Awaitable[tuple[str, str]]],
-) -> tuple[str, str] | None:
-    """Gate one-shot eligibility and composed prompt size, caching pre-computed blocks on fallback."""
-    if not is_one_shot_eligible(config, attempt, review, supply=supply, incremental=False, has_omitted_claims=False):
-        return None
-    preinlined, has_omitted = await preinlined_for_attempt(review, attempt, diff_by_file)
-    supplied = (await collect_supplied_context(review, attempt.targets, diff_by_file)
-                if not has_omitted and attempt.kind == "discovery" else None)
-    if not has_omitted:
-        instructions, prompt = await compose(preinlined, supplied)
-        if prompt_within_limit(config, instructions, prompt):
-            return instructions, prompt
-    if preinlined is not None or supplied is not None:
-        cached_blocks[attempt.attempt_id] = (preinlined, supplied)
-    return None
+    return composed_prompt_bytes(prompt, instructions, remaining_calls=remaining_calls, pooled=pooled,
+                                 guidance=ONE_SHOT_SEARCH_GUIDANCE) <= config.max_prompt_bytes
 
 
 def _hard_stop(stop: StopRecord | None, binding: HostToolBinding, budget: BudgetLedger) -> StopRecord | None:

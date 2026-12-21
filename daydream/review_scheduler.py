@@ -21,7 +21,7 @@ from daydream.evidence.recorder import get_current_recorder
 from daydream.observability.spans import record_stop
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_capacity import MIN_WORK_CALLS, DispatchSpec, Reserves, ReviewChange, ReviewPlan, Window
-from daydream.review_dispatch_prompt import VIRTUAL_WORKSPACE_ROOT, compose_first_message
+from daydream.review_dispatch_prompt import VIRTUAL_WORKSPACE_ROOT, compose_first_message, prepare_one_shot_attempt
 from daydream.review_enrichments import Enrichments
 
 if TYPE_CHECKING:
@@ -338,9 +338,9 @@ class Schedule:
         if cfg is None or self._is_incremental(attempt, supply=dispatch.supply):
             return False
         token = self._round_tokens.get(aid := attempt.attempt_id) or secrets.token_hex(16)
-        if (msg := await oneshot.prepare_one_shot_attempt(
+        if (msg := await prepare_one_shot_attempt(
                 cfg, review, attempt, self.diff_by_file, supply=dispatch.supply, cached_blocks=self._cached_blocks,
-                compose=lambda p, s: self._first_message(
+                budget_preview=dispatch.preview_calls(), compose=lambda p, s: self._first_message(
                     attempt, token, supply=dispatch.supply, incremental=False, preinlined=p, supplied=s))) is None:
             return False
         self._round_tokens.pop(aid, None)

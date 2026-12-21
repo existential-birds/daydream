@@ -16,14 +16,16 @@ from daydream.committed_review_prompts import (
     instruction_json,
 )
 from daydream.first_message_context import historical_context_preview, preinlined_claim_blocks, supplied_target_context
+from daydream.review_oneshot import is_one_shot_eligible, preinlined_for_attempt, prompt_within_limit
 from daydream.review_precompiled import PRECOMPILED_CONTEXT_LABEL, VerifiedPrecompiledContext, render_precompiled_blocks
 from daydream.target_context import CALLER_SCAN_WALL_BUDGET_S
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from pydantic import JsonValue
 
+    from daydream.backends.openai_compat import OneShotConfig
     from daydream.host_tool_state import JsonObject
     from daydream.review_admission import Attempt
     from daydream.review_engine import Review
@@ -193,3 +195,26 @@ async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch 
     for label, meta, body in blocks:
         prompt += f"\n{token} {label}\n{token} {instruction_json(meta)}\n{body}"
     return instructions, prompt
+
+
+async def prepare_one_shot_attempt(  # noqa: PLR0913 -- gates one-shot eligibility, size cap, and fallback cache
+    config: OneShotConfig, review: Review, attempt: Attempt, diff_by_file: Mapping[str, str], *, supply: bool,
+    cached_blocks: dict[str, tuple[list[tuple[JsonObject, str]] | None, list[tuple[JsonObject, str]] | None]],
+    compose: Callable[[list[tuple[JsonObject, str]] | None, list[tuple[JsonObject, str]] | None],
+                      Awaitable[tuple[str, str]]],
+    budget_preview: tuple[int | None, bool] = (None, False),
+) -> tuple[str, str] | None:
+    """Gate one-shot eligibility and composed prompt size, caching pre-computed blocks on fallback."""
+    if not is_one_shot_eligible(config, attempt, review, supply=supply, incremental=False, has_omitted_claims=False):
+        return None
+    preinlined, has_omitted = await preinlined_for_attempt(review, attempt, diff_by_file)
+    supplied = (await collect_supplied_context(review, attempt.targets, diff_by_file)
+                if not has_omitted and attempt.kind == "discovery" else None)
+    if not has_omitted:
+        instructions, prompt = await compose(preinlined, supplied)
+        if prompt_within_limit(config, instructions, prompt,
+                               remaining_calls=budget_preview[0], pooled=budget_preview[1]):
+            return instructions, prompt
+    if preinlined is not None or supplied is not None:
+        cached_blocks[attempt.attempt_id] = (preinlined, supplied)
+    return None
