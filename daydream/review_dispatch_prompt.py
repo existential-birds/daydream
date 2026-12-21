@@ -31,7 +31,6 @@ if TYPE_CHECKING:
     from daydream.system1_triage import CoupledBatchPair
 
 VIRTUAL_WORKSPACE_ROOT = "/workspace"
-type CachedAttemptBlocks = tuple[list[tuple[JsonObject, str]] | None, list[tuple[JsonObject, str]] | None]
 
 _ASSIGNMENT_PROFILE_KEYS = (
     "profile_name", "profile_digest", "profile_source", "permissions", "limits",

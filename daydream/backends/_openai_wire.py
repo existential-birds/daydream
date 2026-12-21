@@ -135,8 +135,12 @@ class OneShotRuleChallengeSubmission(RuleChallengeSubmission):
     need_more_context: ContextNeed | None = None
 
 
-type OneShotSubmission = (OneShotDiscoverySubmission | OneShotChallengeSubmission
-                          | OneShotRuleDiscoverySubmission | OneShotRuleChallengeSubmission)
+type OneShotSubmission = (
+    OneShotDiscoverySubmission
+    | OneShotChallengeSubmission
+    | OneShotRuleDiscoverySubmission
+    | OneShotRuleChallengeSubmission
+)
 
 ONE_SHOT_SCHEMAS: dict[Literal["discovery", "challenge"], JsonObject] = {
     "discovery": strict_model_schema(OneShotDiscoverySubmission),
@@ -196,8 +200,7 @@ class OneShotConfig(_OneShotTransport):
             raise ValueError("one-shot timeout_s must be a finite positive number")
         require_positive_int(self.max_discovery_targets, "max_discovery_targets")
         require_positive_int(self.max_discovery_bytes, "max_discovery_bytes")
-        if self.max_prompt_bytes is not None:
-            require_positive_int(self.max_prompt_bytes, "max_prompt_bytes")
+        require_positive_int(1 if self.max_prompt_bytes is None else self.max_prompt_bytes, "max_prompt_bytes")
         require_bool(self.discovery, "discovery")
         require_bool(self.challenge, "challenge")
         if self.api_key is not None and not isinstance(self.api_key, str):
