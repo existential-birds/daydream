@@ -165,9 +165,8 @@ def _unverdicted_pending(review: Review, uid: str, rev: int) -> bool:
             and not any(v.revision == rev for v in claim.verdicts))
 
 
-def retryable_claims(review: Review, prev: Sequence[str], resolve: Callable[[str], str], *,
-                     retried_stops: Collection[tuple[str, int]] = (),
-                     ) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
+def retryable_claims(review: Review, prev: Sequence[str], resolve: Callable[[str], str],
+    *, retried_stops: Collection[tuple[str, int]] = ()) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
     """Return ``(progressed, stopped)`` unverdicted pending claim revisions from *prev* attempts."""
     prog, stopped = set[tuple[str, int]](), set[tuple[str, int]]()
     for aid in prev:
@@ -385,10 +384,13 @@ class PriorityBatch:
         async with self._gate.priority_slot(self._backend, priority=self._priority, pre_reserved=pre_reserved):
             yield
 
+    def skip(self, count: int = 1) -> None:
+        if (release := min(self._unentered, max(0, count))) > 0:
+            self._unentered -= release
+            self._gate._release_waiting(self._priority, release)  # noqa: SLF001 -- owned friend helper
+
     def close(self) -> None:
-        if self._unentered > 0:
-            self._gate._release_waiting(self._priority, self._unentered)  # noqa: SLF001 -- owned friend helper
-            self._unentered = 0
+        self.skip(self._unentered)
 
 
 @dataclass
