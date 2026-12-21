@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import anyio
+import httpx
 import pytest
 
 from daydream import (
@@ -14,21 +16,25 @@ from daydream import (
     clock,
     committed_review_model as crm,
     review_capacity as cap,
+    review_oneshot as oneshot,
     review_streaming as streaming,
     system1_triage as s1t,
 )
 from daydream.backends import BackendExecutionInput, create_backend
+from daydream.backends.openai_compat import OneShotConfig
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review import run_committed_review
 from daydream.host_tool_state import Failed
 from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal
-from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
+from daydream.observability import spans as obs_spans
+from daydream.review_budget import BudgetExhausted, BudgetLedger, ReasonCode, StopRecord
 from daydream.review_scheduler import ReviewChange, ReviewPlan, Schedule, Window
 from daydream.review_stage_inputs import BATCH_MAX_FILES
 from daydream.review_system1_hooks import System1Hooks
 from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import seed_feature_branch
 from tests.harness.review_agent import Reviewer, assignment_of, install
+from tests.harness.trajectory import make_recorder
 from tests.test_committed_review import request_for, sealed_of
 from tests.test_decomposed_dispatch import _seed_batches
 from tests.test_deep_orchestrator import _profile_with_pipeline
@@ -111,7 +117,8 @@ def _temp_review(tmp_path: Path, name: str, names: Sequence[str]) -> Iterator[tu
 
 
 def _make_schedule(review: Review, diff_path: Path, batches: list[tuple[str, ...]], *,
-                   tool_calls: int = 40, cross_backend: Backend | None = None) -> Schedule:
+                   tool_calls: int = 40, cross_backend: Backend | None = None,
+                   one_shot: OneShotConfig | None = None) -> Schedule:
     now, fake = clock.monotonic(), create_backend("claude", model="fake")
     cfg: dict[str, Any] = {"pipeline": {"reviewer_investigation_budget_s": 120,
                                         "reviewer_tool_call_budget": tool_calls},
@@ -119,7 +126,8 @@ def _make_schedule(review: Review, diff_path: Path, batches: list[tuple[str, ...
     return Schedule(
         review, {"discovery": fake, "challenge": fake, "cross_assignment": cross_backend or fake}, cfg,
         ReviewPlan(run_id=review.run_id, subject=review.subject,
-                   change=ReviewChange(diff_path, list(review.files)), started=now),
+                   change=ReviewChange(diff_path, list(review.files)), started=now,
+                   prepared=oneshot.PreparedAcceleration(one_shot=one_shot)),
         System1Hooks(None, {}), Window(started=now, deadline=now + 120.0, tool_calls=tool_calls, batches=batches))
 
 
@@ -613,6 +621,16 @@ async def test_dispatch_cross_expired_ledger_refuses_without_planning(
         assert (over_during, over_already, seq, gate_calls, planned, stops_after_overlap, stops) == (
             False, False, False, 1, [], [],
             [("cross_assignment", ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed:investigation")])
+    with _temp_review(tmp_path, "cross_tool", ["x0.py", "x1.py"]) as (rev_t, diff_t):
+        s_t, g = _make_schedule(rev_t, diff_t, [("x0.py",), ("x1.py",)]), [0]
+        async def _drain(*_a: object, **_kw: object) -> bool:
+            g[0] += 1
+            while s_t._budgets.investigation.remaining_tool_calls:  # noqa: SLF001
+                s_t._budgets.investigation.charge()  # noqa: SLF001
+            return False
+        monkeypatch.setattr(rev_t, "plan", lambda *_a, **_kw: _raise(AssertionError("unexpected plan")))
+        monkeypatch.setattr(s_t.system1, "cross_gate", _drain)
+        assert (await s_t._dispatch_cross([("x0.py",), ("x1.py",)], None, overlap=False), await s_t._dispatch_cross([("x0.py",), ("x1.py",)], None, overlap=False), g[0], [(e.kind, e.stop.code) for e in rev_t.log if isinstance(e, crm.HostStop)]) == (False, False, 1, [("cross_assignment", ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION)] * 2)  # noqa: E501,SLF001
 
 
 async def test_unsupported_cancel_and_solo_capacity_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -910,3 +928,148 @@ async def test_streaming_pump_does_not_stall_when_gate_full_at_admission(tmp_pat
                 review, pump, None, lambda: _admit_while_gate_held(
                     ctx, files, pump, (queued_two, chal_entered_one, chal_one_rel, chal_done), entered_count))
         assert (len(pump.dispatched), len(pump.attempted), gate._active_total) == (3, 3, 0)  # noqa: SLF001
+
+
+def _led(dl: float = 30.0, limit: int = 8, name: str = "committed:discovery") -> BudgetLedger:
+    return BudgetLedger(name, deadline=clock.monotonic() + dl, limit=limit, start_floor=1)
+
+def _raise(exc: BaseException) -> NoReturn:
+    raise exc
+
+def _os(cfg: OneShotConfig, rev: Review, aid: str, led: BudgetLedger) -> Any:  # noqa: ANN401
+    return oneshot.run_one_shot_attempt(cfg, rev, rev.attempts[aid], instructions="i", prompt="p", budget=led, reserves={})  # noqa: E501
+
+async def _slot(sched: Schedule, aid: str, led: BudgetLedger | None = None, **kw: Any) -> None:  # noqa: ANN401
+    await sched._slot_dispatch(sched._gate.priority_slot(sched.backends["discovery"]), aid,  # noqa: SLF001
+                               cap.DispatchSpec(led or _led(), {}, supply=kw.pop("supply", True)), **kw)
+
+async def _hold_wait(gate: cap.CapacityGate, bk: Backend, waiter: Callable[[], Any], on_wait: Callable[[], None]) -> None:  # noqa: E501
+    held, rel = anyio.Event(), anyio.Event()
+    async def _hold() -> None:
+        async with gate.priority_slot(bk):
+            held.set()
+            await rel.wait()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_hold)
+        await held.wait()
+        tg.start_soon(waiter)
+        with anyio.fail_after(3.0):
+            while not gate._waiting:  # noqa: SLF001
+                await anyio.lowlevel.checkpoint()
+        on_wait()
+        rel.set()
+
+async def test_expired_refusals_and_batch_skip_release(tmp_path: Path, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: E501
+    """Refuse expired/spent ledgers pre-slot, via PriorityBatch.skip(), and mid-await without mutating parents."""
+    with _temp_review(tmp_path, "exp_ref", ["a.py", "b.py", "c.py", "d.py"]) as (rev, diff_path):
+        sched = _make_schedule(rev, diff_path, [("a.py",), ("b.py",), ("c.py",)], tool_calls=40)
+        bk, gate = sched.backends["discovery"], cap.CapacityGate(2)
+        sched._gate, entered, release, chal = gate, anyio.Event(), anyio.Event(), anyio.Event()  # noqa: SLF001
+        a_live, a_skip, a_mid, a_pre = rev.plan("discovery", [("a.py",), ("b.py",), ("c.py",), ("d.py",)])
+        async def _hold(aid: str, _d: DispatchSpec) -> None:
+            if aid == a_live:
+                entered.set()
+                await release.wait()
+        async def _chal() -> None:
+            async with gate.priority_slot(bk, priority=cap.SlotPriority.CHALLENGE):
+                chal.set()
+        with monkeypatch.context() as mp, anyio.fail_after(3.0):
+            mp.setattr(sched, "_dispatch_multi", _hold)
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(sched._run_batch, [a_live, a_skip], [cap.DispatchSpec(b1 := _led(20.0, 4), {}, budget=b1, supply=False), cap.DispatchSpec(b2 := _led(-1.0, 4), {}, budget=b2)], "discovery", bk, None)  # noqa: E501,SLF001
+                await entered.wait()
+                tg.start_soon(_chal)
+                await chal.wait()
+                assert not gate._waiting  # noqa: SLF001
+                release.set()
+        with gate.priority_batch(bk, 0, priority=cap.SlotPriority.DISCOVERY) as batch:
+            batch.skip()
+        assert not gate._waiting  # noqa: SLF001
+        for obj, attr in ((bk, "execute"), (sched, "_try_one_shot"), (sched, "_first_message")):
+            monkeypatch.setattr(obj, attr, lambda *_a, n=attr, **_kw: _raise(AssertionError(f"hit {n}")))
+        parent = BudgetLedger("committed:local", deadline=clock.monotonic() + 5.0, limit=10, start_floor=2)
+        gate._ceiling = 1  # noqa: SLF001
+        async with make_recorder(tmp_path / "rec_mid") as rec:
+            await _hold_wait(gate, bk, lambda: _slot(sched, a_mid, parent, recorder=rec), lambda: fake_clock.advance(6.0))  # noqa: E501
+            assert not [e for e in rec.phase_event_summaries() if e["event"] == "phase_end"]
+        await _slot(sched, a_pre, parent)
+        led, (a_tool,) = BudgetLedger("committed:local", deadline=clock.monotonic() + 10.0, limit=5, start_floor=2), rev.plan("discovery", [("d.py",)])  # noqa: E501
+        await sched._slot_dispatch(gate.priority_slot(bk), a_tool, cap.DispatchSpec(led, {}, allocation=1))  # noqa: SLF001
+        recs = {e.attempt_id: e for e in rev.log if isinstance(e, crm.AttemptRecord)}
+        hw, ht = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION
+        assert (parent.stopped, led.stopped, [None if (s := recs[x].stop) is None else (s.code, s.owner) for x in (a_skip, a_mid, a_pre, a_tool)]) == (None, None, [(hw, "committed:discovery")] * 3 + [(ht, "committed:discovery")])  # noqa: E501
+
+async def _run_faults(mp: pytest.MonkeyPatch, cases: Sequence[tuple[object, str, object, Callable[[], Any], type[BaseException] | None]]) -> list[Any]:  # noqa: E501
+    out: list[Any] = []
+    for obj, attr, val, call, exc_t in cases:
+        with mp.context() as m:
+            m.setattr(obj, attr, val)
+            if exc_t is None:
+                out.append(await call())
+            else:
+                with pytest.raises(exc_t):
+                    await call()
+    return out
+
+async def _assert_post_setup_guards(sched: Schedule, rev: Review, fc: FakeClock, mp: pytest.MonkeyPatch) -> list[str]:
+    orig_msg, ids = sched._first_message, rev.plan("discovery", [("a.py",), ("b.py",), ("c.py",), ("d.py",)])  # noqa: SLF001
+    async def _adv(res: Any, *a: Any, **kw: Any) -> Any:  # noqa: ANN401
+        fc.advance(25.0)
+        return await res(*a, **kw) if callable(res) else res
+    with mp.context() as m:
+        for obj, name in ((agent, "run_agent"), (oneshot, "run_one_shot_attempt")):
+            m.setattr(obj, name, lambda *_a, **_kw: _raise(AssertionError("unexpected")))
+        await _run_faults(mp, [
+            (rev, "check", lambda: fc.advance(25.0), lambda: sched._dispatch_multi(ids[0], cap.DispatchSpec(_led(20.0, 6), {})), None),  # noqa: E501,SLF001
+            (sched, "_first_message", lambda *a, **kw: _adv(orig_msg, *a, **kw), lambda: sched._dispatch_multi(ids[1], cap.DispatchSpec(_led(20.0, 6), {})), None),  # noqa: E501,SLF001
+            (sched, "_first_message", lambda *a, **kw: _adv(orig_msg, *a, **kw), lambda: _slot(sched, ids[3], _led(20.0, 6)), None),  # noqa: E501
+            (oneshot, "preinlined_for_attempt", lambda *_a, **_kw: _adv((None, False)), lambda: _slot(sched, ids[2], _led(20.0, 6)), None)])  # noqa: E501
+    return ids
+
+async def _assert_pre_and_entered_stops(sched: Schedule, rev: Review, cfg: OneShotConfig, mp: pytest.MonkeyPatch) -> list[str]:  # noqa: E501
+    g = [("a.py",), ("b.py",), ("c.py",), ("d.py",)]
+    a_wait, a_os_pre, a_m_cancel, a_err_pre = rev.plan("discovery", g)
+    parent, sched._gate = _led(name="committed:local"), cap.CapacityGate(1)  # noqa: SLF001
+    async with anyio.create_task_group() as c_tg:
+        c_tg.start_soon(lambda: _hold_wait(sched._gate, sched.backends["discovery"], lambda: _slot(sched, a_wait, parent), c_tg.cancel_scope.cancel))  # noqa: E501,SLF001
+    ce, re, bf = asyncio.CancelledError, RuntimeError, ReasonCode.BACKEND_FAILURE
+    await _run_faults(mp, [
+        (rev, "check", lambda: _raise(ce()), lambda: _os(cfg, rev, a_os_pre, _led()), ce),
+        (rev, "check", lambda: _raise(ce()), lambda: sched._dispatch_multi(a_m_cancel, cap.DispatchSpec(_led(), {})), ce),  # noqa: E501,SLF001
+        (rev, "check", lambda: _raise(re("pre-err")), lambda: sched._dispatch_multi(a_err_pre, cap.DispatchSpec(_led(), {})), None)])  # noqa: E501,SLF001
+    a_err_in, a_os_err, a_os_cancel, a_route = rev.plan("discovery", g)
+    await _run_faults(mp, [
+        (agent, "run_agent", lambda *_a, budget, **_kw: _raise(re("ag")) if budget.stop(bf) else None, lambda: sched._dispatch_multi(a_err_in, cap.DispatchSpec(_led(), {})), None),  # noqa: E501,SLF001
+        (sched, "_first_message", lambda *_a, **_kw: _raise(re("prompt-err")), lambda: _slot(sched, a_os_err), None),
+        (sched, "_first_message", lambda *_a, **_kw: _raise(ce()), lambda: _slot(sched, a_os_cancel), ce),
+        (sched.system1, "route", lambda *_a, **_kw: _raise(re("route-boom")), lambda: _slot(sched, a_route, supply=False), re)])  # noqa: E501
+    assert parent.stopped is None
+    return [a_wait, a_os_pre, a_m_cancel, a_err_pre, a_err_in, a_os_err, a_os_cancel]
+
+async def test_post_setup_refusals_and_pre_agent_stop(tmp_path: Path, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: E501
+    """Verify post-escalation/post-setup refusals, pre_agent_stop telemetry, fail-open one-shot, and no swallowing."""
+    with _temp_review(tmp_path, "pre_stop", ["a.py", "b.py", "c.py", "d.py"]) as (review, diff_path):
+        cfg = OneShotConfig(endpoint_url="https://api.example.com/v1", model="m", transport=httpx.MockTransport(lambda _r: httpx.Response(500)))  # noqa: E501
+        sched = _make_schedule(review, diff_path, [("a.py",)], tool_calls=20, one_shot=cfg)
+        traces: list[tuple[str, dict[str, object]]] = []
+        monkeypatch.setattr(obs_spans, "record_active_event", lambda n, a: traces.append((n, dict(a))))
+        orig_run, orig_fb = agent.run_agent, oneshot.plan_one_shot_fallback
+        (a_esc,), b_esc, b_open = review.plan("discovery", [("d.py",)]), _led(20.0, 6), _led(30.0, 4, "committed:discovery")  # noqa: E501
+        def _fb_expire(*a: Any) -> str | None:  # noqa: ANN401
+            fake_clock.advance(40.0)
+            return orig_fb(*a)
+        with monkeypatch.context() as mp:
+            mp.setattr(oneshot, "plan_one_shot_fallback", _fb_expire)
+            mp.setattr(agent, "run_agent", lambda *a, **kw: _raise(AssertionError("unexpected")) if b_esc.expired() else orig_run(*a, **kw))  # noqa: E501
+            await _slot(sched, a_esc, b_esc)
+        guard_ids = await _assert_post_setup_guards(sched, review, fake_clock, monkeypatch)
+        a_failopen, a_hard_os = review.plan("discovery", [("a.py",), ("c.py",)])
+        out, out_hard = await _run_faults(monkeypatch, [
+            (review, "check", lambda: _raise(RuntimeError("transient")), lambda: _os(cfg, review, a_failopen, b_open), None),  # noqa: E501
+            (review, "check", lambda: _raise(BudgetExhausted()), lambda: _os(cfg, review, a_hard_os, _led(30.0, 4, "committed:discovery")), None)])  # noqa: E501
+        assert (sched._one_shot.get() is not None, out.escalate, b_open.stopped, out_hard.escalate, out_hard.stop and out_hard.stop.code) == (True, True, None, False, ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)  # noqa: E501,SLF001
+        extra_ids = await _assert_pre_and_entered_stops(sched, review, cfg, monkeypatch)
+        recs, o = {e.attempt_id: e for e in review.log if isinstance(e, crm.AttemptRecord)}, "one_shot"
+        hw, it, bf = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.INTERRUPTION, ReasonCode.BACKEND_FAILURE
+        assert ([a.get("daydream.stop.code") for n, a in traces if n == "daydream.stop"], len(traces)) == ([*["host_wall_budget_exhaustion"] * 6, *["interruption"] * 3, "backend_failure", "backend_failure", "interruption"], 12)  # noqa: E501
+        assert [None if (s := recs[x].stop) is None else (s.code, recs[x].route) for x in (*guard_ids, sched._escalated_to[a_esc], *extra_ids)] == [(hw, None), (hw, None), (hw, o), (hw, o), (hw, None), (it, None), (it, o), (it, None), (bf, None), (bf, None), (bf, o), (it, o)]  # noqa: E501,SLF001

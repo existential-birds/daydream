@@ -110,8 +110,7 @@ class ScheduleBudgets:
     @classmethod
     def carve(cls, *, started: float, deadline: float, tool_calls: int, batch_count: int) -> ScheduleBudgets:
         ledger = BudgetLedger("committed", deadline=deadline, limit=tool_calls, start_floor=1)
-        investigation_calls = tool_calls // 2
-        cross_calls = max(MIN_WORK_CALLS, investigation_calls // 4)
+        cross_calls = max(MIN_WORK_CALLS, (investigation_calls := tool_calls // 2) // 4)
         decompose = batch_count >= 2 and (investigation_calls - cross_calls >= MIN_WORK_CALLS * batch_count)
         span = deadline - started
         cross_deadline, local_deadline = started + span / 2, started + span * (3 / 8 if decompose else 1 / 2)
@@ -119,9 +118,8 @@ class ScheduleBudgets:
         local = investigation.carve("committed:local", deadline=local_deadline,
                                     limit=investigation_calls - (cross_calls if decompose else 0))
         challenge = ledger.carve("committed:challenge", limit=tool_calls - investigation_calls, deadline=deadline)
-        cross_reserves: Reserves = {"challenge_tool_calls": tool_calls - investigation_calls,
-                                    "challenge_s": round(deadline - cross_deadline, 3),
-                                    "finalization_s": FINALIZATION_S}
+        cross_reserves: Reserves = {"challenge_tool_calls": tool_calls - investigation_calls, "finalization_s":
+                                    FINALIZATION_S, "challenge_s": round(deadline - cross_deadline, 3)}
         local_reserves: Reserves = ({"cross_assignment_tool_calls": cross_calls,
                                      "cross_assignment_s": round(cross_deadline - local_deadline, 3), **cross_reserves}
                                     if decompose else cross_reserves)
@@ -285,8 +283,7 @@ class CapacityGate:
 
     def __init__(self, ceiling: int) -> None:
         self._ceiling, self._active_total, self._changed = ceiling, 0, anyio.Event()
-        self._active: dict[int, tuple[int, int]] = {}
-        self._waiting: dict[int, int] = {}
+        self._active, self._waiting = dict[int, tuple[int, int]](), dict[int, int]()
 
     def limit(self, backend: Backend) -> int:
         """Effective concurrency limit for *backend* within this gate's ceiling."""
@@ -390,10 +387,14 @@ class PriorityBatch:
         async with self._gate.priority_slot(self._backend, priority=self._priority, pre_reserved=pre_reserved):
             yield
 
+    def skip(self, count: int = 1) -> None:
+        """Release up to *count* skipped pre-reserved waiting slots so lower priority lanes never block."""
+        if (release := min(max(0, count), self._unentered)) > 0:
+            self._unentered -= release
+            self._gate._release_waiting(self._priority, release)  # noqa: SLF001 -- owned friend helper
+
     def close(self) -> None:
-        if self._unentered > 0:
-            self._gate._release_waiting(self._priority, self._unentered)  # noqa: SLF001 -- owned friend helper
-            self._unentered = 0
+        self.skip(self._unentered)
 
 
 @dataclass

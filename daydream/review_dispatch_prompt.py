@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING
 
 import anyio
 
-from daydream.committed_review_model import AssignedRef, Claim, Settings, section
+import daydream.review_capacity as cap
+from daydream.committed_review_model import AssignedRef, AttemptRecord, Claim, Settings, section
 from daydream.committed_review_prompts import (
     HISTORICAL_PREVIEW_LABEL,
     DispatchPromptOptions,
@@ -15,17 +16,23 @@ from daydream.committed_review_prompts import (
     build_dispatch_instructions,
     instruction_json,
 )
+from daydream.evidence.recorder import get_current_recorder
 from daydream.first_message_context import historical_context_preview, preinlined_claim_blocks, supplied_target_context
+from daydream.observability.spans import record_stop
+from daydream.review_budget import ReasonCode
 from daydream.review_precompiled import PRECOMPILED_CONTEXT_LABEL, VerifiedPrecompiledContext, render_precompiled_blocks
+from daydream.review_telemetry import pre_agent_stop
 from daydream.target_context import CALLER_SCAN_WALL_BUDGET_S
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from pydantic import JsonValue
 
     from daydream.host_tool_state import JsonObject
     from daydream.review_admission import Attempt
+    from daydream.review_budget import BudgetLedger, StopRecord
+    from daydream.review_capacity import DispatchSpec
     from daydream.review_engine import Review
     from daydream.review_system1_hooks import System1Hooks
     from daydream.system1_triage import CoupledBatchPair
@@ -36,6 +43,113 @@ _ASSIGNMENT_PROFILE_KEYS = (
     "profile_name", "profile_digest", "profile_source", "permissions", "limits",
     "navigation", "assignment_policy", "historical_context", "operator_instructions", "repository_rules",
 )
+
+
+def is_incremental(attempt: Attempt, *, supply: bool) -> bool:
+    """Whether an attempt exposes incremental ``review_admit`` rather than a single final submission."""
+    return not supply or len(attempt.claims if attempt.kind == "challenge" else attempt.targets) > 16
+
+
+def exhausted_code(ledger: BudgetLedger, *, limit: int | None = None) -> ReasonCode | None:
+    """Return wall or tool-budget exhaustion when *ledger* (capped by *limit*) cannot fund another attempt."""
+    remaining = ledger.remaining_tool_calls
+    avail = limit if remaining is None else remaining if limit is None else min(remaining, limit)
+    return ledger.refusal_code(avail=avail, start_floor=ledger.start_floor)
+
+
+def cross_exhausted(review: Review, inv: BudgetLedger, *, overlap: bool) -> bool:
+    """Refuse fallback cross assignment and return True when *inv* cannot fund cross work."""
+    if (code := exhausted_code(inv)) is None:
+        return False
+    if not overlap:
+        record_stop(stop := inv.stop(code))
+        review.host_stop("cross_assignment", stop)
+    return True
+
+
+def recovery_groups(review: Review, system1: System1Hooks, unsupplied: set[str]) -> list[tuple[list[str], bool]]:
+    """Build ``(targets, supply)`` overlap-recovery batches for undecided targets."""
+    latest = {t: a for a in review.attempts.values() if a.attempt_id in review.closed_attempts
+              and a.kind in {"discovery", "follow_up"} for t in a.targets}
+    cap_solo = {t for t, a in latest.items() if len(a.targets) == 1 and cap.capacity_stopped(review, a.attempt_id)}
+    left = [t for t in review.undecided() if not (t in unsupplied and t in cap_solo)]
+    sup = system1.order_batches(review.inputs.batches([t for t in left if t not in cap_solo], system1.import_graph),
+                                review)
+    return [*((batch, True) for batch in sup),
+            *(([t], False) for t in system1.order([t for t in left if t in cap_solo], review))]
+
+
+def finish_unlogged(review: Review, attempt_id: str, dispatch: DispatchSpec, exc: BaseException,
+                    *, route: str | None = None) -> None:
+    """Record a pre-agent stop on *attempt_id* if *exc* escaped before any ``AttemptRecord`` was logged."""
+    if not any(isinstance(e, AttemptRecord) and e.attempt_id == attempt_id for e in review.log):
+        attempt = review.attempts[attempt_id]
+        budget = dispatch.budget or dispatch.parent.carve(f"committed:{attempt.kind}", limit=dispatch.allocation)
+        stop = pre_agent_stop(budget, exc, entered=budget.stopped is not None)
+        review.close(attempt_id)
+        review.finish(attempt_id, stop, settled=False, allocation=budget.limit, route=route)
+
+
+def refuse_if_expired(review: Review, attempt_id: str, dispatch: DispatchSpec,
+                      *, route: str | None = None, on_skip: Callable[[], None] | None = None) -> bool:
+    """Refuse *attempt_id* without starting work if its ledger is wall- or tool-exhausted."""
+    limit = None if dispatch.budget is not None else dispatch.allocation
+    if (code := exhausted_code(dispatch.budget or dispatch.parent, limit=limit)) is None:
+        return False
+    attempt = review.attempts[attempt_id]
+    budget = dispatch.budget or dispatch.parent.carve(f"committed:{attempt.kind}", limit=dispatch.allocation)
+    record_stop(stop := budget.stop(code))
+    review.close(attempt_id)
+    review.finish(attempt_id, stop, settled=False, allocation=budget.limit, route=route)
+    if on_skip is not None:
+        on_skip()
+    return True
+
+
+def multi_budget(attempt: Attempt, route: str, dispatch: DispatchSpec, system1: System1Hooks) -> BudgetLedger:
+    """Return or carve the dispatch ledger for a multi-turn attempt."""
+    if (budget := dispatch.budget) is not None:
+        if route == "challenge_fast":
+            budget.cap_remaining(system1.fast_challenge_allocation(cap.remaining_calls(budget), cap.MIN_WORK_CALLS))
+        return budget
+    base_alloc = cap.remaining_calls(dispatch.parent) if dispatch.allocation is None else dispatch.allocation
+    limit = (system1.fast_challenge_allocation(base_alloc, cap.MIN_WORK_CALLS)
+             if route == "challenge_fast" else dispatch.allocation)
+    return dispatch.parent.carve(f"committed:{attempt.kind}", limit=limit)
+
+
+def announce_dispatch(attempt: Attempt, route: str, budget: BudgetLedger, dispatch: DispatchSpec,
+                      *, queue_wait_ns: int) -> bool:
+    """Emit ``work_dispatch``; ``review_admit`` is exposed when ``supply=False`` or >16 targets/claims are assigned."""
+    incremental, recorder = is_incremental(attempt, supply=dispatch.supply), get_current_recorder()
+    if recorder is not None:
+        # Host callbacks run outside the attempt's task context, so they read this captured recorder.
+        attempt.origin = lambda: (recorder.trajectory_id, recorder.active_invocation_id)
+    cap.emit_schedule_event(recorder, attempt.kind, "work_dispatch", {
+        "attempt_id": attempt.attempt_id, "kind": attempt.kind, "route": route,
+        "trajectory_id": None if recorder is None else recorder.trajectory_id, "allocation": budget.limit,
+        "wall_remaining_s": cap.round_seconds(budget.remaining_s()), "queue_wait_ns": queue_wait_ns,
+        "incremental_admission": incremental,
+        **({} if dispatch.assignment_id is None else {"assignment_id": dispatch.assignment_id})})
+    return incremental
+
+
+def phase_stop(stop: StopRecord | None, budget: BudgetLedger, *, accepted: bool, ok: bool) -> StopRecord | None:
+    """Resolve the stop record for a completed phase invocation."""
+    if stop is not None or (accepted and ok):
+        return stop
+    return budget.stop(ReasonCode.MISSING_OUTPUT if not accepted else ReasonCode.BACKEND_FAILURE)
+
+
+def settle_attempt(review: Review, attempt_id: str, budget: BudgetLedger, stop: StopRecord | None,
+                   *, settled: bool, route: str | None) -> None:
+    """Close authority before recording; unsettled or uncleaned native work is a backend failure."""
+    review.close(attempt_id)
+    binding = review.attempts[attempt_id].binding
+    cleaned = binding is not None and binding.cleanup_complete
+    if stop is None and not (settled and cleaned):
+        stop = budget.stop(ReasonCode.BACKEND_FAILURE)
+    review.finish(attempt_id, stop, settled=settled, allocation=budget.limit, route=route)
 
 
 def _append_precompiled_blocks(

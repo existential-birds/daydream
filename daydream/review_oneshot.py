@@ -24,7 +24,7 @@ from daydream.diff_parser import diff_old_paths
 from daydream.first_message_context import preinlined_claim_blocks
 from daydream.host_tools import HostToolBinding, HostToolFatal
 from daydream.repository_paths import path_is_hard_denied
-from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
+from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord, reason_for_exception
 from daydream.review_precompiled import (
     PrecompiledContextBlock,
     VerifiedPrecompiledContext,
@@ -32,7 +32,7 @@ from daydream.review_precompiled import (
     validate_precompiled_blocks,
 )
 from daydream.review_prior import PriorReviewDecisions, validate_prior_decisions, verify_prior_decisions
-from daydream.review_telemetry import bounded_escalation_reason
+from daydream.review_telemetry import bounded_escalation_reason, pre_agent_stop
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -188,8 +188,7 @@ def validate_one_shot_config(config: object) -> OneShotConfig | None:
 
 def _target_hard_denied(review: Review, target_id: str) -> bool:
     return path_is_hard_denied(review.targets[target_id].file) or any(
-        path_is_hard_denied(old_path) for old_path in diff_old_paths(review.inputs.diffs[target_id])
-    )
+        path_is_hard_denied(old_path) for old_path in diff_old_paths(review.inputs.diffs[target_id]))
 
 
 def _discovery_eligible(config: OneShotConfig, attempt: Attempt, review: Review, *, supply: bool) -> bool:
@@ -215,11 +214,16 @@ def is_one_shot_eligible(
     return False
 
 
+def _is_hard_fatal(fatal: HostToolFatal | None) -> bool:
+    return fatal is not None and (fatal.code in _HARD_FATAL_CODES or not fatal.preacceptance)
+
+
 def _hard_stop(stop: StopRecord | None, binding: HostToolBinding, budget: BudgetLedger) -> StopRecord | None:
     fatal = binding.fatal_error
     if stop is not None and stop.code in _HARD_STOP_CODES:
         return stop
-    if fatal is not None and (fatal.code in _HARD_FATAL_CODES or not fatal.preacceptance):
+    if _is_hard_fatal(fatal):
+        assert fatal is not None
         return stop or budget.stopped or budget.fail(fatal)
     if binding.accepted and not (binding.native_settled and binding.cleanup_complete):
         return stop or budget.stop(ReasonCode.BACKEND_FAILURE)
@@ -236,11 +240,8 @@ def _finalize_attempt(  # noqa: PLR0913 -- one-shot finalization carries ledger,
         review.finish(attempt.attempt_id, hard, settled=native_settled, allocation=budget.limit, route="one_shot")
         return OneShotOutcome(settled=False, escalate=False, reason=str(hard.code), stop=hard)
     remaining_targets = tuple(target_id for target_id in attempt.targets if target_id not in review.decisions)
-    remaining_claims = {
-        uid: revision
-        for uid, revision in attempt.claims.items()
-        if review.claims[uid].revision == revision and review.claims[uid].disposition == "unresolved"
-    }
+    remaining_claims = {uid: rev for uid, rev in attempt.claims.items()
+                        if review.claims[uid].revision == rev and review.claims[uid].disposition == "unresolved"}
     if accepted and not remaining_targets and not remaining_claims:
         review.close(attempt.attempt_id)
         review.finish(attempt.attempt_id, None, settled=True, allocation=budget.limit, route="one_shot")
@@ -355,13 +356,15 @@ async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dis
             persist_session=False, budget=budget, review_system_instructions=instructions,
             review_stage_scope_id=attempt.attempt_id, host_tools=binding,
             recorded_system_prompt=recorded_system_prompt))
-    except asyncio.CancelledError:
-        stop = budget.stopped or budget.stop(ReasonCode.INTERRUPTION)
+    except asyncio.CancelledError as exc:
+        stop = pre_agent_stop(budget, exc, entered=budget.stopped is not None)
         review.close(attempt.attempt_id)
         review.finish(attempt.attempt_id, stop, settled=False, allocation=budget.limit, route="one_shot")
         raise
-    except Exception as exc:  # noqa: BLE001 -- preserve fatal host stops or fail open to escalation
-        stop = budget.stopped or budget.fail(exc)
+    except Exception as exc:  # noqa: BLE001 -- record stops only when fail-closed or post-phase
+        if (budget.stopped is not None or reason_for_exception(exc) in _HARD_STOP_CODES
+                or _is_hard_fatal(binding.fatal_error)):
+            stop = pre_agent_stop(budget, exc, entered=budget.stopped is not None)
     finally:
         escalation_reason = active_backend.take_escalation_reason(binding)
         if owned:
