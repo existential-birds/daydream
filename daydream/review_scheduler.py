@@ -5,7 +5,7 @@ import asyncio
 import secrets
 import time
 from dataclasses import replace
-from functools import cached_property
+from functools import cached_property, partial
 from typing import TYPE_CHECKING
 
 import anyio
@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from daydream.system1_triage import CoupledBatchPair
 
 FANOUT_CEILING, FINALIZATION_S = 10, cap.FINALIZATION_S
-_LANES = {"cross_assignment": cap.SlotPriority.CROSS, "challenge": cap.SlotPriority.CHALLENGE}
+_LANES = {"cross_assignment": cap.SlotPriority.CROSS}
 __all__ = ["FINALIZATION_S", "ReviewChange", "ReviewPlan", "Schedule", "Window"]
 
 
@@ -119,8 +119,9 @@ class Schedule:
             if dispatch.budget is not None:
                 dispatch.budget.release()
         return True
-    async def _dispatch_streamed_challenge(self, slot: AbstractAsyncContextManager[None], attempt_id: str,
-        dispatch: DispatchSpec, token: str, recorder: EvidenceRecorder | None) -> None:
+
+    async def _dispatch_challenge(self, slot: AbstractAsyncContextManager[None], attempt_id: str,
+                                  dispatch: DispatchSpec, token: str, recorder: EvidenceRecorder | None) -> None:
         queued = time.monotonic_ns()
         self._round_tokens[attempt_id] = token
         try:
@@ -202,23 +203,38 @@ class Schedule:
             await self._slot_dispatch(self._gate.priority_slot(discovery, priority=cap.SlotPriority.DISCOVERY),
                 self.review.plan("discovery", [left])[0], DispatchSpec(b.local, b.local_reserves, supply=False))
 
-    async def _investigate_and_challenge(self, recorder: EvidenceRecorder | None) -> None:
+    def _new_challenge_pool(
+        self, recorder: EvidenceRecorder | None, ledger: BudgetLedger, *,
+        batches: Sequence[Sequence[str]] | None = None, final_mode: bool = False,
+    ) -> streaming.StreamingChallengePump:
+        ctx = streaming.PumpContext(
+            self.review, batches or self.batches, self.system1, self.settings, self._gate,
+            self.backends["challenge"], ledger, self.diff_by_file, "challenge_fast" in self.backends,
+            resolve=self._resolved)
+        return streaming.StreamingChallengePump(
+            ctx, recorder, lambda slot, aid, spec, tok: self._dispatch_challenge(slot, aid, spec, tok, recorder),
+            final_mode=final_mode)
+
+    async def _investigate_streaming(self, recorder: EvidenceRecorder | None) -> None:
         b = self._budgets
-        ordered_batches = self.system1.order_batches(self.batches, self.review) if b.decompose else []
-        attempted, last = set[tuple[str, int]](), list[str]()
-        if b.decompose or sum(len(batch) for batch in self.batches) > 16:
-            ctx = streaming.PumpContext(
-                self.review, ordered_batches or self.batches, self.system1, self.settings, self._gate,
-                self.backends["challenge"], b.challenge, self.diff_by_file, "challenge_fast" in self.backends)
-            pump = streaming.StreamingChallengePump(ctx, recorder, lambda slot, aid, spec, tok:
-                                                    self._dispatch_streamed_challenge(slot, aid, spec, tok, recorder))
+        if b.decompose:
+            ordered = self.system1.order_batches(self.batches, self.review)
             await streaming.run_streaming_stage(
-                self.review, pump, (lambda: self._investigate_decomposed(ordered_batches, recorder))
-                if b.decompose else self._investigate_single)
-            attempted, last = pump.attempted, pump.dispatched
-        elif self.batches:
-            await self._investigate_single()
-        await self._challenge(recorder, attempted=attempted, last=last)
+                self.review, self._new_challenge_pool(recorder, b.challenge, batches=ordered),
+                partial(self._investigate_decomposed, ordered, recorder), final_ledger=b.ledger)
+        else:
+            await streaming.run_streaming_stage(
+                self.review, self._new_challenge_pool(recorder, b.challenge),
+                self._investigate_single, final_ledger=b.ledger)
+        await self.system1.dedup_confirmed_claims(self.review, b.ledger)
+
+    async def _investigate_and_challenge(self, recorder: EvidenceRecorder | None) -> None:
+        if self._budgets.decompose or sum(len(batch) for batch in self.batches) > 16:
+            await self._investigate_streaming(recorder)
+        else:
+            if self.batches:
+                await self._investigate_single()
+            await self._challenge(recorder)
         if self.system1.routes:
             self.settings["system1_routing"] = dict(self.system1.routes)
 
@@ -243,31 +259,6 @@ class Schedule:
         finally:
             await self._one_shot.aclose()
 
-    async def _challenge(self, recorder: EvidenceRecorder | None, *, attempted: set[tuple[str, int]] | None = None,
-                         last: list[str] | None = None) -> None:
-        """Challenge remaining/revised claims; re-dispatch only for new revisions, progress, or once after a stop."""
-        review, ledger, seen, prev = self.review, self._budgets.ledger, set(attempted or ()), list(last or ())
-        retried_stops, def_prog, def_retry = (set[tuple[str, int]]() for _ in range(3))
-        while review.pending():
-            await self.system1.challenge_triage(review, self.diff_by_file, ledger, self.settings)
-            if (not (pending := {(claim.uid, claim.revision) for claim in review.pending()})
-                    or self._refuse_if_spent("challenge", ledger, min_calls=1)):
-                break
-            new_prog, new_retry = cap.retryable_claims(review, prev, self._resolved, retried_stops=retried_stops)
-            prog = (def_prog & pending) | new_prog
-            retry = ((def_retry & pending) | new_retry) - prog - retried_stops
-            if not (eligible := (pending - seen) | prog | retry):
-                break
-            if not (groups := streaming.chunk_challenge_claims(
-                    review, self.batches, self.system1, has_fast="challenge_fast" in self.backends,
-                    allowed_pairs=eligible)[:max(1, cap.remaining_calls(ledger) // MIN_WORK_CALLS)]):
-                break
-            sent = {pair for group in groups for pair in group.items()}
-            def_prog, def_retry, retried_stops = prog - sent, retry - sent, retried_stops | (sent & retry)
-            seen |= sent
-            prev = review.plan("challenge", claims=groups)
-            await self._round(prev, recorder, ledger, {"finalization_s": FINALIZATION_S})
-        await self.system1.dedup_confirmed_claims(review, ledger)
 
     def _refuse_if_spent(self, kind: str, ledger: BudgetLedger, *, min_calls: int | None = None) -> bool:
         avail = None if min_calls is None else cap.remaining_calls(ledger)
@@ -275,6 +266,13 @@ class Schedule:
             return False
         self.refuse(kind, ledger.stop(code))
         return True
+
+    async def _challenge(self, recorder: EvidenceRecorder | None) -> None:
+        """Run the continuous challenge pool in final mode and deduplicate confirmed claims."""
+        ledger = self._budgets.ledger
+        if self.review.pending():
+            await self._new_challenge_pool(recorder, ledger, final_mode=True).run()
+        await self.system1.dedup_confirmed_claims(self.review, ledger)
 
     async def _local(self, attempt_ids: list[str], recorder: EvidenceRecorder | None) -> None:
         """Local discovery, then follow-ups of closed local work that progressed, on the local ledger."""
@@ -315,7 +313,8 @@ class Schedule:
     async def _round(self, attempt_ids: list[str], recorder: EvidenceRecorder | None, parent: BudgetLedger,
         reserves: Reserves, *, supplies: Sequence[bool] | None = None, ready: anyio.Event | None = None) -> None:
         kind = self.review.attempts[attempt_ids[0]].kind
-        backend = self.backends.get(kind, self.backends["discovery"])
+        backend = (self.backends.get(kind, self.backends["discovery"])
+                   if kind == "cross_assignment" else self.backends["discovery"])
         flags = list(supplies) if supplies is not None else [True] * len(attempt_ids)
         if len(attempt_ids) == 1 and ready is None:  # alone, it needs no evidence fork or carved share
             slot = self._gate.priority_slot(backend, priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY))

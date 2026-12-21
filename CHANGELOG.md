@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Barrierless continuous challenge pool:** Replaced the discovery-to-challenge drain barrier, lockstep `Schedule._challenge` rounds, and `uncommitted_calls()` with one event-driven continuous pool (`daydream/review_streaming.py`) using `BudgetLedger.carve_pool` (`minimum=2, limit=12` streaming on `SlotPriority.STREAM_CHALLENGE`; `minimum=1, limit=None` after promoting to final on `SlotPriority.CHALLENGE` without draining active workers or mutating `.parent`), dispatching single-revision inline revisions and worker retries immediately with per-revision framing tokens and running `dedup_confirmed_claims` only after all workers exit ([#2204](https://github.com/existential-birds/daydream/issues/2204)).
+
 ### Fixed
 
 - `ScheduleBudgets.carve()` now gives every review phase (`investigation`, `local`, `challenge`) the single productive window deadline `D` (aliasing `local` to `investigation` when unsplit and removing the `3W/8` / `W/2` sub-deadlines and dead `challenge_s`, `cross_assignment_s`, `protected_challenge_s` reserve fields), `BudgetLedger._child()` and `anchor()` require `<` rather than `<=` to claim `deadline_owner`, and `BudgetLedger(..., started=started)` eliminates pre-carve clock-anchor drift with `spent` clamped at `0.0` (Part of [#2136](https://github.com/existential-birds/daydream/issues/2136)).

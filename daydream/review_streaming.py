@@ -1,11 +1,12 @@
-"""Streaming micro-challenge pump and concurrent cross-assignment.
+"""Continuous barrierless challenge pool and concurrent cross-assignment.
 
-Dispatches fresh-context 1-3 claim micro-challenges on an isolated challenge budget as soon as
-discovery admits unresolved revision-1 claims, sharing one challenge round token across concurrent
-micro-challenges and relying on ``Review.owners`` so no ``(uid, rev)`` is ever double-challenged.
+Dispatches fresh-context 1-3 claim micro-challenges concurrently with investigation on the challenge
+reserve, promotes seamlessly to the full review ledger without draining active workers, and dispatches
+inline revisions and retries under ``Review.owners`` single-ownership with per-revision framing tokens.
 """
 from __future__ import annotations
 
+import asyncio
 import secrets
 from dataclasses import dataclass
 from functools import partial
@@ -16,6 +17,7 @@ import anyio
 from daydream import review_capacity as cap
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.json_utils import canonical_json
+from daydream.observability.spans import record_stop
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.review_capacity import FINALIZATION_S, MIN_WORK_CALLS, DispatchSpec
 from daydream.review_engine import LARGEST_TOOL_RESULT_BYTES
@@ -27,7 +29,7 @@ if TYPE_CHECKING:
     from daydream.backends import Backend
     from daydream.committed_review_model import Claim, Settings
     from daydream.evidence.recorder import EvidenceRecorder
-    from daydream.review_budget import BudgetLedger
+    from daydream.review_budget import BudgetLedger, ReasonCode
     from daydream.review_engine import Review
     from daydream.review_system1_hooks import System1Hooks
     from daydream.system1_triage import CoupledBatchPair
@@ -62,15 +64,20 @@ class Signal:
 
 
 async def _run_guarded(
-    work: Callable[[], Awaitable[None]], unsupported: list[UnsupportedHostedPolicy],
+    work: Callable[[], Awaitable[None]], aborts: list[UnsupportedHostedPolicy | asyncio.CancelledError],
     on_finally: Callable[[], None] | None = None, *, scope: anyio.CancelScope | None = None,
 ) -> None:
     try:
         await work()
     except UnsupportedHostedPolicy as exc:
-        unsupported.append(exc)
+        aborts.append(exc)
         if scope is not None:
             scope.cancel()
+    except asyncio.CancelledError as exc:
+        if scope is not None and not scope.cancel_called:
+            aborts.append(exc)
+            scope.cancel()
+        raise
     finally:
         if on_finally is not None:
             on_finally()
@@ -105,18 +112,9 @@ def _split_oversized_group(
     return out
 
 
-def chunk_challenge_claims(
-    review: Review, batches: Sequence[Sequence[str]], system1: System1Hooks, *, has_fast: bool,
-    allowed_pairs: Collection[tuple[str, int]] | None = None,
+def _chunk_revision(
+    available: Mapping[str, Claim], batch_of: Mapping[str, int], system1: System1Hooks, *, has_fast: bool,
 ) -> list[dict[str, int]]:
-    """Partition unowned pending claims into 1-3 claim micro-challenges grouped by batch."""
-    batch_of = {review.targets[t].file: idx for idx, batch in reversed(list(enumerate(batches))) for t in batch}
-    allowed = None if allowed_pairs is None else set(allowed_pairs)
-    available = {c.uid: c for c in review.pending()
-                 if f"{c.uid}@{c.revision}" not in review.owners
-                 and (allowed is None or (c.uid, c.revision) in allowed)}
-    if not available:
-        return []
     allowances = {uid: batch_of.get(c.payload.file, 0) for uid, c in available.items()}
     sizes = {uid: len(canonical_json(c.model_dump(mode="json")).encode()) + 1 for uid, c in available.items()}
     s1_groups = system1.challenge_groups(
@@ -127,6 +125,23 @@ def chunk_challenge_claims(
         return [chunk for grp in s1_groups for chunk in _split_oversized_group(
             grp, max_claims=MICRO_CHALLENGE_MAX_CLAIMS, clusters=clusters)]
     return _chunk_by_bucket(available, allowances, sizes, max_claims=MICRO_CHALLENGE_MAX_CLAIMS)
+
+
+def chunk_challenge_claims(
+    review: Review, batches: Sequence[Sequence[str]], system1: System1Hooks, *, has_fast: bool,
+    allowed_pairs: Collection[tuple[str, int]] | None = None,
+) -> list[dict[str, int]]:
+    """Partition unowned pending claims into single-revision 1-3 claim micro-challenges grouped by batch."""
+    batch_of = {review.targets[t].file: idx for idx, batch in reversed(list(enumerate(batches))) for t in batch}
+    allowed = None if allowed_pairs is None else set(allowed_pairs)
+    available = {c.uid: c for c in review.pending()
+                 if f"{c.uid}@{c.revision}" not in review.owners
+                 and (allowed is None or (c.uid, c.revision) in allowed)}
+    if not available:
+        return []
+    revs = sorted({c.revision for c in available.values()})
+    return [chunk for rev in revs for chunk in _chunk_revision(
+        {uid: c for uid, c in available.items() if c.revision == rev}, batch_of, system1, has_fast=has_fast)]
 
 
 def _chunk_by_bucket(
@@ -161,17 +176,17 @@ def analyze_cross_boundaries(
 
 async def run_concurrently(*works: Callable[[], Awaitable[None]]) -> None:
     """Run *works* together; an unsupported hosted policy in one cancels the others and is raised."""
-    unsupported = list[UnsupportedHostedPolicy]()
+    aborts = list[UnsupportedHostedPolicy | asyncio.CancelledError]()
     async with anyio.create_task_group() as group:
         for work in works:
-            group.start_soon(partial(_run_guarded, work, unsupported, scope=group.cancel_scope))
-    if unsupported:
-        raise unsupported[0]
+            group.start_soon(partial(_run_guarded, work, aborts, scope=group.cancel_scope))
+    if aborts:
+        raise aborts[0]
 
 
 @dataclass(frozen=True)
 class PumpContext:
-    """Immutable collaborators for one review's streaming challenge pump."""
+    """Immutable collaborators for one review's continuous challenge pool."""
 
     review: Review
     batches: Sequence[Sequence[str]]
@@ -182,116 +197,165 @@ class PumpContext:
     budget: BudgetLedger
     diff_by_file: Mapping[str, str]
     has_fast: bool
+    resolve: Callable[[str], str] = str
 
 
 class StreamingChallengePump:
-    """Event-driven pump dispatching revision-1 micro-challenges concurrently with discovery."""
+    """Event-driven continuous challenge pool across streaming and final modes."""
 
-    def __init__(self, ctx: PumpContext, recorder: EvidenceRecorder | None, dispatch: SlotDispatch) -> None:
+    def __init__(
+        self, ctx: PumpContext, recorder: EvidenceRecorder | None, dispatch: SlotDispatch, *, final_mode: bool = False,
+    ) -> None:
         self._ctx, self._recorder, self._dispatch = ctx, recorder, dispatch
-        self.token, self._drain_on_stop, self._stopped, self._signal = secrets.token_hex(16), True, False, Signal()
+        self._parent, self._final_mode, self._aborted = ctx.budget, final_mode, False
+        self._signal, self._rev_tokens = Signal(), dict[int, str]()
         self.attempted, self.dispatched = set[tuple[str, int]](), list[str]()
-        self.unsupported: list[UnsupportedHostedPolicy] = []
+        self._prog, self._retry, self._retried_stops = (set[tuple[str, int]]() for _ in range(3))
+        self._aborts: list[UnsupportedHostedPolicy | asyncio.CancelledError] = []
         self._active: dict[int, BudgetLedger] = {}
         self._workers: anyio.abc.TaskGroup | None = None
 
     def notify(self) -> None:
         self._signal.notify()
 
-    def stop(self, *, drain: bool = True) -> None:
-        self._stopped, self._drain_on_stop = True, self._drain_on_stop and drain
-        self._signal.notify() if self._drain_on_stop else self._signal.close()
+    def promote_to_final(self, ledger: BudgetLedger | None = None) -> None:
+        """Switch new worker carving to *ledger* and final priority without draining active workers."""
+        if ledger is not None:
+            self._parent = ledger
+        self._final_mode = True
+        self._signal.notify()
+
+    def stop(self) -> None:
+        self._aborted = True
+        self._signal.close()
+
+    def fold_retries(self, attempt_ids: Sequence[str]) -> None:
+        if not attempt_ids:
+            return
+        new_prog, new_retry = cap.retryable_claims(
+            self._ctx.review, attempt_ids, self._ctx.resolve, retried_stops=self._retried_stops)
+        self._prog |= new_prog
+        self._retry = (self._retry | new_retry) - self._prog - self._retried_stops
 
     def _ready_pairs(self) -> set[tuple[str, int]]:
         r = self._ctx.review
-        return {(c.uid, 1) for c in r.pending()
-                if c.revision == 1 and (c.uid, 1) not in self.attempted and f"{c.uid}@1" not in r.owners}
+        pending = {(c.uid, c.revision) for c in r.pending()}
+        self._prog &= pending
+        self._retry = (self._retry & pending) - self._prog - self._retried_stops
+        return {pair for pair in (pending - self.attempted) | self._prog | self._retry
+                if f"{pair[0]}@{pair[1]}" not in r.owners}
 
-    def _uncommitted_calls(self) -> int:
-        return cap.uncommitted_calls(self._ctx.budget, self._active.values())
+    @property
+    def _minimum(self) -> int:
+        return 1 if self._final_mode else MIN_WORK_CALLS
+
+    def _refusal_code(self) -> ReasonCode | None:
+        return self._parent.refusal_code(avail=self._parent.remaining_tool_calls, start_floor=self._minimum)
 
     def _budget_open(self) -> bool:
         ctx = self._ctx
-        return (not self.unsupported and not ctx.budget.expired()
-                and len(self._active) < ctx.gate.limit(ctx.backend)
-                and self._uncommitted_calls() >= MIN_WORK_CALLS)
+        return not self._aborted and len(self._active) < ctx.gate.limit(ctx.backend) and self._refusal_code() is None
 
-    async def _run_worker(self, attempt_id: str, worker_budget: BudgetLedger) -> None:
+    def _should_wake(self) -> bool:
+        if self._aborted:
+            return True
+        ready = self._ready_pairs()
+        if ready and self._budget_open():
+            return True
+        return self._final_mode and not self._active and (not ready or self._refusal_code() is not None)
+
+    async def _run_worker(self, attempt_id: str, revision: int, worker_budget: BudgetLedger) -> None:
         ctx = self._ctx
-        spec = DispatchSpec(ctx.budget, {"finalization_s": FINALIZATION_S}, budget=worker_budget)
+        spec = DispatchSpec(self._parent, {"finalization_s": FINALIZATION_S}, budget=worker_budget)
+        priority = cap.SlotPriority.CHALLENGE if self._final_mode else cap.SlotPriority.STREAM_CHALLENGE
+        token = self._rev_tokens.setdefault(revision, secrets.token_hex(16))
         try:
             await _run_guarded(
-                lambda: self._dispatch(
-                    ctx.gate.priority_slot(ctx.backend, priority=cap.SlotPriority.STREAM_CHALLENGE),
-                    attempt_id, spec, self.token),
-                self.unsupported)
+                lambda: self._dispatch(ctx.gate.priority_slot(ctx.backend, priority=priority), attempt_id, spec, token),
+                self._aborts, scope=None if self._workers is None else self._workers.cancel_scope)
         finally:
+            self.fold_retries([attempt_id])
             self._active.pop(id(worker_budget), None)
             worker_budget.release()
-            if self.unsupported:
-                self.stop(drain=False)
+            if self._aborts:
+                self.stop()
                 if self._workers is not None:
                     self._workers.cancel_scope.cancel()
             else:
-                self.notify()
+                self._signal.notify()
 
-    async def _drain_wave(self, workers: anyio.abc.TaskGroup) -> None:
+    async def _dispatch_ready(self, workers: anyio.abc.TaskGroup) -> None:
         ctx = self._ctx
+        await ctx.system1.challenge_triage(ctx.review, ctx.diff_by_file, self._parent, ctx.settings)
         if not self._budget_open() or not (ready := self._ready_pairs()):
             return
-        await ctx.system1.challenge_triage(ctx.review, ctx.diff_by_file, ctx.budget, ctx.settings)
         chunks = chunk_challenge_claims(
             ctx.review, ctx.batches, ctx.system1, has_fast=ctx.has_fast, allowed_pairs=ready)
-        uncommitted = self._uncommitted_calls()
-        free_workers = max(0, ctx.gate.limit(ctx.backend) - len(self._active))
-        slots = min(free_workers, uncommitted // MIN_WORK_CALLS)
-        if not chunks or self.unsupported or ctx.budget.expired() or slots < 1:
+        avail = self._parent.remaining_tool_calls
+        free = max(0, ctx.gate.limit(ctx.backend) - len(self._active))
+        limit = None if self._final_mode else STREAM_CHALLENGE_CALL_CAP
+        capped = chunks[:free if avail is None else min(free, avail // self._minimum)]
+        if not capped:
             return
-        capped = chunks[:slots]
-        allocs = [min(STREAM_CHALLENGE_CALL_CAP, share) for share in cap.split_calls(uncommitted, len(capped))]
+        pool = self._parent.carve_pool("committed:challenge", len(capped), minimum=self._minimum, limit=limit)
+        if not pool:
+            return
         attempt_ids = ctx.review.plan("challenge", claims=capped)
-        for chunk in capped:
-            self.attempted.update(chunk.items())
+        sent = {pair for chunk in capped for pair in chunk.items()}
+        self._prog, self._retried_stops, self._retry, self.attempted = (
+            self._prog - sent, self._retried_stops | (sent & self._retry), self._retry - sent, self.attempted | sent)
         self.dispatched.extend(attempt_ids)
         cap.emit_schedule_event(self._recorder, "challenge", "work_round", {
             "kind": "challenge", "attempt_ids": list(attempt_ids), "concurrency_limit": ctx.gate.limit(ctx.backend),
-            "wall_remaining_s": cap.round_seconds(ctx.budget.remaining_s()), "allocations": list(allocs),
+            "wall_remaining_s": cap.round_seconds(self._parent.remaining_s()), "allocations": [],
+            "shared_calls": avail, "minimum_per_assignment": self._minimum,
         })
-        for attempt_id, alloc in zip(attempt_ids, allocs, strict=True):
-            worker_budget = ctx.budget.carve("committed:challenge", limit=alloc)
+        for attempt_id, chunk, worker_budget in zip(attempt_ids, capped, pool, strict=True):
             self._active[id(worker_budget)] = worker_budget
-            workers.start_soon(self._run_worker, attempt_id, worker_budget)
+            workers.start_soon(self._run_worker, attempt_id, next(iter(chunk.values())), worker_budget)
+
+    def _finish_if_idle(self) -> bool:
+        if not self._final_mode or self._active:
+            return False
+        if self._ready_pairs() and (code := self._refusal_code()) is not None:
+            stop = self._parent.stop(code)
+            record_stop(stop)
+            self._ctx.review.host_stop("challenge", stop)
+        return True
 
     async def run(self) -> None:
-        """Pump revision-1 micro-challenges until ``stop()`` and all spawned workers finish."""
-        def _wake() -> bool:
-            return (bool(self._ready_pairs()) and self._budget_open()) or (
-                self._stopped and (not self._ready_pairs() or not self._active))
-
+        """Continuously dispatch and drain challenge workers across streaming and final modes."""
         async with anyio.create_task_group() as workers:
             self._workers = workers
-            while await self._signal.wait_unless(_wake) and self._ready_pairs() and self._budget_open():
-                before = len(self.dispatched)
-                await self._drain_wave(workers)
-                if self._stopped and len(self.dispatched) == before and (not self._active or self._budget_open()):
+            while await self._signal.wait_unless(self._should_wake):
+                if self._aborted:
+                    break
+                if self._ready_pairs() and self._budget_open():
+                    await self._dispatch_ready(workers)
+                elif self._finish_if_idle():
                     break
         self._workers = None
-        if self.unsupported:
-            raise self.unsupported[0]
+        if self._aborts:
+            raise self._aborts[0]
 
 
 async def run_streaming_stage(
     review: Review, pump: StreamingChallengePump, investigate: Callable[[], Awaitable[None]],
+    *, final_ledger: BudgetLedger | None = None,
 ) -> None:
-    """Bind the ``Review`` admission callback and run investigation concurrently with the challenge pump."""
-    unsupported: list[UnsupportedHostedPolicy] = []
+    """Bind the ``Review`` admission callback and run investigation concurrently with the challenge pool."""
+    aborts: list[UnsupportedHostedPolicy | asyncio.CancelledError] = []
     review.on_claims_admitted = pump.notify
+
+    async def _run_investigate() -> None:
+        await investigate()
+        pump.promote_to_final(final_ledger)
+
     try:
         async with anyio.create_task_group() as group:
-            group.start_soon(partial(_run_guarded, investigate, unsupported,
-                                     lambda: pump.stop(drain=not unsupported), scope=group.cancel_scope))
-            group.start_soon(partial(_run_guarded, pump.run, unsupported, scope=group.cancel_scope))
+            group.start_soon(partial(_run_guarded, _run_investigate, aborts, scope=group.cancel_scope))
+            group.start_soon(partial(_run_guarded, pump.run, aborts, scope=group.cancel_scope))
     finally:
         review.on_claims_admitted = None
-    if unsupported:
-        raise unsupported[0]
+    if aborts:
+        raise aborts[0]
