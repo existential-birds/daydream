@@ -1037,20 +1037,25 @@ async def _run_faults(mp: pytest.MonkeyPatch, cases: Sequence[tuple[object, str,
     return out
 
 async def _assert_post_setup_guards(sched: Schedule, rev: Review, fc: FakeClock, mp: pytest.MonkeyPatch) -> list[str]:
+    hits: list[str] = []
     orig_msg, ids = sched._first_message, rev.plan("discovery", [("a.py",), ("b.py",), ("c.py",), ("d.py",)])  # noqa: SLF001
     async def _adv(res: Any, *a: Any, **kw: Any) -> Any:  # noqa: ANN401
         fc.advance(25.0)
         return await res(*a, **kw) if callable(res) else res
+    def _hit(n: str) -> Any:  # noqa: ANN401
+        hits.append(n)
+        raise AssertionError(n)
     with mp.context() as m:
         for obj, name in ((agent, "run_agent"), (oneshot, "run_one_shot_attempt")):
-            m.setattr(obj, name, lambda *_a, **_kw: _raise(AssertionError("unexpected")))
-        await _run_faults(mp, [
+            m.setattr(obj, name, lambda *_a, n=name, **_kw: _hit(n))
+        r1 = await _run_faults(mp, [
             (sched, "_first_message", lambda *a, **kw: _adv(orig_msg, *a, **kw), lambda: sched._dispatch_multi(ids[1], cap.DispatchSpec(_led(20.0, 6), {})), None),  # noqa: E501,SLF001
             (sched, "_first_message", lambda *a, **kw: _adv(orig_msg, *a, **kw), lambda: _slot(sched, ids[3], _led(20.0, 6)), None)])  # noqa: E501
-        m.setattr(sched, "_first_message", lambda *_a, **_kw: _raise(AssertionError("unexpected _first_message")))
-        await _run_faults(mp, [
+        m.setattr(sched, "_first_message", lambda *_a, **_kw: _hit("_first_message"))
+        r2 = await _run_faults(mp, [
             (rev, "check", lambda: fc.advance(25.0), lambda: sched._dispatch_multi(ids[0], cap.DispatchSpec(_led(20.0, 6), {})), None),  # noqa: E501,SLF001
             (oneshot, "preinlined_for_attempt", lambda *_a, **_kw: _adv((None, False)), lambda: _slot(sched, ids[2], _led(20.0, 6)), None)])  # noqa: E501
+    assert (r1, r2, hits) == ([False, None], [False, None], [])
     return ids
 
 async def _assert_pre_and_entered_stops(sched: Schedule, rev: Review, cfg: OneShotConfig, fc: FakeClock, mp: pytest.MonkeyPatch) -> list[str]:  # noqa: E501
@@ -1065,21 +1070,24 @@ async def _assert_pre_and_entered_stops(sched: Schedule, rev: Review, cfg: OneSh
         (rev, "check", lambda: _raise(ce()), lambda: sched._dispatch_multi(a_m_cancel, cap.DispatchSpec(parent, {})), ce),  # noqa: E501,SLF001
         (rev, "check", lambda: _raise(re("pre-err")), lambda: sched._dispatch_multi(a_err_pre, cap.DispatchSpec(parent, {})), None)])  # noqa: E501,SLF001
     a_err_in, a_os_err, a_os_cancel, a_route = rev.plan("discovery", g)
-    async def _exp_err(*_a: object, **_kw: object) -> Any:  # noqa: ANN401
-        fc.advance(6.0)
-        raise re("prompt-exp")
+    def _exp_fn(exc: BaseException) -> Any:  # noqa: ANN401
+        async def _fn(*_a: object, **_kw: object) -> Any:  # noqa: ANN401
+            fc.advance(25.0)
+            raise exc
+        return _fn
     await _run_faults(mp, [
         (agent, "run_agent", lambda *_a, budget, **_kw: _raise(re("ag")) if budget.stop(mo) else None, lambda: sched._dispatch_multi(a_err_in, cap.DispatchSpec(parent, {})), None),  # noqa: E501,SLF001
         (sched, "_first_message", lambda *_a, **_kw: _raise(re("prompt-err")), lambda: _slot(sched, a_os_err, parent), None),  # noqa: E501
         (sched, "_first_message", lambda *_a, **_kw: _raise(ce()), lambda: _slot(sched, a_os_cancel, parent), ce),
         (sched.system1, "route", lambda *_a, **_kw: _raise(re("route-boom")), lambda: _slot(sched, a_route, parent, supply=False), re)])  # noqa: E501
-    a_m_exp, a_os_exp = rev.plan("discovery", [("a.py",), ("b.py",)])
-    exp_p1, exp_p2 = _led(5.0, 8, "committed:local"), _led(10.0, 8, "committed:local")
+    a_m_exp, a_os_exp, a_exp_cancel = rev.plan("discovery", [("a.py",), ("b.py",), ("c.py",)])
+    exp_p1, exp_p2, exp_p3 = _led(5.0, 8, "committed:local"), _led(30.0, 8, "committed:local"), _led(60.0, 8, "committed:local")  # noqa: E501
     await _run_faults(mp, [
-        (sched, "_first_message", _exp_err, lambda: sched._dispatch_multi(a_m_exp, cap.DispatchSpec(exp_p1, {})), None),  # noqa: SLF001
-        (sched, "_first_message", _exp_err, lambda: _slot(sched, a_os_exp, exp_p2), None)])
-    assert (parent.stopped, exp_p1.stopped, exp_p2.stopped) == (None, None, None)
-    return [a_wait, a_os_pre, a_m_cancel, a_err_pre, a_err_in, a_os_err, a_os_cancel, a_m_exp, a_os_exp]
+        (sched, "_first_message", _exp_fn(re("prompt-exp")), lambda: sched._dispatch_multi(a_m_exp, cap.DispatchSpec(exp_p1, {})), None),  # noqa: E501,SLF001
+        (sched, "_first_message", _exp_fn(re("prompt-exp")), lambda: _slot(sched, a_os_exp, exp_p2), None),
+        (sched, "_first_message", _exp_fn(ce()), lambda: sched._dispatch_multi(a_exp_cancel, cap.DispatchSpec(exp_p3, {})), ce)])  # noqa: E501,SLF001
+    assert (parent.stopped, exp_p1.stopped, exp_p2.stopped, exp_p3.stopped) == (None, None, None, None)
+    return [a_wait, a_os_pre, a_m_cancel, a_err_pre, a_err_in, a_os_err, a_os_cancel, a_m_exp, a_os_exp, a_exp_cancel]
 
 async def test_post_setup_refusals_and_pre_agent_stop(tmp_path: Path, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: E501
     """Verify post-escalation/post-setup refusals, pre_agent_stop telemetry, fail-open one-shot, and no swallowing."""
@@ -1115,7 +1123,7 @@ async def test_post_setup_refusals_and_pre_agent_stop(tmp_path: Path, fake_clock
             assert (sched._one_shot.get() is not None, out.escalate, b_open.stopped, out_hard.escalate, out_hard.stop and out_hard.stop.code, out_exp.escalate, out_exp.stop and out_exp.stop.code, out_exp.stop and out_exp.stop.error and out_exp.stop.error.get("type"), out_ret.escalate, out_ret.stop and out_ret.stop.code, out_tool.escalate, out_tool.stop and out_tool.stop.code, telemetry.pre_agent_stop_if(b_stopped, RuntimeError("x"), hard=True) is existing_stop) == (True, True, None, False, hw, False, hw, "RuntimeError", False, hw, False, ht, True)  # noqa: E501,SLF001
             extra_ids = await _assert_pre_and_entered_stops(sched, review, cfg, fake_clock, monkeypatch)
             recs, o = {e.attempt_id: e for e in review.log if isinstance(e, crm.AttemptRecord)}, "one_shot"
-            assert ([a.get("daydream.stop.code") for n, a in traces if n == "daydream.stop"], len(traces)) == ([*["host_wall_budget_exhaustion"] * 8, "host_tool_budget_exhaustion", *["interruption"] * 3, "backend_failure", "backend_failure", "interruption", *["host_wall_budget_exhaustion"] * 2], 17)  # noqa: E501
-            assert (None if (sm := recs[extra_ids[-2]].stop) is None or sm.error is None else sm.error.get("type"), [None if (s := recs[x].stop) is None else (s.code, recs[x].route) for x in (*guard_ids, sched._escalated_to[a_esc], *extra_ids)]) == ("RuntimeError", [(hw, None), (hw, None), (hw, o), (hw, o), (hw, None), (it, None), (it, o), (it, None), (bf, None), (mo, None), (bf, o), (it, o), (hw, None), (hw, o)])  # noqa: E501,SLF001
+            assert ([a.get("daydream.stop.code") for n, a in traces if n == "daydream.stop"], len(traces)) == ([*["host_wall_budget_exhaustion"] * 8, "host_tool_budget_exhaustion", *["interruption"] * 3, "backend_failure", "backend_failure", "interruption", *["host_wall_budget_exhaustion"] * 2, "interruption"], 18)  # noqa: E501
+            assert (all((gs := recs[x].stop) is not None and gs.error is None for x in guard_ids), None if (sm := recs[extra_ids[-3]].stop) is None or sm.error is None else sm.error.get("type"), [None if (s := recs[x].stop) is None else (s.code, recs[x].route) for x in (*guard_ids, sched._escalated_to[a_esc], *extra_ids)]) == (True, "RuntimeError", [(hw, None), (hw, None), (hw, o), (hw, o), (hw, None), (it, None), (it, o), (it, None), (bf, None), (mo, None), (bf, o), (it, o), (hw, None), (hw, o), (it, None)])  # noqa: E501,SLF001
         finally:
             await sched._one_shot.aclose()  # noqa: SLF001
