@@ -1093,24 +1093,27 @@ async def test_post_setup_refusals_and_pre_agent_stop(tmp_path: Path, fake_clock
         def _fb_expire(*a: Any) -> str | None:  # noqa: ANN401
             fake_clock.advance(40.0)
             return orig_fb(*a)
-        with monkeypatch.context() as mp:
-            mp.setattr(oneshot, "plan_one_shot_fallback", _fb_expire)
-            mp.setattr(review, "open", lambda aid, **kw: _raise(AssertionError(f"opened {aid}")) if b_esc.expired() else orig_open(aid, **kw))  # noqa: E501
-            mp.setattr(agent, "run_agent", lambda *a, **kw: _raise(AssertionError("unexpected")) if b_esc.expired() else orig_run(*a, **kw))  # noqa: E501
-            await _slot(sched, a_esc, b_esc)
-        guard_ids = await _assert_post_setup_guards(sched, review, fake_clock, monkeypatch)
-        b_open, b_tool_os = _led(30.0, 4, "committed:discovery"), BudgetLedger("committed:discovery", deadline=clock.monotonic() + 100.0, limit=1, start_floor=2)  # noqa: E501
-        a_failopen, a_hard_os, a_exp_err, a_exp_ret = review.plan("discovery", [("a.py",), ("b.py",), ("c.py",), ("d.py",)])  # noqa: E501
-        out, out_hard, out_exp, out_ret, out_tool = await _run_faults(monkeypatch, [
-            (review, "check", lambda: _raise(RuntimeError("transient")), lambda: _os(cfg, review, a_failopen, b_open), None),  # noqa: E501
-            (review, "check", lambda: _raise(BudgetExhausted()), lambda: _os(cfg, review, a_hard_os, _led(30.0, 4, "committed:discovery")), None),  # noqa: E501
-            (review, "check", lambda: _raise(RuntimeError("transient")), lambda: _os(cfg, review, a_exp_err, _led(-1.0, 4, "committed:discovery")), None),  # noqa: E501
-            (review, "check", lambda: fake_clock.advance(40.0), lambda: _os(cfg, review, a_exp_ret, _led(10.0, 4, "committed:discovery")), None),  # noqa: E501
-            (review, "check", lambda: None, lambda: _os(cfg, review, review.plan("discovery", [("a.py",)])[0], b_tool_os), None)])  # noqa: E501
-        hw, ht, it, bf, mo = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, ReasonCode.INTERRUPTION, ReasonCode.BACKEND_FAILURE, ReasonCode.MISSING_OUTPUT  # noqa: E501
-        existing_stop = (b_stopped := _led()).stop(mo)
-        assert (sched._one_shot.get() is not None, out.escalate, b_open.stopped, out_hard.escalate, out_hard.stop and out_hard.stop.code, out_exp.escalate, out_exp.stop and out_exp.stop.code, out_ret.escalate, out_ret.stop and out_ret.stop.code, out_tool.escalate, out_tool.stop and out_tool.stop.code, telemetry.pre_agent_stop_if(b_stopped, RuntimeError("x"), hard=True) is existing_stop) == (True, True, None, False, hw, False, hw, False, hw, False, ht, True)  # noqa: E501,SLF001
-        extra_ids = await _assert_pre_and_entered_stops(sched, review, cfg, fake_clock, monkeypatch)
-        recs, o = {e.attempt_id: e for e in review.log if isinstance(e, crm.AttemptRecord)}, "one_shot"
-        assert ([a.get("daydream.stop.code") for n, a in traces if n == "daydream.stop"], len(traces)) == ([*["host_wall_budget_exhaustion"] * 8, "host_tool_budget_exhaustion", *["interruption"] * 3, "backend_failure", "backend_failure", "interruption", *["host_wall_budget_exhaustion"] * 2], 17)  # noqa: E501
-        assert [None if (s := recs[x].stop) is None else (s.code, recs[x].route) for x in (*guard_ids, sched._escalated_to[a_esc], *extra_ids)] == [(hw, None), (hw, None), (hw, o), (hw, o), (hw, None), (it, None), (it, o), (it, None), (bf, None), (mo, None), (bf, o), (it, o), (hw, None), (hw, o)]  # noqa: E501,SLF001
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(oneshot, "plan_one_shot_fallback", _fb_expire)
+                mp.setattr(review, "open", lambda aid, **kw: _raise(AssertionError(f"opened {aid}")) if b_esc.expired() else orig_open(aid, **kw))  # noqa: E501
+                mp.setattr(agent, "run_agent", lambda *a, **kw: _raise(AssertionError("unexpected")) if b_esc.expired() else orig_run(*a, **kw))  # noqa: E501
+                await _slot(sched, a_esc, b_esc)
+            guard_ids = await _assert_post_setup_guards(sched, review, fake_clock, monkeypatch)
+            b_open, b_tool_os = _led(30.0, 4, "committed:discovery"), BudgetLedger("committed:discovery", deadline=clock.monotonic() + 100.0, limit=1, start_floor=2)  # noqa: E501
+            a_failopen, a_hard_os, a_exp_err, a_exp_ret = review.plan("discovery", [("a.py",), ("b.py",), ("c.py",), ("d.py",)])  # noqa: E501
+            out, out_hard, out_exp, out_ret, out_tool = await _run_faults(monkeypatch, [
+                (review, "check", lambda: _raise(RuntimeError("transient")), lambda: _os(cfg, review, a_failopen, b_open), None),  # noqa: E501
+                (review, "check", lambda: _raise(BudgetExhausted()), lambda: _os(cfg, review, a_hard_os, _led(30.0, 4, "committed:discovery")), None),  # noqa: E501
+                (review, "check", lambda: _raise(RuntimeError("transient")), lambda: _os(cfg, review, a_exp_err, _led(-1.0, 4, "committed:discovery")), None),  # noqa: E501
+                (review, "check", lambda: fake_clock.advance(40.0), lambda: _os(cfg, review, a_exp_ret, _led(10.0, 4, "committed:discovery")), None),  # noqa: E501
+                (review, "check", lambda: None, lambda: _os(cfg, review, review.plan("discovery", [("a.py",)])[0], b_tool_os), None)])  # noqa: E501
+            hw, ht, it, bf, mo = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, ReasonCode.INTERRUPTION, ReasonCode.BACKEND_FAILURE, ReasonCode.MISSING_OUTPUT  # noqa: E501
+            existing_stop = (b_stopped := _led()).stop(mo)
+            assert (sched._one_shot.get() is not None, out.escalate, b_open.stopped, out_hard.escalate, out_hard.stop and out_hard.stop.code, out_exp.escalate, out_exp.stop and out_exp.stop.code, out_exp.stop and out_exp.stop.error and out_exp.stop.error.get("type"), out_ret.escalate, out_ret.stop and out_ret.stop.code, out_tool.escalate, out_tool.stop and out_tool.stop.code, telemetry.pre_agent_stop_if(b_stopped, RuntimeError("x"), hard=True) is existing_stop) == (True, True, None, False, hw, False, hw, "RuntimeError", False, hw, False, ht, True)  # noqa: E501,SLF001
+            extra_ids = await _assert_pre_and_entered_stops(sched, review, cfg, fake_clock, monkeypatch)
+            recs, o = {e.attempt_id: e for e in review.log if isinstance(e, crm.AttemptRecord)}, "one_shot"
+            assert ([a.get("daydream.stop.code") for n, a in traces if n == "daydream.stop"], len(traces)) == ([*["host_wall_budget_exhaustion"] * 8, "host_tool_budget_exhaustion", *["interruption"] * 3, "backend_failure", "backend_failure", "interruption", *["host_wall_budget_exhaustion"] * 2], 17)  # noqa: E501
+            assert (None if (sm := recs[extra_ids[-2]].stop) is None or sm.error is None else sm.error.get("type"), [None if (s := recs[x].stop) is None else (s.code, recs[x].route) for x in (*guard_ids, sched._escalated_to[a_esc], *extra_ids)]) == ("RuntimeError", [(hw, None), (hw, None), (hw, o), (hw, o), (hw, None), (it, None), (it, o), (it, None), (bf, None), (mo, None), (bf, o), (it, o), (hw, None), (hw, o)])  # noqa: E501,SLF001
+        finally:
+            await sched._one_shot.aclose()  # noqa: SLF001

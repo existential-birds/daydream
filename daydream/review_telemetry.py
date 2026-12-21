@@ -63,19 +63,19 @@ def exhausted_code(ledger: BudgetLedger, *, limit: int | None = None) -> ReasonC
     return ledger.refusal_code(avail=avail, start_floor=ledger.start_floor)
 
 
-def stop_if_exhausted(budget: BudgetLedger) -> StopRecord | None:
+def stop_if_exhausted(budget: BudgetLedger, *, error: BaseException | None = None) -> StopRecord | None:
     """Record and emit ``daydream.stop`` once when an unstopped *budget* is wall- or tool-exhausted."""
     if budget.stopped is not None:
         return budget.stopped
     if (code := exhausted_code(budget)) is None:
         return None
-    record_stop(stop := budget.stop(code))
+    record_stop(stop := budget.stop(code, error=error))
     return stop
 
 
 def pre_agent_stop_if(budget: BudgetLedger, exc: BaseException, *, hard: bool) -> StopRecord | None:
     """Return any recorded/exhausted stop on *budget*, or record *exc* when *hard* is True."""
-    if (stop := stop_if_exhausted(budget)) is not None:
+    if (stop := stop_if_exhausted(budget, error=exc)) is not None:
         return stop
     return pre_agent_stop(budget, exc) if hard else None
 
@@ -84,7 +84,7 @@ def pre_agent_stop(budget: BudgetLedger, exc: BaseException) -> StopRecord:
     """Record a stop for *exc* on *budget* (preserving existing or exhausted stops) and emit ``daydream.stop``."""
     if (stop := budget.stopped) is not None:
         return stop
-    if not isinstance(exc, asyncio.CancelledError) and (stop := stop_if_exhausted(budget)) is not None:
+    if not isinstance(exc, asyncio.CancelledError) and (stop := stop_if_exhausted(budget, error=exc)) is not None:
         return stop
     stop = budget.stop(ReasonCode.INTERRUPTION) if isinstance(exc, asyncio.CancelledError) else budget.fail(exc)
     record_stop(stop)
