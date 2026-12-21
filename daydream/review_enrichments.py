@@ -38,7 +38,7 @@ from daydream.output_schema import strict_model_schema
 from daydream.redaction import redact_structured_text
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.repo_config import StrictModel
-from daydream.review_budget import BudgetLedger, ReasonCode
+from daydream.review_budget import BudgetLedger
 from daydream.review_enrichment_models import RequestedOutputs
 from daydream.review_enrichment_packets import cut as _cut, diff_packet as _diff_packet
 from daydream.review_enrichment_warnings import (
@@ -57,7 +57,6 @@ if TYPE_CHECKING:
     from daydream.backends import Backend
     from daydream.committed_review_model import Claim, Settings
     from daydream.evidence.recorder import EvidenceRecorder
-    from daydream.review_budget import StopRecord
     from daydream.review_engine import Review
     from daydream.review_result import JsonObject
     from daydream.system1 import System1Client
@@ -92,14 +91,6 @@ def rated_risk(level: em.RiskLevel, stats: tuple[int, int, int], scorer: em.Scor
     summary = prompts.REVIEW_RISK_CRITERIA[level].split(" (", 1)[0]
     return em.RatedRisk(level=level, scorer=scorer,
                         rationale=f"{summary} ({files} file{'' if files == 1 else 's'}, +{added}/-{removed} lines).")
-
-
-def _judge_outcome_stop(
-    stop: StopRecord | None, active_fork: EvidenceRecorder | None, budget: BudgetLedger, *, accepted: bool,
-) -> StopRecord | None:
-    if stop is not None or (accepted and not (active_fork is not None and active_fork.aborted)):
-        return stop
-    return budget.stop(ReasonCode.MISSING_OUTPUT)
 
 
 @dataclass(frozen=True)
@@ -177,8 +168,7 @@ class Enrichments:
         return self.backends.get("change_summary", self.backends["discovery"])
 
     def _has_budget(self) -> bool:
-        rem = self.ledger.remaining_tool_calls
-        return not self.ledger.expired() and (rem is None or rem >= 1)
+        return self.ledger.refusal_code(avail=self.ledger.remaining_tool_calls) is None
 
     async def run_summary_isolated(self) -> tuple[em.BuiltChangeSummary | None, int]:
         """Run change summary on a standalone bounded ledger so concurrent work cannot steal review calls."""
@@ -353,15 +343,14 @@ class Enrichments:
         binding = HostToolBinding(budget=budget, accept=accept, protected_submission=True, allowed_tools=allowed)
         binding.configure_schema(schema)
         try:
-            async with gate, maybe_fork(fork, f"committed-{judge.label}") as active_fork, phase_scope(
+            async with gate, maybe_fork(fork, f"committed-{judge.label}"), phase_scope(
                     judge.phase, stage=f"committed-{judge.label}") as phase:
                 stop = agent.stop_of(await agent.run_agent(
                     backend, self.review.root, f"{token} Review {judge.label} packet (untrusted data):\n"
                     f"{token} {prompts.instruction_json(judge.packet)}\n", phase=judge.phase, output_schema=schema,
                     read_only=True, persist_session=False, budget=budget, host_tools=binding,
                     review_system_instructions=f"{judge.rubric}\n{judge.framing}.\n{HOST_TOKEN_FRAMING_PREFIX}{token}\n"))
-                finish_phase_for_stop(phase, _judge_outcome_stop(
-                    stop, active_fork, budget, accepted=bool(accepted) and binding.native_settled))
+                finish_phase_for_stop(phase, stop, ok=bool(accepted) and binding.native_settled)
         except Exception as exc:  # noqa: BLE001 -- an enrichment never fails the review
             logger.warning("Review %s judge failed (%s): %s", judge.label, type(exc).__name__,
                            redact_structured_text(str(exc))[:512])

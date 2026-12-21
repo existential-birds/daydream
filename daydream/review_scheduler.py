@@ -46,12 +46,6 @@ _LANES = {"cross_assignment": cap.SlotPriority.CROSS, "challenge": cap.SlotPrior
 __all__ = ["FINALIZATION_S", "ReviewChange", "ReviewPlan", "Schedule", "Window"]
 
 
-def _phase_stop(stop: StopRecord | None, budget: BudgetLedger, *, accepted: bool, ok: bool) -> StopRecord | None:
-    if stop is not None or (accepted and ok):
-        return stop
-    return budget.stop(ReasonCode.MISSING_OUTPUT if not accepted else ReasonCode.BACKEND_FAILURE)
-
-
 class Schedule:
     """Plans and dispatches every attempt of one review on the ledgers the module docstring describes."""
 
@@ -117,9 +111,7 @@ class Schedule:
         b, inv, s1, r = self._budgets, self._budgets.investigation, self.system1, self.review
         if not inv.expired() and s1.cross is None and await s1.cross_gate(r, ordered_batches, inv, self.settings):
             return True
-        if inv.expired():
-            if not overlap:
-                self.refuse("cross_assignment", inv.stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION))
+        if inv.expired() if overlap else self._refuse_if_spent("cross_assignment", inv):
             return False
         if overlap and ((s1.cross and not streaming.cross_pairs_ready(s1.cross.focused_pairs, ordered_batches, r))
                         or (budget := inv.carve_isolated("committed:cross_assignment", b.local,
@@ -166,16 +158,14 @@ class Schedule:
 
     async def _run_overlap_recovery(self, recorder: EvidenceRecorder | None) -> None:
         b, inv, r, groups = self._budgets, self._budgets.investigation, self.review, self._recovery_groups()
-        while groups and not inv.expired() and (slots := cap.remaining_calls(inv) // MIN_WORK_CALLS) >= 1:
+        while groups and not self._refuse_if_spent("follow_up", inv, min_calls=MIN_WORK_CALLS):
+            slots = cap.remaining_calls(inv) // MIN_WORK_CALLS
             wave, deferred = groups[:slots], groups[slots:]
             self._unsupplied.update(t for targets, supply in wave if not supply for t in targets)
             ids = r.plan("follow_up", [targets for targets, _ in wave])
             await self._round(ids, recorder, inv, b.cross_reserves, supplies=[supply for _, supply in wave])
             nxt = cap.follow_up_groups(r, self.system1, self._followed, self._unsupplied, attempt_ids=ids)
             groups = [*nxt, *((rem, s) for t, s in deferred if (rem := [x for x in t if x not in r.decisions]))]
-        if groups:
-            self.refuse("follow_up", inv.stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION if inv.expired()
-                                              else ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION))
 
     async def _investigate_single(self) -> None:
         b, discovery = self._budgets, self.backends["discovery"]
@@ -240,7 +230,8 @@ class Schedule:
         retried_stops, def_prog, def_retry = (set[tuple[str, int]]() for _ in range(3))
         while review.pending():
             await self.system1.challenge_triage(review, self.diff_by_file, ledger, self.settings)
-            if not (pending := {(claim.uid, claim.revision) for claim in review.pending()}) or self._spent():
+            if (not (pending := {(claim.uid, claim.revision) for claim in review.pending()})
+                    or self._refuse_if_spent("challenge", ledger, min_calls=1)):
                 break
             new_prog, new_retry = cap.retryable_claims(review, prev, self._resolved, retried_stops=retried_stops)
             prog = (def_prog & pending) | new_prog
@@ -258,25 +249,19 @@ class Schedule:
             await self._round(prev, recorder, ledger, {"finalization_s": FINALIZATION_S})
         await self.system1.dedup_confirmed_claims(review, ledger)
 
-    def _spent(self) -> bool:
-        """Refuse a challenge round, as a host stop, once the review's calls or time are spent."""
-        ledger = self._budgets.ledger
-        if (exhausted := cap.remaining_calls(ledger) < 1) or ledger.expired():
-            self.refuse("challenge", ledger.stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION if exhausted
-                                                 else ReasonCode.HOST_WALL_BUDGET_EXHAUSTION))
-            return True
-        return False
+    def _refuse_if_spent(self, kind: str, ledger: BudgetLedger, *, min_calls: int | None = None) -> bool:
+        avail = None if min_calls is None else cap.remaining_calls(ledger)
+        if (code := ledger.refusal_code(avail=avail, start_floor=min_calls or 1)) is None:
+            return False
+        self.refuse(kind, ledger.stop(code))
+        return True
 
     async def _local(self, attempt_ids: list[str], recorder: EvidenceRecorder | None) -> None:
         """Local discovery, then follow-ups of closed local work that progressed, on the local ledger."""
         local, reserves = self._budgets.local, self._budgets.local_reserves
         await self._round(attempt_ids, recorder, local, reserves)
         while groups := cap.follow_up_groups(self.review, self.system1, self._followed, self._unsupplied):
-            code = (ReasonCode.HOST_WALL_BUDGET_EXHAUSTION if local.expired() else
-                    ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION if cap.remaining_calls(local) < MIN_WORK_CALLS * len(groups)
-                    else None)
-            if code is not None:
-                self.refuse("follow_up", local.stop(code))
+            if self._refuse_if_spent("follow_up", local, min_calls=MIN_WORK_CALLS * len(groups)):
                 return
             self._unsupplied.update(t for targets, supply in groups if not supply for t in targets)
             await self._round(self.review.plan("follow_up", [targets for targets, _ in groups]), recorder, local,
@@ -402,9 +387,9 @@ class Schedule:
                     persist_session=False, budget=budget, review_system_instructions=instructions,
                     review_stage_scope_id=attempt_id, host_tools=binding,
                     recorded_system_prompt=self.plan.guidance.recorded_for(attempt.repository_rules)))
+                stop = stop or (None if binding.accepted else budget.stop(ReasonCode.MISSING_OUTPUT))
                 settled = stop is None and binding.native_settled
-                stop = _phase_stop(stop, budget, accepted=binding.accepted, ok=settled and binding.cleanup_complete)
-                finish_phase_for_stop(scope, stop)
+                finish_phase_for_stop(scope, stop, ok=settled and binding.cleanup_complete)
         except asyncio.CancelledError:
             stop = budget.stopped or budget.stop(ReasonCode.INTERRUPTION)
             raise

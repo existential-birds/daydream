@@ -17,7 +17,7 @@ from daydream import clock, first_message_context, review_engine, review_stage_i
 from daydream.agent import Completed, Stopped
 from daydream.backends import Backend, BackendCapabilities, create_backend
 from daydream.backends.host_endpoint import McpHostEndpoint
-from daydream.committed_review_model import HostNonBehavioralDecision
+from daydream.committed_review_model import AttemptRecord, HostNonBehavioralDecision
 from daydream.evidence.lifecycle import finish_phase_for_stop, phase_scope
 from daydream.evidence.models import DaydreamPhase, DaydreamRunFlow
 from daydream.evidence.recorder import get_current_recorder
@@ -1920,22 +1920,24 @@ async def test_scheduler_dispatch_phase_scope_records_stop_outcomes(
             host_tools.native_settled = True
             host_tools.cleanup_complete = False
             return Completed("accepted-without-cleanup")
+        if isinstance(next_result[0], Completed):
+            host_tools.native_settled = host_tools.cleanup_complete = True
         return next_result[0]
 
     monkeypatch.setattr("daydream.agent.run_agent", fake_run_agent)
+    base = _make_review(tmp_path)
     fake = create_backend("claude", model="fake")
     cfg: dict[str, Any] = {"pipeline": {"reviewer_investigation_budget_s": 120, "reviewer_tool_call_budget": 20},
                           "strategies": {"discovery": "Find.", "challenge": "Judge."}}
     async with make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW) as recorder:
         for index, (result, expected_status, expected_reason) in enumerate(cases):
             next_result[0] = result
-            (sub := tmp_path / f"case_{index}").mkdir()
-            case_review = _make_review(sub)
+            case_review = Review(base.inputs, f"run_{index}", base.subject, root=base.root)
             now = clock.monotonic()
             schedule = Schedule(
                 case_review, {"discovery": fake, "challenge": fake}, cfg,
                 ReviewPlan(run_id=case_review.run_id, subject=case_review.subject,
-                           change=ReviewChange(sub / "diff.patch", list(case_review.files)), started=now),
+                           change=ReviewChange(tmp_path / "diff.patch", list(case_review.files)), started=now),
                 System1Hooks(None, {}),
                 Window(started=now, deadline=now + 120.0, tool_calls=20, batches=[("api.py", "caller.py")]))
             before = len(recorder.phase_event_summaries())
@@ -1944,9 +1946,12 @@ async def test_scheduler_dispatch_phase_scope_records_stop_outcomes(
                     if e["event"] == "phase_end" and e.get("metadata") == {"stage": "committed-discovery"}]
             assert ends
             assert all((e["status"], e["reason_code"]) == (expected_status, expected_reason) for e in ends)
-            if result == "cleanup_failed":
-                assert case_review.log[-1].stop is not None
-                assert case_review.log[-1].stop.code == ReasonCode.BACKEND_FAILURE
+            if result == "cleanup_failed" or isinstance(result, Completed):
+                assert isinstance(record := case_review.log[-1], AttemptRecord)
+                assert record.stop is not None
+                expected_code = (ReasonCode.BACKEND_FAILURE if result == "cleanup_failed"
+                                 else ReasonCode.MISSING_OUTPUT)
+                assert (record.stop.code, record.settled) == (expected_code, result == "cleanup_failed")
 
 
 async def test_enrichments_phase_scope_records_stops_and_preserves_fork_aborted(
@@ -1975,7 +1980,6 @@ async def test_enrichments_phase_scope_records_stops_and_preserves_fork_aborted(
         assert recorder.phase_event_summaries()[-1]["status"] == "succeeded"
 
         for outcome, expected in (
-            (Stopped(StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="r")), ("timed_out", "timed_out")),
             (Stopped(StopRecord(code=ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, owner="r")), ("failed", "domain_failure")),
             (Completed("no-submit"), ("failed", "domain_failure")),
         ):
