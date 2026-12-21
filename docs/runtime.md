@@ -25,8 +25,8 @@ committed PR. Unsupported schemas are rejected.
 
 Completion requires positive evidence for every required phase: every planned target
 holds a covered decision (`reviewed`, `host_binary`, `host_non_behavioral`,
-`host_cached_unchanged`, or `system1_skipped`), a cross-assignment that was required ran and was accepted without a
-stop (or was recorded as a host no-op), and every claim is settled by a fresh-context
+`host_cached_unchanged`, or `system1_skipped`), every attempt of a required cross-assignment was accepted
+without a stop (or the phase was recorded as a host no-op), and every claim is settled by a fresh-context
 verdict with nothing pending (a System 1 fast rejection also settles a claim). Valid
 unfinished work is `incomplete`; the analysis is `failed` when the projection is invalid
 or the review retained no model-review evidence for its reviewable targets (no claim, no
@@ -128,12 +128,12 @@ dispatch is one native conversation:
   snapshots (which travel in the user prompt tail, while host tool results report live
   remaining capacity) and do not grow with the change (under 10 KiB with the default profile
   and no operator instructions), since Codex and Claude pass them as one command-line
-  argument ([Codex](#codex-host-tools)). Parallel sibling `discovery` and `challenge` dispatches
-  share a fresh per-round host token, and those within the same round and dispatch options
+  argument ([Codex](#codex-host-tools)). Parallel sibling `discovery`, `cross_assignment` and `challenge`
+  dispatches share a fresh per-round host token, and those within the same round and dispatch options
   (`incremental_admission`, `supplied`, `advisory_hints`, `focused_cross`, and optional
   `operator_instructions`) produce byte-identical system prompts for KV prefix caching (with
   `advisory_hints` enabled uniformly across sibling discovery batches whenever System 1
-  prefetch ran), while `follow_up`, `cross_assignment`, and separate challenge rounds mint
+  prefetch ran), while `follow_up` and separate rounds mint
   fresh tokens; independent runs with the same profile and dispatch options share a
   byte-identical prefix up to the final host-token line. Prompt-tail dispatch and retry
   allocation snapshots are prefixed with the active host token. A `Limits:` paragraph states
@@ -683,17 +683,22 @@ gets a follow-up attempt over exactly those targets, on the local allowance; one
 failed native-capacity preflight without progress is split in two instead. When the local
 allowance is spent, the remaining follow-ups are refused with a host stop. On split reviews,
 [`review_streaming.py`](../daydream/review_streaming.py) pre-inlines deterministic cross-batch
-boundary excerpts (`coupled_batch_pairs`) and overlaps the `cross_assignment` attempt (carved to
-its protected `X` calls) with trailing decoupled local batches as soon as every target whose file
-participates in a directed cross-batch import edge has been decided (and any System 1 focused batch
-pairs are likewise decided; or after one batch settles when no cross-batch edges exist, unless the
-opt-in System 1 cross-gate requires all local work first); otherwise
-`cross_assignment` runs sequentially after local discovery. `cross_assignment` runs over the
-original captured source and full catalog, searching for defects that span assignments (any target
-left undecided after overlapping `cross_assignment` gets a bounded follow-up pass). Its
-`work.retained_conclusions` is one 16 KiB page of claim summaries (uid, revision, title, file,
-line, disposition, without their text) with `claims_omitted` counting the rest; no tool returns
-more. With one broad assignment the `cross_assignment` phase is a recorded host no-op.
+boundary excerpts (`coupled_batch_pairs`) and `cross_assignment` runs beside local discovery from
+the start, on its protected `X` calls and holding no targets. It reserves its capacity before
+discovery fills the gate and waits in its slots for the System 1 cross-gate's focus, which is
+computed while local discovery runs. One attempt covers the change for every four planned batches, up to half
+the backend's concurrency while each keeps `2 * MIN_WORK_CALLS`; they share `X` evenly and one
+framing token. With more than one, `work.cross_scope` gives each its share of the changed files
+and it receives only the focused pairs touching that share: it searches for spanning defects that
+involve at least one file of its share. When `X` is below `2 * MIN_WORK_CALLS`, either backend allows
+fewer than two concurrent invocations, or the opt-in System 1 cross-gate requires all local work
+first, one `cross_assignment` instead runs after local discovery and inherits the undecided targets.
+`cross_assignment` runs over the original captured source and full catalog, searching for defects
+that span assignments (any target left undecided after concurrent `cross_assignment` gets a bounded
+follow-up pass). Its `work.retained_conclusions` is one 16 KiB page of claim summaries as of its
+dispatch (uid, revision, title, file, line, disposition, without their text) with `claims_omitted`
+counting the rest; no tool returns more, and beside discovery the page starts empty. With one broad
+assignment the `cross_assignment` phase is a recorded host no-op.
 
 Streaming micro-challenges ([`review_streaming.py`](../daydream/review_streaming.py)) run
 concurrently with investigation on the shared `CapacityGate` (bounding active `StreamingChallengePump`
@@ -722,7 +727,7 @@ one-shot routing (`"one_shot"` / `"one_shot_escalated"`), its `route`. Claims ca
 refused dispatch or a run-wide host failure (`cleanup`, `source_integrity`) is a
 `HostStop` (`kind`, `stop`, `cleanup_complete`). A phase left unfinished names only unrecovered
 stops of its phase (excluding stops whose targets or claims were subsequently recovered, and
-excluding targetless overlapping `cross_assignment` stops from `discovery`) plus run-wide
+excluding targetless concurrent `cross_assignment` stops from `discovery`) plus run-wide
 failures, and `challenge` also includes unrecovered upstream investigation stops;
 `evidence_incomplete` marks unfinished work with no stop behind it. When the pipeline did not
 complete, `cause` is chosen by precedence rather than first-in-log: the latest `INTERRUPTION`

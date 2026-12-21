@@ -19,6 +19,7 @@ from daydream import agent, review_capacity as cap, review_oneshot as oneshot, r
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review_model import AttemptRecord, section
 from daydream.committed_review_prompts import instruction_json
+from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE
 from daydream.evidence.lifecycle import finish_phase_for_stop, maybe_fork, phase_scope
 from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import get_current_recorder
@@ -65,6 +66,7 @@ class Schedule:
         self._queued, self._round_tokens, self._escalated_to = dict[str, int](), dict[str, str](), dict[str, str]()
         self._preinlined: dict[str, list[tuple[JsonObject, str]]] = {}
         self._cross_pairs: tuple[CoupledBatchPair, ...] = ()
+        self._cross_scopes: dict[str, tuple[str, ...]] = {}  # each concurrent attempt's share of the changed files
         self._one_shot = oneshot.OneShotPool(self.plan.prepared.one_shot, self.review, self.plan.system1_env)
     def _resolved(self, attempt_id: str) -> str:
         while attempt_id in self._escalated_to:
@@ -83,6 +85,8 @@ class Schedule:
             async with slot, maybe_fork(recorder, f"committed-{attempt_id}"):
                 if on_enter is not None:
                     on_enter()
+                if dispatch.ready is not None:
+                    await dispatch.ready.wait()
                 if not await self._try_one_shot(self.review.attempts[attempt_id], dispatch):
                     await self._dispatch_multi(attempt_id, dispatch)
         except asyncio.CancelledError:
@@ -106,44 +110,48 @@ class Schedule:
         finally:
             self._round_tokens.pop(attempt_id, None)
 
-    async def _dispatch_cross(self, ordered_batches: Sequence[Sequence[str]], recorder: EvidenceRecorder | None,
-                              *, overlap: bool) -> bool:
+    async def _dispatch_cross(self, ordered_batches: Sequence[Sequence[str]]) -> None:
+        """Dispatch one ``cross_assignment`` that inherits the undecided targets, after local work."""
         b, inv, s1, r = self._budgets, self._budgets.investigation, self.system1, self.review
-        if not inv.expired() and s1.cross is None and await s1.cross_gate(r, ordered_batches, inv, self.settings):
-            return True
-        if inv.expired() if overlap else self._refuse_if_spent("cross_assignment", inv):
-            return False
-        if overlap and ((s1.cross and not streaming.cross_pairs_ready(s1.cross.focused_pairs, ordered_batches, r))
-                        or (budget := inv.carve_isolated("committed:cross_assignment", b.local,
-                                                         limit=b.cross_calls, reserve=MIN_WORK_CALLS)) is None):
-            return False
-        budget = budget if overlap else None
-        # Overlap keeps targets=() (HOSTED_PI_SINGLE_BATCH_TOOLS); _run_overlap_recovery handles >16 undecided targets.
-        (attempt_id,) = self.review.plan("cross_assignment", [() if overlap else self.review.undecided()])
-        slot = self._gate.priority_slot(self.backends.get("cross_assignment", self.backends["discovery"]),
-                                        priority=_LANES["cross_assignment"])
-        await self._slot_dispatch(slot, attempt_id, DispatchSpec(inv, b.cross_reserves, budget=budget),
-                                  recorder=recorder if overlap else None)
-        return True
+        if await s1.cross_gate(r, ordered_batches, inv, self.settings):
+            return
+        if not self._refuse_if_spent("cross_assignment", inv):
+            await self._round(r.plan("cross_assignment", [r.undecided()]), None, inv, b.cross_reserves)
 
-    async def _investigate_decomposed(self, ordered_batches: list[list[str]], recorder: EvidenceRecorder | None,
-                                      decision_signal: streaming.Signal) -> None:
-        b, s1 = self._budgets, self.system1.client
+    def _plan_concurrent_cross(self, limit: int) -> list[str]:
+        """Targetless ``cross_assignment`` work: one per ``REVIEWER_BATCHES_PER_ALLOWANCE`` batches, up to *limit*."""
+        size = -(-len(self.batches) // min(limit, -(-len(self.batches) // REVIEWER_BATCHES_PER_ALLOWANCE)))
+        shares = [self.batches[start:start + size] for start in range(0, len(self.batches), size)]
+        attempt_ids = self.review.plan("cross_assignment", [()] * len(shares))
+        self._cross_scopes = {
+            attempt_id: tuple(dict.fromkeys(self.review.targets[target].file for batch in share for target in batch))
+            for attempt_id, share in zip(attempt_ids, shares, strict=True) if len(shares) > 1}
+        return attempt_ids
+
+    async def _investigate_decomposed(self, ordered_batches: list[list[str]],
+                                      recorder: EvidenceRecorder | None) -> None:
+        """Local discovery with ``cross_assignment`` beside it, or after it when its calls cannot be protected."""
+        b, s1, local_ids = self._budgets, self.system1.client, self.review.plan("discovery", ordered_batches)
         cross_backend = self.backends.get("cross_assignment", self.backends["discovery"])
-        boundary = streaming.analyze_cross_boundaries(ordered_batches, self.review, self.system1.import_graph)
-        self._cross_pairs, s1_blocks = boundary.pairs, (
-            s1 is not None and s1.config.gates.gate_cross_assignment and not boundary.has_edges)
-        if (not s1_blocks and b.cross_calls >= 2 * MIN_WORK_CALLS
-                and self._gate.can_share(self.backends["discovery"], cross_backend)):
-            cross_started = await streaming.run_with_overlapping_cross(
-                boundary, ordered_batches, self.review, decision_signal,
-                lambda: self._local(self.review.plan("discovery", ordered_batches), recorder),
-                lambda: self._dispatch_cross(ordered_batches, recorder, overlap=True))
-        else:
-            cross_started = False
-            await self._local(self.review.plan("discovery", ordered_batches), recorder)
-        await (self._run_overlap_recovery(recorder) if cross_started
-               else self._dispatch_cross(ordered_batches, recorder, overlap=False))
+        self._cross_pairs = streaming.analyze_cross_boundaries(ordered_batches, self.review, self.system1.import_graph)
+        gated = s1 is not None and s1.config.gates.gate_cross_assignment and not self._cross_pairs
+        limit = min(self._gate.limit(cross_backend) // 2, b.cross_calls // (2 * MIN_WORK_CALLS))
+        if gated or not limit or not self._gate.can_share(self.backends["discovery"]):
+            await self._local(local_ids, recorder)
+            await self._dispatch_cross(ordered_batches)
+            return
+        focused, cross_ids = anyio.Event(), self._plan_concurrent_cross(limit)
+
+        async def focus() -> None:  # Nothing is finished, so the gate only adds focus to the cross_assignment prompts.
+            await self.system1.cross_gate(self.review, ordered_batches, b.investigation, self.settings)
+            focused.set()
+        # Local work is limited to I - X from the start, so the X calls carved here are cross_assignment's alone. It
+        # holds no targets (HOSTED_PI_SINGLE_BATCH_TOOLS), reserves its slots first and awaits the focus inside them.
+        budget = b.investigation.carve("committed:cross_assignment", limit=b.cross_calls)
+        await streaming.run_concurrently(
+            lambda: self._round(cross_ids, recorder, budget, b.cross_reserves, ready=focused),
+            lambda: self._local(local_ids, recorder), focus)
+        await self._run_recovery(recorder)
 
     def _recovery_groups(self) -> list[tuple[list[str], bool]]:
         r = self.review
@@ -156,7 +164,7 @@ class Schedule:
         return [*((batch, True) for batch in sup),
                 *(([t], False) for t in self.system1.order([t for t in left if t in cap_solo], r))]
 
-    async def _run_overlap_recovery(self, recorder: EvidenceRecorder | None) -> None:
+    async def _run_recovery(self, recorder: EvidenceRecorder | None) -> None:
         b, inv, r, groups = self._budgets, self._budgets.investigation, self.review, self._recovery_groups()
         while groups and not self._refuse_if_spent("follow_up", inv, min_calls=MIN_WORK_CALLS):
             slots = cap.remaining_calls(inv) // MIN_WORK_CALLS
@@ -189,11 +197,9 @@ class Schedule:
                 self.backends["challenge"], b.challenge, self.diff_by_file, "challenge_fast" in self.backends)
             pump = streaming.StreamingChallengePump(ctx, recorder, lambda slot, aid, spec, tok:
                                                     self._dispatch_streamed_challenge(slot, aid, spec, tok, recorder))
-            decision_signal = streaming.Signal() if b.decompose else None
             await streaming.run_streaming_stage(
-                self.review, pump, decision_signal,
-                (lambda: self._investigate_decomposed(ordered_batches, recorder, decision_signal))
-                if b.decompose and decision_signal is not None else self._investigate_single)
+                self.review, pump, (lambda: self._investigate_decomposed(ordered_batches, recorder))
+                if b.decompose else self._investigate_single)
             attempted, last = pump.attempted, pump.dispatched
         elif self.batches:
             await self._investigate_single()
@@ -295,16 +301,17 @@ class Schedule:
             raise unsupported[0]
 
     async def _round(self, attempt_ids: list[str], recorder: EvidenceRecorder | None, parent: BudgetLedger,
-                     reserves: Reserves, *, supplies: Sequence[bool] | None = None) -> None:
+                     reserves: Reserves, *, supplies: Sequence[bool] | None = None,
+                     ready: anyio.Event | None = None) -> None:
         kind = self.review.attempts[attempt_ids[0]].kind
         backend = (self.backends.get(kind, self.backends["discovery"])
                    if kind in {"challenge", "cross_assignment"} else self.backends["discovery"])
         flags = list(supplies) if supplies is not None else [True] * len(attempt_ids)
-        if len(attempt_ids) == 1:
+        if len(attempt_ids) == 1 and ready is None:  # alone, it needs no evidence fork or carved share
             slot = self._gate.priority_slot(backend, priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY))
             await self._slot_dispatch(slot, attempt_ids[0], DispatchSpec(parent, reserves, supply=flags[0]))
             return
-        dispatches = [replace(spec, supply=flag) for spec, flag in zip(cap.plan_round(
+        dispatches = [replace(spec, supply=flag, ready=ready) for spec, flag in zip(cap.plan_round(
             attempt_ids, kind, self._gate.limit(backend), recorder, parent, reserves), flags, strict=True)]
         try:
             await self._run_batch(attempt_ids, dispatches, kind, backend, recorder)
@@ -432,4 +439,5 @@ class Schedule:
         return await compose_first_message(self.review, self.settings, self.system1, attempt, token,
             self.diff_by_file, supply=supply, incremental=incremental, one_shot=backend is None,
             precompiled=self.plan.prepared.precompiled, operator=self.plan.guidance.operator, preinlined=preinlined,
-            captured_root=captured_root, cross_pairs=self._cross_pairs)
+            captured_root=captured_root, cross_pairs=self._cross_pairs,
+            cross_scope=self._cross_scopes.get(attempt.attempt_id, ()))

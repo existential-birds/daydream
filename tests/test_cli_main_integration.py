@@ -8,6 +8,7 @@ and inspect what the child actually received.
 
 from __future__ import annotations
 
+import re
 import sys
 from typing import TYPE_CHECKING, NoReturn
 
@@ -80,7 +81,7 @@ def test_cli_main_only_fix_selects_fixing(
     monkeypatch.chdir(tiny_diff_target / "src/routes")
     code = _cli_main_exit(monkeypatch)
     assert (
-        code, "### 1. Sample issue" in (tiny_diff_target / ".review-output.md").read_text(),
+        code, bool(re.search(r"^### \d+\. Sample issue", (tiny_diff_target / ".review-output.md").read_text(), re.M)),
         [question for question in asked if "Apply fixes" in question],
         git(tiny_diff_target, "status", "--porcelain", "--untracked-files=no"),
     ) == (0, True, [], "")

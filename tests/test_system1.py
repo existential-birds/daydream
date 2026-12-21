@@ -981,7 +981,7 @@ def _dispatches(reviewer: Reviewer, kind: str | None = None) -> list[dict[str, A
              "backend_effort": call["backend"].reasoning_effort, "allocation": call["budget"].limit,
              "system": call["review_system_instructions"], "attempt_id": work["work"]["attempt_id"],
              "targets": work["work"]["targets"]["ids"], "claims": work["claims"],
-             "advisory_hints": work["work"].get("advisory_hints")}
+             "advisory_hints": work["work"].get("advisory_hints"), "cross_scope": work["work"].get("cross_scope")}
             for call in reviewer.calls if (work := call["work"]) is not None and kind in {None, call["kind"]}]
 
 
@@ -1325,8 +1325,12 @@ async def test_committed_review_system1_decomposed_risk_order_fast_tier_and_cros
     (follow_up,) = _dispatches(reviewer, "follow_up")
     assert (follow_up["targets"], follow_up["advisory_hints"]) == (["m19.py", "m18.py", "m17.py"],
                                                                    first["advisory_hints"])
-    (cross,) = _dispatches(reviewer, "cross_assignment")
-    assert (cross["backend_model"], routes[cross["attempt_id"]]) == ("pi-full-tier", "discovery")
+    # Six batches: two scoped cross_assignment attempts, the focused pairs on the share they touch.
+    cross, other = sorted(_dispatches(reviewer, "cross_assignment"),
+                          key=lambda d: not d["advisory_hints"]["coupled_batch_pairs"])
+    assert (cross["backend_model"], routes[cross["attempt_id"]], other["advisory_hints"]["coupled_batch_pairs"],
+            sorted(cross["cross_scope"] + other["cross_scope"]), cross["system"] == other["system"]) == (
+        "pi-full-tier", "discovery", [], sorted(t for d in discovery for t in d["targets"]), True)
     gate = sealed["settings"]["system1_cross_assignment"]
     assert (gate["action"], gate["cross_batch_edges"] >= 1, bool(cross["advisory_hints"]["coupled_batch_pairs"]),
             "Focused cross-batch pair excerpt (untrusted repository bytes):" in cross["prompt"]) == (
@@ -1403,7 +1407,7 @@ async def test_hosted_policy_fast_phase_overrides_and_env_fallback(
     result = await run_committed_review(CommittedReviewRequest(repo, base_sha, hosted_policy=policy))
     sealed: dict[str, Any] = result.to_dict()
     discovery = _dispatches(reviewer, "discovery")
-    (cross,) = _dispatches(reviewer, "cross_assignment")
+    cross, _ = _dispatches(reviewer, "cross_assignment")
     assert ({d["backend_model"] for d in discovery}, cross["backend_model"], cross["backend_effort"]) == (
         {"base-m", "policy-fast-m"}, "cross-m", "high")
     assert set(validated) == {"base-m", "policy-fast-m", "cross-m", "chal-m", "env-arb-fast-m"}
