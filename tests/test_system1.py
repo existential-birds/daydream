@@ -925,10 +925,15 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
     assert build_import_graph_with_status([name for name in bodies if name not in unparsed], tmp_path)[1] is True
     assert build_import_graph_with_status(["a.py", "missing.py"], tmp_path)[1] is False
     assert index_for_path("notes.md", b"# not code\n") is None
-    assert direct_import_paths_for_source("ui/c.tsx", b'import "../a.mjs"\nimport "./x.jsx"\nimport "../../b"\n') == [
-        "a.mts", "a.d.mts", "a.mjs", "ui/x.tsx", "ui/x.ts", "ui/x.d.ts", "ui/x.jsx", "ui/x.js"]
+    families = {(".ts", ".js"): (".ts", ".tsx", ".d.ts", ".js", ".jsx"), (".mts", ".mjs"): (".mts", ".d.mts", ".mjs"),
+                (".tsx", ".jsx"): (".tsx", ".ts", ".d.ts", ".jsx", ".js"), (".cts", ".cjs"): (".cts", ".d.cts", ".cjs")}
+    for named, tails in ((named, tails) for names, tails in families.items() for named in names):
+        source = f'import "../a{named}"\nimport "../../b"\n'.encode()
+        assert direct_import_paths_for_source("ui/c.tsx", source) == [f"a{tail}" for tail in tails], named
     assert direct_import_paths_for_source("c.ts", b'import "./d"\n') == [f"d{tail}" for tail in (
         ".ts", ".tsx", ".d.ts", ".js", ".jsx", "/index.ts", "/index.tsx", "/index.d.ts", "/index.js", "/index.jsx")]
+    assert direct_import_paths_for_source("pkg/sub/m.py", b"from ..util import h\nfrom ....b import x\n") == [
+        "pkg/util.py", "pkg/util/__init__.py"]
 
 
 async def test_cross_assignment_noop_fails_closed_and_edges_rank_first() -> None:
