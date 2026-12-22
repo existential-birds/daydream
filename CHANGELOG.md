@@ -16,11 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The import graph now resolves TypeScript imports that name an extension (`./x.js`,
-  `./x.ts`, and `./x.mjs` to `x.mts`) and imports that climb more than one directory
-  (`../../x`), and drops imports that leave the repository. Before, the first two produced no
-  edge, so batching missed the coupling and a reused prior decision could survive a change
-  to a file its target imports, and a root-level `../x` resolved to `x` inside the
-  repository.
+  `./x.ts`, and `./x.mjs` to `x.mts`), directory imports whose index file is JavaScript or
+  an `.mts`/`.cts` module (`./dir` to `dir/index.js`), and imports that climb more than one
+  directory (`../../x`), and drops imports that leave the repository. Before, the first
+  three produced no edge, so batching missed the coupling and a reused prior decision could
+  survive a change to a file its target imports, and a root-level `../x` resolved to `x`
+  inside the repository.
 
 ## [0.59.0] - 2026-12-21
 

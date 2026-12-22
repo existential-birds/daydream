@@ -89,9 +89,9 @@ _IMPORT_STATEMENT_NODES = frozenset({"import_statement", "import_from_statement"
 LANGUAGE_BY_SUFFIX: Mapping[str, str] = {".py": "python", ".ts": "typescript", ".tsx": "tsx", ".js": "javascript",
                                          ".jsx": "tsx", ".go": "go", ".rs": "rust"}
 # Candidate module suffixes by importer suffix; JavaScript specifiers are not resolved, so ``.js`` adds no edges.
+_TS_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs")
 _CANDIDATES = {".py": (".py", "/__init__.py"), ".go": (".go",), ".rs": (".rs", "/mod.rs"),
-               **dict.fromkeys((".ts", ".tsx", ".jsx"), (".ts", ".tsx", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs",
-                                                         "/index.ts", "/index.tsx", "/index.jsx"))}
+               **dict.fromkeys((".ts", ".tsx", ".jsx"), (*_TS_SUFFIXES, *(f"/index{ext}" for ext in _TS_SUFFIXES)))}
 _GRAPH_BUILD_WALL_BUDGET_S = 5.0
 _CALL_NODE_TYPES = frozenset({"call", "call_expression", "new_expression"})
 _CALL_LEAF_TYPES = frozenset({"identifier", "property_identifier", "field_identifier", "type_identifier"})
