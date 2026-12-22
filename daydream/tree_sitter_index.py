@@ -88,10 +88,14 @@ _IMPORT_STATEMENT_NODES = frozenset({"import_statement", "import_from_statement"
 # Exact, case-sensitive file suffix -> language id.
 LANGUAGE_BY_SUFFIX: Mapping[str, str] = {".py": "python", ".ts": "typescript", ".tsx": "tsx", ".js": "javascript",
                                          ".jsx": "tsx", ".go": "go", ".rs": "rust"}
-# Candidate module suffixes by importer suffix; JavaScript specifiers are not resolved, so ``.js`` adds no edges.
-_TS_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs")
-_CANDIDATES = {".py": (".py", "/__init__.py"), ".go": (".go",), ".rs": (".rs", "/mod.rs"),
-               **dict.fromkeys((".ts", ".tsx", ".jsx"), (*_TS_SUFFIXES, *(f"/index{ext}" for ext in _TS_SUFFIXES)))}
+# Candidate tails by importer suffix, then by the extension a specifier names ("" for none); ``.js`` importers add none.
+_TS, _TSX = (".ts", ".tsx", ".d.ts", ".js", ".jsx"), (".tsx", ".ts", ".d.ts", ".jsx", ".js")
+_MTS, _CTS = (".mts", ".d.mts", ".mjs"), (".cts", ".d.cts", ".cjs")
+_TS_TAILS = {"": (*_TS, *(f"/index{ext}" for ext in _TS)), ".ts": _TS, ".js": _TS, ".tsx": _TSX, ".jsx": _TSX,
+             ".mts": _MTS, ".mjs": _MTS, ".cts": _CTS, ".cjs": _CTS}  # TypeScript's ``tryAddingExtensions`` order.
+_CANDIDATES: Mapping[str, Mapping[str, tuple[str, ...]]] = {
+    ".py": {"": (".py", "/__init__.py")}, ".go": {"": (".go",)}, ".rs": {"": (".rs", "/mod.rs")},
+    **dict.fromkeys((".ts", ".tsx", ".jsx"), _TS_TAILS)}
 _GRAPH_BUILD_WALL_BUDGET_S = 5.0
 _CALL_NODE_TYPES = frozenset({"call", "call_expression", "new_expression"})
 _CALL_LEAF_TYPES = frozenset({"identifier", "property_identifier", "field_identifier", "type_identifier"})
@@ -382,8 +386,8 @@ def index_for_path(path: str, source: bytes) -> FileAstIndex | None:
 def _resolve_import(import_str: str, file: str) -> list[str]:
     """Candidate repository paths of one import; relative dots and ``..`` resolve from the importer's package.
 
-    Python dotted names include package ``__init__.py`` candidates; TypeScript sibling and index modules, a named
-    extension replaced by each source extension after the named file; Rust its first non-prefix module; others none.
+    Python dotted names include package ``__init__.py`` candidates; a TypeScript specifier that names an extension
+    stands for that extension's family, a bare one for sibling and index modules; Rust its first non-prefix module.
     """
     suffix = PurePosixPath(file).suffix.lower()
     text = import_str.strip()
@@ -394,15 +398,12 @@ def _resolve_import(import_str: str, file: str) -> list[str]:
     parts = [part for part in module.lstrip("/").replace("::", "/").split("." if suffix == ".py" else "/") if part]
     if suffix == ".rs":
         parts = [part for part in parts if part not in {"crate", "self", "super"}][:1]
-    if not parts or suffix not in _CANDIDATES:
-        return []
     base = [part for part in PurePosixPath(file).parent.parts if part != "."]
     stem = posixpath.normpath("/".join([*(base if dots else []), *[".."] * max(0, dots - 1), *parts]))
-    if stem in {".", ".."} or stem.startswith("../"):
+    if not parts or suffix not in _CANDIDATES or stem in {".", ".."} or stem.startswith("../"):
         return []
-    named = PurePosixPath(stem).suffix
-    tails = sorted(_CANDIDATES[suffix], key=lambda tail: tail != named)
-    return [stem.removesuffix(named if named in tails else "") + tail for tail in tails]
+    named = PurePosixPath(stem).suffix if PurePosixPath(stem).suffix in _CANDIDATES[suffix] else ""
+    return [stem.removesuffix(named) + tail for tail in _CANDIDATES[suffix][named]]
 
 
 def _file_imports(repo_root: Path, file: str) -> tuple[str, ...] | None:
