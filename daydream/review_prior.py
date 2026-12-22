@@ -160,10 +160,10 @@ def _diff_by_file(inputs: StageInputs) -> dict[str, str]:
     return {file: "".join(chunks) for file, chunks in parts.items()}
 
 
-def _direct_candidates(file: str, reader: _CachedBlobReader, *, tolerate_errors: bool = False) -> list[str] | None:
+def _direct_candidates(file: str, reader: _CachedBlobReader) -> list[str] | None:
     match reader.read("new", file):
         case TextSource(content=content):
-            return direct_import_paths_for_source(file, content, tolerate_errors=tolerate_errors)
+            return direct_import_paths_for_source(file, content)
         case MissingSource(absent=True):
             return []
         case BinarySource() | MissingSource() | TooLargeSource() | None:
@@ -217,7 +217,7 @@ def _file_neighborhood_sha256(
         if neighbor_state is None:
             return None
         neighbor_rows.append([neighbor, neighbor_state, _sha256(diff_by_file.get(neighbor, ""))])
-    payload = {"version": 2, "file": file, "old": old_rows, "new": new_state, "neighbors": neighbor_rows}
+    payload = {"version": 1, "file": file, "old": old_rows, "new": new_state, "neighbors": neighbor_rows}
     return _sha256(canonical_json(payload))
 
 
@@ -245,7 +245,7 @@ def compute_target_cache_keys(
     reader = _CachedBlobReader(
         SourceResolver(subject, root, {}, captured=inputs.captured, worktree_snapshot=worktree_snapshot),
     )
-    imports = {file: _direct_candidates(file, reader, tolerate_errors=True) for file in diff_by_file}
+    imports = {file: _direct_candidates(file, reader) for file in diff_by_file}
     graph = {file: set(found) & diff_by_file.keys() for file, found in imports.items() if found is not None}
     importers = _reverse_importers(graph)
     unreadable = diff_by_file.keys() - graph.keys()

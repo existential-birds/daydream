@@ -37,7 +37,11 @@ from daydream.repo_config import RepoConfig
 from daydream.repository_paths import path_is_hard_denied
 from daydream.review_admission import Attempt
 from daydream.run_spec import FrozenAuthorDescription, ModelChoice, ModelPolicy, ReviewOptions, RunSpec
-from daydream.tree_sitter_index import build_import_graph_with_status, index_for_path
+from daydream.tree_sitter_index import (
+    build_import_graph_with_status,
+    direct_import_paths_for_source,
+    index_for_path,
+)
 from tests.harness.backend import ScriptedBackend
 from tests.harness.git_helpers import git, seed_feature_branch
 from tests.harness.review_agent import Hook, Reviewer, assignment_of, install, lookup
@@ -908,7 +912,8 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
     bodies = {"a.py": "import b\n", "b.py": "x = 1\n", "pkg/mod.py": "from .util import helper\n",
               "pkg/util.py": "def helper(): pass\n", "notes.txt": "no grammar\n", "a.ts": 'import { b } from "./b"\n',
               "b.ts": "export const b = 1;\n", "a.go": 'package a\nimport "b"\n', "b.go": "package b\n",
-              "ui/kit/c.tsx": 'import { b } from "../../b.js"\nimport { a } from "../../a.ts"\nimport "../../../x"\n',
+              "ui/kit/c.tsx": 'import { b } from "../../b.js"\nimport { a } from "../../a.ts"\nimport "../../../b"\n',
+              "r.ts": 'import { b } from "../b"\n',
               "a.rs": "use b::c;\n", "b.rs": "pub fn c() {}\n"}
     _write(tmp_path, bodies)
     edges = {"a.py": {"b.py"}, "pkg/mod.py": {"pkg/util.py"}, "a.ts": {"b.ts"}, "ui/kit/c.tsx": {"a.ts", "b.ts"},
@@ -918,6 +923,8 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
     assert build_import_graph_with_status([name for name in bodies if name != "notes.txt"], tmp_path)[1] is True
     assert build_import_graph_with_status(["a.py", "missing.py"], tmp_path)[1] is False
     assert index_for_path("notes.md", b"# not code\n") is None
+    assert direct_import_paths_for_source("ui/c.tsx", b'import "../a.ts"\n') == [
+        "a.ts", "a.tsx", "a.jsx", "a/index.ts", "a/index.tsx", "a/index.jsx"]
 
 
 async def test_cross_assignment_noop_fails_closed_and_edges_rank_first() -> None:

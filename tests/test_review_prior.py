@@ -630,31 +630,30 @@ def test_storage_errors_oversized_blobs_symlinks_and_unfrozen_worktrees_fail_clo
         uncaptured, root=repo, subject=wt_subj, worktree_snapshot=head,
     )) == {"good.py"}
 
-    # Oversized imported candidate (dep.py), oversized target (link.py), and GitError on neighbor fail closed.
+    # Each storage fault fails closed alone: an oversized imported candidate rejects only its importer, while an
+    # oversized or unreadable changed file is a neighbor of every target.
     orig_read = SourceResolver.read_captured
+    faults: dict[str, tuple[TooLargeSource | GitError, set[str]]] = {
+        "dep.py": (TooLargeSource(oid="0" * 40, size=99_999_999), {"caller.py", "good.py", "link.py"}),
+        "link.py": (TooLargeSource(oid="1" * 40, size=99_999_999), set()),
+        "caller.py": (GitError("simulated read error"), set()),
+    }
+    for faulty, (fault, admitted) in faults.items():
+        def _faulty_read(self: SourceResolver, side: str, path: str, faulty: str = faulty,
+                         fault: TooLargeSource | GitError = fault) -> CapturedFile:
+            if side != "new" or path != faulty:
+                return orig_read(self, side, path)
+            if isinstance(fault, GitError):
+                raise fault
+            return fault
 
-    def _faulty_read(self: SourceResolver, side: str, path: str) -> CapturedFile:
-        if side == "new" and path == "dep.py":
-            return TooLargeSource(oid="0" * 40, size=99_999_999)
-        if side == "new" and path == "link.py":
-            return TooLargeSource(oid="1" * 40, size=99_999_999)
-        if side == "new" and path == "caller.py":
-            raise GitError("simulated read error")
-        return orig_read(self, side, path)
-
-    monkeypatch.setattr(SourceResolver, "read_captured", _faulty_read)
-    faulty_res = verify_prior_decisions(
-        _prior_from_keys(keys),
-        snap.inputs,
-        profile_digest=_PROFILE_A,
-        operator_sha256=None,
-        root=snap.captured.root,
-        subject=snap.subject,
-    )
-    # uses_dep.py fails via oversized dep.py; link.py fails via oversized self;
-    # caller.py fails via GitError; good.py fails because its importer caller.py errored!
-    assert faulty_res.admitted == {}
-    assert faulty_res.rejected == 4
+        monkeypatch.setattr(SourceResolver, "read_captured", _faulty_read)
+        faulty_res = verify_prior_decisions(
+            _prior_from_keys(keys), snap.inputs,
+            profile_digest=_PROFILE_A, operator_sha256=None, root=snap.captured.root, subject=snap.subject,
+        )
+        assert set(faulty_res.admitted) == admitted, faulty
+    monkeypatch.setattr(SourceResolver, "read_captured", orig_read)
     _assert_edge_files_fail_closed(tmp_path)
 
 
@@ -688,6 +687,8 @@ def _assert_edge_files_fail_closed(tmp_path: Path) -> None:
     )
     # Only plain.py has a key; latin.py (non-UTF-8), broken.py (syntax error), and uses_link.py (symlink) fail closed.
     assert set(edge_keys) == {"plain.py"}
+    # The two files whose imports cannot be read are neighbors of the unrelated plain.py.
+    assert edge_keys["plain.py"].neighbors == {"broken.py", "latin.py"}
     edge_res = verify_prior_decisions(
         _prior_from_keys(edge_keys), edge_snap.inputs,
         profile_digest=_PROFILE_A, operator_sha256=None, root=edge_snap.captured.root, subject=edge_snap.subject,
