@@ -90,9 +90,8 @@ LANGUAGE_BY_SUFFIX: Mapping[str, str] = {".py": "python", ".ts": "typescript", "
                                          ".jsx": "tsx", ".go": "go", ".rs": "rust"}
 # Candidate module suffixes by importer suffix; JavaScript specifiers are not resolved, so ``.js`` adds no edges.
 _CANDIDATES = {".py": (".py", "/__init__.py"), ".go": (".go",), ".rs": (".rs", "/mod.rs"),
-               **dict.fromkeys((".ts", ".tsx", ".jsx"), (".ts", ".tsx", ".jsx", "/index.ts", "/index.tsx",
-                                                         "/index.jsx"))}
-_EXPLICIT_MODULE_SUFFIXES = frozenset({".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"})
+               **dict.fromkeys((".ts", ".tsx", ".jsx"), (".ts", ".tsx", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs",
+                                                         "/index.ts", "/index.tsx", "/index.jsx"))}
 _GRAPH_BUILD_WALL_BUDGET_S = 5.0
 _CALL_NODE_TYPES = frozenset({"call", "call_expression", "new_expression"})
 _CALL_LEAF_TYPES = frozenset({"identifier", "property_identifier", "field_identifier", "type_identifier"})
@@ -383,8 +382,8 @@ def index_for_path(path: str, source: bytes) -> FileAstIndex | None:
 def _resolve_import(import_str: str, file: str) -> list[str]:
     """Candidate repository paths of one import; relative dots and ``..`` resolve from the importer's package.
 
-    Python dotted names include package ``__init__.py`` candidates, TypeScript sibling files, index modules and
-    the file an explicit extension names, and Rust its first non-prefix module. Unresolvable imports return none.
+    Python dotted names include package ``__init__.py`` candidates, TypeScript sibling and index modules with an
+    explicit extension replaced by each source extension, and Rust its first non-prefix module. Others return none.
     """
     suffix = PurePosixPath(file).suffix.lower()
     text = import_str.strip()
@@ -401,9 +400,8 @@ def _resolve_import(import_str: str, file: str) -> list[str]:
     stem = posixpath.normpath("/".join([*(base if dots else []), *[".."] * max(0, dots - 1), *parts]))
     if stem in {".", ".."} or stem.startswith("../"):
         return []
-    explicit = named if (named := PurePosixPath(stem).suffix) in _EXPLICIT_MODULE_SUFFIXES else ""
-    paths = (stem.removesuffix(explicit) + tail for tail in _CANDIDATES[suffix])
-    return list(dict.fromkeys((stem, *paths))) if explicit else list(paths)
+    named = PurePosixPath(stem).suffix
+    return [stem.removesuffix(named if named in _CANDIDATES[suffix] else "") + tail for tail in _CANDIDATES[suffix]]
 
 
 def _file_imports(repo_root: Path, file: str) -> tuple[str, ...] | None:

@@ -9,28 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Breaking for embedders:** `review_prior.compute_target_cache_keys`,
-  `review_prior.verify_prior_decisions` and `review_oneshot.prepare_review_acceleration` no
-  longer take `graph` or `graph_complete`. Cache keys are computed from frozen blobs alone,
-  and the neighborhood digest is version 2, so a key stored by an earlier release never
-  matches. An embedder that stores keys must drop both arguments and must store keys even
-  when `build_import_graph` reports an incomplete graph.
+- The prior-review neighborhood digest (`TargetCacheKey.neighborhood_sha256`) is version 2, so
+  a key stored by an earlier release never matches. The earlier import resolver missed the
+  neighbors described below, which made its keys weaker.
 
 ### Fixed
 
-- Reuse of a prior review (`CommittedReviewRequest.prior_decisions`) no longer switches off
-  for the whole change when one changed file has no readable imports, such as a changelog,
-  JSON, TOML, SQL or `.mjs` file. Before, that file made the import graph incomplete and
-  every prior decision was rejected with `graph_incomplete`. Such a file is now a neighbor
-  of every target: nothing is reused once it changes or carries an open claim, and it is
-  never reused itself. A changed file with a syntax error is treated the same way; before,
-  the imports that still parsed were trusted. The `graph_incomplete` rejection reason is
-  removed.
-- The import graph now resolves TypeScript imports that name an extension (`./x.js`, `./x.ts`)
-  and imports that climb more than one directory (`../../x`), and drops imports that leave
-  the repository. Before, the first two produced no edge, so batching missed the coupling
-  and a reused prior decision could survive a change to a file its target imports, and a
-  root-level `../x` resolved to `x` inside the repository.
+- The import graph now resolves TypeScript imports that name an extension (`./x.js`,
+  `./x.ts`, and `./x.mjs` to `x.mts`) and imports that climb more than one directory
+  (`../../x`), and drops imports that leave the repository. Before, the first two produced no
+  edge, so batching missed the coupling and a reused prior decision could survive a change
+  to a file its target imports, and a root-level `../x` resolved to `x` inside the
+  repository.
 
 ## [0.59.0] - 2026-12-21
 

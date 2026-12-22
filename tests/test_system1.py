@@ -923,8 +923,9 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
     assert build_import_graph_with_status([name for name in bodies if name != "notes.txt"], tmp_path)[1] is True
     assert build_import_graph_with_status(["a.py", "missing.py"], tmp_path)[1] is False
     assert index_for_path("notes.md", b"# not code\n") is None
-    assert direct_import_paths_for_source("ui/c.tsx", b'import "../a.ts"\n') == [
-        "a.ts", "a.tsx", "a.jsx", "a/index.ts", "a/index.tsx", "a/index.jsx"]
+    assert direct_import_paths_for_source("ui/c.tsx", b'import "../a.mjs"\nimport "../../b"\n') == [
+        f"a{tail}" for tail in (".ts", ".tsx", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs", "/index.ts",
+                                "/index.tsx", "/index.jsx")]
 
 
 async def test_cross_assignment_noop_fails_closed_and_edges_rank_first() -> None:

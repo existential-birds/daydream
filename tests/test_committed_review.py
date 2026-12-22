@@ -82,6 +82,7 @@ from daydream.run_spec import (
     RunSpec,
     RunTelemetryIdentity,
 )
+from daydream.tree_sitter_index import build_import_graph_with_status
 from tests.harness.codex_lifecycle_cli import install_codex_lifecycle_cli
 from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import commit, git, seed_feature_branch, write_and_stage
@@ -1615,8 +1616,9 @@ def _prior_for_snapshot(repo: Path, cap_dir: Path, profile_digest: str) -> Prior
     patch_file = cap_dir.with_suffix(".patch")
     patch_file.write_text(cap.diff, encoding="utf-8")
     inputs = StageInputs.capture(patch_file, list(cap.files), cap)
+    graph, complete = build_import_graph_with_status(list(cap.files), cap.root)
     subject = analyzed_subject("committed", head_sha, base_sha, hashlib.sha256(cap.diff.encode()).hexdigest())
-    keys = compute_target_cache_keys(inputs, root=cap.root, subject=subject)
+    keys = compute_target_cache_keys(inputs, graph, graph_complete=complete, root=cap.root, subject=subject)
     return PriorReviewDecisions(
         prior_run_id="run-prior-e2e", profile_digest=profile_digest,
         targets=tuple(PriorTargetDecision(

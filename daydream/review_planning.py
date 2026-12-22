@@ -289,7 +289,7 @@ async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dic
     host_blocks = await anyio.to_thread.run_sync(migration_lock_context, inputs.targets, SourceResolver(
         plan.subject, work.repo, {}, captured=inputs.captured, worktree_snapshot=change.worktree_snapshot))
     cached, prepared = await anyio.to_thread.run_sync(lambda: prepare_review_acceleration(
-        plan.acceleration, inputs=inputs, profile_digest=profile.digest,
+        plan.acceleration, inputs=inputs, graph=graph, graph_complete=graph_complete, profile_digest=profile.digest,
         operator_sha256=None if operator is None else str(operator.descriptor["sha256"]),
         repository_rules_sha256=None if rules is None else rules.sha256, root=work.repo, subject=plan.subject,
         worktree_snapshot=change.worktree_snapshot, already_decided=non_behavioral.keys(), settings=settings,
