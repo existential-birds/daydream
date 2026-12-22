@@ -924,7 +924,7 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
     assert build_import_graph_with_status(["a.py", "missing.py"], tmp_path)[1] is False
     assert index_for_path("notes.md", b"# not code\n") is None
     assert direct_import_paths_for_source("ui/c.tsx", b'import "../a.mjs"\nimport "../../b"\n') == [
-        f"a{tail}" for tail in (".ts", ".tsx", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs", "/index.ts",
+        f"a{tail}" for tail in (".mjs", ".ts", ".tsx", ".mts", ".cts", ".jsx", ".js", ".cjs", "/index.ts",
                                 "/index.tsx", "/index.mts", "/index.cts", "/index.jsx", "/index.js", "/index.mjs",
                                 "/index.cjs")]
 

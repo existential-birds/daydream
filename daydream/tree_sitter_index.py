@@ -382,8 +382,8 @@ def index_for_path(path: str, source: bytes) -> FileAstIndex | None:
 def _resolve_import(import_str: str, file: str) -> list[str]:
     """Candidate repository paths of one import; relative dots and ``..`` resolve from the importer's package.
 
-    Python dotted names include package ``__init__.py`` candidates, TypeScript sibling and index modules with an
-    explicit extension replaced by each source extension, and Rust its first non-prefix module. Others return none.
+    Python dotted names include package ``__init__.py`` candidates; TypeScript sibling and index modules, a named
+    extension replaced by each source extension after the named file; Rust its first non-prefix module; others none.
     """
     suffix = PurePosixPath(file).suffix.lower()
     text = import_str.strip()
@@ -401,7 +401,8 @@ def _resolve_import(import_str: str, file: str) -> list[str]:
     if stem in {".", ".."} or stem.startswith("../"):
         return []
     named = PurePosixPath(stem).suffix
-    return [stem.removesuffix(named if named in _CANDIDATES[suffix] else "") + tail for tail in _CANDIDATES[suffix]]
+    tails = sorted(_CANDIDATES[suffix], key=lambda tail: tail != named)
+    return [stem.removesuffix(named if named in tails else "") + tail for tail in tails]
 
 
 def _file_imports(repo_root: Path, file: str) -> tuple[str, ...] | None:
