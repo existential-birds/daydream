@@ -9,10 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Breaking for embedders:** `review_prior.compute_target_cache_keys` and
-  `review_prior.verify_prior_decisions` no longer take `graph` or `graph_complete`. Cache keys
-  are computed from frozen blobs alone. An embedder that stores keys must drop both arguments
-  and must store keys even when `build_import_graph` reports an incomplete graph.
+- **Breaking for embedders:** `review_prior.compute_target_cache_keys`,
+  `review_prior.verify_prior_decisions` and `review_oneshot.prepare_review_acceleration` no
+  longer take `graph` or `graph_complete`. Cache keys are computed from frozen blobs alone,
+  and the neighborhood digest is version 2, so a key stored by an earlier release never
+  matches. An embedder that stores keys must drop both arguments and must store keys even
+  when `build_import_graph` reports an incomplete graph.
 
 ### Fixed
 

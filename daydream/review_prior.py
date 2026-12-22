@@ -217,7 +217,7 @@ def _file_neighborhood_sha256(
         if neighbor_state is None:
             return None
         neighbor_rows.append([neighbor, neighbor_state, _sha256(diff_by_file.get(neighbor, ""))])
-    payload = {"version": 1, "file": file, "old": old_rows, "new": new_state, "neighbors": neighbor_rows}
+    payload = {"version": 2, "file": file, "old": old_rows, "new": new_state, "neighbors": neighbor_rows}
     return _sha256(canonical_json(payload))
 
 
