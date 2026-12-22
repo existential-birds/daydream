@@ -913,25 +913,29 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
               "pkg/util.py": "def helper(): pass\n", "notes.txt": "no grammar\n", "a.ts": 'import { b } from "./b"\n',
               "b.ts": "export const b = 1;\n", "a.go": 'package a\nimport "b"\n', "b.go": "package b\n",
               "ui/kit/c.tsx": 'import { b } from "../../b.js"\nimport { a } from "../../a.ts"\nimport "../../../b"\n',
-              "r.ts": 'import { b } from "../b"\n', "ui/d.tsx": 'import "./kit"\nimport "../m.mjs"\n',
-              "ui/kit/index.js": "export {};\n", "m.mts": "export {};\n",
+              "r.ts": 'import { b } from "../b"\n', "ui/d.tsx": 'import "./kit"\nimport "../m.mjs"\nimport "."\n',
+              "ui/kit/index.js": "export {};\n", "m.mts": "export {};\n", "ui/index.ts": "export {};\n",
               "a.rs": "use b::c;\n", "b.rs": "pub fn c() {}\n"}
     _write(tmp_path, bodies)
     edges = {"a.py": {"b.py"}, "pkg/mod.py": {"pkg/util.py"}, "a.ts": {"b.ts"}, "ui/kit/c.tsx": {"a.ts", "b.ts"},
-             "ui/d.tsx": {"ui/kit/index.js", "m.mts"}, "a.go": {"b.go"}, "a.rs": {"b.rs"}}
+             "ui/d.tsx": {"ui/kit/index.js", "m.mts", "ui/index.ts"}, "a.go": {"b.go"}, "a.rs": {"b.rs"}}
     unparsed = {"notes.txt", "ui/kit/index.js", "m.mts"}
     assert build_import_graph_with_status(list(bodies), tmp_path) == (
         {name: edges.get(name, set()) for name in bodies}, False)
     assert build_import_graph_with_status([name for name in bodies if name not in unparsed], tmp_path)[1] is True
     assert build_import_graph_with_status(["a.py", "missing.py"], tmp_path)[1] is False
     assert index_for_path("notes.md", b"# not code\n") is None
-    families = {(".ts", ".js"): (".ts", ".tsx", ".d.ts", ".js", ".jsx"), (".mts", ".mjs"): (".mts", ".d.mts", ".mjs"),
-                (".tsx", ".jsx"): (".tsx", ".ts", ".d.ts", ".jsx", ".js"), (".cts", ".cjs"): (".cts", ".d.cts", ".cjs")}
+    ts, mts, cts = (".ts", ".tsx", ".d.ts", ".js", ".jsx"), (".mts", ".d.mts", ".mjs"), (".cts", ".d.cts", ".cjs")
+    families = {(".ts", ".js", ".d.ts"): ts, (".mts", ".mjs", ".d.mts"): mts, (".cts", ".cjs", ".d.cts"): cts,
+                (".tsx", ".jsx"): (".tsx", ".ts", ".d.ts", ".jsx", ".js")}
     for named, tails in ((named, tails) for names, tails in families.items() for named in names):
         source = f'import "../a{named}"\nimport "../../b"\n'.encode()
         assert direct_import_paths_for_source("ui/c.tsx", source) == [f"a{tail}" for tail in tails], named
-    assert direct_import_paths_for_source("c.ts", b'import "./d"\n') == [f"d{tail}" for tail in (
-        ".ts", ".tsx", ".d.ts", ".js", ".jsx", "/index.ts", "/index.tsx", "/index.d.ts", "/index.js", "/index.jsx")]
+    index = [f"/index{ext}" for ext in ts]
+    assert direct_import_paths_for_source("c.ts", b'import "./d"\n') == [f"d{tail}" for tail in (*ts, *index)]
+    for directory, stem in (("..", "ui"), ("../..", ""), ("./", "ui/kit"), ("../../..", None)):
+        expected = [] if stem is None else [f"{stem}{tail}".lstrip("/") for tail in index]
+        assert direct_import_paths_for_source("ui/kit/c.ts", f'import "{directory}"\n'.encode()) == expected, directory
     assert direct_import_paths_for_source("pkg/sub/m.py", b"from ..util import h\nfrom ....b import x\n") == [
         "pkg/util.py", "pkg/util/__init__.py"]
 

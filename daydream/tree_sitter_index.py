@@ -88,11 +88,11 @@ _IMPORT_STATEMENT_NODES = frozenset({"import_statement", "import_from_statement"
 # Exact, case-sensitive file suffix -> language id.
 LANGUAGE_BY_SUFFIX: Mapping[str, str] = {".py": "python", ".ts": "typescript", ".tsx": "tsx", ".js": "javascript",
                                          ".jsx": "tsx", ".go": "go", ".rs": "rust"}
-# Candidate tails by importer suffix, then by the extension a specifier names ("" for none); ``.js`` importers add none.
+# Candidate tails by importer suffix, then by what a specifier names: an extension, "/" for a directory, else "".
 _TS, _TSX = (".ts", ".tsx", ".d.ts", ".js", ".jsx"), (".tsx", ".ts", ".d.ts", ".jsx", ".js")
-_MTS, _CTS = (".mts", ".d.mts", ".mjs"), (".cts", ".d.cts", ".cjs")
-_TS_TAILS = {"": (*_TS, *(f"/index{ext}" for ext in _TS)), ".ts": _TS, ".js": _TS, ".tsx": _TSX, ".jsx": _TSX,
-             ".mts": _MTS, ".mjs": _MTS, ".cts": _CTS, ".cjs": _CTS}  # TypeScript's ``tryAddingExtensions`` order.
+_MTS, _CTS, _INDEX = (".mts", ".d.mts", ".mjs"), (".cts", ".d.cts", ".cjs"), tuple(f"/index{ext}" for ext in _TS)
+_TS_TAILS = {".d.ts": _TS, ".d.mts": _MTS, ".d.cts": _CTS, ".ts": _TS, ".js": _TS, ".tsx": _TSX, ".jsx": _TSX,
+             ".mts": _MTS, ".mjs": _MTS, ".cts": _CTS, ".cjs": _CTS, "/": _INDEX, "": (*_TS, *_INDEX)}
 _CANDIDATES: Mapping[str, Mapping[str, tuple[str, ...]]] = {
     ".py": {"": (".py", "/__init__.py")}, ".go": {"": (".go",)}, ".rs": {"": (".rs", "/mod.rs")},
     **dict.fromkeys((".ts", ".tsx", ".jsx"), _TS_TAILS)}
@@ -387,10 +387,9 @@ def _resolve_import(import_str: str, file: str) -> list[str]:
     """Candidate repository paths of one import; relative dots and ``..`` resolve from the importer's package.
 
     Python dotted names include package ``__init__.py`` candidates; a TypeScript specifier that names an extension
-    stands for that extension's family, a bare one for sibling and index modules; Rust its first non-prefix module.
+    stands for that extension's family, a directory for its index, any other for both; Rust its first non-prefix module.
     """
-    suffix = PurePosixPath(file).suffix.lower()
-    text = import_str.strip()
+    suffix, text = PurePosixPath(file).suffix.lower(), import_str.strip()
     if text.startswith("from ") and " import " in text:  # A whole ``from .x import y`` statement.
         text = text[len("from "):text.index(" import ")].strip()
     module = text.lstrip(".")
@@ -400,10 +399,11 @@ def _resolve_import(import_str: str, file: str) -> list[str]:
         parts = [part for part in parts if part not in {"crate", "self", "super"}][:1]
     base = [part for part in PurePosixPath(file).parent.parts if part != "."]
     stem = posixpath.normpath("/".join([*(base if dots else []), *[".."] * max(0, dots - 1), *parts]))
-    if not parts or suffix not in _CANDIDATES or stem in {".", ".."} or stem.startswith("../"):
+    tails, last = _CANDIDATES.get(suffix, {}), text.rsplit("/", 1)[-1]
+    named = "/" if text and last in {"", ".", ".."} else next((ext for ext in tails if ext and stem.endswith(ext)), "")
+    if f"{stem}/".startswith("../") or not (parts or named == "/"):
         return []
-    named = PurePosixPath(stem).suffix if PurePosixPath(stem).suffix in _CANDIDATES[suffix] else ""
-    return [stem.removesuffix(named) + tail for tail in _CANDIDATES[suffix][named]]
+    return [posixpath.normpath(stem.removesuffix(named) + tail) for tail in tails.get(named, ())]
 
 
 def _file_imports(repo_root: Path, file: str) -> tuple[str, ...] | None:
