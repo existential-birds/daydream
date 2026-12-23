@@ -262,8 +262,9 @@ async def test_live_publication_follows_review_state(git_repo: Path, fake_gh: Fa
         sent = len(fake_gh.calls("POST", "repos/o/r/pulls/7/reviews"))
         result = publish_sealed_review(review, target, auth=None, console=console)
         written = [call.payload for call in fake_gh.calls("POST", "repos/o/r/pulls/7/reviews")[sent:]]
-        return result.kind, *((written[0]["event"], [c["path"] for c in written[0]["comments"]]) if written
-                              else (None, []))
+        if not written:
+            return result.kind, None, []
+        return result.kind, written[0]["event"], [c["path"] for c in written[0]["comments"]]
     sealed = SealedReview(findings=(low,), run_info=_RUN_INFO, approve_on_clean=True)
     # Unusable merged items never post findings; a failed review posts its sealed outcome findings-free.
     outcome = f"⚠️ **Review failed.**\n\n{UNREADABLE_FINDINGS_LINE}"

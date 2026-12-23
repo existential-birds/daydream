@@ -45,6 +45,7 @@ from daydream.evidence.models import (
 )
 
 _console = ui.create_console()
+_SNAPSHOT_STATUSES: frozenset[str] = frozenset({"complete", "partial"})
 
 
 class EvidenceEncodingError(ValueError):
@@ -391,7 +392,7 @@ class RunWriteSnapshot:
         identities = [document.trajectory_id for document in self.documents]
         if self.root_trajectory_id != session_id:
             raise ValueError("root identity does not match the run")
-        if self.status not in ("complete", "partial") or not self.cutoff_at:
+        if self.status not in _SNAPSHOT_STATUSES or not self.cutoff_at:
             raise ValueError("metadata is malformed")
         if not all(document.trajectory_id and document.size >= 0 and re.fullmatch(r"[0-9a-f]{64}", document.sha256)
                    for document in self.documents):
