@@ -546,9 +546,9 @@ exact diff SHA-256 and 1-hop frozen-blob neighborhood SHA-256 (`compute_target_c
 a version-2 payload hashing the target's frozen `old` paths and `new` blob OID+mode plus its sorted neighbors:
 1-hop direct imports and changed 1-hop importers, both resolved from frozen `new` blobs, and
 every changed file whose imports cannot be read) match verbatim. A changed file whose imports
-cannot be read (no import grammar, a syntax error, binary or non-regular) is never
-reused itself and is a neighbor of every target, so nothing is reused once it changes or carries
-an open claim. Any mismatch, duplicate, storage error, `TooLargeSource`, non-UTF-8 text-diffed source, or
+cannot be read (no import grammar, a syntax error, binary or non-regular, or not parsed within
+the five-second import budget) is never reused itself and is a neighbor of every target, so
+nothing is reused once it changes or carries an open claim. Any mismatch, duplicate, storage error, `TooLargeSource`, non-UTF-8 text-diffed source, or
 non-regular/symlink import target fails closed to normal review (`MissingSource(absent=True)`
 hashes as `missing:absent` so added or deleted targets remain verifiable). `host_cached_unchanged`
 targets are excluded from System 1 triage, batches and `scale`, recorded in

@@ -96,7 +96,7 @@ _TS_TAILS = {**{ext: (ext,) for ext in (".ts", ".tsx", ".mts", ".cts")}, ".js": 
 _CANDIDATES: Mapping[str, Mapping[str, tuple[str, ...]]] = {
     ".py": {"": (".py", "/__init__.py")}, ".go": {"": (".go",)}, ".rs": {"": (".rs", "/mod.rs")},
     **dict.fromkeys((".ts", ".tsx", ".jsx"), _TS_TAILS)}
-_GRAPH_BUILD_WALL_BUDGET_S = 5.0
+IMPORT_PARSE_WALL_BUDGET_S = 5.0
 _CALL_NODE_TYPES = frozenset({"call", "call_expression", "new_expression"})
 _CALL_LEAF_TYPES = frozenset({"identifier", "property_identifier", "field_identifier", "type_identifier"})
 _MEMBER_FIELDS: Mapping[str, str] = {
@@ -440,7 +440,7 @@ def build_import_graph_with_status(changed_files: list[str], repo_root: Path) ->
     readable bytes, and finished within the wall budget.
     """
     changed, graph, complete = set(changed_files), dict[str, set[str]](), True
-    deadline = time.monotonic() + _GRAPH_BUILD_WALL_BUDGET_S
+    deadline = time.monotonic() + IMPORT_PARSE_WALL_BUDGET_S
     for index, file in enumerate(changed_files):
         imports = None if time.monotonic() > deadline else _file_imports(repo_root, file)
         hits = (next((c for c in _resolve_import(imp, file) if c in changed), None) for imp in imports or ())

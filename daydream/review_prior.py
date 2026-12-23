@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal
 
@@ -25,7 +26,7 @@ from daydream.repository_paths import REPOSITORY_FILE_PATH_MAX_LENGTH, RepoPath,
 from daydream.repository_rules import REFUSED_TEXT_CHARS
 from daydream.review_result import Sha256
 from daydream.review_stage_inputs import SourceResolver, _UnfrozenWorktree
-from daydream.tree_sitter_index import direct_import_paths_for_source
+from daydream.tree_sitter_index import IMPORT_PARSE_WALL_BUDGET_S, direct_import_paths_for_source
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -133,6 +134,9 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+_EMPTY_SHA256 = _sha256("")
+
+
 def _blob_state(blob: CapturedFile | None) -> str | None:
     match blob:
         case TextSource():
@@ -172,15 +176,12 @@ def _direct_candidates(file: str, reader: _CachedBlobReader) -> list[str] | None
 
 def _file_neighbors(
     file: str,
-    graph: Mapping[str, set[str]],
-    importers: Mapping[str, set[str]],
+    candidates: Sequence[str],
+    changed: set[str],
     reader: _CachedBlobReader,
 ) -> frozenset[str] | None:
-    """Resolve 1-hop imports and importers from frozen blobs; fail closed on unreadable or unparsable files."""
-    candidates = _direct_candidates(file, reader)
-    if candidates is None:
-        return None
-    neighbors = set(graph.get(file, ())) | set(importers.get(file, ()))
+    """Join *file*'s changed 1-hop neighbors with its import candidates; fail closed on an unreadable candidate."""
+    neighbors = set(changed)
     for candidate in dict.fromkeys(candidates):
         if candidate == file:
             continue
@@ -199,6 +200,7 @@ def _file_neighborhood_sha256(
     file: str,
     neighbors: frozenset[str],
     diff_by_file: Mapping[str, str],
+    diff_sha256: Mapping[str, str],
     reader: _CachedBlobReader,
 ) -> str | None:
     """Compute the canonical SHA-256 of *file*'s old/new blobs and sorted 1-hop neighbors."""
@@ -216,7 +218,7 @@ def _file_neighborhood_sha256(
         neighbor_state = _blob_state(reader.read("new", neighbor))
         if neighbor_state is None:
             return None
-        neighbor_rows.append([neighbor, neighbor_state, _sha256(diff_by_file.get(neighbor, ""))])
+        neighbor_rows.append([neighbor, neighbor_state, diff_sha256.get(neighbor, _EMPTY_SHA256)])
     payload = {"version": 2, "file": file, "old": old_rows, "new": new_state, "neighbors": neighbor_rows}
     return _sha256(canonical_json(payload))
 
@@ -245,18 +247,22 @@ def compute_target_cache_keys(
     reader = _CachedBlobReader(
         SourceResolver(subject, root, {}, captured=inputs.captured, worktree_snapshot=worktree_snapshot),
     )
-    imports = {file: _direct_candidates(file, reader) for file in diff_by_file}
-    graph = {file: set(found) & diff_by_file.keys() for file, found in imports.items() if found is not None}
+    diff_sha256 = {file: _sha256(diff) for file, diff in diff_by_file.items()}
+    deadline = time.monotonic() + IMPORT_PARSE_WALL_BUDGET_S
+    imports = {file: None if time.monotonic() > deadline else _direct_candidates(file, reader) for file in diff_by_file}
+    readable = {file: found for file, found in imports.items() if found is not None}
+    graph = {file: set(found) & diff_by_file.keys() for file, found in readable.items()}
     importers = _reverse_importers(graph)
     unreadable = diff_by_file.keys() - graph.keys()
     neighbors_by_file: dict[str, frozenset[str]] = {}
     neighborhood_by_file: dict[str, str] = {}
-    for file in graph:
-        neighbors = _file_neighbors(file, graph, importers, reader)
+    for file, found in readable.items():
+        neighbors = _file_neighbors(file, found, graph[file] | importers.get(file, set()) | unreadable, reader)
         if neighbors is None:
             continue
-        neighbors_by_file[file] = neighbors | unreadable
-        if (digest := _file_neighborhood_sha256(file, neighbors_by_file[file], diff_by_file, reader)) is not None:
+        neighbors_by_file[file] = neighbors
+        digest = _file_neighborhood_sha256(file, neighbors, diff_by_file, diff_sha256, reader)
+        if digest is not None:
             neighborhood_by_file[file] = digest
     return {
         target.target_id: TargetCacheKey(

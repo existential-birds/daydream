@@ -332,7 +332,7 @@ def test_base_branch_rebase_outside_diff_and_mode_change_fail_closed(tmp_path: P
 
 
 def test_global_fail_closed_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Profile, operator-instruction and repository-rules mismatches reject a prior; a graph error reads incomplete."""
+    """Profile, operator and rules mismatches reject a prior; a graph error or spent parse budget keys nothing."""
     repo = tmp_path / "repo"
     head = seed_feature_branch(repo, base={"a.py": "X = 1\n"}, feature={"a.py": "X = 2\n"})
     base_sha = git(repo, "rev-parse", "main")
@@ -344,8 +344,11 @@ def test_global_fail_closed_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         lambda _files, _root: (_ for _ in ()).throw(RuntimeError("boom")),
     )
     assert build_import_graph(["a.py"], snap.captured.root) == ({}, False)
+    monkeypatch.setattr("daydream.review_prior.IMPORT_PARSE_WALL_BUDGET_S", -1.0)
+    assert compute_target_cache_keys(snap.inputs, root=snap.captured.root, subject=snap.subject) == {}
     monkeypatch.undo()
     keys = compute_target_cache_keys(snap.inputs, root=snap.captured.root, subject=snap.subject)
+    assert set(keys) == {"a.py"}
 
     prior_none = _prior_from_keys(keys, profile_digest=_PROFILE_A, operator_sha256=None)
     prior_op_a = _prior_from_keys(keys, profile_digest=_PROFILE_A, operator_sha256=_OP_A)

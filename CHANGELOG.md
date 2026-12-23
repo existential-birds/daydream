@@ -21,8 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every prior decision was rejected with `graph_incomplete`. Such a file is now a neighbor
   of every target: nothing is reused once it changes or carries an open claim, and it is
   never reused itself. A changed file with a syntax error is treated the same way; before,
-  the imports that still parsed were trusted. The `graph_incomplete` rejection reason is
-  removed.
+  the imports that still parsed were trusted. So is a changed file not parsed within the
+  five-second import budget, which bounds the parsing. The `graph_incomplete` rejection
+  reason is removed.
 - The import graph now resolves TypeScript imports that name an extension: one that names a
   JavaScript extension reaches the sources TypeScript substitutes for it (`./x.js` to `x.ts`,
   `x.tsx`, `x.d.ts`, `x.js` or `x.jsx`; `./x.mjs` to `x.mts`, `x.d.mts` or `x.mjs`), and one
