@@ -186,7 +186,7 @@ def test_test_plan_modes_gate_coverage_claims(improve_repo: Path) -> None:
                 "existing_coverage": [{"path": "tests/test_api.py", "symbol": symbol, "verification": None,
                                        "behavior": "Pins the billing service name exactly."}
                                       for symbol in ("test_name", "test_missing")]}
-    steps = [{**authored_plan([])["steps"][0], "verification": None}]
+    steps: list[dict[str, Any]] = [{**authored_plan([])["steps"][0], "verification": None}]
     steps[0]["changes"] = steps[0]["changes"][:1]
     plan = authored_plan(selected.member_ids, test_plan=coverage, steps=steps)
     plan["scope"]["new_paths"] = []

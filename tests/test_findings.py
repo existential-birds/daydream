@@ -183,9 +183,10 @@ def test_optional_context_fits_remaining_budget_without_changing_findings(
     key = ExecutionKey(session_id="s", argv=("uv", "run", "pytest"), tree_key="t", head_sha="h" * 40,
                        package=PackageFacts(runner="uv", interpreter=None, config_digest="d" * 64))  # fmt: skip
     verdict = {"runs": [TestPassed(key=key, output_tree_key="t").model_dump(mode="json")]}
-    context = {"verification": {"status": "available", "value": {"test-verdict.json": verdict}},
-               "author_reported": {"source": "pull_request_body", "head_sha": "h" * 40, "body": "b" * 4096,
-                                   "truncated": True}}  # fmt: skip
+    context: dict[str, Any] = {
+        "verification": {"status": "available", "value": {"test-verdict.json": verdict}},
+        "author_reported": {"source": "pull_request_body", "head_sha": "h" * 40, "body": "b" * 4096,
+                            "truncated": True}}  # fmt: skip
     valid = findings_artifact([_FINDING])
     # Trim: dropping the author's prose alone fits, and verification survives.
     trimmed = valid | {"review_context": context | {"author_reported": None}}
@@ -204,7 +205,7 @@ def test_optional_context_fits_remaining_budget_without_changing_findings(
     assert context["author_reported"] is not None
     assert "Optional review context omitted" in caplog.text
     # Warnings go last, only while still over.
-    warned = core | {"review_warnings": ["challenge: host_wall_budget_exhaustion"]}
+    warned: dict[str, Any] = core | {"review_warnings": ["challenge: host_wall_budget_exhaustion"]}
     fits = warned | {"run_info": core["run_info"][_size(warned) - _size(core) :]}
     write_findings_artifact(path, fits | {"review_context": context})
     assert json.loads(path.read_text()) == fits

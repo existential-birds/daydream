@@ -55,7 +55,8 @@ def test_post_findings_rejects_invalid_provenance_before_github(fake_gh: FakeGit
     """
     path = tmp_path / "immutable.json"
     write_findings_artifact(path, immutable_findings_artifact([_finding(title="Confirmed concern")]))
-    for changed in ({"pr": 8}, {"base_sha": "d" * 40}, {"base_sha": None}):
+    changes: tuple[dict[str, Any], ...] = ({"pr": 8}, {"base_sha": "d" * 40}, {"base_sha": None})
+    for changed in changes:
         assert cli_main(_post_argv(path, **{**_IMMUTABLE, **changed})) == 1, changed
     artifact = immutable_findings_artifact([_finding(title="Confirmed concern")])
     artifact["pr_number"] = artifact["immutable_input"]["provenance"]["pr_number"] = 1
