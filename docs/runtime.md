@@ -543,7 +543,7 @@ binary or already decided, neither the current path nor any pre-rename path
 (`diff_old_paths`) matches `path_is_hard_denied`, neither the target, its file, nor any 1-hop
 import/importer neighbor has an open claim (`open_claim_files`/`open_claim_targets`), and its
 exact diff SHA-256 and 1-hop frozen-blob neighborhood SHA-256 (`compute_target_cache_keys`,
-hashing the target's frozen `old` paths and `new` blob OID+mode plus sorted 1-hop direct
+a version-2 payload hashing the target's frozen `old` paths and `new` blob OID+mode plus sorted 1-hop direct
 imports resolved from the frozen `new` blob and 1-hop importers from the changed-file import
 `graph`) match verbatim. Any mismatch, duplicate, storage error, `TooLargeSource`, non-UTF-8
 text-diffed source, non-regular/symlink import target, syntax-error/unparsable file, or

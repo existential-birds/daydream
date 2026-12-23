@@ -37,7 +37,11 @@ from daydream.repo_config import RepoConfig
 from daydream.repository_paths import path_is_hard_denied
 from daydream.review_admission import Attempt
 from daydream.run_spec import FrozenAuthorDescription, ModelChoice, ModelPolicy, ReviewOptions, RunSpec
-from daydream.tree_sitter_index import build_import_graph_with_status, index_for_path
+from daydream.tree_sitter_index import (
+    build_import_graph_with_status,
+    direct_import_paths_for_source,
+    index_for_path,
+)
 from tests.harness.backend import ScriptedBackend
 from tests.harness.git_helpers import git, seed_feature_branch
 from tests.harness.review_agent import Hook, Reviewer, assignment_of, install, lookup
@@ -908,14 +912,32 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
     bodies = {"a.py": "import b\n", "b.py": "x = 1\n", "pkg/mod.py": "from .util import helper\n",
               "pkg/util.py": "def helper(): pass\n", "notes.txt": "no grammar\n", "a.ts": 'import { b } from "./b"\n',
               "b.ts": "export const b = 1;\n", "a.go": 'package a\nimport "b"\n', "b.go": "package b\n",
+              "ui/kit/c.tsx": 'import { b } from "../../b.js"\nimport { a } from "../../a.ts"\nimport "../../../b"\n',
+              "r.ts": 'import { b } from "../b"\n', "ui/d.tsx": 'import "./kit"\nimport "../m.mjs"\nimport "."\n',
+              "ui/kit/index.js": "export {};\n", "m.mts": "export {};\n", "ui/index.ts": "export {};\n",
               "a.rs": "use b::c;\n", "b.rs": "pub fn c() {}\n"}
     _write(tmp_path, bodies)
-    edges = {"a.py": {"b.py"}, "pkg/mod.py": {"pkg/util.py"}, "a.ts": {"b.ts"}, "a.go": {"b.go"}, "a.rs": {"b.rs"}}
+    edges = {"a.py": {"b.py"}, "pkg/mod.py": {"pkg/util.py"}, "a.ts": {"b.ts"}, "ui/kit/c.tsx": {"a.ts", "b.ts"},
+             "ui/d.tsx": {"ui/kit/index.js", "m.mts", "ui/index.ts"}, "a.go": {"b.go"}, "a.rs": {"b.rs"}}
+    unparsed = {"notes.txt", "ui/kit/index.js", "m.mts"}
     assert build_import_graph_with_status(list(bodies), tmp_path) == (
         {name: edges.get(name, set()) for name in bodies}, False)
-    assert build_import_graph_with_status([name for name in bodies if name != "notes.txt"], tmp_path)[1] is True
+    assert build_import_graph_with_status([name for name in bodies if name not in unparsed], tmp_path)[1] is True
     assert build_import_graph_with_status(["a.py", "missing.py"], tmp_path)[1] is False
     assert index_for_path("notes.md", b"# not code\n") is None
+    ts, mts, cts = (".ts", ".tsx", ".d.ts", ".js", ".jsx"), (".mts", ".d.mts", ".mjs"), (".cts", ".d.cts", ".cjs")
+    families = {".js": ts, ".mjs": mts, ".cjs": cts, ".jsx": (".tsx", ".ts", ".d.ts", ".jsx", ".js"),
+                **{ext: (ext,) for ext in (".ts", ".tsx", ".d.ts", ".mts", ".d.mts", ".cts", ".d.cts")}}
+    for named, tails in families.items():
+        source = f'import "../a{named}"\nimport "../../b"\n'.encode()
+        assert direct_import_paths_for_source("ui/c.tsx", source) == [f"a{tail}" for tail in tails], named
+    index = [f"/index{ext}" for ext in ts]
+    assert direct_import_paths_for_source("c.ts", b'import "./d"\n') == [f"d{tail}" for tail in (*ts, *index)]
+    for directory, stem in (("..", "ui"), ("../..", ""), ("./", "ui/kit"), ("../../..", None)):
+        expected = [] if stem is None else [f"{stem}{tail}".lstrip("/") for tail in index]
+        assert direct_import_paths_for_source("ui/kit/c.ts", f'import "{directory}"\n'.encode()) == expected, directory
+    assert direct_import_paths_for_source("pkg/sub/m.py", b"from ..util import h\nfrom ....b import x\n") == [
+        "pkg/util.py", "pkg/util/__init__.py"]
 
 
 async def test_cross_assignment_noop_fails_closed_and_edges_rank_first() -> None:

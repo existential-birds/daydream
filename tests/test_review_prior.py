@@ -120,6 +120,8 @@ def test_exact_match_admits_unchanged_targets_caps_refs_and_memoizes_reads(
         snap_1.inputs, snap_1.graph, graph_complete=True, root=snap_1.captured.root, subject=snap_1.subject,
     )
     assert set(keys_1) == {"added.py", "caller.py", "service.py"}
+    # Stored-key contract: the version-2 payload of added.py and its unchanged import helper.py.
+    assert keys_1["added.py"].neighborhood_sha256 == "11dec96456afa044e0185693c48437e6ca1c4a77eb95abc4749a5b199616d0d9"
 
     # Push a new unrelated file in rev 2; all 3 prior targets remain unchanged.
     write_and_stage(repo, "unrelated.py", "EXTRA = 42\n")

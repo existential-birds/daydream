@@ -8,6 +8,7 @@ an unknown name invalidates the whole query. JS uses the TS grammar and JSX uses
 from __future__ import annotations
 
 import importlib
+import posixpath
 import time
 from dataclasses import dataclass, replace
 from functools import cache, cached_property, lru_cache
@@ -87,10 +88,14 @@ _IMPORT_STATEMENT_NODES = frozenset({"import_statement", "import_from_statement"
 # Exact, case-sensitive file suffix -> language id.
 LANGUAGE_BY_SUFFIX: Mapping[str, str] = {".py": "python", ".ts": "typescript", ".tsx": "tsx", ".js": "javascript",
                                          ".jsx": "tsx", ".go": "go", ".rs": "rust"}
-# Candidate module suffixes by importer suffix; JavaScript specifiers are not resolved, so ``.js`` adds no edges.
-_CANDIDATES = {".py": (".py", "/__init__.py"), ".go": (".go",), ".rs": (".rs", "/mod.rs"),
-               **dict.fromkeys((".ts", ".tsx", ".jsx"), (".ts", ".tsx", ".jsx", "/index.ts", "/index.tsx",
-                                                         "/index.jsx"))}
+# Candidate tails by importer suffix, then by what a specifier names: an extension, "/" for a directory, else "".
+_TS, _TSX = (".ts", ".tsx", ".d.ts", ".js", ".jsx"), (".tsx", ".ts", ".d.ts", ".jsx", ".js")
+_MTS, _CTS, _INDEX = (".mts", ".d.mts", ".mjs"), (".cts", ".d.cts", ".cjs"), tuple(f"/index{ext}" for ext in _TS)
+_TS_TAILS = {**{ext: (ext,) for ext in (".ts", ".tsx", ".mts", ".cts")}, ".js": _TS, ".jsx": _TSX, ".mjs": _MTS,
+             ".cjs": _CTS, "/": _INDEX, "": (*_TS, *_INDEX)}
+_CANDIDATES: Mapping[str, Mapping[str, tuple[str, ...]]] = {
+    ".py": {"": (".py", "/__init__.py")}, ".go": {"": (".go",)}, ".rs": {"": (".rs", "/mod.rs")},
+    **dict.fromkeys((".ts", ".tsx", ".jsx"), _TS_TAILS)}
 _GRAPH_BUILD_WALL_BUDGET_S = 5.0
 _CALL_NODE_TYPES = frozenset({"call", "call_expression", "new_expression"})
 _CALL_LEAF_TYPES = frozenset({"identifier", "property_identifier", "field_identifier", "type_identifier"})
@@ -379,13 +384,12 @@ def index_for_path(path: str, source: bytes) -> FileAstIndex | None:
 
 
 def _resolve_import(import_str: str, file: str) -> list[str]:
-    """Candidate repository paths of one import; Python relative dots resolve from the importer's package.
+    """Candidate repository paths of one import; relative dots and ``..`` resolve from the importer's package.
 
-    Python dotted names include package ``__init__.py`` candidates, TypeScript sibling files and index
-    modules, and Rust its first non-prefix module. Unresolvable imports return no candidates.
+    Python dotted names include package ``__init__.py`` candidates; a TypeScript specifier that names a TypeScript file
+    is that file, a JavaScript one its sources, a directory its index, any other both; Rust its first non-prefix module.
     """
-    suffix = PurePosixPath(file).suffix.lower()
-    text = import_str.strip()
+    suffix, text = PurePosixPath(file).suffix.lower(), import_str.strip()
     if text.startswith("from ") and " import " in text:  # A whole ``from .x import y`` statement.
         text = text[len("from "):text.index(" import ")].strip()
     module = text.lstrip(".")
@@ -393,11 +397,13 @@ def _resolve_import(import_str: str, file: str) -> list[str]:
     parts = [part for part in module.lstrip("/").replace("::", "/").split("." if suffix == ".py" else "/") if part]
     if suffix == ".rs":
         parts = [part for part in parts if part not in {"crate", "self", "super"}][:1]
-    if not parts or suffix not in _CANDIDATES:
-        return []
     base = [part for part in PurePosixPath(file).parent.parts if part != "."]
-    stem = "/".join([*(base[:len(base) - max(0, dots - 1)] if dots else []), *parts])
-    return [stem + candidate for candidate in _CANDIDATES[suffix]]
+    stem = posixpath.normpath("/".join([*(base if dots else []), *[".."] * max(0, dots - 1), *parts]))
+    tails, last = _CANDIDATES.get(suffix, {}), text.rsplit("/", 1)[-1]
+    named = "/" if text and last in {"", ".", ".."} else next((ext for ext in tails if ext and stem.endswith(ext)), "")
+    if f"{stem}/".startswith("../") or not (parts or named == "/"):
+        return []
+    return [posixpath.normpath(stem.removesuffix(named) + tail) for tail in tails.get(named, ())]
 
 
 def _file_imports(repo_root: Path, file: str) -> tuple[str, ...] | None:

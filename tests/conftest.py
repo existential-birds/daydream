@@ -41,7 +41,8 @@ for _git_env_var in [name for name in os.environ if re.fullmatch(
 # Background maintenance after a commit would race every test that reads the object store (#2048).
 os.environ.update({"GIT_CONFIG_COUNT": "3", "GIT_CONFIG_KEY_0": "commit.gpgsign", "GIT_CONFIG_VALUE_0": "false",
                    "GIT_CONFIG_KEY_1": "core.excludesFile", "GIT_CONFIG_VALUE_1": "/dev/null",
-                   "GIT_CONFIG_KEY_2": "maintenance.auto", "GIT_CONFIG_VALUE_2": "false"})
+                   "GIT_CONFIG_KEY_2": "maintenance.auto", "GIT_CONFIG_VALUE_2": "false",
+                   "GIT_DEFAULT_HASH": "sha1"})  # Tests pin literal object ids, whatever the host's default format.
 _HOST_ENV_PREFIXES = ("OTEL_", "LANGSMITH_", "HH_", "DAYDREAM_TRACE_", "_OTEL_", "DAYDREAM_SYSTEM1_")
 _HOST_ENV = {"DAYDREAM_APP_ID", "DAYDREAM_APP_PRIVATE_KEY", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
              "GITHUB_ENTERPRISE_TOKEN", "GH_HOST", "GH_REPO"}
