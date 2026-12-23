@@ -23,6 +23,7 @@ from daydream.review_prior import (
 )
 from daydream.review_result import AnalyzedSubject, analyzed_subject
 from daydream.review_stage_inputs import SourceResolver, StageInputs
+from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import commit, git, init_repo, seed_feature_branch, write_and_stage
 
 if TYPE_CHECKING:
@@ -274,15 +275,21 @@ def test_changed_one_hop_imports_and_importers_invalidate_neighborhood(tmp_path:
     assert "dep_unchanged.py" not in snap_rebased.inputs.diffs
     _assert_mid_invalidated(snap_rebased, prior_1, keys_1["mid.py"])
 
-    # 4. Change the file whose imports cannot be read -> invalidates every target.
+    # 4. The file whose imports cannot be read changes, leaves the change or enters it -> invalidates every target.
     git(repo, "checkout", "-b", "branch-notes", head_1)
     write_and_stage(repo, "NOTES.md", "three\n")
     snap_notes = _capture(repo, tmp_path / "cap_notes", base_sha=base_1, head_sha=commit(repo, "edit notes"))
-    notes_changed = verify_prior_decisions(
-        prior_1, snap_notes.inputs,
-        profile_digest=_PROFILE_A, operator_sha256=None, root=snap_notes.captured.root, subject=snap_notes.subject,
-    )
-    assert notes_changed.admitted == {}
+    git(repo, "checkout", "-b", "branch-no-notes", head_1)
+    write_and_stage(repo, "NOTES.md", "one\n")
+    snap_bare = _capture(repo, tmp_path / "cap_bare", base_sha=base_1, head_sha=commit(repo, "revert notes"))
+    keys_bare = compute_target_cache_keys(snap_bare.inputs, root=snap_bare.captured.root, subject=snap_bare.subject)
+    assert set(keys_bare) == set(keys_1)
+    for prior, snap in ((prior_1, snap_notes), (prior_1, snap_bare), (_prior_from_keys(keys_bare), snap_1)):
+        notes_moved = verify_prior_decisions(
+            prior, snap.inputs, profile_digest=_PROFILE_A, operator_sha256=None,
+            root=snap.captured.root, subject=snap.subject,
+        )
+        assert (notes_moved.admitted, notes_moved.rejected) == ({}, len(prior.targets))
 
 
 def test_base_branch_rebase_outside_diff_and_mode_change_fail_closed(tmp_path: Path) -> None:
@@ -332,7 +339,7 @@ def test_base_branch_rebase_outside_diff_and_mode_change_fail_closed(tmp_path: P
 
 
 def test_global_fail_closed_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Profile, operator and rules mismatches reject a prior; a graph error or spent parse budget keys nothing."""
+    """Profile, operator-instruction and repository-rules mismatches reject a prior; a graph error reads incomplete."""
     repo = tmp_path / "repo"
     head = seed_feature_branch(repo, base={"a.py": "X = 1\n"}, feature={"a.py": "X = 2\n"})
     base_sha = git(repo, "rev-parse", "main")
@@ -344,11 +351,8 @@ def test_global_fail_closed_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         lambda _files, _root: (_ for _ in ()).throw(RuntimeError("boom")),
     )
     assert build_import_graph(["a.py"], snap.captured.root) == ({}, False)
-    monkeypatch.setattr("daydream.review_prior.IMPORT_PARSE_WALL_BUDGET_S", -1.0)
-    assert compute_target_cache_keys(snap.inputs, root=snap.captured.root, subject=snap.subject) == {}
     monkeypatch.undo()
     keys = compute_target_cache_keys(snap.inputs, root=snap.captured.root, subject=snap.subject)
-    assert set(keys) == {"a.py"}
 
     prior_none = _prior_from_keys(keys, profile_digest=_PROFILE_A, operator_sha256=None)
     prior_op_a = _prior_from_keys(keys, profile_digest=_PROFILE_A, operator_sha256=_OP_A)
@@ -526,6 +530,7 @@ def test_binary_already_decided_duplicate_and_mismatched_file_fail_closed(tmp_pa
         snap.inputs, root=snap.captured.root, subject=snap.subject,
     )
     assert set(keys) == {"dup.py", "fmt.py", "mismatch.py", "ok.py"}
+    assert all("logo.bin" in key.neighbors for key in keys.values())
 
     dup_entry = PriorTargetDecision(
         target_id="dup.py",
@@ -594,7 +599,7 @@ def test_binary_already_decided_duplicate_and_mismatched_file_fail_closed(tmp_pa
 def test_storage_errors_oversized_blobs_symlinks_and_unfrozen_worktrees_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Storage errors, TooLargeSource blobs, and unfrozen subjects fail closed; symlinks hash deterministically."""
+    """Storage errors, oversized blobs, a spent import budget and unfrozen subjects fail closed; symlinks hash."""
     repo = tmp_path / "repo"
     init_repo(repo)
     write_and_stage(repo, {
@@ -657,9 +662,28 @@ def test_storage_errors_oversized_blobs_symlinks_and_unfrozen_worktrees_fail_clo
             _prior_from_keys(keys), snap.inputs,
             profile_digest=_PROFILE_A, operator_sha256=None, root=snap.captured.root, subject=snap.subject,
         )
-        assert set(faulty_res.admitted) == admitted, faulty
+        assert (set(faulty_res.admitted), faulty_res.rejected) == (admitted, 4 - len(admitted)), faulty
     monkeypatch.setattr(SourceResolver, "read_captured", orig_read)
+    _assert_slow_parse_cuts_off_later_files(snap, monkeypatch)
     _assert_edge_files_fail_closed(tmp_path)
+
+
+def _assert_slow_parse_cuts_off_later_files(snap: _CapturedSnapshot, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A parse that spends the import budget leaves later files keyless and neighbors of every parsed target."""
+    fake_clock = FakeClock().install(monkeypatch)
+    orig_read = SourceResolver.read_captured
+
+    def _slow_read(self: SourceResolver, side: str, path: str) -> CapturedFile:
+        if (side, path) == ("new", "good.py"):
+            fake_clock.advance(tree_sitter_index.IMPORT_PARSE_WALL_BUDGET_S + 1)
+        return orig_read(self, side, path)
+
+    monkeypatch.setattr(SourceResolver, "read_captured", _slow_read)
+    cut_off = compute_target_cache_keys(snap.inputs, root=snap.captured.root, subject=snap.subject)
+    assert {file: key.neighbors for file, key in cut_off.items()} == {
+        "caller.py": {"good.py", "link.py", "uses_dep.py"}, "good.py": {"caller.py", "link.py", "uses_dep.py"},
+    }
+    monkeypatch.undo()
 
 
 def _assert_edge_files_fail_closed(tmp_path: Path) -> None:

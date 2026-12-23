@@ -11,12 +11,12 @@ from __future__ import annotations
 
 import hashlib
 import re
-import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import Field
 
+from daydream import clock
 from daydream.committed_review_model import MAX_REFS, HostCachedUnchangedDecision
 from daydream.diff_parser import diff_old_paths
 from daydream.git.models import BinarySource, GitError, MissingSource, TextSource, TooLargeSource
@@ -248,8 +248,10 @@ def compute_target_cache_keys(
         SourceResolver(subject, root, {}, captured=inputs.captured, worktree_snapshot=worktree_snapshot),
     )
     diff_sha256 = {file: _sha256(diff) for file, diff in diff_by_file.items()}
-    deadline = time.monotonic() + IMPORT_PARSE_WALL_BUDGET_S
-    imports = {file: None if time.monotonic() > deadline else _direct_candidates(file, reader) for file in diff_by_file}
+    deadline = clock.monotonic() + IMPORT_PARSE_WALL_BUDGET_S
+    imports = {
+        file: None if clock.monotonic() > deadline else _direct_candidates(file, reader) for file in diff_by_file
+    }
     readable = {file: found for file, found in imports.items() if found is not None}
     graph = {file: set(found) & diff_by_file.keys() for file, found in readable.items()}
     importers = _reverse_importers(graph)
