@@ -669,6 +669,7 @@ def _assert_edge_files_fail_closed(tmp_path: Path) -> None:
         "latin.py": b"# old\nimport real_dep\nX = 1\n",
         "broken.py": "import real_dep\nY = 1\n",
         "uses_link.py": "import sym_dep\nZ = 1\n",
+        "uses_new_link.py": "import new_link\nW = 1\n",
     }
     write_and_stage(edge_repo, base_files)
     (edge_repo / "sym_dep.py").symlink_to("real_dep.py")
@@ -680,17 +681,21 @@ def _assert_edge_files_fail_closed(tmp_path: Path) -> None:
         "latin.py": b"# caf\xe9\nimport real_dep\nX = 2\n",
         "broken.py": "x = (\nimport real_dep\n)\n",
         "uses_link.py": "import sym_dep\nZ = 2\n",
+        "uses_new_link.py": "import new_link\nW = 2\n",
     }
     write_and_stage(edge_repo, feat_files)
+    (edge_repo / "new_link.py").symlink_to("real_dep.py")
+    git(edge_repo, "add", "new_link.py")
     edge_head = commit(edge_repo, "feat")
     edge_snap = _capture(edge_repo, tmp_path / "edge_cap", base_sha=edge_base, head_sha=edge_head)
     edge_keys = compute_target_cache_keys(
         edge_snap.inputs, root=edge_snap.captured.root, subject=edge_snap.subject,
     )
-    # Only plain.py has a key; latin.py (non-UTF-8), broken.py (syntax error), and uses_link.py (symlink) fail closed.
+    # Only plain.py has a key: latin.py (non-UTF-8) and broken.py (syntax error) fail closed, and so does an
+    # importer of a symlink whether the symlink is unchanged (uses_link.py) or part of the change (uses_new_link.py).
     assert set(edge_keys) == {"plain.py"}
-    # The two files whose imports cannot be read are neighbors of the unrelated plain.py.
-    assert edge_keys["plain.py"].neighbors == {"broken.py", "latin.py"}
+    # The files whose imports cannot be read are neighbors of the unrelated plain.py.
+    assert edge_keys["plain.py"].neighbors == {"broken.py", "latin.py", "new_link.py"}
     edge_res = verify_prior_decisions(
         _prior_from_keys(edge_keys), edge_snap.inputs,
         profile_digest=_PROFILE_A, operator_sha256=None, root=edge_snap.captured.root, subject=edge_snap.subject,

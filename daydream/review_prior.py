@@ -182,7 +182,7 @@ def _file_neighbors(
         return None
     neighbors = set(graph.get(file, ())) | set(importers.get(file, ()))
     for candidate in dict.fromkeys(candidates):
-        if candidate == file or candidate in neighbors:
+        if candidate == file:
             continue
         match reader.read("new", candidate):
             case TextSource() | BinarySource():
