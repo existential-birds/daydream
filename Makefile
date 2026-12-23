@@ -33,6 +33,7 @@ arch-lint:
 	uv run python scripts/check_architecture.py
 
 # Keep the coverage floor on the complete suite so focused pytest runs stay plain.
+# Write coverage.xml even on failure for the PR's diagnostic artifact.
 test:
 	uv run pytest -n $(PYTEST_WORKERS) --cov --cov-branch --cov-report=term-missing --cov-report=xml
 
@@ -45,7 +46,7 @@ test-scripts:
 # `test` via its coverage flags (#932). docs/coverage.md documents the full flow.
 coverage-report:
 	@test -f coverage.xml || { echo "no coverage.xml — run make test first"; exit 1; }
-	@echo "coverage.xml present."
+	@echo "coverage.xml present (uploaded as a CI artifact on the check job)."
 
 # actionlint over every workflow the project ships (repo-owned plus all
 # template files, nested included), pinned through the uv dev group.

@@ -70,6 +70,10 @@ def test_ci_runs_the_full_local_gate_on_pull_requests_only() -> None:
     (gate,) = [step for step in job["steps"] if "run" in step]
     assert gate["run"] == "make check"
     assert "if" not in gate
+    upload = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
+    assert upload["if"] == "always()"
+    assert upload["with"]["path"] == "coverage.xml"
+    assert upload["with"]["if-no-files-found"] == "error"
 
 
 def _run_with_shims(tmp_path: Path, command: list[str], cwd: Path, shims: dict[str, int],
