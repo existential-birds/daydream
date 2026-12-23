@@ -1,9 +1,10 @@
 """Fail-closed prior-decision verification for incremental PR delta reviews (#2114).
 
 An unchanged target from an earlier sealed review is reused as ``host_cached_unchanged``
-only when the import graph is complete, profile and operator-instruction digests match,
-the target is outside hard-denied paths and open-claim neighborhoods, and its exact diff
-and 1-hop frozen-blob neighborhood digests match. Any error or ambiguity fails closed.
+only when profile and operator-instruction digests match, the target is outside hard-denied
+paths and open-claim neighborhoods, and its exact diff and 1-hop frozen-blob neighborhood
+digests match. A changed file whose imports cannot be read is never reused and is a neighbor
+of every target. Any error or ambiguity fails closed.
 """
 
 from __future__ import annotations
@@ -228,35 +229,34 @@ def build_import_graph(files: Sequence[str], repo: Path) -> tuple[dict[str, set[
         from daydream.tree_sitter_index import build_import_graph_with_status  # noqa: PLC0415
 
         return build_import_graph_with_status(list(files), repo)
-    except Exception:  # noqa: BLE001 -- an unknown graph fails closed for batching and cache precision
+    except Exception:  # noqa: BLE001 -- an unknown graph reads as incomplete
         return {}, False
 
 
 def compute_target_cache_keys(
     inputs: StageInputs,
-    graph: Mapping[str, set[str]],
     *,
-    graph_complete: bool,
     root: Path,
     subject: AnalyzedSubject,
     worktree_snapshot: str | None = None,
 ) -> dict[str, TargetCacheKey]:
-    """Compute exact diff and 1-hop neighborhood cache keys for every target; empty when graph is incomplete."""
-    if not graph_complete:
-        return {}
+    """Compute exact diff and 1-hop neighborhood cache keys for every target whose frozen imports parse."""
     diff_by_file = _diff_by_file(inputs)
-    importers = _reverse_importers(graph)
     reader = _CachedBlobReader(
         SourceResolver(subject, root, {}, captured=inputs.captured, worktree_snapshot=worktree_snapshot),
     )
+    imports = {file: _direct_candidates(file, reader) for file in diff_by_file}
+    graph = {file: set(found) & diff_by_file.keys() for file, found in imports.items() if found is not None}
+    importers = _reverse_importers(graph)
+    unreadable = diff_by_file.keys() - graph.keys()
     neighbors_by_file: dict[str, frozenset[str]] = {}
     neighborhood_by_file: dict[str, str] = {}
-    for file in diff_by_file:
+    for file in graph:
         neighbors = _file_neighbors(file, graph, importers, reader)
         if neighbors is None:
             continue
-        neighbors_by_file[file] = neighbors
-        if (digest := _file_neighborhood_sha256(file, neighbors, diff_by_file, reader)) is not None:
+        neighbors_by_file[file] = neighbors | unreadable
+        if (digest := _file_neighborhood_sha256(file, neighbors_by_file[file], diff_by_file, reader)) is not None:
             neighborhood_by_file[file] = digest
     return {
         target.target_id: TargetCacheKey(
@@ -353,13 +353,11 @@ def _has_unresolved_part_open_claim(prior: PriorReviewDecisions) -> bool:
 def _global_rejection_reason(
     prior: PriorReviewDecisions,
     *,
-    graph_complete: bool,
     profile_digest: str,
     operator_sha256: str | None,
     repository_rules_sha256: str | None = None,
 ) -> str | None:
     checks = (
-        (not graph_complete, "graph_incomplete"),
         (prior.profile_digest != profile_digest, "profile_digest_mismatch"),
         (prior.operator_instructions_sha256 != operator_sha256, "operator_instructions_mismatch"),
         (prior.repository_rules_sha256 != repository_rules_sha256, "repository_rules_mismatch"),
@@ -371,9 +369,7 @@ def _global_rejection_reason(
 def verify_prior_decisions(  # noqa: PLR0913 -- explicit keyword-only verification context
     prior: PriorReviewDecisions,
     inputs: StageInputs,
-    graph: Mapping[str, set[str]],
     *,
-    graph_complete: bool,
     profile_digest: str,
     operator_sha256: str | None,
     repository_rules_sha256: str | None = None,
@@ -386,7 +382,7 @@ def verify_prior_decisions(  # noqa: PLR0913 -- explicit keyword-only verificati
     submitted = len(prior.targets)
     if (
         reason := _global_rejection_reason(
-            prior, graph_complete=graph_complete, profile_digest=profile_digest, operator_sha256=operator_sha256,
+            prior, profile_digest=profile_digest, operator_sha256=operator_sha256,
             repository_rules_sha256=repository_rules_sha256,
         )
     ) is not None:
@@ -394,9 +390,7 @@ def verify_prior_decisions(  # noqa: PLR0913 -- explicit keyword-only verificati
     by_id = _unique_prior_targets(prior.targets)
     if not by_id:
         return PriorVerificationResult({}, submitted, submitted, prior.prior_run_id)
-    keys = compute_target_cache_keys(
-        inputs, graph, graph_complete=graph_complete, root=root, subject=subject, worktree_snapshot=worktree_snapshot,
-    )
+    keys = compute_target_cache_keys(inputs, root=root, subject=subject, worktree_snapshot=worktree_snapshot)
     diff_by_file = _diff_by_file(inputs)
     open_neighbor_files = _open_neighbor_files(prior, inputs)
     admitted: dict[str, HostCachedUnchangedDecision] = {}

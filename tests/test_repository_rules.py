@@ -45,7 +45,6 @@ from daydream.review_engine import Review
 from daydream.review_prior import (
     PriorReviewDecisions,
     PriorTargetDecision,
-    build_import_graph,
     compute_target_cache_keys,
 )
 from daydream.review_profile import ResolvedProfile
@@ -455,9 +454,8 @@ async def test_one_shot_and_prior_decisions_with_repository_rules(
     diff_path = tmp_path / "cap.patch"
     diff_path.write_text(captured.diff, encoding="utf-8")
     inputs = StageInputs.capture(diff_path, list(captured.files), captured)
-    graph, complete = build_import_graph(list(captured.files), captured.root)
     subject = analyzed_subject("committed", head_sha, base_sha, hashlib.sha256(captured.diff.encode()).hexdigest())
-    keys = compute_target_cache_keys(inputs, graph, graph_complete=complete, root=captured.root, subject=subject)
+    keys = compute_target_cache_keys(inputs, root=captured.root, subject=subject)
     prior = PriorReviewDecisions(
         prior_run_id="run-rules-a", profile_digest=profile.digest, repository_rules_sha256=digest_a,
         targets=tuple(

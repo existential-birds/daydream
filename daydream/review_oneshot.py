@@ -90,8 +90,6 @@ def prepare_review_acceleration(  # noqa: PLR0913 -- coordinates frozen precompi
     acceleration: ReviewAcceleration,
     *,
     inputs: StageInputs,
-    graph: Mapping[str, set[str]],
-    graph_complete: bool,
     profile_digest: str,
     operator_sha256: str | None,
     repository_rules_sha256: str | None = None,
@@ -106,8 +104,7 @@ def prepare_review_acceleration(  # noqa: PLR0913 -- coordinates frozen precompi
     cached: dict[str, HostCachedUnchangedDecision] = {}
     if acceleration.prior is not None:
         verified_prior = verify_prior_decisions(
-            acceleration.prior, inputs, graph, graph_complete=graph_complete,
-            profile_digest=profile_digest, operator_sha256=operator_sha256,
+            acceleration.prior, inputs, profile_digest=profile_digest, operator_sha256=operator_sha256,
             repository_rules_sha256=repository_rules_sha256, root=root,
             subject=subject, worktree_snapshot=worktree_snapshot, already_decided=already_decided,
         )
