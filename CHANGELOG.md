@@ -15,12 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The import graph now resolves TypeScript imports with TypeScript's own extension
-  substitution: an import that names an extension reaches that extension's family
-  (`./x.js` or `./x.d.ts` to `x.ts`, `x.tsx`, `x.d.ts`, `x.js` or `x.jsx`; `./x.mjs` to
-  `x.mts`, `x.d.mts` or `x.mjs`), a bare import also reaches JavaScript and declaration
-  files (`./dir` to `dir/index.js`), and an import that names a directory (`..`, `./`)
-  reaches that directory's index. Imports that climb more than one directory (`../../x`) now
+- The import graph now resolves TypeScript imports that name an extension: one that names a
+  JavaScript extension reaches the sources TypeScript substitutes for it (`./x.js` to `x.ts`,
+  `x.tsx`, `x.d.ts`, `x.js` or `x.jsx`; `./x.mjs` to `x.mts`, `x.d.mts` or `x.mjs`), and one
+  that names a TypeScript or declaration file (`./x.ts`, `./x.d.ts`) reaches exactly that
+  file. A bare import also reaches JavaScript and declaration files (`./dir` to
+  `dir/index.js`), and an import that names a directory (`..`, `./`) reaches that
+  directory's index. Imports that climb more than one directory (`../../x`) now
   resolve, and imports that leave the repository are dropped. Before, an import that named
   an extension or climbed two directories produced no edge, so batching missed the coupling
   and a reused prior decision could survive a change to a file its target imports, and a

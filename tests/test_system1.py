@@ -926,9 +926,9 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
     assert build_import_graph_with_status(["a.py", "missing.py"], tmp_path)[1] is False
     assert index_for_path("notes.md", b"# not code\n") is None
     ts, mts, cts = (".ts", ".tsx", ".d.ts", ".js", ".jsx"), (".mts", ".d.mts", ".mjs"), (".cts", ".d.cts", ".cjs")
-    families = {(".ts", ".js", ".d.ts"): ts, (".mts", ".mjs", ".d.mts"): mts, (".cts", ".cjs", ".d.cts"): cts,
-                (".tsx", ".jsx"): (".tsx", ".ts", ".d.ts", ".jsx", ".js")}
-    for named, tails in ((named, tails) for names, tails in families.items() for named in names):
+    families = {".js": ts, ".mjs": mts, ".cjs": cts, ".jsx": (".tsx", ".ts", ".d.ts", ".jsx", ".js"),
+                **{ext: (ext,) for ext in (".ts", ".tsx", ".d.ts", ".mts", ".d.mts", ".cts", ".d.cts")}}
+    for named, tails in families.items():
         source = f'import "../a{named}"\nimport "../../b"\n'.encode()
         assert direct_import_paths_for_source("ui/c.tsx", source) == [f"a{tail}" for tail in tails], named
     index = [f"/index{ext}" for ext in ts]

@@ -91,8 +91,8 @@ LANGUAGE_BY_SUFFIX: Mapping[str, str] = {".py": "python", ".ts": "typescript", "
 # Candidate tails by importer suffix, then by what a specifier names: an extension, "/" for a directory, else "".
 _TS, _TSX = (".ts", ".tsx", ".d.ts", ".js", ".jsx"), (".tsx", ".ts", ".d.ts", ".jsx", ".js")
 _MTS, _CTS, _INDEX = (".mts", ".d.mts", ".mjs"), (".cts", ".d.cts", ".cjs"), tuple(f"/index{ext}" for ext in _TS)
-_TS_TAILS = {".d.ts": _TS, ".d.mts": _MTS, ".d.cts": _CTS, ".ts": _TS, ".js": _TS, ".tsx": _TSX, ".jsx": _TSX,
-             ".mts": _MTS, ".mjs": _MTS, ".cts": _CTS, ".cjs": _CTS, "/": _INDEX, "": (*_TS, *_INDEX)}
+_TS_TAILS = {**{ext: (ext,) for ext in (".ts", ".tsx", ".mts", ".cts")}, ".js": _TS, ".jsx": _TSX, ".mjs": _MTS,
+             ".cjs": _CTS, "/": _INDEX, "": (*_TS, *_INDEX)}
 _CANDIDATES: Mapping[str, Mapping[str, tuple[str, ...]]] = {
     ".py": {"": (".py", "/__init__.py")}, ".go": {"": (".go",)}, ".rs": {"": (".rs", "/mod.rs")},
     **dict.fromkeys((".ts", ".tsx", ".jsx"), _TS_TAILS)}
@@ -386,8 +386,8 @@ def index_for_path(path: str, source: bytes) -> FileAstIndex | None:
 def _resolve_import(import_str: str, file: str) -> list[str]:
     """Candidate repository paths of one import; relative dots and ``..`` resolve from the importer's package.
 
-    Python dotted names include package ``__init__.py`` candidates; a TypeScript specifier that names an extension
-    stands for that extension's family, a directory for its index, any other for both; Rust its first non-prefix module.
+    Python dotted names include package ``__init__.py`` candidates; a TypeScript specifier that names a TypeScript file
+    is that file, a JavaScript one its sources, a directory its index, any other both; Rust its first non-prefix module.
     """
     suffix, text = PurePosixPath(file).suffix.lower(), import_str.strip()
     if text.startswith("from ") and " import " in text:  # A whole ``from .x import y`` statement.
