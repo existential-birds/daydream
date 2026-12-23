@@ -1,9 +1,10 @@
 """Fail-closed prior-decision verification for incremental PR delta reviews (#2114).
 
 An unchanged target from an earlier sealed review is reused as ``host_cached_unchanged``
-only when the import graph is complete, profile and operator-instruction digests match,
-the target is outside hard-denied paths and open-claim neighborhoods, and its exact diff
-and 1-hop frozen-blob neighborhood digests match. Any error or ambiguity fails closed.
+only when profile and operator-instruction digests match, the target is outside hard-denied
+paths and open-claim neighborhoods, and its exact diff and 1-hop frozen-blob neighborhood
+digests match. A changed file whose imports cannot be read is never reused and is a neighbor
+of every target. Any error or ambiguity fails closed.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import Field
 
+from daydream import clock
 from daydream.committed_review_model import MAX_REFS, HostCachedUnchangedDecision
 from daydream.diff_parser import diff_old_paths
 from daydream.git.models import BinarySource, GitError, MissingSource, TextSource, TooLargeSource
@@ -24,7 +26,7 @@ from daydream.repository_paths import REPOSITORY_FILE_PATH_MAX_LENGTH, RepoPath,
 from daydream.repository_rules import REFUSED_TEXT_CHARS
 from daydream.review_result import Sha256
 from daydream.review_stage_inputs import SourceResolver, _UnfrozenWorktree
-from daydream.tree_sitter_index import direct_import_paths_for_source
+from daydream.tree_sitter_index import IMPORT_PARSE_WALL_BUDGET_S, direct_import_paths_for_source
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -132,6 +134,9 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+_EMPTY_SHA256 = _sha256("")
+
+
 def _blob_state(blob: CapturedFile | None) -> str | None:
     match blob:
         case TextSource():
@@ -171,17 +176,14 @@ def _direct_candidates(file: str, reader: _CachedBlobReader) -> list[str] | None
 
 def _file_neighbors(
     file: str,
-    graph: Mapping[str, set[str]],
-    importers: Mapping[str, set[str]],
+    candidates: Sequence[str],
+    changed: set[str],
     reader: _CachedBlobReader,
 ) -> frozenset[str] | None:
-    """Resolve 1-hop imports and importers from frozen blobs; fail closed on unreadable or unparsable files."""
-    candidates = _direct_candidates(file, reader)
-    if candidates is None:
-        return None
-    neighbors = set(graph.get(file, ())) | set(importers.get(file, ()))
+    """Join *file*'s changed 1-hop neighbors with its import candidates; fail closed on an unreadable candidate."""
+    neighbors = set(changed)
     for candidate in dict.fromkeys(candidates):
-        if candidate == file or candidate in neighbors:
+        if candidate == file:
             continue
         match reader.read("new", candidate):
             case TextSource() | BinarySource():
@@ -198,6 +200,7 @@ def _file_neighborhood_sha256(
     file: str,
     neighbors: frozenset[str],
     diff_by_file: Mapping[str, str],
+    diff_sha256: Mapping[str, str],
     reader: _CachedBlobReader,
 ) -> str | None:
     """Compute the canonical SHA-256 of *file*'s old/new blobs and sorted 1-hop neighbors."""
@@ -215,7 +218,7 @@ def _file_neighborhood_sha256(
         neighbor_state = _blob_state(reader.read("new", neighbor))
         if neighbor_state is None:
             return None
-        neighbor_rows.append([neighbor, neighbor_state, _sha256(diff_by_file.get(neighbor, ""))])
+        neighbor_rows.append([neighbor, neighbor_state, diff_sha256.get(neighbor, _EMPTY_SHA256)])
     payload = {"version": 2, "file": file, "old": old_rows, "new": new_state, "neighbors": neighbor_rows}
     return _sha256(canonical_json(payload))
 
@@ -228,35 +231,40 @@ def build_import_graph(files: Sequence[str], repo: Path) -> tuple[dict[str, set[
         from daydream.tree_sitter_index import build_import_graph_with_status  # noqa: PLC0415
 
         return build_import_graph_with_status(list(files), repo)
-    except Exception:  # noqa: BLE001 -- an unknown graph fails closed for batching and cache precision
+    except Exception:  # noqa: BLE001 -- an unknown graph reads as incomplete
         return {}, False
 
 
 def compute_target_cache_keys(
     inputs: StageInputs,
-    graph: Mapping[str, set[str]],
     *,
-    graph_complete: bool,
     root: Path,
     subject: AnalyzedSubject,
     worktree_snapshot: str | None = None,
 ) -> dict[str, TargetCacheKey]:
-    """Compute exact diff and 1-hop neighborhood cache keys for every target; empty when graph is incomplete."""
-    if not graph_complete:
-        return {}
+    """Compute exact diff and 1-hop neighborhood cache keys for every target whose frozen imports parse."""
     diff_by_file = _diff_by_file(inputs)
-    importers = _reverse_importers(graph)
     reader = _CachedBlobReader(
         SourceResolver(subject, root, {}, captured=inputs.captured, worktree_snapshot=worktree_snapshot),
     )
+    diff_sha256 = {file: _sha256(diff) for file, diff in diff_by_file.items()}
+    deadline = clock.monotonic() + IMPORT_PARSE_WALL_BUDGET_S
+    imports = {
+        file: None if clock.monotonic() > deadline else _direct_candidates(file, reader) for file in diff_by_file
+    }
+    readable = {file: found for file, found in imports.items() if found is not None}
+    graph = {file: set(found) & diff_by_file.keys() for file, found in readable.items()}
+    importers = _reverse_importers(graph)
+    unreadable = diff_by_file.keys() - graph.keys()
     neighbors_by_file: dict[str, frozenset[str]] = {}
     neighborhood_by_file: dict[str, str] = {}
-    for file in diff_by_file:
-        neighbors = _file_neighbors(file, graph, importers, reader)
+    for file, found in readable.items():
+        neighbors = _file_neighbors(file, found, graph[file] | importers.get(file, set()) | unreadable, reader)
         if neighbors is None:
             continue
         neighbors_by_file[file] = neighbors
-        if (digest := _file_neighborhood_sha256(file, neighbors, diff_by_file, reader)) is not None:
+        digest = _file_neighborhood_sha256(file, neighbors, diff_by_file, diff_sha256, reader)
+        if digest is not None:
             neighborhood_by_file[file] = digest
     return {
         target.target_id: TargetCacheKey(
@@ -353,13 +361,11 @@ def _has_unresolved_part_open_claim(prior: PriorReviewDecisions) -> bool:
 def _global_rejection_reason(
     prior: PriorReviewDecisions,
     *,
-    graph_complete: bool,
     profile_digest: str,
     operator_sha256: str | None,
     repository_rules_sha256: str | None = None,
 ) -> str | None:
     checks = (
-        (not graph_complete, "graph_incomplete"),
         (prior.profile_digest != profile_digest, "profile_digest_mismatch"),
         (prior.operator_instructions_sha256 != operator_sha256, "operator_instructions_mismatch"),
         (prior.repository_rules_sha256 != repository_rules_sha256, "repository_rules_mismatch"),
@@ -371,9 +377,7 @@ def _global_rejection_reason(
 def verify_prior_decisions(  # noqa: PLR0913 -- explicit keyword-only verification context
     prior: PriorReviewDecisions,
     inputs: StageInputs,
-    graph: Mapping[str, set[str]],
     *,
-    graph_complete: bool,
     profile_digest: str,
     operator_sha256: str | None,
     repository_rules_sha256: str | None = None,
@@ -386,7 +390,7 @@ def verify_prior_decisions(  # noqa: PLR0913 -- explicit keyword-only verificati
     submitted = len(prior.targets)
     if (
         reason := _global_rejection_reason(
-            prior, graph_complete=graph_complete, profile_digest=profile_digest, operator_sha256=operator_sha256,
+            prior, profile_digest=profile_digest, operator_sha256=operator_sha256,
             repository_rules_sha256=repository_rules_sha256,
         )
     ) is not None:
@@ -394,9 +398,7 @@ def verify_prior_decisions(  # noqa: PLR0913 -- explicit keyword-only verificati
     by_id = _unique_prior_targets(prior.targets)
     if not by_id:
         return PriorVerificationResult({}, submitted, submitted, prior.prior_run_id)
-    keys = compute_target_cache_keys(
-        inputs, graph, graph_complete=graph_complete, root=root, subject=subject, worktree_snapshot=worktree_snapshot,
-    )
+    keys = compute_target_cache_keys(inputs, root=root, subject=subject, worktree_snapshot=worktree_snapshot)
     diff_by_file = _diff_by_file(inputs)
     open_neighbor_files = _open_neighbor_files(prior, inputs)
     admitted: dict[str, HostCachedUnchangedDecision] = {}
