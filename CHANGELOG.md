@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.60.0] - 2026-12-23
+
 ### Changed
 
 - The prior-review neighborhood digest (`TargetCacheKey.neighborhood_sha256`) is version 2, so
@@ -4601,7 +4603,8 @@ Initial release of Daydream - an automated code review and fix loop using the Cl
 - `rich` - Terminal UI components
 - `pyfiglet` - ASCII art header generation
 
-[unreleased]: https://github.com/existential-birds/daydream/compare/v0.59.0...HEAD
+[unreleased]: https://github.com/existential-birds/daydream/compare/v0.60.0...HEAD
+[0.60.0]: https://github.com/existential-birds/daydream/compare/v0.59.0...v0.60.0
 [0.59.0]: https://github.com/existential-birds/daydream/compare/v0.58.0...v0.59.0
 [0.58.0]: https://github.com/existential-birds/daydream/compare/v0.57.0...v0.58.0
 [0.57.0]: https://github.com/existential-birds/daydream/compare/v0.56.0...v0.57.0
