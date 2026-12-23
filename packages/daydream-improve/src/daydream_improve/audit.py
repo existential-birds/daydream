@@ -337,7 +337,8 @@ def _relocate(state: ImproveState, finding: Finding) -> Finding | None:
             evidence[index] = (f"`{location}`" if entry.lstrip().startswith("`") else location) + \
                 entry.strip()[match.end():]
             break
-    raw = AuditFinding(**finding.model_dump(include=set(AuditFinding.model_fields)) | {"evidence": evidence})
+    raw = AuditFinding.model_validate(
+        finding.model_dump(include=set(AuditFinding.model_fields)) | {"evidence": evidence})
     return ground(raw, finding.category, state)
 
 

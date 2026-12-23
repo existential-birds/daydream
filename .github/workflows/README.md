@@ -4,7 +4,7 @@
 
 [`ci.yml`](ci.yml) supplies the required `check` status for pull requests to
 `main` and `master`. It runs the [full local gate](../../CONTRIBUTING.md#everyday-commands-and-the-required-gate)
-in one read-only job and uploads `coverage.xml` as `coverage-report`.
+in one read-only job.
 New commits cancel superseded runs for that PR.
 
 ## Release publication

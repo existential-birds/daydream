@@ -1011,7 +1011,7 @@ def _dispatches(reviewer: Reviewer, kind: str | None = None) -> list[dict[str, A
 
 
 def _claim(refs: dict[str, str], path: str, line: int, severity: str, title: str) -> dict[str, Any]:
-    record = _claim_record("", path, line, severity, title, claim=f"{title}.") | {"revision": 0}
+    record: dict[str, Any] = _claim_record("", path, line, severity, title, claim=f"{title}.") | {"revision": 0}
     record["payload"]["evidence_refs"] = [{"source_id": refs[path], "basis": "supplied_diff", "source_range": None}]
     return record
 
