@@ -184,13 +184,9 @@ step value), `daydream.upstream_provider` (admitted and bounded like provider la
 unsafe values are omitted and emit a backend diagnostic), and `daydream.response_status`
 (integer HTTP status 100-599). Absent or invalid observations stay absent.
 
-Outage-circuit transitions emit identified local `outage_circuit` phase events and
-`daydream.outage_circuit` span events with bounded `daydream.outage_circuit.*` attributes
-(`transition` is `opened`, `probe`, `closed` or `suppressed`; opening adds `failures`;
-suppression adds `state` `open` or `half_open`), never raw monotonic timestamps. Each planned
-retry wait emits an identified `retry_backoff` phase event and a `daydream.retry.backoff`
-span event carrying bounded `delay_s`, `attempt` and `failure_class` values. Observer
-failures never change retry decisions.
+Each planned retry wait emits an identified `retry_backoff` phase event and a
+`daydream.retry.backoff` span event carrying bounded `delay_s`, `attempt` and `failure_class`
+values. Observer failures never change retry decisions.
 
 [Span construction](../daydream/observability/spans.py),
 [evidence and billing](../daydream/evidence/), and

@@ -49,9 +49,9 @@ from daydream.evidence.lifecycle import TRACE_EVENT
 from daydream.evidence.recorder import get_current_recorder
 from daydream.observability.spans import attempt_scope
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
-from daydream.retry import Closed, FailureClass, HalfOpen, RetryDecision, classify_failure, plan_retry_delay, retry_hint
+from daydream.retry import FailureClass, RetryDecision, classify_failure, plan_retry_delay, retry_hint
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
-from daydream.run_context import bind_attempt_phase, resolve_run_context
+from daydream.run_context import resolve_run_context
 from daydream.ui.stream import AgentDisplay
 
 if TYPE_CHECKING:
@@ -179,8 +179,7 @@ class AttemptLadder:
             remaining = budget.remaining_after_refund(self.pending_refund)
             if (code := self._refusal(remaining)) is not None:
                 break
-            with bind_attempt_phase(self.call.phase):
-                retry, code = await self._run_attempt(attempt)
+            retry, code = await self._run_attempt(attempt)
             if not retry:
                 break
         if code is not None and self.stop is None:  # a stop before any attempt dispatched
@@ -211,8 +210,6 @@ class AttemptLadder:
             return recovery == "retry", None if recovery == "retry" else _WALL
         finally:
             self._finish(display)
-        if code is None:
-            self.context.outage_circuit.record_success()
         return False, code
 
     def _finish(self, display: AgentDisplay) -> None:
@@ -339,11 +336,8 @@ class AttemptLadder:
 
     def _effective_cap(self, exc: Exception, decision: RetryDecision, attempt: int) -> int:
         host = self.call.host_tools
-        if decision.failure_class is FailureClass.MISSING_OUTPUT:
-            # A completed turn that only lacks its output is the provider answering, not an outage.
-            self.context.outage_circuit.record_success()
-            if host is not None and not host.retry_unsubmitted:
-                return 0
+        if decision.failure_class is FailureClass.MISSING_OUTPUT and host is not None and not host.retry_unsubmitted:
+            return 0
         # A terminal host failure, or a callback that may have installed state, is never replayed.
         normal_cap = min(self.policy.attempts, getattr(exc, "max_retries", self.policy.attempts))
         if (host_suppression := _host_retry_suppression(host)) is None:
@@ -367,8 +361,7 @@ class AttemptLadder:
             await display.retry(f"Backend turn unsubmitted ({type(exc).__name__}), "
                                 f"retrying attempt {attempt + 2}/{cap + 1} with 0.0s backoff...")
             display.discard()
-        elif not await self._backoff(exc, attempt, cap, display,
-                                     metered=decision.failure_class is FailureClass.RATE_LIMIT):
+        elif not await self._backoff(exc, attempt, cap, display):
             return "raise"
         self.pending_refund += self.call.budget.charged - self.refund_point
         self.retry_class = decision.failure_class.value
@@ -387,19 +380,9 @@ class AttemptLadder:
             with suppress(Exception):  # recording never interrupts retry recovery
                 record("daydream.retry.backoff", {f"daydream.retry.{key}": value for key, value in metadata.items()})
 
-    async def _backoff(self, exc: Exception, attempt: int, cap: int, display: AgentDisplay, *, metered: bool) -> bool:
-        """Pass the outage circuit, wait the planned delay, and pass it again; False re-raises.
-
-        A ``metered`` failure is a rate limit: the provider answering, not an outage. It only waits, neither
-        counted by the circuit nor refused by it.
-        """
-        budget, circuit = self.call.budget, self.context.outage_circuit
-        allowed, state = (True, None) if metered else circuit.admit_retry(clock.monotonic())
-        opened_here = (not metered and not (allowed and isinstance(state, HalfOpen))
-                       and circuit.record_failure(clock.monotonic()))
-        if not allowed:
-            self.retry_suppressed = "outage_circuit"
-            return False
+    async def _backoff(self, exc: Exception, attempt: int, cap: int, display: AgentDisplay) -> bool:
+        """Wait the planned delay; False re-raises when no delay fits the deadline."""
+        budget = self.call.budget
         hint = retry_hint(exc)
         delay = plan_retry_delay(self.policy, attempt=attempt, deadline_remaining_s=budget.remaining_s(), hint=hint)
         if delay is None:
@@ -413,11 +396,7 @@ class AttemptLadder:
         # Nothing runs during the wait: it must fit the remaining budget, and is then credited back to it.
         with budget.wait_credit.wait(clock.monotonic, self.policy.wait_credit_s):
             await anyio.sleep(delay)
-        # A sibling may have opened the circuit during backoff; a granted half-open probe is not consumed twice.
-        if metered or opened_here or not isinstance(state, Closed) or circuit.admit_retry(clock.monotonic())[0]:
-            return True
-        self.retry_suppressed = "outage_circuit"
-        return False
+        return True
 
     def _outcome(self) -> AgentOutcome:
         output, request = self.output, self.call.request

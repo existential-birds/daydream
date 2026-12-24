@@ -18,6 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   error still ends the attempt. A failed turn's partial text is never the attempt's
   output (`daydream/backends/_pi_codec.py`, `daydream/agent_stream.py`, #2267).
 
+### Removed
+
+- The run-scoped outage circuit. After three retryable failures with no invocation attempt
+  completing between them, it refused every retry in the run for 30 seconds, which ended the
+  refused invocations with `backend_failure` while the provider was answering the run's other
+  invocations. A retryable failure is now retried until its own attempt count or the
+  deadline ends it, whatever other invocations did. `retry_suppressed: outage_circuit` is
+  still read from earlier results and no longer written. The `outage_circuit` phase event,
+  the `daydream.outage_circuit` span event and `config.RETRY_CIRCUIT_*` are gone
+  (`daydream/agent_attempt.py`, `daydream/retry.py`, #2264).
+
 ## [0.60.0] - 2026-12-23
 
 ### Changed
