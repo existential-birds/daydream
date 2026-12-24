@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A review in a slow or freshly started sandbox no longer fails with `TimeoutError` or
+  `StreamStalledError` while the host-tool endpoint or Pi starts. Each now gets about 60 seconds
+  instead of 5 and 7, the same allowance as the version check (`daydream/host_tools.py`, #2245).
+
 ## [0.61.1] - 2026-12-24
 
 ### Fixed

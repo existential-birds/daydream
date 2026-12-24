@@ -10,7 +10,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
@@ -735,8 +735,12 @@ async def test_an_unanswered_version_probe_is_a_final_timeout_not_an_unsupported
 async def test_host_tool_packet_marks_only_read_only_tools_parallel(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    """Only non-mutating host tools enter ``parallel_tools``; mutating and terminal tools stay sequential."""
+    """Only non-mutating host tools enter ``parallel_tools``; mutating and terminal tools stay sequential.
+
+    Starting the endpoint gets 60 seconds, and Pi's readiness event 62."""
     monkeypatch.setenv("PATH", "")
+    timeout = Mock(wraps=asyncio.timeout)
+    monkeypatch.setattr(asyncio, "timeout", timeout)
     packets: list[dict[str, Any]] = []
 
     async def fake_exec(*argv: str, env: dict[str, str], **_kwargs: object) -> FakeCliProcess:
@@ -765,10 +769,13 @@ async def test_host_tool_packet_marks_only_read_only_tools_parallel(
     read_tool = HostTool(schema=tool_schema, callback=lambda _args: {"ok": True}, mutating=False)
     write_tool = HostTool(schema=tool_schema, callback=lambda _args: {"ok": True}, mutating=True)
     for host_tools in ({"review_source": read_tool, "review_admit": write_tool}, {"review_admit": write_tool}):
-        binding = HostToolBinding(deadline=clock.monotonic() + 60, accept=lambda value: value, host_tools=host_tools)
+        binding = HostToolBinding(deadline=clock.monotonic() + 300, accept=lambda value: value, host_tools=host_tools)
         request = AgentRequest("Review", HostToolOutput(_SCHEMA, binding), read_only=True, persist_session=False)
         await collect(PiBackend(model="m").execute(tmp_path, request), [])
     await collect(PiBackend(model="m").execute(tmp_path, AgentRequest("Answer", JsonOutput(_SCHEMA))), [])
+    limits = [call.args[0] or 0.0 for call in timeout.call_args_list]
+    assert limits[0] == 60.0
+    assert any(60.0 < limit <= 62.0 for limit in limits)
     assert packets[0]["parallel_tools"] == ["review_source"]
     assert set(packets[0]["schemas"]) == {"review_source", "review_admit", "structured_output"}
     assert packets[1]["parallel_tools"] == []
