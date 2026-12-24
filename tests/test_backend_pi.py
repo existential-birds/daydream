@@ -262,16 +262,19 @@ async def test_pi_rules_on_a_failed_turn_and_a_resent_request_stays_in_its_invoc
     assert [(e.finish_reason, getattr(e.error, "category", None)) for e in events if isinstance(e, TurnEndEvent)] == [
         ("error", "STREAM_DROP"), ("stop", None)]
     # Pi dies before it rules on the failed turn: the turn's error outranks the exit code. After the announcement
-    # nothing is held, so the exit is judged on its own. A resent turn that fails too reports its own error and its
-    # own request's hints, never the earlier turn's.
+    # nothing is held and the turn is open again, so an exit is judged on its own: a process failure, or on a clean
+    # exit a truncation. A resent turn that fails too reports its own error and its own request's hints, never the
+    # earlier turn's.
     limited = _turn("error", errorMessage="429 Too Many Requests")
     limited.insert(1, _row("daydream_provider_response", status=429, headers={"retry-after": "7"}))
-    for lines, reported in ((["{}", *dropped], ("STREAM_DROP", None, None)), (failed, ("PROCESS_EXIT", None, None)),
-                            ([*failed, *limited, _row("agent_end")], ("RATE_LIMIT", 429, 7.0)),
-                            (["{}", *limited, _row("agent_end", willRetry=True), *dropped, _row("agent_end")],
-                             ("STREAM_DROP", None, None))):
+    for lines, code, reported in (
+            (["{}", *dropped], 1, ("STREAM_DROP", None, None)), (failed, 1, ("PROCESS_EXIT", None, None)),
+            ([*failed, _row("agent_settled")], 0, ("STREAM_TRUNCATION", None, None)),
+            ([*failed, *limited, _row("agent_end")], 1, ("RATE_LIMIT", 429, 7.0)),
+            (["{}", *limited, _row("agent_end", willRetry=True), *dropped, _row("agent_end")], 1,
+             ("STREAM_DROP", None, None))):
         with pytest.raises(PiError) as died:
-            await _run(PiBackend(model="m"), lines, returncode=1)
+            await _run(PiBackend(model="m"), lines, returncode=code)
         assert (died.value.category, died.value.status, died.value.retry_after, died.value.__cause__) == (
             *reported, None)
 
@@ -428,7 +431,7 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProces
                                              "examples": [packet["source_root"], env["DAYDREAM_PI_PACKET"]]}})
                 lines.append(_row("daydream_system_prompt", system_prompt="assembled", tools=tools))
                 if case == "resent":  # the host has read the failed turn and Pi's announcement before any host call
-                    await proc.read([*lines, *_turn("error", errorMessage="terminated: read ETIMEDOUT"),
+                    await proc.deliver([*lines, *_turn("error", errorMessage="terminated: read ETIMEDOUT"),
                                      _row("agent_end", willRetry=True)])
                     lines = []
                 await client.post("/admit", json={"id": "r", "name": "read"})

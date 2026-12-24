@@ -57,7 +57,7 @@ _MAX_PAYLOAD_BYTES = 128 * 1024
 
 
 class PiError(Exception):
-    """A failed Pi turn; ``status``/``retry_after`` come from the attempt's last provider response.
+    """A failed Pi turn; ``status``/``retry_after`` come from that turn's last provider response.
 
     ``retryable`` is set only when the failure site knows it; otherwise retry classifies the category.
     """
@@ -344,6 +344,7 @@ class PiStream:
         if error is None:
             return
         if event.willRetry is True:
+            self._finish = None  # the turn is open again until the resent request finishes it
             yield DiagnosticEvent("pi_request_retry", "Pi resends the failed request", {"category": error.category})
             return
         yield from self._totals()

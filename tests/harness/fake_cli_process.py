@@ -164,7 +164,7 @@ class FakeCliProcess:
         assert self.returncode is not None
         return self.returncode
 
-    async def read(self, lines: list[str]) -> None:
+    async def deliver(self, lines: list[str]) -> None:
         """Write lines and return once the reader has consumed them and waits for more."""
         assert isinstance(self.stdout, _ObservedStdout)
         self.stdout.blocked.clear()

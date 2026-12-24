@@ -210,7 +210,7 @@ class AttemptOutput:
         elif isinstance(event, TextEvent) and not self.native_output:
             self._text(event.text)
         elif isinstance(event, TurnEndEvent):
-            if event.finish_reason == "error":  # a failed request's partial text is never output
+            if event.error is not None:  # a failed request's partial text is never output
                 count, self.turn_bytes, self.overflow = self.kept
                 del self.parts[count:]
             elif self.structured:

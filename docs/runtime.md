@@ -1399,9 +1399,10 @@ Pi `retry` settings) stays inside its attempt: the failed turn is recorded with 
 `pi_request_retry` diagnostic, its partial text is not output, and the completed
 turns are kept. Without that announcement the turn's error ends the attempt there,
 and it also ends the attempt if Pi exits or stalls before ruling; a stall at the
-deadline stays a deadline stop. After the announcement nothing is pending: the attempt
-ends by the same rules as any other, and a stop that ends it records the failed
-request as its error. Attempt
+deadline stays a deadline stop. After the announcement nothing is pending and the turn
+is open again: the attempt ends by the same rules as any other, so a clean Pi exit
+without the resent turn is a truncation, and a stop that ends the attempt records the
+failed request as its error. Attempt
 closure revokes its endpoint before cleanup; only an unaccepted, nonfatal binding
 with completed cleanup may open another attempt. Explicit capability closure is
 permanent. A retired endpoint cannot revoke or mutate a later attempt. The
