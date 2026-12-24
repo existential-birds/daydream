@@ -200,6 +200,7 @@ class AttemptOutput:
     result: object = None
     continuation: ContinuationToken | None = None
     native_output: bool = False
+    kept: tuple[int, int, bool] = (0, 0, False)
 
     def absorb(self, event: AgentEvent, *, host_tools: bool) -> None:
         if isinstance(event, RequestEvent):
@@ -211,6 +212,11 @@ class AttemptOutput:
         elif isinstance(event, TurnEndEvent) and self.structured:
             self.completed = "".join(self.parts), self.overflow
             self.parts, self.turn_bytes, self.overflow = [], 0, False
+        elif isinstance(event, TurnEndEvent):
+            if event.finish_reason == "error":  # a failed request's partial text is never output
+                count, self.turn_bytes, self.overflow = self.kept
+                del self.parts[count:]
+            self.kept = len(self.parts), self.turn_bytes, self.overflow
         elif isinstance(event, ResultEvent):
             self.result, self.continuation = event.structured_output, event.continuation
 

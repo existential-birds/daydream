@@ -244,14 +244,22 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints() -> No
     assert (result.model_name, result.session_id, result.continuation) == ("native-model", "pi_ses_err", None)
 
 
-async def test_a_request_pi_resends_keeps_the_invocation_and_its_later_submission() -> None:
-    """When Pi announces its own retry of a failed request, the invocation goes on to its submission."""
-    lines = ["{}", *_turn("error", errorMessage="terminated: read ETIMEDOUT"), _row("agent_end", willRetry=True),
-             *_submission("done"), *_turn(), _row("agent_settled")]
-    events, _ = await _run(PiBackend(model="m"), lines, AgentRequest("Answer", JsonOutput(_SCHEMA)))
-    assert _first(events, ResultEvent).structured_output == {"answer": "done"}
+async def test_a_request_pi_resends_keeps_the_invocation_without_the_failed_turns_text(tmp_path: Path) -> None:
+    """Pi's announced resend continues the invocation; the failed turn's error stands until a turn succeeds."""
+    dropped = {"role": "assistant", "stopReason": "error", "errorMessage": "terminated: read ETIMEDOUT"}
+    failed = ["{}", _row("turn_start"), _end(content=[{"type": "text", "text": "The answer is "}], stopReason="error"),
+              _row("turn_end", message=dropped), _row("agent_end", willRetry=True)]
+    resent = [*failed, _row("turn_start"), _end(content=[{"type": "text", "text": "The answer is 42"}]),
+              *_turn()[1:], _row("agent_settled")]
+    events, _ = await _run(PiBackend(model="m"), resent)
     assert _first(events, DiagnosticEvent, "pi_request_retry").metadata == {"category": "STREAM_DROP"}
-    assert [e.finish_reason for e in events if isinstance(e, TurnEndEvent)] == ["error", "stop"]
+    with patch(_SPAWN, return_value=make_mock_process(resent)):
+        outcome = await agent.run_agent(PiBackend(model="m"), tmp_path, "p", phase=DaydreamPhase.FIX)
+    assert outcome.output == "The answer is 42"
+    # Pi exits before it resends: the failed turn's own error ends the attempt.
+    with pytest.raises(PiError, match="read ETIMEDOUT") as abandoned:
+        await _run(PiBackend(model="m"), failed)
+    assert abandoned.value.category == "STREAM_DROP"
 
 
 @pytest.mark.parametrize("fault", ["none", "failed-last", "unsettled", "late-exit", "oversized", "nested"])
