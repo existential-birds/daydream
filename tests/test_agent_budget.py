@@ -27,6 +27,7 @@ from daydream.backends import (
     ResultEvent,
     TextEvent,
     ToolStartEvent,
+    TurnEndEvent,
 )
 from daydream.backends.codex import CodexBackend
 from daydream.backends.driver import current_lifecycle
@@ -679,6 +680,23 @@ async def test_staged_assistant_text_is_bounded_per_turn(tmp_path: Path) -> None
     assert reason is None
     assert isinstance(output, str)
     assert (len(output), output[0], "overflow-tail" in output) == (limit - 2, "\ud800", False)
+
+
+@pytest.mark.parametrize("staged", [False, True], ids=["text", "staged"])
+async def test_a_failed_turns_text_is_never_output(tmp_path: Path, *, staged: bool) -> None:
+    """A turn that ends in error contributes neither text nor overflow; the turn completed before it stands."""
+    backend = ScriptedBackend(events=[
+        TextEvent(text="kept"), TurnEndEvent(finish_reason="stop"),
+        TextEvent(text="x" * (128 * 1024 + 1)), TurnEndEvent(finish_reason="error"),
+        ResultEvent(structured_output=None, continuation=None)])
+    if staged:
+        outcome = await run_agent(
+            backend, tmp_path, "review", phase=DaydreamPhase.REVIEW, output_schema={"type": "object"},
+            budget=BudgetLedger("stage", deadline=clock.monotonic() + 300, limit=40, start_floor=1),
+            review_system_instructions="Assignment")
+    else:
+        outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX)
+    assert (outcome.output, stop_of(outcome)) == ("kept", None)
 
 
 @pytest.mark.parametrize("cause", ["possibly_accepted", "fatal_error"])

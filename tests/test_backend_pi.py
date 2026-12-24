@@ -222,7 +222,7 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints() -> No
     lines = ['{"type":"session","sessionId":"pi_ses_err"}',
              _row("daydream_provider_response", status=429, headers={"retry-after": "7", "set-cookie": "secret"}),
              _end(content=[], usage=usage, model="native-model", provider="native-provider"),
-             *_turn("error", errorMessage="502 status code (no body)")]
+             *_turn("error", errorMessage="502 status code (no body)"), _row("agent_end", willRetry=False)]
     events: list[AgentEvent] = []
     with patch(_SPAWN, return_value=make_mock_process(lines)), pytest.raises(PiError) as raised:
         await collect(PiBackend(model="m").execute(Path("/tmp"), AgentRequest("p")), events)
@@ -241,24 +241,21 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints() -> No
     total = next(e for e in events if isinstance(e, UsageEvent) and e.scope == "total")
     assert (total.usage.input_tokens, total.usage.output_tokens, total.cost_usd) == (100, 10, 0.01)
     result = _first(events, ResultEvent)
+    assert events.index(total) < events.index(result)
     assert (result.model_name, result.session_id, result.continuation) == ("native-model", "pi_ses_err", None)
 
 
-async def test_a_request_pi_resends_keeps_the_invocation_without_the_failed_turns_text(tmp_path: Path) -> None:
+async def test_a_request_pi_resends_keeps_the_invocation_and_its_error_until_a_turn_succeeds() -> None:
     """Pi's announced resend continues the invocation; the failed turn's error stands until a turn succeeds."""
-    dropped = {"role": "assistant", "stopReason": "error", "errorMessage": "terminated: read ETIMEDOUT"}
-    failed = ["{}", _row("turn_start"), _end(content=[{"type": "text", "text": "The answer is "}], stopReason="error"),
-              _row("turn_end", message=dropped), _row("agent_end", willRetry=True)]
-    resent = [*failed, _row("turn_start"), _end(content=[{"type": "text", "text": "The answer is 42"}]),
-              *_turn()[1:], _row("agent_settled")]
-    events, _ = await _run(PiBackend(model="m"), resent)
+    failed = ["{}", *_turn("error", errorMessage="terminated: read ETIMEDOUT"), _row("agent_end", willRetry=True)]
+    events, _ = await _run(PiBackend(model="m"), [*failed, *_submission("done"), *_turn(), _row("agent_settled")],
+                           AgentRequest("Answer", JsonOutput(_SCHEMA)))
+    assert _first(events, ResultEvent).structured_output == {"answer": "done"}
     assert _first(events, DiagnosticEvent, "pi_request_retry").metadata == {"category": "STREAM_DROP"}
-    with patch(_SPAWN, return_value=make_mock_process(resent)):
-        outcome = await agent.run_agent(PiBackend(model="m"), tmp_path, "p", phase=DaydreamPhase.FIX)
-    assert outcome.output == "The answer is 42"
-    # Pi exits before it resends: the failed turn's own error ends the attempt.
+    assert [e.finish_reason for e in events if isinstance(e, TurnEndEvent)] == ["error", "stop"]
+    # Pi dies before it resends: the failed turn's own error outranks the exit code.
     with pytest.raises(PiError, match="read ETIMEDOUT") as abandoned:
-        await _run(PiBackend(model="m"), failed)
+        await _run(PiBackend(model="m"), failed, returncode=1)
     assert abandoned.value.category == "STREAM_DROP"
 
 
