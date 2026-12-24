@@ -108,7 +108,8 @@ class PiStream:
         self._first_ns: int | None = None
         self._sampling: dict[str, JsonValue] | None = None
         self._response: tuple[int, dict[str, str]] | None = None
-        self._hints: tuple[int, float | None] | None = None  # the attempt's retry hints survive message_end
+        self._hints: tuple[int, float | None] | None = None  # the turn's retry hints survive message_end
+        self._turn_error: PiError | None = None  # a failed turn Pi has not ruled on
         self._stream: dict[str, JsonValue] = {}
         self._generation: dict[str, JsonValue] | None = None
 
@@ -170,7 +171,7 @@ class PiStream:
         return ()
 
     def _on_turn_start(self, _event: Event) -> Iterable[AgentEvent]:
-        self._turns, self._finish = self._turns + 1, None
+        self._turns, self._finish, self._hints = self._turns + 1, None, None
         return ()
 
     def _on_system_prompt(self, event: Event) -> Iterable[AgentEvent]:
@@ -320,18 +321,29 @@ class PiStream:
         self._observe(message)
         self._finish = message.stopReason or self._finish
         error = (message.errorMessage or "Unknown Pi error") if message.stopReason == "error" else None
+        failure: PiError | None = None
         if error is not None:
             yield DiagnosticEvent("pi_terminal_error", redact_structured_text(error)[:4096],
                                   {"category": message_category(error), "finish_reason": "error"})
+            if self.binding is None or self.binding.fatal_error is None:
+                status, retry_after = self._hints or (None, None)
+                failure = PiError(error, category=message_category(error), status=status, retry_after=retry_after)
         generation, self._generation = self._generation, None
         yield TurnEndEvent(finish_reason=self._finish, model_name=self._model, provider_name=self._provider,
-                           duration_ms=self._duration_ms, generation=generation)
-        self._duration_ms = None
-        if error is not None and (self.binding is None or self.binding.fatal_error is None):
-            yield from self._totals()
-            yield self._result(None)
-            status, retry_after = self._hints or (None, None)
-            raise PiError(error, category=message_category(error), status=status, retry_after=retry_after)
+                           duration_ms=self._duration_ms, generation=generation, error=failure)
+        self._duration_ms, self._turn_error = None, failure
+
+    def _on_agent_end(self, event: Event) -> Iterator[AgentEvent]:
+        """Pi rules on a failed turn: it resends the request itself, or the turn's error ends the invocation."""
+        error, self._turn_error = self._turn_error, None
+        if error is None:
+            return
+        if event.willRetry is True:
+            yield DiagnosticEvent("pi_request_retry", "Pi resends the failed request", {"category": error.category})
+            return
+        yield from self._totals()
+        yield self._result(None)
+        raise error
 
     def _on_settled(self, _event: Event) -> Iterable[AgentEvent]:
         self._settled = True
@@ -345,7 +357,8 @@ class PiStream:
 
     _HANDLERS: ClassVar[dict[str, Callable[[PiStream, Event], Iterable[AgentEvent]]]] = {
         "message_start": _on_message_start, "message_update": _on_update, "message_end": _on_message_end,
-        "turn_start": _on_turn_start, "turn_end": _on_turn_end, "agent_settled": _on_settled,
+        "turn_start": _on_turn_start, "turn_end": _on_turn_end, "agent_end": _on_agent_end,
+        "agent_settled": _on_settled,
         "tool_execution_start": _on_tool_start, "tool_execution_end": _on_tool_end,
         "compaction_start": _on_compaction, "compaction_end": _on_compaction,
         "daydream_host_tools_ready": _on_ready, "daydream_host_tools_failed": _on_host_failed,
@@ -387,6 +400,8 @@ class PiStream:
         if self._native_fatal:
             raise PiError("Native host admission did not receive a confirmed outcome", category="HOST_TOOLS",
                           retryable=False)
+        if self._turn_error is not None:
+            raise self._turn_error
         if status.returncode != 0:
             raise PiError(process_exit_message("Pi", status.returncode or -1, list(self._tail)),
                           category="PROCESS_EXIT", retryable=status.returncode in {-9, 137})

@@ -27,11 +27,12 @@ from daydream.backends import (
     ResultEvent,
     TextEvent,
     ToolStartEvent,
+    TurnEndEvent,
 )
 from daydream.backends.codex import CodexBackend
 from daydream.backends.driver import current_lifecycle
 from daydream.backends.host_endpoint import McpHostEndpoint
-from daydream.backends.pi import PiBackend
+from daydream.backends.pi import PiBackend, PiError
 from daydream.config import BUDGET_CLEANUP_GRACE_S
 from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import flush_active_signal_recorders
@@ -560,6 +561,38 @@ async def test_staged_assistant_text_is_bounded_per_turn(tmp_path: Path) -> None
     assert reason is None
     assert isinstance(output, str)
     assert (len(output), output[0], "overflow-tail" in output) == (limit - 2, "\ud800", False)
+
+
+@pytest.mark.parametrize("mode", ["text", "committed-text", "staged"])
+async def test_a_failed_turns_text_is_never_output(tmp_path: Path, *, mode: str) -> None:
+    """A turn that ends in error contributes no text, bytes or overflow; the turns around it stand.
+
+    A stop later in the attempt keeps the failed turn's error beside the output."""
+    limit, stop = 128 * 1024, TurnEndEvent(finish_reason="stop")
+    error = TurnEndEvent(finish_reason="error", error=PiError("socket hang up", category="STREAM_DROP"))
+    resent = "y" * (limit - 4)
+    # The failed turn fills the committed bound, then overflows it. The resent turn fills the bound again beside
+    # the 4 bytes kept, so one more byte fits only where nothing is counted. The staged attempt is instead
+    # stopped by its tool limit before any resent turn, and keeps its last completed turn.
+    turns: list[AgentEvent] = [
+        TextEvent(text="kept"), stop, TextEvent(text="x" * (limit - 4)), TextEvent(text="x" * 5), error]
+    if mode == "staged":
+        turns += [ToolStartEvent(id=tool, name="read", input={"path": "a.py"}) for tool in ("a", "b")]
+    else:
+        turns += [TextEvent(text=resent), TextEvent(text="z"), stop]
+    backend = ScriptedBackend(events=[*turns, ResultEvent(structured_output=None, continuation=None)])
+    if mode == "text":
+        outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX)
+    else:
+        outcome = await run_agent(
+            backend, tmp_path, "review", phase=DaydreamPhase.REVIEW,
+            output_schema={"type": "object"} if mode == "staged" else None,
+            budget=BudgetLedger("stage", deadline=clock.monotonic() + 300, limit=1, start_floor=1),
+            review_system_instructions="Assignment")
+    expected = {"text": "kept" + resent + "z", "committed-text": "kept" + resent, "staged": "kept"}[mode]
+    stopped = stop_of(outcome)
+    assert (outcome.output, stopped is not None and (stopped.code, stopped.error and stopped.error["category"])) == (
+        expected, mode == "staged" and (ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "STREAM_DROP"))
 
 
 @pytest.mark.parametrize("cause", ["possibly_accepted", "fatal_error"])

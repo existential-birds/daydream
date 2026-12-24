@@ -288,6 +288,8 @@ class AttemptLadder:
 
     def _admit(self, event: AgentEvent, *, over_limit: bool) -> ReasonCode | None:
         """Absorb one observed event, or the stop it causes."""
+        if isinstance(event, TurnEndEvent) and event.error is not None:
+            self.last_error = event.error
         # After expiry, received native starts are still supervised and charged; nothing else is admitted.
         expired, start = self.call.budget.expired(), isinstance(event, ToolStartEvent)
         if expired and not (self.output.native_output and start):

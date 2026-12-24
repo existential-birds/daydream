@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A failed model request that Pi resends itself no longer restarts the invocation. When
+  Pi announces the resend (`agent_end` with `willRetry`, which needs the operator's Pi
+  `retry` settings enabled), the attempt continues: the failed turn is recorded with a
+  `pi_request_retry` diagnostic, its partial text is not output, and the completed turns
+  are kept. Without the announcement the turn's error ends the attempt as before. A
+  failed turn's error now travels on `TurnEndEvent.error`, and a deadline or tool-limit
+  stop later in the attempt records it as the stop's `error`. Retry hints (status,
+  `retry-after`) belong to the turn whose request returned them
+  (`daydream/backends/_pi_codec.py`, `daydream/agent_attempt.py`,
+  `daydream/agent_stream.py`, #2267).
+
 ### Removed
 
 - The run-scoped outage circuit. After three retryable failures with no invocation attempt

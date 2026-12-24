@@ -1393,7 +1393,13 @@ native error flag or missing receipt.
 
 Ordinary transient preacceptance retries and a Pi turn that settles and exits zero with
 nothing accepted and no host failure (`UnsubmittedTurn`) follow the [renewal rule](#budget-ledger);
-a stream that ends before it settles is still a retryable truncation. Attempt
+a stream that ends before it settles is still a retryable truncation. A failed Pi
+request that Pi resends itself (`agent_end` with `willRetry`, enabled by the operator's
+Pi `retry` settings) stays inside its attempt: the failed turn is recorded with a
+`pi_request_retry` diagnostic, its partial text is not output, and the completed
+turns are kept. Without that announcement the turn's error ends the attempt there.
+After it nothing is pending: the attempt ends by the same rules as any other, and a
+stop that ends it records the failed request as its error. Attempt
 closure revokes its endpoint before cleanup; only an unaccepted, nonfatal binding
 with completed cleanup may open another attempt. Explicit capability closure is
 permanent. A retired endpoint cannot revoke or mutate a later attempt. The
