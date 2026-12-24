@@ -31,7 +31,7 @@ from daydream.backends import (
     TurnEndEvent,
     UsageEvent,
 )
-from daydream.backends.driver import StreamStalledError
+from daydream.backends.driver import StreamStalledError, SubprocessJsonlDriver
 from daydream.backends.pi import PiBackend, PiError
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy, check_hosted_request
 from daydream.committed_review_prompts import DispatchPromptOptions, build_dispatch_instructions
@@ -712,6 +712,24 @@ async def test_version_probe_cache_keys_on_binary_stat_and_never_caches_failures
     await backend2.validate_hosted_policy()
     await backend2.validate_hosted_policy()
     assert probed == ["node", "pi", "pi", "pi", "pi"]
+
+
+async def test_an_unanswered_version_probe_is_a_final_timeout_not_an_unsupported_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each command gets the whole allowance; no answer says nothing about the installed version."""
+    waits: list[tuple[str, float]] = []
+
+    async def probe(_driver: object, argv: list[str], *_args: object, timeout_s: float,
+                    **_kwargs: object) -> tuple[int | None, list[str]]:
+        waits.append((argv[0], timeout_s))
+        return (0, ["v24.18.1"]) if argv[0] == "node" else (None, [])
+
+    monkeypatch.setattr(SubprocessJsonlDriver, "probe", probe)
+    with pytest.raises(PiError, match="`pi --version` did not answer in time") as unanswered:
+        await _bound_hosted_pi(tmp_path, tmp_path / "absent").validate_hosted_policy()
+    assert waits == [("node", 60.0), ("pi", 60.0)]
+    assert (unanswered.value.category, unanswered.value.retryable) == ("TIMEOUT", False)
 
 
 async def test_host_tool_packet_marks_only_read_only_tools_parallel(

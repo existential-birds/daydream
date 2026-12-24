@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A hosted review in a slow or freshly started sandbox no longer fails as
+  `UnsupportedHostedPolicy` when `node --version` and `pi --version` need more than five
+  seconds. Each command now gets up to 60 seconds, and one that still has no answer ends
+  the review with a `PiError` (`TIMEOUT`), because it says nothing about the installed version
+  (`daydream/backends/pi.py`, #2245).
+
 ## [0.61.0] - 2026-12-24
 
 ### Changed
