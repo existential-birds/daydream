@@ -78,10 +78,11 @@ def _tool(call_id: str, name: str, **end: object) -> list[str]:
             _row("tool_execution_end", toolCallId=call_id, toolName=name, **end)]
 
 
-def _submission(answer: str, *, call_id: str = "submit", error: bool = False) -> list[str]:
+def _submission(answer: str, *, call_id: str = "submit", error: bool = False, **message: object) -> list[str]:
     call = {"type": "toolCall", "id": call_id, "name": "structured_output", "arguments": {"answer": answer}}
-    return [_end(content=[call], stopReason="toolUse"), *_tool(call_id, "structured_output", isError=error, result={
-        "content": [{"type": "text", "text": "ok"}], "details": call["arguments"]})]
+    return [_end(content=[call], stopReason="toolUse", **message),
+            *_tool(call_id, "structured_output", isError=error, result={
+                "content": [{"type": "text", "text": "ok"}], "details": call["arguments"]})]
 
 
 async def _run(backend: PiBackend, lines: list[str], request: AgentRequest | str = "p", *, returncode: int = 0,
@@ -219,16 +220,16 @@ async def test_bound_pi_context_preserves_native_configuration_and_auth_refresh(
 async def test_error_turn_records_totals_then_raises_with_provider_hints() -> None:
     """A native error closes the step, records totals and Result, then raises with the response's hints."""
     usage = {"input": 50, "output": 10, "cacheRead": 20, "cacheWrite": 30, "cost": {"total": 0.01}}
-    lines = ['{"type":"session","sessionId":"pi_ses_err"}',
+    start, end = _turn("error", errorMessage="502 status code (no body)")
+    lines = ['{"type":"session","sessionId":"pi_ses_err"}', start,
              _row("daydream_provider_response", status=429, headers={"retry-after": "7", "set-cookie": "secret"}),
-             _end(content=[], usage=usage, model="native-model", provider="native-provider"),
-             *_turn("error", errorMessage="502 status code (no body)")]
+             _end(content=[], usage=usage, model="native-model", provider="native-provider"), end, _row("agent_end")]
     events: list[AgentEvent] = []
     with patch(_SPAWN, return_value=make_mock_process(lines)), pytest.raises(PiError) as raised:
         await collect(PiBackend(model="m").execute(Path("/tmp"), AgentRequest("p")), events)
     error = raised.value
-    assert (str(error), error.category, error.retry_after, error.status) == (
-        "502 status code (no body)", "SERVER_ERROR", 7.0, 429)
+    assert (str(error), error.category, error.retry_after, error.status, error.__cause__) == (
+        "502 status code (no body)", "SERVER_ERROR", 7.0, 429, None)
     assert classify_failure(error).retries_allowed is True
     # A missing model outranks its 503 and never retries; a dropped socket is transport and retries.
     for message, category, retryable in (("model not found: gpt-5 (503)", "AUTH_CONFIG", False),
@@ -238,10 +239,45 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints() -> No
     assert _first(events, DiagnosticEvent, "pi_provider_response").metadata["headers"] == {"retry-after": "7"}
     codes = [type(e).__name__ if not isinstance(e, DiagnosticEvent) else e.code for e in events]
     assert codes.index("pi_terminal_error") < codes.index("TurnEndEvent") < codes.index("ResultEvent")
+    assert "pi_request_retry" not in codes
     total = next(e for e in events if isinstance(e, UsageEvent) and e.scope == "total")
     assert (total.usage.input_tokens, total.usage.output_tokens, total.cost_usd) == (100, 10, 0.01)
     result = _first(events, ResultEvent)
+    assert events.index(total) < events.index(result)
     assert (result.model_name, result.session_id, result.continuation) == ("native-model", "pi_ses_err", None)
+
+
+async def test_pi_rules_on_a_failed_turn_and_a_resent_request_stays_in_its_invocation() -> None:
+    """Pi's announced resend continues the invocation with nothing held; otherwise the turn's error ends it."""
+    dropped = _turn("error", errorMessage="terminated: read ETIMEDOUT")
+    failed = ["{}", dropped[0], _end(content=[], usage={"input": 3, "output": 1}), dropped[1],
+              _row("agent_end", willRetry=True)]
+    start, end = _turn("toolUse")
+    resent = [*failed, start, *_submission("done", usage={"input": 5, "output": 2}), end,
+              _row("agent_end"), _row("agent_settled")]
+    events, _ = await _run(PiBackend(model="m"), resent, AgentRequest("Answer", JsonOutput(_SCHEMA)))
+    totals = [e.usage for e in events if isinstance(e, UsageEvent) and e.scope == "total"]
+    assert [(usage.input_tokens, usage.output_tokens) for usage in totals] == [(8, 3)]
+    assert [e.structured_output for e in events if isinstance(e, ResultEvent)] == [{"answer": "done"}]
+    assert _first(events, DiagnosticEvent, "pi_request_retry").metadata == {"category": "STREAM_DROP"}
+    assert [(e.finish_reason, getattr(e.error, "category", None)) for e in events if isinstance(e, TurnEndEvent)] == [
+        ("error", "STREAM_DROP"), ("toolUse", None)]
+    # Pi dies before it rules on the failed turn: the turn's error outranks the exit code. After the announcement
+    # nothing is held and the turn is open again, so an exit is judged on its own: a process failure, or on a clean
+    # exit a truncation. A resent turn that fails too reports its own error and its own request's hints, never the
+    # earlier turn's.
+    limited = _turn("error", errorMessage="429 Too Many Requests")
+    limited.insert(1, _row("daydream_provider_response", status=429, headers={"retry-after": "7"}))
+    for lines, code, reported in (
+            (["{}", *dropped], 1, ("STREAM_DROP", None, None)), (failed, 1, ("PROCESS_EXIT", None, None)),
+            ([*failed, _row("agent_settled")], 0, ("STREAM_TRUNCATION", None, None)),
+            ([*failed, *limited, _row("agent_end")], 1, ("RATE_LIMIT", 429, 7.0)),
+            (["{}", *limited, _row("agent_end", willRetry=True), *dropped, _row("agent_end")], 1,
+             ("STREAM_DROP", None, None))):
+        with pytest.raises(PiError) as died:
+            await _run(PiBackend(model="m"), lines, returncode=code)
+        assert (died.value.category, died.value.status, died.value.retry_after, died.value.__cause__) == (
+            *reported, None)
 
 
 @pytest.mark.parametrize("fault", ["none", "failed-last", "unsettled", "late-exit", "oversized", "nested"])
@@ -293,19 +329,26 @@ async def test_observations_scrub_native_credentials_and_resume_the_session(
     assert _first(events, ResultEvent).continuation == token
 
 
-@pytest.mark.parametrize(("active_tool", "deadline_s", "expected"), [
-    (False, None, 600.0), (True, None, 2700.0), (False, 5.0, 5.0)])
+@pytest.mark.parametrize(("active_tool", "deadline_s", "expected", "unruled"), [
+    (False, None, 600.0, False), (True, None, 2700.0, False), (False, 5.0, 5.0, False),
+    (False, None, 600.0, True), (False, 5.0, 5.0, True)])
 async def test_idle_window_follows_active_tools_and_the_deadline_is_a_budget_stop(
     monkeypatch: pytest.MonkeyPatch, active_tool: bool, deadline_s: float | None, expected: float,  # noqa: FBT001
+    unruled: bool,  # noqa: FBT001
 ) -> None:
+    """A stall is a budget stop at the deadline; otherwise a failed turn Pi has not ruled on outranks it."""
     lines = ["{}", *_tool("t", "read")[:int(active_tool)]]  # only the start: the tool stays active
+    lines += _turn("error", errorMessage="terminated: read ETIMEDOUT") if unruled else []
     install_fake_cli_process(monkeypatch, "pi", lines=lines, hang=True)
     seen = patch_stall_when_blocked(monkeypatch)
     deadline = None if deadline_s is None else clock.monotonic() + deadline_s
-    with pytest.raises(BudgetExhausted if deadline_s else StreamStalledError):
+    with pytest.raises(BudgetExhausted if deadline_s else PiError if unruled else StreamStalledError) as stalled:
         async for _ in PiBackend(model="m").execute(Path("/tmp"), AgentRequest("p", deadline=deadline)):
             pass
     assert seen[-1] == pytest.approx(expected, abs=0.5)
+    stall = stalled.value if isinstance(stalled.value, StreamStalledError) else stalled.value.__cause__
+    assert (getattr(stalled.value, "category", None), type(stall)) == (
+        "STREAM_DROP" if unruled and not deadline_s else None, StreamStalledError)
 
 
 async def test_cancel_terminates_then_kills(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -380,7 +423,7 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProces
                 "{}", _row("daydream_host_tools_ready"),
                 _row("daydream_host_tool_fatal", id="s", outcome="fatal", error="TOKEN=fatal-canary")]}.get(
                 case, ["{}", _row("daydream_host_tools_ready")])
-            if case == "accepted":
+            if case in {"accepted", "resent"}:
                 tools: list[dict[str, object]] = [
                     {"name": name, "description": "Read", "parameters": {"type": "object"},
                      "sourceInfo": {"path": env["DAYDREAM_PI_PACKET"]}} for name in ("read", "grep", "ls", "find")]
@@ -388,6 +431,10 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProces
                               "parameters": {**packet["schemas"]["structured_output"],
                                              "examples": [packet["source_root"], env["DAYDREAM_PI_PACKET"]]}})
                 lines.append(_row("daydream_system_prompt", system_prompt="assembled", tools=tools))
+                if case == "resent":  # the host has read the failed turn and Pi's announcement before any host call
+                    await proc.deliver([*lines, *_turn("error", errorMessage="terminated: read ETIMEDOUT"),
+                                     _row("agent_end", willRetry=True)])
+                    lines = []
                 await client.post("/admit", json={"id": "r", "name": "read"})
                 reply = (await client.post("/call", json={"id": "s", "name": "structured_output",
                                                           "arguments": {"answer": "ok"}, "terminal": True})).json()
@@ -407,16 +454,15 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProces
     return procs
 
 
-@pytest.mark.parametrize("case", ["accepted", "unsubmitted", "old-version", "refused", "fatal"])
+@pytest.mark.parametrize("case", ["accepted", "resent", "unsubmitted", "old-version", "refused", "fatal"])
 async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
     monkeypatch: pytest.MonkeyPatch, case: str, tmp_path: Path,
 ) -> None:
-    """Readiness precedes provider work; only a host-accepted submission is the result."""
+    """Readiness precedes provider work; only a host-accepted submission is the result, also after a resend."""
     binding = HostToolBinding(deadline=clock.monotonic() + 60, accept=lambda value: value)
     procs = _host_peer(monkeypatch, case)
     request = AgentRequest("Review", HostToolOutput(_SCHEMA, binding), read_only=True, persist_session=False)
-    expected = {"accepted": None, "unsubmitted": UnsubmittedTurn, "old-version": PiError, "refused": PiError,
-                "fatal": PiError}[case]
+    expected = {"unsubmitted": UnsubmittedTurn, "old-version": PiError, "refused": PiError, "fatal": PiError}.get(case)
     if expected is not None:
         events: list[AgentEvent] = []
         with pytest.raises(expected):
@@ -445,7 +491,8 @@ async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
     assert _first(events, ResultEvent).structured_output == {"answer": "ok"}
     assert any(isinstance(e, DiagnosticEvent) and e.code == "pi_native_capacity" for e in events)
     assert all(proc.reaped or proc.returncode is not None for proc in procs)
-    assert not any(isinstance(e, TurnEndEvent) and e.finish_reason == "error" for e in events)
+    assert [e.finish_reason for e in events if isinstance(e, TurnEndEvent)] == [
+        *(["error"] if case == "resent" else []), "toolUse"]
 
 
 async def test_hosted_policy_requires_a_fresh_read_only_bound_submission() -> None:
