@@ -227,8 +227,8 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints() -> No
     with patch(_SPAWN, return_value=make_mock_process(lines)), pytest.raises(PiError) as raised:
         await collect(PiBackend(model="m").execute(Path("/tmp"), AgentRequest("p")), events)
     error = raised.value
-    assert (str(error), error.category, error.retry_after, error.status) == (
-        "502 status code (no body)", "SERVER_ERROR", 7.0, 429)
+    assert (str(error), error.category, error.retry_after, error.status, error.__cause__) == (
+        "502 status code (no body)", "SERVER_ERROR", 7.0, 429, None)
     assert classify_failure(error).retries_allowed is True
     # A missing model outranks its 503 and never retries; a dropped socket is transport and retries.
     for message, category, retryable in (("model not found: gpt-5 (503)", "AUTH_CONFIG", False),
@@ -272,7 +272,8 @@ async def test_pi_rules_on_a_failed_turn_and_a_resent_request_stays_in_its_invoc
                              ("STREAM_DROP", None, None))):
         with pytest.raises(PiError) as died:
             await _run(PiBackend(model="m"), lines, returncode=1)
-        assert (died.value.category, died.value.status, died.value.retry_after) == reported
+        assert (died.value.category, died.value.status, died.value.retry_after, died.value.__cause__) == (
+            *reported, None)
 
 
 @pytest.mark.parametrize("fault", ["none", "failed-last", "unsettled", "late-exit", "oversized", "nested"])
@@ -324,19 +325,26 @@ async def test_observations_scrub_native_credentials_and_resume_the_session(
     assert _first(events, ResultEvent).continuation == token
 
 
-@pytest.mark.parametrize(("active_tool", "deadline_s", "expected"), [
-    (False, None, 600.0), (True, None, 2700.0), (False, 5.0, 5.0)])
+@pytest.mark.parametrize(("active_tool", "deadline_s", "expected", "unruled"), [
+    (False, None, 600.0, False), (True, None, 2700.0, False), (False, 5.0, 5.0, False),
+    (False, None, 600.0, True), (False, 5.0, 5.0, True)])
 async def test_idle_window_follows_active_tools_and_the_deadline_is_a_budget_stop(
     monkeypatch: pytest.MonkeyPatch, active_tool: bool, deadline_s: float | None, expected: float,  # noqa: FBT001
+    unruled: bool,  # noqa: FBT001
 ) -> None:
+    """A stall is a budget stop at the deadline; otherwise a failed turn Pi has not ruled on outranks it."""
     lines = ["{}", *_tool("t", "read")[:int(active_tool)]]  # only the start: the tool stays active
+    lines += _turn("error", errorMessage="terminated: read ETIMEDOUT") if unruled else []
     install_fake_cli_process(monkeypatch, "pi", lines=lines, hang=True)
     seen = patch_stall_when_blocked(monkeypatch)
     deadline = None if deadline_s is None else clock.monotonic() + deadline_s
-    with pytest.raises(BudgetExhausted if deadline_s else StreamStalledError):
+    with pytest.raises(BudgetExhausted if deadline_s else PiError if unruled else StreamStalledError) as stalled:
         async for _ in PiBackend(model="m").execute(Path("/tmp"), AgentRequest("p", deadline=deadline)):
             pass
     assert seen[-1] == pytest.approx(expected, abs=0.5)
+    stall = stalled.value if isinstance(stalled.value, StreamStalledError) else stalled.value.__cause__
+    assert (getattr(stalled.value, "category", None), type(stall)) == (
+        "STREAM_DROP" if unruled and not deadline_s else None, StreamStalledError)
 
 
 async def test_cancel_terminates_then_kills(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -419,12 +427,14 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProces
                               "parameters": {**packet["schemas"]["structured_output"],
                                              "examples": [packet["source_root"], env["DAYDREAM_PI_PACKET"]]}})
                 lines.append(_row("daydream_system_prompt", system_prompt="assembled", tools=tools))
+                if case == "resent":  # the host has read the failed turn and Pi's announcement before any host call
+                    await proc.read([*lines, *_turn("error", errorMessage="terminated: read ETIMEDOUT"),
+                                     _row("agent_end", willRetry=True)])
+                    lines = []
                 await client.post("/admit", json={"id": "r", "name": "read"})
                 reply = (await client.post("/call", json={"id": "s", "name": "structured_output",
                                                           "arguments": {"answer": "ok"}, "terminal": True})).json()
                 assert reply["is_error"] is False
-        if case == "resent":
-            lines += [*_turn("error", errorMessage="terminated: read ETIMEDOUT"), _row("agent_end", willRetry=True)]
         proc.finish([*lines, *_turn("toolUse"), _row("agent_settled")])
 
     async def fake_exec(*argv: str, env: dict[str, str], **_kwargs: object) -> FakeCliProcess:

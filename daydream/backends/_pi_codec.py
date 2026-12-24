@@ -109,7 +109,7 @@ class PiStream:
         self._sampling: dict[str, JsonValue] | None = None
         self._response: tuple[int, dict[str, str]] | None = None
         self._hints: tuple[int, float | None] | None = None  # the turn's retry hints survive message_end
-        self._turn_error: PiError | None = None  # a failed turn Pi has not ruled on
+        self._turn_error: PiError | None = None
         self._stream: dict[str, JsonValue] = {}
         self._generation: dict[str, JsonValue] | None = None
 
@@ -333,9 +333,14 @@ class PiStream:
                            duration_ms=self._duration_ms, generation=generation, error=failure)
         self._duration_ms, self._turn_error = None, failure
 
+    def _unruled(self) -> PiError | None:
+        """Take the failed turn Pi has not ruled on: until Pi rules, its error is why the invocation ends."""
+        error, self._turn_error = self._turn_error, None
+        return error
+
     def _on_agent_end(self, event: Event) -> Iterator[AgentEvent]:
         """Pi rules on a failed turn: it resends the request itself, or the turn's error ends the invocation."""
-        error, self._turn_error = self._turn_error, None
+        error = self._unruled()
         if error is None:
             return
         if event.willRetry is True:
@@ -400,8 +405,8 @@ class PiStream:
         if self._native_fatal:
             raise PiError("Native host admission did not receive a confirmed outcome", category="HOST_TOOLS",
                           retryable=False)
-        if self._turn_error is not None:
-            raise self._turn_error
+        if (unruled := self._unruled()) is not None:
+            raise unruled
         if status.returncode != 0:
             raise PiError(process_exit_message("Pi", status.returncode or -1, list(self._tail)),
                           category="PROCESS_EXIT", retryable=status.returncode in {-9, 137})
@@ -419,3 +424,5 @@ class PiStream:
             raise PiError(str(fatal), category="HOST_TOOLS", retryable=False) from fatal
         if self.deadline_bound and isinstance(error, StreamStalledError):
             raise BudgetExhausted("Budget ledger deadline reached") from error
+        if (unruled := self._unruled()) is not None:
+            raise unruled from error
