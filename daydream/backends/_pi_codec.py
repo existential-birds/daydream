@@ -108,7 +108,7 @@ class PiStream:
         self._first_ns: int | None = None
         self._sampling: dict[str, JsonValue] | None = None
         self._response: tuple[int, dict[str, str]] | None = None
-        self._hints: tuple[int, float | None] | None = None  # the attempt's retry hints survive message_end
+        self._hints: tuple[int, float | None] | None = None  # the turn's retry hints survive message_end
         self._turn_error: PiError | None = None
         self._stream: dict[str, JsonValue] = {}
         self._generation: dict[str, JsonValue] | None = None
@@ -171,7 +171,7 @@ class PiStream:
         return ()
 
     def _on_turn_start(self, _event: Event) -> Iterable[AgentEvent]:
-        self._turns, self._finish, self._turn_error = self._turns + 1, None, None
+        self._turns, self._finish, self._turn_error, self._hints = self._turns + 1, None, None, None
         return ()
 
     def _on_system_prompt(self, event: Event) -> Iterable[AgentEvent]:

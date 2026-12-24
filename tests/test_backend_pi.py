@@ -219,10 +219,10 @@ async def test_bound_pi_context_preserves_native_configuration_and_auth_refresh(
 async def test_error_turn_records_totals_then_raises_with_provider_hints() -> None:
     """A native error closes the step, records totals and Result, then raises with the response's hints."""
     usage = {"input": 50, "output": 10, "cacheRead": 20, "cacheWrite": 30, "cost": {"total": 0.01}}
-    lines = ['{"type":"session","sessionId":"pi_ses_err"}',
+    start, end = _turn("error", errorMessage="502 status code (no body)")
+    lines = ['{"type":"session","sessionId":"pi_ses_err"}', start,
              _row("daydream_provider_response", status=429, headers={"retry-after": "7", "set-cookie": "secret"}),
-             _end(content=[], usage=usage, model="native-model", provider="native-provider"),
-             *_turn("error", errorMessage="502 status code (no body)"), _row("agent_end")]
+             _end(content=[], usage=usage, model="native-model", provider="native-provider"), end, _row("agent_end")]
     events: list[AgentEvent] = []
     with patch(_SPAWN, return_value=make_mock_process(lines)), pytest.raises(PiError) as raised:
         await collect(PiBackend(model="m").execute(Path("/tmp"), AgentRequest("p")), events)
@@ -248,20 +248,27 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints() -> No
 
 async def test_a_request_pi_resends_keeps_the_invocation_and_its_error_until_the_next_turn() -> None:
     """Pi's announced resend continues the invocation; the failed turn's error stands until the next turn starts."""
-    failed = ["{}", *_turn("error", errorMessage="terminated: read ETIMEDOUT"), _row("agent_end", willRetry=True)]
+    dropped = _turn("error", errorMessage="terminated: read ETIMEDOUT")
+    failed = ["{}", dropped[0], _end(content=[], usage={"input": 3, "output": 1}), dropped[1],
+              _row("agent_end", willRetry=True)]
     start, end = _turn()
-    resent = [*failed, start, *_submission("done"), end, _row("agent_end"), _row("agent_settled")]
+    resent = [*failed, start, _end(content=[], usage={"input": 5, "output": 2}), *_submission("done"), end,
+              _row("agent_end"), _row("agent_settled")]
     events, _ = await _run(PiBackend(model="m"), resent, AgentRequest("Answer", JsonOutput(_SCHEMA)))
-    assert _first(events, ResultEvent).structured_output == {"answer": "done"}
-    assert sum(isinstance(e, ResultEvent) or (isinstance(e, UsageEvent) and e.scope == "total") for e in events) == 2
+    totals = [e.usage for e in events if isinstance(e, UsageEvent) and e.scope == "total"]
+    assert [(usage.input_tokens, usage.output_tokens) for usage in totals] == [(8, 3)]
+    assert [e.structured_output for e in events if isinstance(e, ResultEvent)] == [{"answer": "done"}]
     assert _first(events, DiagnosticEvent, "pi_request_retry").metadata == {"category": "STREAM_DROP"}
     assert [e.finish_reason for e in events if isinstance(e, TurnEndEvent)] == ["error", "stop"]
     # Pi dies before it resends: the failed turn's error outranks the exit code. Once the resent turn has
-    # started, the exit is judged on its own, and a resent turn that fails too reports its own error and hints.
-    again = [_row("daydream_provider_response", status=429, headers={"retry-after": "7"}),
-             *_turn("error", errorMessage="429 Too Many Requests"), _row("agent_end")]
+    # started, the exit is judged on its own, and a resent turn that fails too reports its own error and its own
+    # request's hints, never the failed turn's.
+    limited = _turn("error", errorMessage="429 Too Many Requests")
+    limited.insert(1, _row("daydream_provider_response", status=429, headers={"retry-after": "7"}))
     for lines, reported in ((failed, ("STREAM_DROP", None, None)), ([*failed, start], ("PROCESS_EXIT", None, None)),
-                            ([*failed, *again], ("RATE_LIMIT", 429, 7.0))):
+                            ([*failed, *limited, _row("agent_end")], ("RATE_LIMIT", 429, 7.0)),
+                            (["{}", *limited, _row("agent_end", willRetry=True), *dropped, _row("agent_end")],
+                             ("STREAM_DROP", None, None))):
         with pytest.raises(PiError) as died:
             await _run(PiBackend(model="m"), lines, returncode=1)
         assert (died.value.category, died.value.status, died.value.retry_after) == reported
