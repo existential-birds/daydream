@@ -33,10 +33,6 @@ TEST_WALL_BUDGET_S = 3600.0
 # Fixed shielded cleanup grace after deadline expiry: hanging teardown neither extends the
 # budget indefinitely nor discards captured partial results.
 BUDGET_CLEANUP_GRACE_S = 10.0
-# The run-scoped circuit opens after consecutive retryable failures and admits one probe per
-# interval, kept below maximum backoff so coordinated recovery cannot lag a single retry ladder.
-RETRY_CIRCUIT_FAILURE_THRESHOLD = 3
-RETRY_CIRCUIT_PROBE_INTERVAL_S = 30.0
 # Cumulative fix wall time and per-finding calls per file group across all turns and retries
 # ([fix] in repository policy); the group deadline is threaded into each call.
 DEFAULT_GROUP_MAX_WALL_S = 600.0

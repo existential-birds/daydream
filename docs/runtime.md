@@ -1291,17 +1291,15 @@ includes the credit. `DAYDREAM_RETRY_WAIT_CREDIT_S` caps one tree's credit in se
 credits nothing; unset or malformed is uncapped). A [hosted](#hosted-operator-policy)
 review credits only what its operator environment sets there, because its supervisor's
 execution deadline is fixed outside the review. Retries stay bounded by the
-attempt count, the absolute deadline and the outage circuit. A rate limit is the provider
-answering, not an outage: its retries only back off, neither counted by the circuit nor
-refused by it. A failure after possible
-host acceptance still permits no retry. A host-tool turn ([Pi](#pi-host-tool-lifetime-and-limits),
+attempt count and the absolute deadline; other invocations' failures never refuse one.
+A failure after possible host acceptance still permits no retry. A host-tool turn ([Pi](#pi-host-tool-lifetime-and-limits),
 [Claude](#claude-host-tools), [Codex](#codex-host-tools) or [Antigravity](#antigravity-host-tools))
 that completes with nothing accepted and no host failure (`UnsubmittedTurn`, classified as
 `FailureClass.MISSING_OUTPUT` with category `MISSING_OUTPUT` rather than stream truncation)
 is retried under this rule with zero backoff (no `retry_backoff` wait) only as the invocation's
-first retry unless `HostToolBinding(..., retry_unsubmitted=False)` disables that retry; the
-outage circuit records it as a completed turn, never as a failure, and an invocation that still
-ends unsubmitted keeps `missing_output` unless a budget or deadline limit stops it first.
+first retry unless `HostToolBinding(..., retry_unsubmitted=False)` disables that retry; an
+invocation that still ends unsubmitted keeps `missing_output` unless a budget or deadline limit
+stops it first.
 Apart from that rejected submission, paths that do not retry are never refunded,
 including a committed challenge re-dispatch. Committed
 batches admitted before a provider failure stay installed while that attempt's starts
@@ -1333,15 +1331,12 @@ exception-to-code mapping, build one. Its facts are content-free and observed:
   lifecycle snapshot and never carry raw monotonic timestamps.
 - Optional `retry_suppressed`, omitted when unset: the bounded cause that prevented an
   otherwise retryable failure from retrying — `possibly_accepted` (host state may have been
-  installed), `fatal_error` (a terminal host condition) or `outage_circuit` (the run-scoped
-  outage circuit denied admission or its post-backoff recheck). Ordinary stops and
+  installed) or `fatal_error` (a terminal host condition). `outage_circuit` is read from
+  results written by earlier releases and never written. Ordinary stops and
   `SealedReview` schema version 3 remain unchanged when it is absent.
 
-Outage-circuit transitions (`opened`, `probe`, `closed`, `suppressed`) emit identified
-`outage_circuit` phase events and `daydream.outage_circuit` span events with bounded
-metadata (never the raw `Open.opened_at` monotonic value), and each planned retry wait
-emits an identified `retry_backoff` phase event with its bounded `delay_s` and
-`daydream.retry.backoff` span event ([observability](observability.md#local-evidence)).
+Each planned retry wait emits an identified `retry_backoff` phase event with its bounded
+`delay_s` and `daydream.retry.backoff` span event ([observability](observability.md#local-evidence)).
 
 `run_agent` returns the record, or `None` for a turn that ended on its own; an invocation
 that raises leaves it on the ledger's `stopped`. A read cut short by the ledger deadline and
