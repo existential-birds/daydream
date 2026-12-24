@@ -338,9 +338,7 @@ class UsageEvent:
 
 @dataclass
 class TurnEndEvent:
-    """Close one assistant step; ``duration_ms`` is the host-observed generation interval when exposed.
-
-    ``error`` is the backend failure that ended the step, whether or not the invocation goes on."""
+    """Close one assistant step: ``duration_ms`` is its host-observed generation interval, ``error`` its failure."""
     message_id: str = ""
     timestamp: str = field(default_factory=now_iso)
     finish_reason: str | None = None
