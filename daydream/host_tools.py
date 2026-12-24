@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from daydream.host_tool_state import BindingOptions, HostToolFailureCode, JsonObject
 
 MAX_FRAME_BYTES, MAX_ARGUMENT_BYTES, MAX_RESULT_BYTES = 256 * 1024, 128 * 1024, 128 * 1024
-SETUP_TIMEOUT_S, CLEANUP_TIMEOUT_S = 5.0, 2.0
+SETUP_TIMEOUT_S, CLEANUP_TIMEOUT_S = 60.0, 2.0  # a fresh sandbox reads each setup step from a cold disk
 NATIVE_SUBMIT, PROTECTED_DENIAL_LIMIT = "structured_output", 32  # denials before failing closed
 CONSECUTIVE_SUBMISSION_REJECTION_LIMIT = 4
 

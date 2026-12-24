@@ -57,7 +57,7 @@ from daydream.backends.pi_hosted import (
 )
 from daydream.config import DEFAULT_PI_MODEL
 from daydream.host_tool_state import PI_VERSION
-from daydream.host_tools import UnsubmittedTurn
+from daydream.host_tools import SETUP_TIMEOUT_S, UnsubmittedTurn
 from daydream.prompts.grounding import READ_ONLY_PI_SEARCH_GUIDANCE
 from daydream.redaction import is_credential_field
 
@@ -71,7 +71,6 @@ _DEFAULT_PROVIDER = "nous"
 _HOSTED_FLAGS = ("--no-approve", "--no-mcp", "--no-prompt-templates", "--no-themes")
 _API_KEY_ENV = {"openrouter": "OPENROUTER_API_KEY", "zai": "ZAI_API_KEY", "nous": "NOUS_API_KEY"}
 _AUTH = TypeAdapter(dict[str, Soft[dict[object, JsonValue]]])
-_VERSION_PROBE_TIMEOUT_S = 60.0  # for each command: a fresh sandbox reads both binaries from a cold disk
 _VERSION_CACHE: dict[tuple[str, str, int, int, int, int, str], str] = {}
 _PREAMBLE = """\
 You are an efficient coding agent.
@@ -274,7 +273,7 @@ class PiBackend:
         key = _version_cache_key(command, env)
         if key is not None and (cached := _VERSION_CACHE.get(key)) is not None:
             return None if cached == expected else repr(cached[:64])
-        timeout = max(0.0, min(_VERSION_PROBE_TIMEOUT_S, deadline - clock.monotonic()))
+        timeout = max(0.0, min(SETUP_TIMEOUT_S, deadline - clock.monotonic()))
         try:
             code, lines = await self._driver.probe([command, "--version"], env, cwd=cwd, timeout_s=timeout)
         except (OSError, ValueError) as exc:
