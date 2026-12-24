@@ -1,9 +1,7 @@
-"""Backend-failure classification, the bounded retry ladder's delay policy and wait credit, and the outage circuit.
+"""Backend-failure classification and the bounded retry ladder's delay policy and wait credit.
 
 Explicit permanent conditions take precedence over transient message hints; exception
-text goes through the shared safe conversion. Only retries consult the circuit, so
-stale state never blocks a healthy first attempt; it opens at its threshold and later
-admits one half-open probe, under an RLock shared by concurrent invocations.
+text goes through the shared safe conversion.
 """
 
 from __future__ import annotations
@@ -11,9 +9,7 @@ from __future__ import annotations
 import math
 import random
 import re
-from collections import deque
-from contextlib import contextmanager, suppress
-from contextvars import copy_context
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from threading import RLock
@@ -24,7 +20,6 @@ from daydream.json_utils import extract_json
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
-    from contextvars import Context
 
 type RetrySuppression = Literal["possibly_accepted", "fatal_error", "outage_circuit"]
 
@@ -208,127 +203,3 @@ class WaitCredit:
             gained = now - self._marked if self._waiting else 0.0
             self.seconds += gained if cap is None else min(gained, max(0.0, cap - self.seconds))
             self._marked, self._waiting = now, self._waiting + step
-
-
-@dataclass(frozen=True)
-class Closed:
-    """Retries are admitted; ``failures`` counts consecutive retryable failures."""
-    failures: int = 0
-
-
-@dataclass(frozen=True)
-class Open:
-    """Retries wait until the probe interval after ``opened_at`` has elapsed."""
-    opened_at: float
-
-
-@dataclass(frozen=True)
-class HalfOpen:
-    """One probe retry is in flight; others are refused until it resolves."""
-
-type CircuitState = Closed | Open | HalfOpen
-type CircuitTransition = Literal["opened", "probe", "closed", "suppressed"]
-
-
-@dataclass(frozen=True)
-class CircuitEvent:
-    """One bounded circuit transition or denied admission; never carries a timestamp."""
-
-    transition: CircuitTransition
-    failures: int | None = None
-    state: Literal["open", "half_open"] | None = None
-
-    def metadata(self) -> dict[str, str | int]:
-        """Bounded metadata shared by local evidence and span attributes."""
-        return {"transition": self.transition,
-                **({} if self.failures is None else {"failures": self.failures}),
-                **({} if self.state is None else {"state": self.state})}
-
-
-class OutageCircuit:
-    """The run's shared retry circuit; callers supply the clock and an optional observer."""
-
-    def __init__(self, *, failure_threshold: int, probe_interval_s: float,
-                 observer: Callable[[CircuitEvent], None] | None = None) -> None:
-        self._failure_threshold, self._probe_interval_s, self._observer = failure_threshold, probe_interval_s, observer
-        self._lock = RLock()
-        self._pending: deque[tuple[CircuitEvent, Context]] = deque()
-        self._draining = False
-        self._state: CircuitState = Closed()
-
-    def record_failure(self, now: float) -> bool:
-        """Count a retryable failure; True when it opens or reopens the circuit (that caller's retry proceeds)."""
-        with self._lock:
-            event: CircuitEvent | None = None
-            opened = False
-            match self._state:
-                case Closed(failures) if failures + 1 < self._failure_threshold:
-                    self._state = Closed(failures + 1)
-                case Open():
-                    pass
-                case _:  # a threshold failure, or a failed probe, opens the circuit for a full interval
-                    self._state = Open(now)
-                    event = CircuitEvent("opened", failures=self._failure_threshold)
-                    opened = True
-            drain = self._queue(event)
-        if drain:
-            self._drain()
-        return opened
-
-    def record_success(self) -> None:
-        with self._lock:
-            event = CircuitEvent("closed") if not isinstance(self._state, Closed) else None
-            self._state = Closed()
-            drain = self._queue(event)
-        if drain:
-            self._drain()
-
-    def admit_retry(self, now: float) -> tuple[bool, CircuitState]:
-        """Whether a retry may dispatch, and the state the decision was made in."""
-        with self._lock:
-            event: CircuitEvent | None = None
-            state = self._state
-            if isinstance(state, Open) and now >= state.opened_at + self._probe_interval_s:
-                self._state = state = HalfOpen()
-                event, allowed = CircuitEvent("probe"), True
-            elif isinstance(state, Closed):
-                allowed = True
-            else:
-                event = CircuitEvent("suppressed", state="open" if isinstance(state, Open) else "half_open")
-                allowed = False
-            drain = self._queue(event)
-        if drain:
-            self._drain()
-        return allowed, state
-
-    def state(self) -> CircuitState:
-        with self._lock:
-            return self._state
-
-    def _queue(self, event: CircuitEvent | None) -> bool:
-        """Queue a transition with its caller's context under the lock; report whether this caller drains it."""
-        if event is not None and self._observer is not None:
-            self._pending.append((event, copy_context()))
-        if self._observer is None or self._draining:
-            return False
-        self._draining = True
-        return True
-
-    def _drain(self) -> None:
-        """Deliver queued transitions in their recording context and order outside the state lock."""
-        observer = self._observer
-        if observer is None:
-            return
-        try:
-            while True:
-                with self._lock:
-                    if not self._pending:
-                        self._draining = False
-                        return
-                    event, context = self._pending.popleft()
-                with suppress(Exception):  # observation never changes retry decisions
-                    context.run(observer, event)
-        except BaseException:
-            with self._lock:
-                self._draining = False
-            raise

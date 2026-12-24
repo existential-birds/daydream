@@ -31,8 +31,8 @@ from daydream.backends import (
 from daydream.backends.codex import CodexBackend
 from daydream.backends.driver import current_lifecycle
 from daydream.backends.host_endpoint import McpHostEndpoint
-from daydream.backends.pi import PiBackend, PiError
-from daydream.config import BUDGET_CLEANUP_GRACE_S, RETRY_CIRCUIT_FAILURE_THRESHOLD
+from daydream.backends.pi import PiBackend
+from daydream.config import BUDGET_CLEANUP_GRACE_S
 from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import flush_active_signal_recorders
 from daydream.hooks import RuleBasedToolSupervisor
@@ -40,9 +40,8 @@ from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal
 from daydream.observability.config import ObservabilityConfig
 from daydream.observability.spans import trace_run
 from daydream.prompt_budget import prepare_sanctioned_inputs
-from daydream.retry import Closed, FailureClass, HalfOpen, Open, RetryPolicy, classify_failure
+from daydream.retry import FailureClass, RetryPolicy, classify_failure
 from daydream.review_budget import AttemptLifecycle, BudgetLedger, ReasonCode, StopRecord
-from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_cli_process import (
     PI_FIXTURES,
@@ -69,18 +68,6 @@ WALL, TOOL = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.HOST_TOOL_BUDGET
 
 class _RetryableBackendError(RuntimeError):
     retryable = True
-
-
-def _retryable_failing_backend(*, advance: Callable[[float], None], advance_s: float,
-                               retry_policy: RetryPolicy | None = None) -> ScriptedBackend:
-    """A ScriptedBackend that advances an injected clock per attempt, then fails retryably."""
-    async def responder(*_args: object, **_kwargs: object) -> list[AgentEvent | Exception]:
-        advance(advance_s)
-        return [_RetryableBackendError("transient")]
-    return ScriptedBackend(
-        responder=responder, model="mock-model", fanout_concurrency=4,
-        retry_policy=retry_policy or RetryPolicy(attempts=20, base_delay_s=0.0, max_delay_s=0.0),
-    )
 
 
 def _host_backend(monkeypatch: pytest.MonkeyPatch, stream: Callable[..., AsyncIterator[AgentEvent]], *,
@@ -433,137 +420,31 @@ async def _assert_pooled_retry_and_exhaustion(tmp_path: Path, monkeypatch: pytes
         ("stage:pool", 5, 5), (5, 0), (5, 4), (TOOL, "stage:pool", 5, 5))
 
 
-async def _expect_retryable_failure(backend: ScriptedBackend, tmp_path: Path) -> None:
-    """Drive one invocation to its circuit-suppressed failure."""
-    with pytest.raises(_RetryableBackendError):
-        await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX)
-
-
-async def test_concurrent_invocations_share_one_run_scoped_circuit(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_clock: FakeClock,
+async def test_an_unsubmitted_turn_is_retried_once_with_zero_backoff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    """Failing siblings coordinate on one circuit instead of one ladder each.
-
-    A turn that completes without its submission is the provider answering: it closes the
-    circuit as any completed turn does and never counts toward the threshold.
-    """
+    """A turn that completes without its submission is retried once without waiting, then stops as missing output."""
     slept: list[float] = []
-    all_sleeping = anyio.Event()
 
-    async def barrier_sleeper(delay: float) -> None:
+    async def spy_sleep(delay: float) -> None:
         slept.append(delay)
-        fake_clock.advance(delay)
-        if len(slept) == 3:
-            all_sleeping.set()
-        await all_sleeping.wait()
 
-    monkeypatch.setattr("daydream.retry.sample_retry_delay", lambda cap: cap)
-    run_context = RunContext(InteractionPolicy(interactive=False))
-    backends = [
-        _retryable_failing_backend(advance=fake_clock.advance, advance_s=1.0) for _ in range(3)
-    ]
-    # Children inherit the binding, so the siblings and the later turns share one circuit.
-    with bind_run_context(run_context):
-        with monkeypatch.context() as mp:
-            mp.setattr("daydream.agent_attempt.anyio",
-                       SimpleNamespace(move_on_after=anyio.move_on_after, sleep=barrier_sleeper))
-            with anyio.fail_after(15):
-                async with anyio.create_task_group() as tg:
-                    for backend in backends:
-                        tg.start_soon(_expect_retryable_failure, backend, tmp_path)
-        assert sorted(b.call_count for b in backends) == [1, 1, 2]  # threshold + the one tripper retry
-        assert len(slept) == 3
-        opened = run_context.outage_circuit.state()
-        assert isinstance(opened, Open)
-        assert isinstance(RunContext(InteractionPolicy(interactive=False)).outage_circuit.state(), Closed)
-        # A rate limit is the provider answering as well: its retries back off through the open circuit, uncounted.
-        metered = ScriptedBackend(events=[PiError("HTTP 429", category="RATE_LIMIT", status=429)], model="mock-model",
-                                  retry_policy=RetryPolicy(attempts=3, base_delay_s=0.0, max_delay_s=0.0))
-        with pytest.raises(PiError):
-            await run_agent(metered, tmp_path, "go", phase=DaydreamPhase.FIX)
-        assert (metered.call_count, run_context.outage_circuit.state()) == (4, opened)
-        patch_retry_sleep(monkeypatch, fake_clock)
-        # Reviewers that never submit, each retried once with zero backoff, leave the circuit closed;
-        # the provider failures that follow one more unsubmitted turn still get the whole threshold of retries.
-        unsubmitted = UnsubmittedTurn("no accepted submission")
-        decision = classify_failure(unsubmitted)
-        assert (decision.failure_class, decision.retries_allowed) == (FailureClass.MISSING_OUTPUT, True)
-        await _assert_unsubmitted_zero_backoff(tmp_path, monkeypatch, run_context, unsubmitted)
-        patch_retry_sleep(monkeypatch, fake_clock)
-        policy = RetryPolicy(attempts=20, base_delay_s=0.0, max_delay_s=0.0)
-        flaky = ScriptedBackend(model="mock-model", retry_policy=policy, script=[
-            [unsubmitted], *[[_RetryableBackendError("transient")]] * RETRY_CIRCUIT_FAILURE_THRESHOLD,
-            [TextEvent(text="recovered")]])
-        outcome = await run_agent(flaky, tmp_path, "go", phase=DaydreamPhase.FIX)
-        output = outcome.output
-    assert (output, flaky.call_count) == ("recovered", RETRY_CIRCUIT_FAILURE_THRESHOLD + 2)
-
-
-async def _assert_unsubmitted_zero_backoff(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_context: RunContext, unsubmitted: UnsubmittedTurn,
-) -> None:
-    zero_sleeps: list[float] = []
-
-    async def _spy_sleep(delay: float) -> None:
-        zero_sleeps.append(delay)
-
-    monkeypatch.setattr("daydream.agent_attempt.anyio.sleep", _spy_sleep)
-    unsub_policy = RetryPolicy(attempts=20, base_delay_s=5.0, max_delay_s=10.0)
-    unsub_recorder = make_recorder(tmp_path / "unsub")
-    for idx in range(RETRY_CIRCUIT_FAILURE_THRESHOLD):
-        silent = ScriptedBackend(events=[unsubmitted], model="mock-model", retry_policy=unsub_policy)
-        silent_budget = BudgetLedger("fix")
-        async with unsub_recorder if idx == 0 else contextlib.nullcontext():
-            with pytest.raises(UnsubmittedTurn):
-                await run_agent(silent, tmp_path, "go", phase=DaydreamPhase.FIX, budget=silent_budget)
-        assert silent_budget.stopped is not None
-        assert silent_budget.stopped.error is not None
-        assert (silent.call_count, type(run_context.outage_circuit.state()), silent_budget.stopped.code,
-                silent_budget.stopped.error["category"]) == (2, Closed, ReasonCode.MISSING_OUTPUT, "MISSING_OUTPUT")
-    assert zero_sleeps == []
-    assert not [e for e in read_trajectory(unsub_recorder.path)["extra"]["phase_events"]
-                if e["event"] == "retry_backoff"]
-
-
-async def test_a_granted_half_open_probe_is_never_counted_as_its_own_failed_probe(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_clock: FakeClock,
-) -> None:
-    """A granted probe cannot fail before dispatch or release its token to another ladder.
-
-    A zero probe interval isolates this grant invariant from interval waiting.
-    """
-    patch_retry_sleep(monkeypatch, fake_clock)
-    monkeypatch.setattr("daydream.retry.sample_retry_delay", lambda cap: cap)
-    monkeypatch.setattr("daydream.config.RETRY_CIRCUIT_PROBE_INTERVAL_S", 0.0)
-    run_context = RunContext(InteractionPolicy(interactive=False))
-    # Open the circuit up front, then let the first ladder's retry be the probe.
-    for _ in range(RETRY_CIRCUIT_FAILURE_THRESHOLD):
-        run_context.outage_circuit.record_failure(fake_clock.monotonic_value)
-    assert isinstance(run_context.outage_circuit.state(), Open)
-    probe_ladder = _retryable_failing_backend(advance=fake_clock.advance, advance_s=0.0,
-                                              retry_policy=RetryPolicy(attempts=1, base_delay_s=0.0, max_delay_s=0.0))
+    monkeypatch.setattr("daydream.agent_attempt.anyio.sleep", spy_sleep)
+    unsubmitted = UnsubmittedTurn("no accepted submission")
+    decision = classify_failure(unsubmitted)
+    assert (decision.failure_class, decision.retries_allowed) == (FailureClass.MISSING_OUTPUT, True)
+    silent = ScriptedBackend(events=[unsubmitted], model="mock-model",
+                             retry_policy=RetryPolicy(attempts=20, base_delay_s=5.0, max_delay_s=10.0))
+    budget = BudgetLedger("fix")
     recorder = make_recorder(tmp_path)
-    with anyio.fail_after(5), bind_run_context(run_context):
-        async with recorder:
-            with contextlib.suppress(Exception):
-                await run_agent(probe_ladder, tmp_path, "go", phase=DaydreamPhase.FIX)
-    _traj, meta = _budget_stop(recorder)
-    assert probe_ladder.call_count == 2
-    assert (meta["code"], meta["attempts"], meta["error"]["retryable"]) == ("backend_failure", 2, True)
-    # The probe remains outstanding after dispatch; its own grant cannot reopen the circuit.
-    assert isinstance(run_context.outage_circuit.state(), HalfOpen)
-    # While that probe is outstanding, a second ladder gets no probe of its own.
-    sibling = _retryable_failing_backend(advance=fake_clock.advance, advance_s=0.0)
-    sibling_recorder = make_recorder(tmp_path)
-    with anyio.fail_after(5), bind_run_context(run_context):
-        async with sibling_recorder:
-            with contextlib.suppress(Exception):
-                await run_agent(sibling, tmp_path, "go", phase=DaydreamPhase.FIX)
-    _sibling_traj, sibling_meta = _budget_stop(sibling_recorder)
-    assert (sibling_meta["code"], sibling_meta["attempts"]) == ("backend_failure", 1)
-    assert isinstance(run_context.outage_circuit.state(), Open)
-    assert str(fake_clock.monotonic_value) not in sibling_recorder.path.read_text(encoding="utf-8")
-    assert sibling.call_count == 1  # suppressed before its own probe could dispatch
+    async with recorder:
+        with pytest.raises(UnsubmittedTurn):
+            await run_agent(silent, tmp_path, "go", phase=DaydreamPhase.FIX, budget=budget)
+    assert budget.stopped is not None
+    assert budget.stopped.error is not None
+    assert (silent.call_count, budget.stopped.code, budget.stopped.error["category"], slept) == (
+        2, ReasonCode.MISSING_OUTPUT, "MISSING_OUTPUT", [])
+    assert not [e for e in read_trajectory(recorder.path)["extra"]["phase_events"] if e["event"] == "retry_backoff"]
 
 
 def _pi_with_slow_input(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock, *,
