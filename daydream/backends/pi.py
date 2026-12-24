@@ -378,7 +378,7 @@ class PiBackend:
         return PiStream(plan, request, endpoint)
 
     async def execute(self, cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent]:
-        """Yield Pi events; a turn error raises PiError and stdout silence a retryable StreamStalledError."""
+        """Yield Pi events; a turn error Pi does not resend raises PiError, stdout silence StreamStalledError."""
         lifecycle, binding = current_lifecycle(), request.host_tools
         if lifecycle is not None:
             lifecycle.activate("pi")

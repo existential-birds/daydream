@@ -245,8 +245,8 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints() -> No
     assert (result.model_name, result.session_id, result.continuation) == ("native-model", "pi_ses_err", None)
 
 
-async def test_a_request_pi_resends_keeps_the_invocation_and_its_error_until_a_turn_succeeds() -> None:
-    """Pi's announced resend continues the invocation; the failed turn's error stands until a turn succeeds."""
+async def test_a_request_pi_resends_keeps_the_invocation_and_its_error_until_the_next_turn() -> None:
+    """Pi's announced resend continues the invocation; the failed turn's error stands until the next turn starts."""
     failed = ["{}", *_turn("error", errorMessage="terminated: read ETIMEDOUT"), _row("agent_end", willRetry=True)]
     events, _ = await _run(PiBackend(model="m"), [*failed, *_submission("done"), *_turn(), _row("agent_settled")],
                            AgentRequest("Answer", JsonOutput(_SCHEMA)))

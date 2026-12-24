@@ -171,7 +171,7 @@ class PiStream:
         return ()
 
     def _on_turn_start(self, _event: Event) -> Iterable[AgentEvent]:
-        self._turns, self._finish = self._turns + 1, None
+        self._turns, self._finish, self._turn_error = self._turns + 1, None, None
         return ()
 
     def _on_system_prompt(self, event: Event) -> Iterable[AgentEvent]:
@@ -328,14 +328,12 @@ class PiStream:
         yield TurnEndEvent(finish_reason=self._finish, model_name=self._model, provider_name=self._provider,
                            duration_ms=self._duration_ms, generation=generation)
         self._duration_ms = None
-        if error is None:
-            self._turn_error = None
-        elif self.binding is None or self.binding.fatal_error is None:
+        if error is not None and (self.binding is None or self.binding.fatal_error is None):
             status, retry_after = self._hints or (None, None)
             self._turn_error = PiError(error, category=message_category(error), status=status, retry_after=retry_after)
 
     def _on_agent_end(self, event: Event) -> Iterator[AgentEvent]:
-        """Pi resends a failed request itself when it says so; the error stands until a turn succeeds."""
+        """Pi resends a failed request itself when it says so; otherwise the latest turn's error ends the invocation."""
         error = self._turn_error
         if error is None:
             return
