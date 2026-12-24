@@ -244,6 +244,16 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints() -> No
     assert (result.model_name, result.session_id, result.continuation) == ("native-model", "pi_ses_err", None)
 
 
+async def test_a_request_pi_resends_keeps_the_invocation_and_its_later_submission() -> None:
+    """When Pi announces its own retry of a failed request, the invocation goes on to its submission."""
+    lines = ["{}", *_turn("error", errorMessage="terminated: read ETIMEDOUT"), _row("agent_end", willRetry=True),
+             *_submission("done"), *_turn(), _row("agent_settled")]
+    events, _ = await _run(PiBackend(model="m"), lines, AgentRequest("Answer", JsonOutput(_SCHEMA)))
+    assert _first(events, ResultEvent).structured_output == {"answer": "done"}
+    assert _first(events, DiagnosticEvent, "pi_request_retry").metadata == {"category": "STREAM_DROP"}
+    assert [e.finish_reason for e in events if isinstance(e, TurnEndEvent)] == ["error", "stop"]
+
+
 @pytest.mark.parametrize("fault", ["none", "failed-last", "unsettled", "late-exit", "oversized", "nested"])
 async def test_native_output_requires_settled_successful_submission(fault: str) -> None:
     """The last successful submission is the result only after a settled turn and a zero exit."""

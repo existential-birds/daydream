@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A failed Pi model request no longer ends the invocation when Pi announces that it will
+  resend the request itself (`agent_end` with `willRetry`, which Pi's `retry` settings
+  enable). The failed turn is recorded with a `pi_request_retry` diagnostic and the
+  invocation continues with the turns it had completed. Before, the first failed request
+  ended the attempt and the retry ladder ran the invocation again from its first turn.
+  Without an announced retry the turn's error still ends the attempt
+  (`daydream/backends/_pi_codec.py`, #2267).
+
 ## [0.60.0] - 2026-12-23
 
 ### Changed

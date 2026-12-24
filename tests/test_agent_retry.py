@@ -44,6 +44,7 @@ _ERROR_LINES = (
     '{"type":"daydream_provider_response","status":429,"headers":{"retry-after":"12"}}',
     json.dumps({"type": "turn_end", "message": {"role": "assistant", "content": [], "stopReason": "error",
                                                 "errorMessage": _ERROR_MESSAGE}}),
+    '{"type":"agent_end","willRetry":false}',
 )
 
 
@@ -130,7 +131,7 @@ async def test_run_agent_stops_on_a_server_hint_longer_than_the_deadline(
         code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="fix", bound="fix", limit=5.0, spent=0.0, attempts=1,
         error={"type": "PiError", "failure_class": "RATE_LIMIT", "category": "RATE_LIMIT", "status": 429,
                "retryable": True}, progress={"idle_s": 0.0, "active_tools": 0},
-        returncode=0, stdout_eof=False, lines=5, elapsed_s=0.0)
+        returncode=0, stdout_eof=False, lines=6, elapsed_s=0.0)
     assert {key: value for key, value in (agent_span.attributes or {}).items()
             if key.startswith("daydream.stop.")} == ledger.stopped.attributes()
     # One dispatch, the header outranks message text, and no shortened wait replaces the hint.

@@ -109,6 +109,7 @@ class PiStream:
         self._sampling: dict[str, JsonValue] | None = None
         self._response: tuple[int, dict[str, str]] | None = None
         self._hints: tuple[int, float | None] | None = None  # the attempt's retry hints survive message_end
+        self._turn_error: PiError | None = None
         self._stream: dict[str, JsonValue] = {}
         self._generation: dict[str, JsonValue] | None = None
 
@@ -328,10 +329,20 @@ class PiStream:
                            duration_ms=self._duration_ms, generation=generation)
         self._duration_ms = None
         if error is not None and (self.binding is None or self.binding.fatal_error is None):
-            yield from self._totals()
-            yield self._result(None)
             status, retry_after = self._hints or (None, None)
-            raise PiError(error, category=message_category(error), status=status, retry_after=retry_after)
+            self._turn_error = PiError(error, category=message_category(error), status=status, retry_after=retry_after)
+
+    def _on_agent_end(self, event: Event) -> Iterator[AgentEvent]:
+        """Pi resends a failed request itself when it says so; otherwise the turn's error ends the invocation."""
+        error, self._turn_error = self._turn_error, None
+        if error is None:
+            return
+        if event.willRetry is True:
+            yield DiagnosticEvent("pi_request_retry", "Pi resends the failed request", {"category": error.category})
+            return
+        yield from self._totals()
+        yield self._result(None)
+        raise error
 
     def _on_settled(self, _event: Event) -> Iterable[AgentEvent]:
         self._settled = True
@@ -345,7 +356,8 @@ class PiStream:
 
     _HANDLERS: ClassVar[dict[str, Callable[[PiStream, Event], Iterable[AgentEvent]]]] = {
         "message_start": _on_message_start, "message_update": _on_update, "message_end": _on_message_end,
-        "turn_start": _on_turn_start, "turn_end": _on_turn_end, "agent_settled": _on_settled,
+        "turn_start": _on_turn_start, "turn_end": _on_turn_end, "agent_end": _on_agent_end,
+        "agent_settled": _on_settled,
         "tool_execution_start": _on_tool_start, "tool_execution_end": _on_tool_end,
         "compaction_start": _on_compaction, "compaction_end": _on_compaction,
         "daydream_host_tools_ready": _on_ready, "daydream_host_tools_failed": _on_host_failed,
@@ -387,6 +399,8 @@ class PiStream:
         if self._native_fatal:
             raise PiError("Native host admission did not receive a confirmed outcome", category="HOST_TOOLS",
                           retryable=False)
+        if self._turn_error is not None:
+            raise self._turn_error
         if status.returncode != 0:
             raise PiError(process_exit_message("Pi", status.returncode or -1, list(self._tail)),
                           category="PROCESS_EXIT", retryable=status.returncode in {-9, 137})
