@@ -688,10 +688,13 @@ async def test_a_failed_turns_text_is_never_output(tmp_path: Path, *, mode: str)
     limit, stop, error = 128 * 1024, TurnEndEvent(finish_reason="stop"), TurnEndEvent(finish_reason="error")
     resent = "y" * (limit - 4)
     # The failed turn fills the committed bound, then overflows it. The resent turn fills the bound again beside
-    # the 4 bytes kept, so one more byte fits only where nothing is counted.
+    # the 4 bytes kept, so one more byte fits only where nothing is counted. The staged attempt is instead
+    # stopped by its tool limit before any resent turn, and keeps its last completed turn.
     turns: list[AgentEvent] = [
         TextEvent(text="kept"), stop, TextEvent(text="x" * (limit - 4)), TextEvent(text="x" * 5), error]
-    if mode != "staged":
+    if mode == "staged":
+        turns += [ToolStartEvent(id=tool, name="read", input={"path": "a.py"}) for tool in ("a", "b")]
+    else:
         turns += [TextEvent(text=resent), TextEvent(text="z"), stop]
     backend = ScriptedBackend(events=[*turns, ResultEvent(structured_output=None, continuation=None)])
     if mode == "text":
@@ -700,10 +703,12 @@ async def test_a_failed_turns_text_is_never_output(tmp_path: Path, *, mode: str)
         outcome = await run_agent(
             backend, tmp_path, "review", phase=DaydreamPhase.REVIEW,
             output_schema={"type": "object"} if mode == "staged" else None,
-            budget=BudgetLedger("stage", deadline=clock.monotonic() + 300, limit=40, start_floor=1),
+            budget=BudgetLedger("stage", deadline=clock.monotonic() + 300, limit=1, start_floor=1),
             review_system_instructions="Assignment")
     expected = {"text": "kept" + resent + "z", "committed-text": "kept" + resent, "staged": "kept"}[mode]
-    assert (outcome.output, stop_of(outcome)) == (expected, None)
+    stopped = stop_of(outcome)
+    assert (outcome.output, stopped is not None and stopped.code) == (
+        expected, mode == "staged" and ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION)
 
 
 @pytest.mark.parametrize("cause", ["possibly_accepted", "fatal_error"])

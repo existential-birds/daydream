@@ -257,11 +257,14 @@ async def test_a_request_pi_resends_keeps_the_invocation_and_its_error_until_the
     assert _first(events, DiagnosticEvent, "pi_request_retry").metadata == {"category": "STREAM_DROP"}
     assert [e.finish_reason for e in events if isinstance(e, TurnEndEvent)] == ["error", "stop"]
     # Pi dies before it resends: the failed turn's error outranks the exit code. Once the resent turn has
-    # started, the exit is judged on its own.
-    for lines, category in ((failed, "STREAM_DROP"), ([*failed, start], "PROCESS_EXIT")):
+    # started, the exit is judged on its own, and a resent turn that fails too reports its own error and hints.
+    again = [_row("daydream_provider_response", status=429, headers={"retry-after": "7"}),
+             *_turn("error", errorMessage="429 Too Many Requests"), _row("agent_end")]
+    for lines, reported in ((failed, ("STREAM_DROP", None, None)), ([*failed, start], ("PROCESS_EXIT", None, None)),
+                            ([*failed, *again], ("RATE_LIMIT", 429, 7.0))):
         with pytest.raises(PiError) as died:
             await _run(PiBackend(model="m"), lines, returncode=1)
-        assert died.value.category == category
+        assert (died.value.category, died.value.status, died.value.retry_after) == reported
 
 
 @pytest.mark.parametrize("fault", ["none", "failed-last", "unsettled", "late-exit", "oversized", "nested"])
