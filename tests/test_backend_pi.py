@@ -78,10 +78,11 @@ def _tool(call_id: str, name: str, **end: object) -> list[str]:
             _row("tool_execution_end", toolCallId=call_id, toolName=name, **end)]
 
 
-def _submission(answer: str, *, call_id: str = "submit", error: bool = False) -> list[str]:
+def _submission(answer: str, *, call_id: str = "submit", error: bool = False, **message: object) -> list[str]:
     call = {"type": "toolCall", "id": call_id, "name": "structured_output", "arguments": {"answer": answer}}
-    return [_end(content=[call], stopReason="toolUse"), *_tool(call_id, "structured_output", isError=error, result={
-        "content": [{"type": "text", "text": "ok"}], "details": call["arguments"]})]
+    return [_end(content=[call], stopReason="toolUse", **message),
+            *_tool(call_id, "structured_output", isError=error, result={
+                "content": [{"type": "text", "text": "ok"}], "details": call["arguments"]})]
 
 
 async def _run(backend: PiBackend, lines: list[str], request: AgentRequest | str = "p", *, returncode: int = 0,
@@ -251,8 +252,8 @@ async def test_pi_rules_on_a_failed_turn_and_a_resent_request_stays_in_its_invoc
     dropped = _turn("error", errorMessage="terminated: read ETIMEDOUT")
     failed = ["{}", dropped[0], _end(content=[], usage={"input": 3, "output": 1}), dropped[1],
               _row("agent_end", willRetry=True)]
-    start, end = _turn()
-    resent = [*failed, start, _end(content=[], usage={"input": 5, "output": 2}), *_submission("done"), end,
+    start, end = _turn("toolUse")
+    resent = [*failed, start, *_submission("done", usage={"input": 5, "output": 2}), end,
               _row("agent_end"), _row("agent_settled")]
     events, _ = await _run(PiBackend(model="m"), resent, AgentRequest("Answer", JsonOutput(_SCHEMA)))
     totals = [e.usage for e in events if isinstance(e, UsageEvent) and e.scope == "total"]
@@ -260,7 +261,7 @@ async def test_pi_rules_on_a_failed_turn_and_a_resent_request_stays_in_its_invoc
     assert [e.structured_output for e in events if isinstance(e, ResultEvent)] == [{"answer": "done"}]
     assert _first(events, DiagnosticEvent, "pi_request_retry").metadata == {"category": "STREAM_DROP"}
     assert [(e.finish_reason, getattr(e.error, "category", None)) for e in events if isinstance(e, TurnEndEvent)] == [
-        ("error", "STREAM_DROP"), ("stop", None)]
+        ("error", "STREAM_DROP"), ("toolUse", None)]
     # Pi dies before it rules on the failed turn: the turn's error outranks the exit code. After the announcement
     # nothing is held and the turn is open again, so an exit is judged on its own: a process failure, or on a clean
     # exit a truncation. A resent turn that fails too reports its own error and its own request's hints, never the
