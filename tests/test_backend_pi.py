@@ -248,9 +248,10 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints() -> No
 async def test_a_request_pi_resends_keeps_the_invocation_and_its_error_until_the_next_turn() -> None:
     """Pi's announced resend continues the invocation; the failed turn's error stands until the next turn starts."""
     failed = ["{}", *_turn("error", errorMessage="terminated: read ETIMEDOUT"), _row("agent_end", willRetry=True)]
-    events, _ = await _run(PiBackend(model="m"), [*failed, *_submission("done"), *_turn(), _row("agent_settled")],
-                           AgentRequest("Answer", JsonOutput(_SCHEMA)))
+    resent = [*failed, *_submission("done"), *_turn(), _row("agent_end", willRetry=False), _row("agent_settled")]
+    events, _ = await _run(PiBackend(model="m"), resent, AgentRequest("Answer", JsonOutput(_SCHEMA)))
     assert _first(events, ResultEvent).structured_output == {"answer": "done"}
+    assert sum(isinstance(e, ResultEvent) or (isinstance(e, UsageEvent) and e.scope == "total") for e in events) == 2
     assert _first(events, DiagnosticEvent, "pi_request_retry").metadata == {"category": "STREAM_DROP"}
     assert [e.finish_reason for e in events if isinstance(e, TurnEndEvent)] == ["error", "stop"]
     # Pi dies before it resends: the failed turn's own error outranks the exit code.

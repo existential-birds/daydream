@@ -682,21 +682,26 @@ async def test_staged_assistant_text_is_bounded_per_turn(tmp_path: Path) -> None
     assert (len(output), output[0], "overflow-tail" in output) == (limit - 2, "\ud800", False)
 
 
-@pytest.mark.parametrize("staged", [False, True], ids=["text", "staged"])
-async def test_a_failed_turns_text_is_never_output(tmp_path: Path, *, staged: bool) -> None:
-    """A turn that ends in error contributes neither text nor overflow; the turn completed before it stands."""
-    backend = ScriptedBackend(events=[
-        TextEvent(text="kept"), TurnEndEvent(finish_reason="stop"),
-        TextEvent(text="x" * (128 * 1024 + 1)), TurnEndEvent(finish_reason="error"),
-        ResultEvent(structured_output=None, continuation=None)])
-    if staged:
+@pytest.mark.parametrize("mode", ["text", "committed-text", "staged"])
+async def test_a_failed_turns_text_is_never_output(tmp_path: Path, *, mode: str) -> None:
+    """A turn that ends in error contributes no text, bytes or overflow; the turns around it stand."""
+    limit, stop, error = 128 * 1024, TurnEndEvent(finish_reason="stop"), TurnEndEvent(finish_reason="error")
+    resent = "y" * (limit - 4)
+    # The failed turn fills the committed bound, then overflows it; the resent turn needs the whole bound again.
+    turns: list[AgentEvent] = [
+        TextEvent(text="kept"), stop, TextEvent(text="x" * (limit - 4)), TextEvent(text="x" * 5), error]
+    if mode != "staged":
+        turns += [TextEvent(text=resent), stop]
+    backend = ScriptedBackend(events=[*turns, ResultEvent(structured_output=None, continuation=None)])
+    if mode == "text":
+        outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX)
+    else:
         outcome = await run_agent(
-            backend, tmp_path, "review", phase=DaydreamPhase.REVIEW, output_schema={"type": "object"},
+            backend, tmp_path, "review", phase=DaydreamPhase.REVIEW,
+            output_schema={"type": "object"} if mode == "staged" else None,
             budget=BudgetLedger("stage", deadline=clock.monotonic() + 300, limit=40, start_floor=1),
             review_system_instructions="Assignment")
-    else:
-        outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX)
-    assert (outcome.output, stop_of(outcome)) == ("kept", None)
+    assert (outcome.output, stop_of(outcome)) == ("kept" if mode == "staged" else "kept" + resent, None)
 
 
 @pytest.mark.parametrize("cause", ["possibly_accepted", "fatal_error"])
