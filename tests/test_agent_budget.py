@@ -584,10 +584,10 @@ async def test_a_failed_turns_text_is_never_output(tmp_path: Path, fake_clock: F
     backend = ScriptedBackend(events=[*turns, ResultEvent(structured_output=None, continuation=None)])
 
     async def late(*_args: object) -> AsyncGenerator[AgentEvent]:
-        for event in turns[:-1]:
+        for event in turns[:-1]:  # the resent turn is still in flight when the deadline passes
             yield event
         fake_clock.advance(301.0)
-        yield error
+        yield TurnEndEvent(finish_reason="error", error=PiError("429 Too Many Requests", category="RATE_LIMIT"))
 
     if mode == "text":
         outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX)
@@ -604,7 +604,7 @@ async def test_a_failed_turns_text_is_never_output(tmp_path: Path, fake_clock: F
     stop_code = {"staged": ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "expired": WALL}.get(mode)
     stopped = stop_of(outcome)
     assert (outcome.output, stopped is not None and (stopped.code, stopped.error and stopped.error["category"])) == (
-        expected, stop_code is not None and (stop_code, "STREAM_DROP"))
+        expected, stop_code is not None and (stop_code, "RATE_LIMIT" if mode == "expired" else "STREAM_DROP"))
 
 
 @pytest.mark.parametrize("cause", ["possibly_accepted", "fatal_error"])

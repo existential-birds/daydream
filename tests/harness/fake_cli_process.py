@@ -165,12 +165,19 @@ class FakeCliProcess:
         return self.returncode
 
     async def deliver(self, lines: list[str]) -> None:
-        """Write lines and return once the reader has consumed them and waits for more."""
+        """Write lines to a running process; return once the reader waits for more or the process has exited."""
         assert isinstance(self.stdout, _ObservedStdout)
+        assert lines, "nothing to deliver"
+        assert self.returncode is None, "the process has exited"
         self.stdout.blocked.clear()
         for line in lines:
             self.stdout.feed_data((line + "\n").encode())
-        await self.stdout.blocked.wait()
+        waits = [asyncio.ensure_future(event.wait()) for event in (self.stdout.blocked, self._exited)]
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for wait in waits:
+                wait.cancel()
 
     def finish(self, lines: list[str], *, exit_code: int = 0) -> None:
         for line in lines:
