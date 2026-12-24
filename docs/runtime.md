@@ -1398,7 +1398,8 @@ request that Pi resends itself (`agent_end` with `willRetry`, enabled by the ope
 Pi `retry` settings) stays inside its attempt: the failed turn is recorded with a
 `pi_request_retry` diagnostic, its partial text is not output, and the completed
 turns are kept. Without that announcement the turn's error ends the attempt there;
-after it, the error ends the attempt if Pi exits before it starts the next turn. Attempt
+after it, the error ends the attempt if Pi exits or the read is cut short (deadline or
+stall) before it starts the next turn. Attempt
 closure revokes its endpoint before cleanup; only an unaccepted, nonfatal binding
 with completed cleanup may open another attempt. Explicit capability closure is
 permanent. A retired endpoint cannot revoke or mutate a later attempt. The

@@ -246,7 +246,9 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints() -> No
     assert (result.model_name, result.session_id, result.continuation) == ("native-model", "pi_ses_err", None)
 
 
-async def test_a_request_pi_resends_keeps_the_invocation_and_its_error_until_the_next_turn() -> None:
+async def test_a_request_pi_resends_keeps_the_invocation_and_its_error_until_the_next_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Pi's announced resend continues the invocation; the failed turn's error stands until the next turn starts."""
     dropped = _turn("error", errorMessage="terminated: read ETIMEDOUT")
     failed = ["{}", dropped[0], _end(content=[], usage={"input": 3, "output": 1}), dropped[1],
@@ -272,6 +274,13 @@ async def test_a_request_pi_resends_keeps_the_invocation_and_its_error_until_the
         with pytest.raises(PiError) as died:
             await _run(PiBackend(model="m"), lines, returncode=1)
         assert (died.value.category, died.value.status, died.value.retry_after) == reported
+    # The deadline cuts the read while Pi waits to resend: the failed turn's error is the failure, not a ledger stop.
+    install_fake_cli_process(monkeypatch, "pi", lines=failed, hang=True)
+    patch_stall_when_blocked(monkeypatch)
+    with pytest.raises(PiError) as waiting:
+        async for _ in PiBackend(model="m").execute(Path("/tmp"), AgentRequest("p", deadline=clock.monotonic() + 5.0)):
+            pass
+    assert waiting.value.category == "STREAM_DROP"
 
 
 @pytest.mark.parametrize("fault", ["none", "failed-last", "unsettled", "late-exit", "oversized", "nested"])

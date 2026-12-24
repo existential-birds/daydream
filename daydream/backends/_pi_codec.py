@@ -416,5 +416,7 @@ class PiStream:
             yield DiagnosticEvent("pi_host_tool_fatal", redact_structured_text(str(fatal))[:1024],
                                   {"outcome": fatal.outcome, "code": fatal.code, "retryable": False})
             raise PiError(str(fatal), category="HOST_TOOLS", retryable=False) from fatal
+        if self._turn_error is not None:
+            raise self._turn_error from error
         if self.deadline_bound and isinstance(error, StreamStalledError):
             raise BudgetExhausted("Budget ledger deadline reached") from error

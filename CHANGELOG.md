@@ -14,9 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   enable). The failed turn is recorded with a `pi_request_retry` diagnostic and the
   invocation continues with the turns it had completed. Before, the first failed request
   ended the attempt and the retry ladder ran the invocation again from its first turn.
-  Without an announced retry, or when Pi exits before it starts the next turn, the turn's
-  error still ends the attempt. A failed turn's partial text is never the attempt's
-  output (`daydream/backends/_pi_codec.py`, `daydream/agent_stream.py`, #2267).
+  Without an announced retry, or when Pi exits or the read is cut short before it starts
+  the next turn, the turn's error still ends the attempt. A failed turn's partial text is
+  never the attempt's output (`daydream/backends/_pi_codec.py`, `daydream/agent_stream.py`,
+  #2267).
 
 ### Removed
 
