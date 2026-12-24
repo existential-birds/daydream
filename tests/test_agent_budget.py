@@ -563,11 +563,12 @@ async def test_staged_assistant_text_is_bounded_per_turn(tmp_path: Path) -> None
     assert (len(output), output[0], "overflow-tail" in output) == (limit - 2, "\ud800", False)
 
 
-@pytest.mark.parametrize("mode", ["text", "committed-text", "staged"])
-async def test_a_failed_turns_text_is_never_output(tmp_path: Path, *, mode: str) -> None:
+@pytest.mark.parametrize("mode", ["text", "committed-text", "staged", "expired"])
+async def test_a_failed_turns_text_is_never_output(tmp_path: Path, fake_clock: FakeClock, *, mode: str) -> None:
     """A turn that ends in error contributes no text, bytes or overflow; the turns around it stand.
 
-    A stop later in the attempt keeps the failed turn's error beside the output."""
+    A stop later in the attempt keeps the failed turn's error beside the output, and so does a deadline that
+    passes before the failed turn's end is read."""
     limit, stop = 128 * 1024, TurnEndEvent(finish_reason="stop")
     error = TurnEndEvent(finish_reason="error", error=PiError("socket hang up", category="STREAM_DROP"))
     resent = "y" * (limit - 4)
@@ -581,18 +582,29 @@ async def test_a_failed_turns_text_is_never_output(tmp_path: Path, *, mode: str)
     else:
         turns += [TextEvent(text=resent), TextEvent(text="z"), stop]
     backend = ScriptedBackend(events=[*turns, ResultEvent(structured_output=None, continuation=None)])
+
+    async def late(*_args: object) -> AsyncGenerator[AgentEvent]:
+        for event in turns[:-1]:
+            yield event
+        fake_clock.advance(301.0)
+        yield error
+
     if mode == "text":
         outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX)
+    elif mode == "expired":
+        outcome = await run_agent(ScriptedBackend(responder=late), tmp_path, "go", phase=DaydreamPhase.FIX,
+                                  budget=BudgetLedger("fix", wall_s=300.0))
     else:
         outcome = await run_agent(
             backend, tmp_path, "review", phase=DaydreamPhase.REVIEW,
             output_schema={"type": "object"} if mode == "staged" else None,
             budget=BudgetLedger("stage", deadline=clock.monotonic() + 300, limit=1, start_floor=1),
             review_system_instructions="Assignment")
-    expected = {"text": "kept" + resent + "z", "committed-text": "kept" + resent, "staged": "kept"}[mode]
+    expected = {"text": "kept" + resent + "z", "committed-text": "kept" + resent}.get(mode, "kept")
+    stop_code = {"staged": ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "expired": WALL}.get(mode)
     stopped = stop_of(outcome)
     assert (outcome.output, stopped is not None and (stopped.code, stopped.error and stopped.error["category"])) == (
-        expected, mode == "staged" and (ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "STREAM_DROP"))
+        expected, stop_code is not None and (stop_code, "STREAM_DROP"))
 
 
 @pytest.mark.parametrize("cause", ["possibly_accepted", "fatal_error"])
