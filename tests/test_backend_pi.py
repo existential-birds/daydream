@@ -222,7 +222,7 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints() -> No
     lines = ['{"type":"session","sessionId":"pi_ses_err"}',
              _row("daydream_provider_response", status=429, headers={"retry-after": "7", "set-cookie": "secret"}),
              _end(content=[], usage=usage, model="native-model", provider="native-provider"),
-             *_turn("error", errorMessage="502 status code (no body)"), _row("agent_end", willRetry=False)]
+             *_turn("error", errorMessage="502 status code (no body)"), _row("agent_end")]
     events: list[AgentEvent] = []
     with patch(_SPAWN, return_value=make_mock_process(lines)), pytest.raises(PiError) as raised:
         await collect(PiBackend(model="m").execute(Path("/tmp"), AgentRequest("p")), events)
@@ -238,6 +238,7 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints() -> No
     assert _first(events, DiagnosticEvent, "pi_provider_response").metadata["headers"] == {"retry-after": "7"}
     codes = [type(e).__name__ if not isinstance(e, DiagnosticEvent) else e.code for e in events]
     assert codes.index("pi_terminal_error") < codes.index("TurnEndEvent") < codes.index("ResultEvent")
+    assert "pi_request_retry" not in codes
     total = next(e for e in events if isinstance(e, UsageEvent) and e.scope == "total")
     assert (total.usage.input_tokens, total.usage.output_tokens, total.cost_usd) == (100, 10, 0.01)
     result = _first(events, ResultEvent)
@@ -248,16 +249,19 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints() -> No
 async def test_a_request_pi_resends_keeps_the_invocation_and_its_error_until_the_next_turn() -> None:
     """Pi's announced resend continues the invocation; the failed turn's error stands until the next turn starts."""
     failed = ["{}", *_turn("error", errorMessage="terminated: read ETIMEDOUT"), _row("agent_end", willRetry=True)]
-    resent = [*failed, *_submission("done"), *_turn(), _row("agent_end", willRetry=False), _row("agent_settled")]
+    start, end = _turn()
+    resent = [*failed, start, *_submission("done"), end, _row("agent_end"), _row("agent_settled")]
     events, _ = await _run(PiBackend(model="m"), resent, AgentRequest("Answer", JsonOutput(_SCHEMA)))
     assert _first(events, ResultEvent).structured_output == {"answer": "done"}
     assert sum(isinstance(e, ResultEvent) or (isinstance(e, UsageEvent) and e.scope == "total") for e in events) == 2
     assert _first(events, DiagnosticEvent, "pi_request_retry").metadata == {"category": "STREAM_DROP"}
     assert [e.finish_reason for e in events if isinstance(e, TurnEndEvent)] == ["error", "stop"]
-    # Pi dies before it resends: the failed turn's own error outranks the exit code.
-    with pytest.raises(PiError, match="read ETIMEDOUT") as abandoned:
-        await _run(PiBackend(model="m"), failed, returncode=1)
-    assert abandoned.value.category == "STREAM_DROP"
+    # Pi dies before it resends: the failed turn's error outranks the exit code. Once the resent turn has
+    # started, the exit is judged on its own.
+    for lines, category in ((failed, "STREAM_DROP"), ([*failed, start], "PROCESS_EXIT")):
+        with pytest.raises(PiError) as died:
+            await _run(PiBackend(model="m"), lines, returncode=1)
+        assert died.value.category == category
 
 
 @pytest.mark.parametrize("fault", ["none", "failed-last", "unsettled", "late-exit", "oversized", "nested"])
