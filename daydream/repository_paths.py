@@ -181,7 +181,9 @@ def conventional_test_paths(file_path: str) -> tuple[str, ...]:
     if suffix == ".py" and not stem.startswith("test_") and not stem.endswith("_test"):
         nested = [f"tests/{parent.split('/', 1)[1]}test_{stem}.py"] if parent.count("/") > 1 else []
         candidates = [f"tests/test_{stem}.py", f"{parent}test_{stem}.py", f"{parent}tests/test_{stem}.py", *nested]
-    elif suffix in {".ts", ".tsx", ".js", ".jsx"} and not stem.endswith((".test", ".spec")):
+    elif suffix in {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"} and not stem.endswith(
+        (".test", ".spec")
+    ):
         candidates = [f"{parent}{stem}.test{suffix}", f"{parent}{stem}.spec{suffix}",
                       f"{parent}__tests__/{stem}.test{suffix}"]
     elif suffix in {".go", ".rs"} and not stem.endswith("_test"):

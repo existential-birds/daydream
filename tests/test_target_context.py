@@ -298,7 +298,8 @@ def test_bounds_oversize_and_confinement(tmp_path: Path) -> None:
     assert safe_frozen_path(repo, "link.py") is None
     assert safe_frozen_path(repo, "auth/tokens.py") is None
     assert conventional_test_paths("pkg/sub/foo.py")[0] == "tests/test_foo.py"
-    assert conventional_test_paths("pkg/foo.ts")[0] == "pkg/foo.test.ts"
+    for ext in (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"):
+        assert conventional_test_paths(f"pkg/foo{ext}")[0] == f"pkg/foo.test{ext}"
     assert conventional_test_paths("pkg/foo.go") == ("pkg/foo_test.go",)
     assert conventional_test_paths("src/foo.rs") == ("tests/foo_test.rs", "tests/foo.rs")
     assert conventional_test_paths("README.md") == ()
