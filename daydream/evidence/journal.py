@@ -32,7 +32,7 @@ from daydream.evidence.models import (
     JsonObject,
     ModelRecord,
     OpenRecord,
-    PhaseRecord,
+    PhaseRecordBase,
     ProfileRecord,
     RequestContextRecord,
     SealRecord,
@@ -253,7 +253,7 @@ class _View:
                 self.steps = {key: {**step, "model_name": name} if step.get("source") == "agent"
                               and (step.get("model_name") or "") in GENERIC_MODEL_LABELS else step
                               for key, step in self.steps.items()}
-            case PhaseRecord():
+            case PhaseRecordBase():
                 self.phase_events.append(record.view())
             case SummaryRecord(summary=summary):
                 self.summaries.append(summary)

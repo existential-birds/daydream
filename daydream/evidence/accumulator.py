@@ -11,7 +11,7 @@ from __future__ import annotations
 import copy
 import time
 from contextlib import asynccontextmanager, suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import anyio
 
@@ -29,7 +29,15 @@ from daydream.backends import (
     UsageEvent,
 )
 from daydream.backends.driver import StagedRequestEvent
-from daydream.evidence.models import GENERIC_MODEL_LABELS, JsonObject, RequestContextRecord, TraceSink, UsageLedger
+from daydream.evidence.models import (
+    GENERIC_MODEL_LABELS,
+    Compaction,
+    CompactionMetadata,
+    JsonObject,
+    RequestContextRecord,
+    TraceSink,
+    UsageLedger,
+)
 from daydream.evidence.steps import (
     InFlight,
     Turn,
@@ -64,6 +72,23 @@ _console = ui.create_console()
 _BILLED = ("prompt", "completion", "cached", "cost")
 _USAGE = (("prompt", "input_tokens"), ("completion", "output_tokens"), ("cached", "cached_tokens"),
           ("reasoning", "reasoning_tokens"), ("cache_creation", "cache_creation_tokens"))
+
+
+def _nonneg_int(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _compaction_metadata(raw: object, invocation_id: str) -> CompactionMetadata:
+    data = raw if isinstance(raw, dict) else {}
+    phase = data.get("phase")
+    phase_label: Literal["start", "end"] | None = "start" if phase == "start" else "end" if phase == "end" else None
+    return CompactionMetadata(
+        invocation_id=invocation_id, phase=phase_label,
+        reason=reason if isinstance(reason := data.get("reason"), str) else None,
+        aborted=aborted if isinstance(aborted := data.get("aborted"), bool) else None,
+        willRetry=will_retry if isinstance(will_retry := data.get("willRetry"), bool) else None,
+        tokensBefore=_nonneg_int(data.get("tokensBefore")),
+        estimatedTokensAfter=_nonneg_int(data.get("estimatedTokensAfter")))
 
 
 class AttemptAccumulator:
@@ -222,10 +247,9 @@ class AttemptAccumulator:
         self.sink.diagnostic(event)
         if event.code == "pi_compaction" and self.recorder is not None:
             # The host's invocation identity wins over the diagnostic's.
-            metadata = record.get("metadata")
-            self.recorder.emit_phase_event(
-                self.phase, "compaction", scope_id=self.recorder.next_id("event"),
-                metadata={**(metadata if isinstance(metadata, dict) else {}), "invocation_id": self.invocation_id})
+            self.recorder.emit_phase_event(Compaction(
+                phase=self.phase, scope_id=self.recorder.next_id("event"),
+                metadata=_compaction_metadata(record.get("metadata"), self.invocation_id)))
 
     def _tool_start(self, event: ToolStartEvent) -> None:
         turn = self._open()

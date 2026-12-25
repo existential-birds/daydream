@@ -15,7 +15,19 @@ from daydream.backends import DiagnosticEvent, TextEvent, TokenUsage, TurnEndEve
 from daydream.backends.openai_compat import OneShotConfig
 from daydream.committed_review_model import SealedReview
 from daydream.evidence.lifecycle import TRACE_EVENT
-from daydream.evidence.models import DaydreamPhase, DaydreamRunFlow, LifecycleStatus
+from daydream.evidence.models import (
+    PHASE_RECORD,
+    Compaction,
+    CompactionMetadata,
+    DaydreamPhase,
+    DaydreamRunFlow,
+    LifecycleStatus,
+    PhaseBoundary,
+    RetryBackoff,
+    RetryBackoffMetadata,
+    System1Call,
+    System1CallMetadata,
+)
 from daydream.repo_config import RepoConfig
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_enrichment_models import SummaryAnswer
@@ -71,7 +83,9 @@ def _sealed_review(
 
 
 def _event(recorder: EvidenceRecorder, phase: DaydreamPhase, event: str, metadata: Mapping[str, object]) -> None:
-    recorder.emit_phase_event(phase, event, scope_id=recorder.next_id("event"), metadata=dict(metadata))
+    recorder.emit_phase_event(PHASE_RECORD.validate_python(
+        {"phase": phase, "event": event, "scope_id": recorder.next_id("event"), "metadata": dict(metadata)},
+        strict=False))
 
 
 def _assert_v2_telemetry(summary: ReviewSummary) -> None:
@@ -151,12 +165,15 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
             mp.setattr(clock, "now_iso", lambda: next(stamps))
             for phase in (DaydreamPhase.REVIEW, DaydreamPhase.CHALLENGE):
                 scope = recorder.next_id("phase")
-                recorder.emit_phase_event(phase, "phase_start", scope_id=scope)
-                recorder.emit_phase_event(phase, "phase_end", scope_id=scope, status=LifecycleStatus.SUCCEEDED)
-        _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": 0.5})
-        _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": 1.25})
-        _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": "not-a-number"})
-        _event(recorder, DaydreamPhase.REVIEW, "compaction", {"invocation_id": "inv-1"})
+                recorder.emit_phase_event(PhaseBoundary(phase=phase, event="phase_start", scope_id=scope))
+                recorder.emit_phase_event(PhaseBoundary(phase=phase, event="phase_end", scope_id=scope,
+                                                        status=LifecycleStatus.SUCCEEDED))
+        recorder.emit_phase_event(RetryBackoff(phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
+                                               metadata=RetryBackoffMetadata(delay_s=0.5)))
+        recorder.emit_phase_event(RetryBackoff(phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
+                                               metadata=RetryBackoffMetadata(delay_s=1.25)))
+        recorder.emit_phase_event(Compaction(phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
+                                             metadata=CompactionMetadata(invocation_id="inv-1")))
         for metadata in (
             {"purpose": "prefetch", "outcome": "decided", "latency_s": 0.2},
             {"purpose": "prefetch", "outcome": "fallback", "reason": "http_error", "latency_s": 0.1},
@@ -165,15 +182,10 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
             {"purpose": "score", "outcome": "decided", "latency_s": 0.3},
         ):
             _event(recorder, DaydreamPhase.CHALLENGE, "system1_call", metadata)
-        for metadata in (
-            {"component": "change_summary", "code": "judge_failed"},
-            {"component": "diagram", "code": "stage_error"},
-            {"component": "system1", "code": "system1_timeout"},
-            {"component": "sk-secret-canary", "code": "raw sk-secret-canary"},
-            {"component": "sk-secret-canary", "code": "stage_error"},
-            {"component": "diagram", "code": "raw sk-secret-canary"},
-        ):
-            _event(recorder, DaydreamPhase.CHALLENGE, "diagnostic_warning", metadata)
+        for component, code in (("change_summary", "judge_failed"), ("diagram", "stage_error"),
+                                ("system1", "system1_timeout")):
+            _event(recorder, DaydreamPhase.CHALLENGE, "diagnostic_warning",
+                   {"component": component, "code": code})
         recorder.append_summary({"invocation_id": "inv-1", "phase": "review", "ttft_ns": [100, 300, 200]})
         recorder.append_summary({"trajectory_id": "fork-1", "invocations": [
             {"invocation_id": "inv-2", "phase": "review", "ttft_ns": [500, True, -5, "bad"]}]})
@@ -199,6 +211,21 @@ def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(
             RuntimeTelemetry.model_validate(invalid, strict=False)
         with pytest.raises(ValidationError):
             ReviewSummary.model_validate({**dumped, "runtime_telemetry": invalid}, strict=False)
+    for bad_event in (
+        {"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": "not-a-number"}},
+        {"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": 10**400}},
+        {"phase": "review", "event": "system1_call",
+         "metadata": {"purpose": "prefetch", "outcome": "decided", "latency_s": 10**400}},
+        {"phase": "review", "event": "system1_call",
+         "metadata": {"purpose": "prefetch", "outcome": "fallback", "reason": "bogus"}},
+        {"phase": "challenge", "event": "diagnostic_warning",
+         "metadata": {"component": "sk-secret-canary", "code": "stage_error"}},
+        {"phase": "challenge", "event": "diagnostic_warning",
+         "metadata": {"component": "diagram", "code": "raw sk-secret-canary"}},
+        {"phase": "review", "event": "unknown_event", "metadata": {}},
+    ):
+        with pytest.raises(ValidationError):
+            PHASE_RECORD.validate_python(bad_event, strict=False)
 
 
 async def test_review_summary_reads_root_ledger_with_folded_fork_usage(
@@ -222,8 +249,9 @@ async def test_review_summary_reads_root_ledger_with_folded_fork_usage(
             mp.setattr(clock, "now_iso", lambda: next(stamps))
             for phase in (DaydreamPhase.REVIEW, DaydreamPhase.CHALLENGE):
                 scope = fork.next_id("phase")
-                fork.emit_phase_event(phase, "phase_start", scope_id=scope)
-                fork.emit_phase_event(phase, "phase_end", scope_id=scope, status=LifecycleStatus.SUCCEEDED)
+                fork.emit_phase_event(PhaseBoundary(phase=phase, event="phase_start", scope_id=scope))
+                fork.emit_phase_event(PhaseBoundary(phase=phase, event="phase_end", scope_id=scope,
+                                                    status=LifecycleStatus.SUCCEEDED))
         child_summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=fork, delivered=0)
         root_summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=root, delivered=0)
     telemetry = child_summary.runtime_telemetry
@@ -324,9 +352,9 @@ async def test_runtime_telemetry_sanitizes_overflowing_evidence_numbers(tmp_path
     recorder = make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW)
     async with recorder:
         recorder.usage.charge(DaydreamPhase.REVIEW.value, prompt=1, cost=huge, cost_source="reported")
-        _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": huge})
-        _event(recorder, DaydreamPhase.REVIEW, "system1_call",
-               {"purpose": "prefetch", "outcome": "decided", "latency_s": huge})
+        recorder.emit_phase_event(System1Call(
+            phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
+            metadata=System1CallMetadata(purpose="prefetch", outcome="decided")))
         recorder.append_summary({"invocation_id": "inv-huge", "phase": "review", "ttft_ns": [huge]})
         summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=recorder, delivered=0)
     telemetry = summary.runtime_telemetry

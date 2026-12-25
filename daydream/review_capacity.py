@@ -14,7 +14,7 @@ import anyio
 from daydream.backends import effective_fanout_concurrency
 from daydream.committed_review_prompts import ReviewGuidance
 from daydream.evidence.lifecycle import maybe_fork
-from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.models import DaydreamPhase, ScheduleEvent, ScheduleEventName
 from daydream.review_budget import BudgetLedger
 from daydream.review_oneshot import PreparedAcceleration, ReviewAcceleration
 
@@ -169,13 +169,15 @@ def round_seconds(value: float | None) -> float | None:
     return None if value is None else round(value, 3)
 
 
-def emit_schedule_event(recorder: EvidenceRecorder | None, kind: str, name: str, metadata: JsonObject) -> None:
+def emit_schedule_event(recorder: EvidenceRecorder | None, kind: str, name: ScheduleEventName,
+                        metadata: JsonObject) -> None:
     """Emit one planner/scheduler event (``review_plan``, ``work_round``, ``work_dispatch``) on the root document."""
     while recorder is not None and recorder.parent is not None:
         recorder = recorder.parent
     if recorder is not None:
-        recorder.emit_phase_event(DaydreamPhase.CHALLENGE if kind == "challenge" else DaydreamPhase.REVIEW, name,
-                                  metadata=metadata)
+        recorder.emit_phase_event(ScheduleEvent(
+            phase=DaydreamPhase.CHALLENGE if kind == "challenge" else DaydreamPhase.REVIEW, event=name,
+            metadata=metadata))
 
 
 def emit_review_plan(recorder: EvidenceRecorder | None, budgets: ScheduleBudgets, batches: list[tuple[str, ...]],

@@ -22,7 +22,7 @@ import daydream
 from daydream import agent, remote_ci, ui
 from daydream.clock import now_iso
 from daydream.evidence.lifecycle import phase_scope
-from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.models import DaydreamPhase, HostEvent
 from daydream.evidence.recorder import get_current_recorder
 from daydream.fix.confine import FixFootprintEvent, confine
 from daydream.fix.heal import Healer
@@ -238,8 +238,9 @@ async def _validate(cycle: FixCycle, tree: RetainedTree, recipe: TestRecipe, gat
     mismatched = ["evidence"] if evidence is None else [
         name for name in ExecutionKey.model_fields if getattr(evidence, name) != getattr(target, name)]
     if (recorder := get_current_recorder()) is not None:
-        recorder.emit_phase_event(DaydreamPhase.COMMIT, "evidence_reuse",
-                                  metadata={"gate": gate, "reused": not mismatched, "mismatched": mismatched})
+        recorder.emit_phase_event(HostEvent(
+            phase=DaydreamPhase.COMMIT, event="evidence_reuse",
+            metadata={"gate": gate, "reused": not mismatched, "mismatched": [*mismatched]}))
     if not mismatched:
         ui.print_success(agent.console, f"Evidence reuse ({gate}): reused matching evidence")
         return

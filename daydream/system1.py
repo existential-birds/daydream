@@ -19,7 +19,13 @@ from pydantic import AliasPath, BaseModel, ConfigDict, Field, StringConstraints
 
 from daydream import clock
 from daydream.evidence.lifecycle import TRACE_EVENT
-from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.models import (
+    DaydreamPhase,
+    System1Call,
+    System1CallMetadata,
+    System1FallbackReason as FallbackReason,
+    System1Purpose as Purpose,
+)
 from daydream.evidence.recorder import get_current_recorder
 from daydream.json_utils import canonical_json
 from daydream.pricing import compute_cost_from_totals
@@ -156,9 +162,6 @@ class DecisionResponse(_Wire):
     latency_s: float = 0.0
 
 
-FallbackReason = Literal["disabled", "missing_api_key", "context_limit", "timeout", "http_error", "transport_error",
-                         "malformed_response"]
-Purpose = Literal["triage", "prefetch", "cross_gate", "challenge_triage", "score", "dedup", "decision"]
 _PURPOSE_SCOPE: ContextVar[Purpose | None] = ContextVar("daydream_system1_purpose", default=None)
 
 
@@ -215,18 +218,22 @@ def _shortcut_outcomes(count: int, phase: DaydreamPhase, purpose: Purpose,
 
 def _emit_system1_call(phase: DaydreamPhase, purpose: Purpose, outcome: DecisionOutcome,
                        latency_s: object = None) -> None:
-    metadata: dict[str, object] = {"purpose": purpose,
-                                   "outcome": "fallback" if isinstance(outcome, FallbackError) else "decided"}
-    if isinstance(outcome, FallbackError):
-        metadata["reason"] = outcome.reason
-    if (latency := _bounded_latency_s(latency_s)) is not None:
-        metadata["latency_s"] = latency
+    reason = outcome.reason if isinstance(outcome, FallbackError) else None
+    latency = _bounded_latency_s(latency_s)
+    call_outcome: Literal["decided", "fallback"] = "fallback" if isinstance(outcome, FallbackError) else "decided"
     if (recorder := get_current_recorder()) is not None:
         with suppress(Exception):
-            recorder.emit_phase_event(phase, "system1_call", scope_id=recorder.next_id("event"), metadata=metadata)
+            recorder.emit_phase_event(System1Call(
+                phase=phase, scope_id=recorder.next_id("event"),
+                metadata=System1CallMetadata(purpose=purpose, outcome=call_outcome, reason=reason, latency_s=latency)))
     if (trace := TRACE_EVENT.get()) is not None:
+        attrs: dict[str, object] = {"purpose": purpose, "outcome": call_outcome}
+        if reason is not None:
+            attrs["reason"] = reason
+        if latency is not None:
+            attrs["latency_s"] = latency
         with suppress(Exception):
-            trace("daydream.system1.call", dict(metadata))
+            trace("daydream.system1.call", attrs)
 
 
 @dataclass(frozen=True)

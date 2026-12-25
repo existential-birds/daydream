@@ -14,7 +14,7 @@ from enum import StrEnum
 from pathlib import Path  # noqa: TC003 - runtime layout helpers
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -127,22 +127,135 @@ class ModelRecord(_Record):
     model_name: str
 
 
-class PhaseRecord(_Record):
+type NonNegInt = Annotated[int, Field(ge=0)]
+type NonNegFloat = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+type WarningComponent = Literal["change_summary", "diagram", "risk", "confidence", "system1"]
+type WarningCode = Literal[
+    "stage_error", "judge_failed", "no_usable_answer", "budget_exhausted",
+    "system1_disabled", "system1_missing_api_key", "system1_context_limit",
+    "system1_timeout", "system1_http_error", "system1_transport_error",
+    "system1_malformed_response",
+]
+type System1FallbackReason = Literal[
+    "disabled", "missing_api_key", "context_limit", "timeout", "http_error",
+    "transport_error", "malformed_response",
+]
+type System1Purpose = Literal[
+    "triage", "prefetch", "cross_gate", "challenge_triage", "score", "dedup", "decision",
+]
+type ScheduleEventName = Literal[
+    "review_plan", "work_round", "work_dispatch", "fast_route_disabled",
+    "one_shot_circuit_open", "fast_tier_failover",
+]
+type HostEventName = Literal[
+    "stop", "tool_veto", "file_group_budget_exceeded", "evidence_reuse", "command_validation",
+]
+
+
+class _PhaseMeta(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+
+class RetryBackoffMetadata(_PhaseMeta):
+    delay_s: NonNegFloat
+    attempt: NonNegInt | None = None
+    failure_class: str | None = None
+
+
+class CompactionMetadata(_PhaseMeta):
+    invocation_id: str = ""
+    phase: Literal["start", "end"] | None = None
+    reason: str | None = None
+    aborted: bool | None = None
+    willRetry: bool | None = None
+    tokensBefore: NonNegInt | None = None
+    estimatedTokensAfter: NonNegInt | None = None
+
+
+class System1CallMetadata(_PhaseMeta):
+    purpose: System1Purpose
+    outcome: Literal["decided", "fallback"]
+    reason: System1FallbackReason | None = None
+    latency_s: NonNegFloat | None = None
+
+
+class DiagnosticWarningMetadata(_PhaseMeta):
+    component: WarningComponent
+    code: WarningCode
+
+
+class PhaseRecordBase(_Record):
     """A phase boundary or host event; identified scopes pair start and end by ``scope_id``."""
 
     kind: Literal["phase_event"] = "phase_event"
     phase: Annotated[DaydreamPhase, Field(strict=False)]
-    event: str
-    timestamp: str
+    timestamp: str = ""
     session_id: str | None = None
     scope_id: str | None = None
     status: Annotated[LifecycleStatus | None, Field(strict=False)] = None
     reason_code: Annotated[LifecycleReasonCode | None, Field(strict=False)] = None
-    metadata: JsonObject | None = None
 
     def view(self) -> JsonObject:
         return self.model_dump(mode="json", exclude_none=True,
                                exclude={"kind", "seq", "time_unix_nano", "trace_id", "span_id"})
+
+
+class PhaseBoundary(PhaseRecordBase):
+    event: Literal["phase_start", "phase_end"]
+    metadata: JsonObject | None = None
+
+
+class RetryBackoff(PhaseRecordBase):
+    event: Literal["retry_backoff"] = "retry_backoff"
+    metadata: RetryBackoffMetadata
+
+
+class Compaction(PhaseRecordBase):
+    event: Literal["compaction"] = "compaction"
+    metadata: CompactionMetadata
+
+
+class System1Call(PhaseRecordBase):
+    event: Literal["system1_call"] = "system1_call"
+    metadata: System1CallMetadata
+
+
+class DiagnosticWarning(PhaseRecordBase):
+    event: Literal["diagnostic_warning"] = "diagnostic_warning"
+    metadata: DiagnosticWarningMetadata
+
+
+class ScheduleEvent(PhaseRecordBase):
+    event: ScheduleEventName
+    metadata: JsonObject | None = None
+
+
+class HostEvent(PhaseRecordBase):
+    event: HostEventName
+    metadata: JsonObject | None = None
+
+
+_PHASE_RECORD_TYPES = (
+    PhaseBoundary, RetryBackoff, Compaction, System1Call, DiagnosticWarning, ScheduleEvent, HostEvent,
+)
+type PhaseRecord = Annotated[
+    PhaseBoundary | RetryBackoff | Compaction | System1Call | DiagnosticWarning | ScheduleEvent | HostEvent,
+    Field(discriminator="event"),
+]
+PHASE_RECORD = TypeAdapter[PhaseRecord](PhaseRecord)
+
+
+def parse_phase_record(raw: object) -> PhaseRecord | None:
+    """Validate a persisted phase event dict (ignoring ``trajectory_id``) into a typed ``PhaseRecord``."""
+    if isinstance(raw, _PHASE_RECORD_TYPES):
+        return raw
+    if not isinstance(raw, dict):
+        return None
+    payload = {key: value for key, value in raw.items() if key != "trajectory_id"}
+    try:
+        return PHASE_RECORD.validate_python(payload, strict=False)
+    except ValidationError:
+        return None
 
 
 class SummaryRecord(_Record):

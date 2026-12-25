@@ -10,12 +10,12 @@ import re
 from collections import Counter
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import ConfigDict, Field
+from pydantic import Field
 
 import daydream
 from daydream import clock
 from daydream.backends.pi_hosted import HostedPhase
-from daydream.evidence.models import DaydreamPhase, LifecycleStatus
+from daydream.evidence.models import DaydreamPhase, PhaseBoundary, parse_phase_record
 from daydream.json_utils import atomic_write_bytes, atomic_write_json
 from daydream.redaction import redact_structured_text
 from daydream.repo_config import StrictModel
@@ -56,7 +56,6 @@ SUMMARY_PHASES = {"review": DaydreamPhase.REVIEW, "arbiter": DaydreamPhase.CHALL
 # The [pipeline] profile keys that raise the allowance behind each exhaustion reason; the wall caps the time.
 _ALLOWANCE_KEYS = {"host_wall_budget_exhaustion": ("reviewer_investigation_budget_s", "review_wall_budget_s"),
                    "host_tool_budget_exhaustion": ("reviewer_tool_call_budget",)}
-_STATUSES = frozenset(LifecycleStatus)
 type _Count = Annotated[int, Field(ge=0)] | None
 UNREADABLE_FINDINGS_LINE = "The findings could not be read after the review; the sealed result keeps them."
 
@@ -228,26 +227,18 @@ class ReviewSummary(StrictModel):
     runtime_telemetry: RuntimeTelemetry
 
 
-class _PhaseEvent(StrictModel):
-    model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
-    phase: str
-    event: Literal["phase_start", "phase_end"]
-    session_id: Annotated[str, Field(min_length=1)]
-    scope_id: Annotated[str, Field(min_length=1)]
-    timestamp: str
-    status: str | None = None
-
-
 def _phase_intervals(events: Iterable[object], phase: str) -> list[tuple[datetime, datetime]]:
     """Pair each identified scope's single ``phase_start`` with its single well-formed ``phase_end``."""
     pairs: dict[tuple[str, str], tuple[list[datetime], list[datetime]]] = {}
     for raw in events:
-        try:
-            event = _PhaseEvent.model_validate(raw)
-            stamp = clock.parse_iso_timestamp(event.timestamp)
-        except ValueError:  # Malformed events, timestamps included, leave their scope unpaired.
+        event = parse_phase_record(raw)
+        if not isinstance(event, PhaseBoundary) or not event.session_id or not event.scope_id:
             continue
-        if event.phase == phase and (event.event == "phase_start" or event.status in _STATUSES):
+        try:
+            stamp = clock.parse_iso_timestamp(event.timestamp)
+        except ValueError:  # Malformed timestamps leave their scope unpaired.
+            continue
+        if event.phase == phase and (event.event == "phase_start" or event.status is not None):
             pairs.setdefault((event.session_id, event.scope_id), ([], []))[event.event == "phase_end"].append(stamp)
     return [(starts[0], ends[0]) for starts, ends in pairs.values()
             if len(starts) == len(ends) == 1 and starts[0] <= ends[0]]
@@ -299,7 +290,7 @@ def build_review_summary(sealed: SealedReview, *, models: ModelPolicy, recorder:
     entries: list[AttemptRecord | HostStop] = [*sealed.attempts, *sealed.host_stops]
     stops = Counter(entry.stop.code for entry in entries
                     if entry.stop is not None and entry.stop.code in BUDGET_REASON_CODES)
-    events = [] if recorder is None else recorder.phase_event_summaries()
+    events = [] if recorder is None else recorder.typed_phase_events()
     walls = {name: phase_wall_seconds(events, phase) for name, phase in SUMMARY_PHASES.items()}
     retried = None if recorder is None else Counter(
         str(FailureClass(str(summary["retry_failure_class"]))) for summary in recorder.invocation_summaries()

@@ -23,27 +23,30 @@ from daydream.evidence.models import (
     DAYDREAM_DIRNAME,
     GENERIC_MODEL_LABELS,
     RUNS_DIRNAME,
+    Compaction,
     DaydreamPhase,
     DaydreamRunFlow,
     EvidenceRecord,
+    HostEvent,
     JsonObject,
-    LifecycleReasonCode,
-    LifecycleStatus,
     ModelRecord,
     OpenRecord,
+    PhaseBoundary,
     PhaseRecord,
     ProfileRecord,
     RequestContextRecord,
+    ScheduleEvent,
     SealRecord,
     SnapshotRecord,
     StepRecord,
     SummaryRecord,
     TraceSink,
     UsageLedger,
+    parse_phase_record,
     plain_json,
     step_id,
 )
-from daydream.redaction import redact
+from daydream.redaction import redact, redact_structured_text
 
 if TYPE_CHECKING:
     from pydantic import JsonValue
@@ -286,21 +289,25 @@ class EvidenceRecorder:
         size, sha256 = self.journal.reference()
         return TrajectoryDocumentReference(self.trajectory_id, self.path, self.path, size, sha256)
 
-    def emit_phase_event(self, phase: DaydreamPhase, event: str, *, scope_id: str | None = None,
-                         status: LifecycleStatus | None = None, reason_code: LifecycleReasonCode | None = None,
-                         metadata: Mapping[str, object] | None = None) -> None:
-        """Append one phase event; ``metadata`` is redacted and omitted when it cannot be kept safely.
+    def emit_phase_event(self, event: PhaseRecord) -> None:
+        """Append one typed phase event; free-form metadata is redacted and omitted when it cannot be kept safely.
 
         An identified scope's events also carry the run's session identity."""
-        try:
-            safe = plain_json(redact(dict(metadata or {})).value)
-        except (TypeError, ValueError, RecursionError):
-            safe = None
-        record = PhaseRecord(phase=phase, event=event, timestamp=clock.now_iso(),
-                             session_id=None if scope_id is None else self.session_id, scope_id=scope_id,
-                             status=status, reason_code=reason_code, metadata=(safe or None)
-                             if isinstance(safe, dict) else None)
-        if scope_id is not None:
+        update: dict[str, object] = {
+            "timestamp": clock.now_iso(),
+            "session_id": None if event.scope_id is None else self.session_id,
+        }
+        if isinstance(event, (PhaseBoundary, ScheduleEvent, HostEvent)):
+            try:
+                safe = plain_json(redact(dict(event.metadata or {})).value)
+            except (TypeError, ValueError, RecursionError):
+                safe = None
+            update["metadata"] = (safe or None) if isinstance(safe, dict) else None
+        elif isinstance(event, Compaction) and event.metadata.reason is not None:
+            update["metadata"] = event.metadata.model_copy(
+                update={"reason": redact_structured_text(event.metadata.reason)})
+        record = event.model_copy(update=update)
+        if record.scope_id is not None:
             self.phase_events.append(record)
         self.record(record)
 
@@ -331,6 +338,12 @@ class EvidenceRecorder:
         nested = [events for summary in self.summaries if isinstance(events := summary.get("phase_events"), list)]
         return [*({**event.view(), "trajectory_id": self.trajectory_id} for event in self.phase_events),
                 *(dict(item) for events in nested for item in events if isinstance(item, dict))]
+
+    def typed_phase_events(self) -> list[PhaseRecord]:
+        """Identified phase evidence on this recorder and its nested forks as typed records."""
+        nested = [parsed for summary in self.summaries if isinstance(events := summary.get("phase_events"), list)
+                  for raw in events if (parsed := parse_phase_record(raw)) is not None]
+        return [*self.phase_events, *nested]
 
     def next_step_id(self) -> int:
         self._step_ids += 1

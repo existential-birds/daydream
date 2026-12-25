@@ -11,14 +11,14 @@ import stat
 import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 import anyio
 
 from daydream import agent, config, ui
 from daydream.backends import effective_fanout_concurrency
 from daydream.evidence.lifecycle import dispatch_scope, maybe_fork, partial_or_failed_terminal
-from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.models import DaydreamPhase, HostEvent
 from daydream.evidence.recorder import get_current_recorder
 from daydream.file_group_budget import FileGroupBudget
 from daydream.fix.confine import FixFootprintEvent
@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 
 SCOPE_REQUEST_BEGIN = "BEGIN SCOPE REQUEST"
 SCOPE_REQUEST_END = "END SCOPE REQUEST"
-BUDGET_STOP = "file_group_budget_exceeded"
+BUDGET_STOP: Final = "file_group_budget_exceeded"
 _CONCISE = ("\nCONCISE MODE: Apply the fix directly. Do not explain your reasoning unless blocked. Output only "
             "the tool calls needed to apply the fix.\n")
 GUARDRAILS = f"""
@@ -276,9 +276,9 @@ class FanOut:
     def stop(self, group: _Group, reason: str, budget: FileGroupBudget) -> None:
         """Record a group budget stop; edits completed before it are kept."""
         if (recorder := get_current_recorder()) is not None:
-            recorder.emit_phase_event(DaydreamPhase.FIX, BUDGET_STOP, metadata={
+            recorder.emit_phase_event(HostEvent(phase=DaydreamPhase.FIX, event=BUDGET_STOP, metadata={
                 "file": group.key, "reason": reason, "items_processed": budget.items_processed,
-                "items_skipped": len(group.items) - budget.items_processed, "elapsed_s": budget.elapsed_s()})
+                "items_skipped": len(group.items) - budget.items_processed, "elapsed_s": budget.elapsed_s()}))
         self.failures[group.key] = f"{BUDGET_STOP}: {reason}"
         ui.print_warning(agent.console, f"File group '{group.key}' budget exceeded ({reason}) after "
                                         f"{budget.items_processed} item(s); skipping the rest.")

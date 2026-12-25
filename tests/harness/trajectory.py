@@ -10,10 +10,10 @@ from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 from daydream.backends import ResultEvent, TextEvent
 from daydream.evidence.journal import JournalWriter, TrajectoryDocumentReference, read_document_view
 from daydream.evidence.models import (
+    PHASE_RECORD,
     RUN_DOCUMENT_NAME,
     DaydreamRunFlow,
     OpenRecord,
-    PhaseRecord,
     SealRecord,
     SnapshotRecord,
     StepRecord,
@@ -84,7 +84,7 @@ def write_evidence(path: Path, payload: Mapping[str, Any], *, parent: str | None
     for index, step in enumerate(payload.get("steps") or [], start=1):
         writer.append(StepRecord(step={"step_id": index, **step}))
     for event in phase_events:
-        writer.append(PhaseRecord.model_validate(event, strict=False))
+        writer.append(PHASE_RECORD.validate_python(event, strict=False))
     for summary in subtrajectories:
         writer.append(SummaryRecord(summary=summary))
     if snapshot_at is not None:

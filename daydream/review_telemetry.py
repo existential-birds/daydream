@@ -7,11 +7,21 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from typing import TYPE_CHECKING, Annotated, Literal
-
-from pydantic import Field
+from typing import TYPE_CHECKING, Literal
 
 from daydream import clock
+from daydream.evidence.models import (
+    Compaction,
+    DiagnosticWarning,
+    NonNegFloat,
+    NonNegInt,
+    PhaseRecord,
+    RetryBackoff,
+    System1Call,
+    System1FallbackReason,
+    WarningCode,
+    WarningComponent,
+)
 from daydream.repo_config import StrictModel
 
 if TYPE_CHECKING:
@@ -27,24 +37,9 @@ _TOKENS = ("prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_t
 ONE_SHOT_ESCALATION_REASONS = ("need_more_context", "http_429", "http_5xx", "timeout", "invalid_json",
                                "host_tool_rejected", "partial_submission", "other")
 _ESCALATION_REASON_SET = frozenset(ONE_SHOT_ESCALATION_REASONS)
-_FALLBACK_REASONS = ("disabled", "missing_api_key", "context_limit", "timeout", "http_error", "transport_error",
-                     "malformed_response")
-_WARNING_COMPONENTS = ("change_summary", "diagram", "risk", "confidence", "system1")
-_WARNING_CODES = ("stage_error", "judge_failed", "no_usable_answer", "budget_exhausted",
-                  "system1_disabled", "system1_missing_api_key", "system1_context_limit", "system1_timeout",
-                  "system1_http_error", "system1_transport_error", "system1_malformed_response")
-type _Count = Annotated[int, Field(ge=0)] | None
-type _NonNegInt = Annotated[int, Field(ge=0)]
-type _NonNegFloat = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+type _Count = NonNegInt | None
 type _OneShotReason = Literal["need_more_context", "http_429", "http_5xx", "timeout", "invalid_json",
                               "host_tool_rejected", "partial_submission", "other"]
-type _FallbackReason = Literal["disabled", "missing_api_key", "context_limit", "timeout", "http_error",
-                               "transport_error", "malformed_response"]
-type _WarningComponent = Literal["change_summary", "diagram", "risk", "confidence", "system1"]
-type _WarningCode = Literal["stage_error", "judge_failed", "no_usable_answer", "budget_exhausted",
-                            "system1_disabled", "system1_missing_api_key", "system1_context_limit",
-                            "system1_timeout", "system1_http_error", "system1_transport_error",
-                            "system1_malformed_response"]
 
 
 def bounded_escalation_reason(reason: str | None) -> str:
@@ -61,19 +56,19 @@ class _TelemetryTokens(StrictModel):
 
 
 class _TelemetryPhases(StrictModel):
-    review: _NonNegFloat | None
-    arbiter: _NonNegFloat | None
+    review: NonNegFloat | None
+    arbiter: NonNegFloat | None
 
 
 class _LatencySummary(StrictModel):
-    median: _NonNegFloat | None
-    max: _NonNegFloat | None
+    median: NonNegFloat | None
+    max: NonNegFloat | None
 
 
 class _TelemetryTiming(StrictModel):
-    total_seconds: _NonNegFloat | None
+    total_seconds: NonNegFloat | None
     phases: _TelemetryPhases
-    retry_backoff_seconds: _NonNegFloat | None
+    retry_backoff_seconds: NonNegFloat | None
     ttft_ns: _LatencySummary
     compactions: _Count
 
@@ -82,12 +77,12 @@ class _TelemetryOneShot(StrictModel):
     attempts: _Count
     settled: _Count
     escalations: _Count
-    by_reason: dict[_OneShotReason, _NonNegInt]
+    by_reason: dict[_OneShotReason, NonNegInt]
 
 
 class _TelemetrySystem1(StrictModel):
     calls: _Count
-    errors: dict[_FallbackReason, _NonNegInt] | None
+    errors: dict[System1FallbackReason, NonNegInt] | None
     latency_s: _LatencySummary
     triage_skips: _Count
     prefetch: _Count
@@ -99,12 +94,12 @@ class RuntimeTelemetry(StrictModel):
     """Bounded, sanitized runtime measurements and diagnostic counts; never prose or source text."""
 
     tokens: _TelemetryTokens
-    cost_usd: _NonNegFloat | None
+    cost_usd: NonNegFloat | None
     cost_source: Literal["reported", "estimated", "mixed", "none"]
     timing: _TelemetryTiming
     one_shot: _TelemetryOneShot
     system1: _TelemetrySystem1
-    warnings: dict[_WarningComponent, dict[_WarningCode, _NonNegInt]] | None
+    warnings: dict[WarningComponent, dict[WarningCode, NonNegInt]] | None
 
 
 def _nonneg_int(value: object) -> int | None:
@@ -158,14 +153,11 @@ def _latency_summary(values: Iterable[float]) -> dict[str, float | None]:
     return {"median": _finite_nonneg(round(median, 3)), "max": _finite_nonneg(round(observed[-1], 3))}
 
 
-def _retry_backoff_seconds(events: Iterable[object]) -> float | None:
+def _retry_backoff_seconds(events: Iterable[PhaseRecord]) -> float | None:
     total = 0.0
-    for raw in events:
-        if not isinstance(raw, dict) or raw.get("event") != "retry_backoff":
-            continue
-        metadata = raw.get("metadata")
-        if isinstance(metadata, dict) and (delay := _finite_nonneg(metadata.get("delay_s"))) is not None:
-            total += delay
+    for event in events:
+        if isinstance(event, RetryBackoff):
+            total += event.metadata.delay_s
             if not math.isfinite(total):
                 return None
     return round(total, 3)
@@ -182,18 +174,10 @@ def _ttft_summary(recorder: EvidenceRecorder | None) -> dict[str, float | None]:
     return _latency_summary(observed)
 
 
-def _compaction_count(events: Iterable[object]) -> int:
+def _compaction_count(events: Iterable[PhaseRecord]) -> int:
     """Count completed successful compaction cycles; Pi emits paired start/end phase events."""
-    count = 0
-    for raw in events:
-        if not isinstance(raw, dict) or raw.get("event") != "compaction":
-            continue
-        metadata = raw.get("metadata")
-        if isinstance(metadata, dict) and (metadata.get("phase") == "start"
-                                           or metadata.get("aborted") or metadata.get("willRetry")):
-            continue
-        count += 1
-    return count
+    return sum(1 for event in events if isinstance(event, Compaction)
+               and not (event.metadata.phase == "start" or event.metadata.aborted or event.metadata.willRetry))
 
 
 def _one_shot_summary(sealed: SealedReview) -> dict[str, object]:
@@ -212,53 +196,38 @@ def _one_shot_summary(sealed: SealedReview) -> dict[str, object]:
             "escalations": _nonneg_int(raw.get("escalations")), "by_reason": dict(sorted(by_reason.items()))}
 
 
-def _record_system1_metadata(metadata: Mapping[str, object], errors: Counter[str], purposes: Counter[str],
-                             latencies: list[float]) -> None:
-    if isinstance(purpose := metadata.get("purpose"), str):
-        purposes[purpose] += 1
-    reason = metadata.get("reason")
-    if metadata.get("outcome") == "fallback" and isinstance(reason, str) and reason in _FALLBACK_REASONS:
-        errors[reason] += 1
-    if (latency := _finite_nonneg(metadata.get("latency_s"))) is not None:
-        latencies.append(latency)
-
-
-def _system1_summary(events: Iterable[object], recorder: EvidenceRecorder | None,
+def _system1_summary(events: Iterable[PhaseRecord], recorder: EvidenceRecorder | None,
                      triage_skips: int) -> dict[str, object]:
     if recorder is None:
         return {"calls": None, "errors": None, "latency_s": _latency_summary(()), "triage_skips": triage_skips,
                 "prefetch": None, "cross_gate": None, "challenge_triage": None}
     calls, errors, purposes = 0, Counter[str](), Counter[str]()
     latencies: list[float] = []
-    for raw in events:
-        if not isinstance(raw, dict) or raw.get("event") != "system1_call":
+    for event in events:
+        if not isinstance(event, System1Call):
             continue
         calls += 1
-        if isinstance(metadata := raw.get("metadata"), dict):
-            _record_system1_metadata(metadata, errors, purposes, latencies)
+        purposes[event.metadata.purpose] += 1
+        if event.metadata.outcome == "fallback" and event.metadata.reason is not None:
+            errors[event.metadata.reason] += 1
+        if event.metadata.latency_s is not None:
+            latencies.append(event.metadata.latency_s)
     return {"calls": calls, "errors": dict(sorted(errors.items())), "latency_s": _latency_summary(latencies),
             "triage_skips": triage_skips, "prefetch": purposes["prefetch"], "cross_gate": purposes["cross_gate"],
             "challenge_triage": purposes["challenge_triage"]}
 
 
-def _warning_summary(events: Iterable[object], recorder: EvidenceRecorder | None) -> dict[str, object] | None:
+def _warning_summary(events: Iterable[PhaseRecord], recorder: EvidenceRecorder | None) -> dict[str, object] | None:
     if recorder is None:
         return None
     counts: dict[str, Counter[str]] = {}
-    for raw in events:
-        if not isinstance(raw, dict) or raw.get("event") != "diagnostic_warning":
-            continue
-        metadata = raw.get("metadata")
-        if not isinstance(metadata, dict):
-            continue
-        component, code = metadata.get("component"), metadata.get("code")
-        if isinstance(component, str) and component in _WARNING_COMPONENTS \
-                and isinstance(code, str) and code in _WARNING_CODES:
-            counts.setdefault(component, Counter())[code] += 1
+    for event in events:
+        if isinstance(event, DiagnosticWarning):
+            counts.setdefault(event.metadata.component, Counter())[event.metadata.code] += 1
     return {component: dict(sorted(codes.items())) for component, codes in sorted(counts.items())}
 
 
-def build_runtime_telemetry(sealed: SealedReview, recorder: EvidenceRecorder | None, events: Iterable[object],
+def build_runtime_telemetry(sealed: SealedReview, recorder: EvidenceRecorder | None, events: Iterable[PhaseRecord],
                             walls: Mapping[str, float | None], triage_skips: int) -> RuntimeTelemetry:
     """Project whole-review tokens, cost, timing, one-shot, System 1 and warning telemetry."""
     root = recorder
