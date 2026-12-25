@@ -1301,7 +1301,9 @@ that completes with nothing accepted and no host failure (`UnsubmittedTurn`, cla
 is retried under this rule with zero backoff (no `retry_backoff` wait) only as the invocation's
 first retry unless `HostToolBinding(..., retry_unsubmitted=False)` disables that retry; an
 invocation that still ends unsubmitted keeps `missing_output` unless a budget or deadline limit
-stops it first.
+stops it first. Pre-call launch stalls (`StreamStalledError` with `pre_call=True` for
+`launch_process_start`, `launch_first_line`, or `launch_ready`) also retry immediately with zero
+backoff (`0.0s`, no `retry_backoff` wait) without spending provider backoff.
 Apart from that rejected submission, paths that do not retry are never refunded,
 including a committed challenge re-dispatch. Committed
 batches admitted before a provider failure stay installed while that attempt's starts

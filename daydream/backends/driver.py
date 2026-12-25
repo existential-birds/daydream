@@ -195,9 +195,11 @@ def pre_call_launch_stage(error: StreamStalledError, *, saw_line: bool, ready: b
     """Classify a stall before model/host readiness as one of the three pre-call launch stages."""
     if error.stage == "launch_process_start":
         return "launch_process_start"
+    if ready:
+        return None
     if not saw_line:
         return "launch_first_line"
-    return "launch_ready" if bound and not ready else None
+    return "launch_ready" if bound else None
 
 
 @dataclass

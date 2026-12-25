@@ -36,9 +36,12 @@ from daydream.backends.driver import CliProcess, LifecycleCollector, StreamStall
 from daydream.host_tools import HostToolBinding, HostToolFatal, UnsubmittedTurn
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
     from pydantic import JsonValue
+
+    _Readline = Callable[[CliProcess, asyncio.StreamReader, float | None], Awaitable[bytes]]
 
 _FORMAT = ("--input-format", "stream-json", "--output-format", "stream-json")
 _SCHEMA: dict[str, JsonValue] = {
@@ -301,60 +304,111 @@ async def _drain_agy(backend: AntigravityBackend, tmp_path: Path, request: Agent
 
 
 async def _assert_agy_post_ready_stall(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, binding: HostToolBinding, orig_readline: Any,  # noqa: ANN401
-) -> tuple[StreamStalledError, Any]:
-    monkeypatch.setattr(CliProcess, "_readline", orig_readline)
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, orig_readline: _Readline, *, feed_init: bool,
+) -> None:
+    binding = HostToolBinding(deadline=clock.monotonic() + 30, accept=lambda value: value)
+    entered, ready_event = asyncio.Event(), asyncio.Event()
+    if feed_init:
+        monkeypatch.setattr(CliProcess, "_readline", orig_readline)
+    else:
+        async def _stall_on_ready(self: CliProcess, stdout: asyncio.StreamReader, timeout_s: float | None) -> bytes:
+            if timeout_s is None:
+                return await orig_readline(self, stdout, timeout_s)
+            entered.set()
+            await ready_event.wait()
+            raise StreamStalledError(self.cli, timeout_s)
+
+        monkeypatch.setattr(CliProcess, "_readline", _stall_on_ready)
     replay = install_agy(monkeypatch, [], hang=True)
+    lc = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+    token = lc.bind()
     request = AgentRequest("Review", output=HostToolOutput(_SCHEMA, binding), read_only=True,
                            instructions="HOST POLICY")
-    turn = asyncio.create_task(_drain_agy(_backend(), tmp_path, request))
-    await replay.spawner.wait_for_read(1)
-    server = json.loads(replay.run_files[0][".agents/mcp_config.json"])["mcpServers"]["daydream"]
-    async with (
-        httpx2.AsyncClient(headers=server["headers"], timeout=30.0) as http_client,
-        streamable_http_client(server["url"], http_client=http_client) as (read, write),
-        ClientSession(read, write) as session,
-    ):
-        await session.initialize()
-        assert [tool.name for tool in (await session.list_tools()).tools] == ["structured_output"]
-    stall_when_blocked(monkeypatch)
-    replay.spawner.procs[1].stdout.feed_data((_INIT + "\n").encode())
-    with pytest.raises(StreamStalledError) as raised:
-        await turn
-    return raised.value, replay
+    try:
+        turn = asyncio.create_task(_drain_agy(_backend(), tmp_path, request))
+        await (replay.spawner.wait_for_read(1) if feed_init else entered.wait())
+        server = json.loads(replay.run_files[0][".agents/mcp_config.json"])["mcpServers"]["daydream"]
+        async with (
+            httpx2.AsyncClient(headers=server["headers"], timeout=30.0) as http_client,
+            streamable_http_client(server["url"], http_client=http_client) as (read, write),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            assert [tool.name for tool in (await session.list_tools()).tools] == ["structured_output"]
+        if feed_init:
+            stall_when_blocked(monkeypatch)
+            replay.spawner.procs[1].stdout.feed_data((_INIT + "\n").encode())
+        else:
+            ready_event.set()
+        with pytest.raises(StreamStalledError) as raised:
+            await turn
+    finally:
+        LifecycleCollector.reset(token)
+    snap = lc.finalize()
+    assert snap is not None
+    assert (snap.expired, raised.value.stage, raised.value.pre_call) == ("preterminal_stream", None, False)
+    assert snap.ready_s is not None
+    assert (snap.first_line_s is not None) is feed_init
+    if feed_init and snap.first_line_s is not None:
+        assert snap.first_line_s <= snap.ready_s <= snap.elapsed_s
+
+
+async def _assert_agy_fatal_beats_stall(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, orig_readline: _Readline,
+) -> None:
+    binding = HostToolBinding(deadline=clock.monotonic() + 30, accept=lambda value: value)
+    install_agy(monkeypatch, [], hang=True)
+
+    async def _stall_after_fatal(self: CliProcess, stdout: asyncio.StreamReader, timeout_s: float | None) -> bytes:
+        if timeout_s is None:
+            return await orig_readline(self, stdout, timeout_s)
+        binding.fail(HostToolFatal("host revoked", code="authority_closed"))
+        raise StreamStalledError("agy", 60.0)
+
+    monkeypatch.setattr(CliProcess, "_readline", _stall_after_fatal)
+    lc = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+    token = lc.bind()
+    try:
+        with pytest.raises(HostToolFatal, match="host revoked"):
+            await _events(_backend(), tmp_path, "Review", read_only=True,
+                          output=HostToolOutput(_SCHEMA, binding), instructions="HOST POLICY")
+    finally:
+        LifecycleCollector.reset(token)
+    snap = lc.finalize()
+    assert snap is not None
+    assert snap.expired is None
 
 
 async def _assert_agy_launch_stalls(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, orig_readline: Any,  # noqa: ANN401
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, orig_readline: _Readline,
 ) -> None:
-    for lines, bound_flag, list_tools, expected_stage, expected_pre_call in (
-        ([], False, False, "launch_first_line", True),
-        ([_INIT], True, False, "launch_ready", True),
-        ([], True, True, "preterminal_stream", False),
+    for lines, bound_flag, expected_stage in (
+        ([], False, "launch_first_line"),
+        ([_INIT], True, "launch_ready"),
     ):
         with monkeypatch.context() as ctx:
             lc = LifecycleCollector(attempt=1, started_at=clock.monotonic())
             token = lc.bind()
             binding = (HostToolBinding(deadline=clock.monotonic() + 30, accept=lambda value: value)
                        if bound_flag else None)
+            install_agy(ctx, lines, hang=True)
+            stall_when_blocked(ctx)
+            opts = ({"output": HostToolOutput(_SCHEMA, binding), "instructions": "HOST POLICY"}
+                    if binding is not None else {})
             try:
-                if list_tools and binding is not None:
-                    err, _ = await _assert_agy_post_ready_stall(ctx, tmp_path, binding, orig_readline)
-                else:
-                    install_agy(ctx, lines, hang=True)
-                    stall_when_blocked(ctx)
-                    opts = ({"output": HostToolOutput(_SCHEMA, binding), "instructions": "HOST POLICY"}
-                            if binding is not None else {})
-                    with pytest.raises(StreamStalledError) as raised:
-                        await _events(_backend(), tmp_path, "Review", read_only=True, **opts)
-                    err = raised.value
+                with pytest.raises(StreamStalledError) as raised:
+                    await _events(_backend(), tmp_path, "Review", read_only=True, **opts)
             finally:
                 LifecycleCollector.reset(token)
             snap = lc.finalize()
             assert snap is not None
-            assert snap.expired == expected_stage
-            assert (err.stage, err.pre_call) == (
-                expected_stage if expected_pre_call else None, expected_pre_call)
+            assert (snap.expired, snap.ready_s) == (expected_stage, None)
+            assert (raised.value.stage, raised.value.pre_call) == (expected_stage, True)
+    for feed_init in (True, False):
+        with monkeypatch.context() as ctx:
+            await _assert_agy_post_ready_stall(ctx, tmp_path, orig_readline, feed_init=feed_init)
+    with monkeypatch.context() as ctx:
+        await _assert_agy_fatal_beats_stall(ctx, tmp_path, orig_readline)
 
 
 async def test_shapes_outside_the_recorded_contract_are_reported_not_interpreted(

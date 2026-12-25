@@ -358,25 +358,27 @@ class AgyCodec:
                            model_name=self.seen.native_model or self.model, session_id=self.seen.conversation_id,
                            duration_ms=_milliseconds(terminal.get("duration_seconds")))
 
+    def _mark_ready(self) -> None:
+        self.seen.ready = True
+        if (lifecycle := current_lifecycle()) is not None:
+            lifecycle.ready()
+
     def _require_host_ready(self) -> None:
         if self.host is None:
             return
         if not self.host.ready:
             raise self.host.fatal("Antigravity did not list the host tools before model work",
                                   code="native_readiness")
-        self.seen.ready = True
-        if (lifecycle := current_lifecycle()) is not None:
-            lifecycle.ready()
+        self._mark_ready()
 
     def _expire_stall(self, error: StreamStalledError, *, done: bool) -> None:
         if done:
             _expire("terminal_drain")
             return
+        if self.host is not None and self.host.ready:
+            self._mark_ready()
         stage = pre_call_launch_stage(
-            error, saw_line=self.seen.saw_line,
-            ready=self.seen.ready or (self.host is not None and self.host.ready),
-            bound=self.host is not None,
-        )
+            error, saw_line=self.seen.saw_line, ready=self.seen.ready, bound=self.host is not None)
         if stage is None:
             _expire("preterminal_stream")
             return
