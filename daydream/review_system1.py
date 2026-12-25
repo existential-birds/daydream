@@ -17,7 +17,7 @@ import anyio
 from pydantic import JsonValue
 
 from daydream.committed_review_prompts import REVIEW_CONFIDENCE_CRITERIA, REVIEW_RISK_CRITERIA, REVIEW_RISK_INSTRUCTION
-from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.models import DaydreamPhase, WarningCode
 from daydream.evidence.recorder import get_current_recorder
 from daydream.first_message_context import conventional_test_paths, read_confined_utf8
 from daydream.prompt_budget import truncate_utf8_to_budget
@@ -32,6 +32,7 @@ from daydream.system1 import (
     DecisionQuestion,
     DecisionUsage,
     FallbackError,
+    FallbackReason,
     NoulQuestion,
     ScoreAnswer,
     ScoreQuestion,
@@ -281,8 +282,15 @@ def _target_triage(outcome: DecisionOutcome) -> TargetTriage:
                         decided.noul("cross_file_contract"), model=model)
 
 
-def _outcome_warning_code(outcome: DecisionOutcome) -> str:
-    return f"system1_{outcome.reason}" if isinstance(outcome, FallbackError) else "no_usable_answer"
+_FALLBACK_WARNING_CODES: Mapping[FallbackReason, WarningCode] = {
+    "disabled": "system1_disabled", "missing_api_key": "system1_missing_api_key",
+    "context_limit": "system1_context_limit", "timeout": "system1_timeout", "http_error": "system1_http_error",
+    "transport_error": "system1_transport_error", "malformed_response": "system1_malformed_response",
+}
+
+
+def _outcome_warning_code(outcome: DecisionOutcome) -> WarningCode:
+    return _FALLBACK_WARNING_CODES[outcome.reason] if isinstance(outcome, FallbackError) else "no_usable_answer"
 
 
 async def triage_targets(
@@ -362,7 +370,7 @@ async def prepare_review_prefetch_hints(
     return ReviewPrefetchHints(historical_hint, supporting, target_triages or {})
 
 
-def _score_skip_warning(client: System1Client) -> tuple[str, str]:
+def _score_skip_warning(client: System1Client) -> tuple[WarningCode, str]:
     """The diagnostic warning code and log reason when a scorer client is unavailable."""
     config = client.config.client
     if not config.enabled:

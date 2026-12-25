@@ -29,7 +29,16 @@ from daydream.backends import (
     UsageEvent,
 )
 from daydream.backends.driver import StagedRequestEvent
-from daydream.evidence.models import GENERIC_MODEL_LABELS, JsonObject, RequestContextRecord, TraceSink, UsageLedger
+from daydream.evidence.models import (
+    GENERIC_MODEL_LABELS,
+    Compaction,
+    CompactionMetadata,
+    JsonObject,
+    RequestContextRecord,
+    TraceSink,
+    UsageLedger,
+    parse_compaction_flag,
+)
 from daydream.evidence.steps import (
     InFlight,
     Turn,
@@ -48,6 +57,7 @@ from daydream.evidence.steps import (
     valid_ttft_ns,
     with_result,
 )
+from daydream.json_utils import nonneg_int
 from daydream.redaction import redact
 
 if TYPE_CHECKING:
@@ -64,6 +74,32 @@ _console = ui.create_console()
 _BILLED = ("prompt", "completion", "cached", "cost")
 _USAGE = (("prompt", "input_tokens"), ("completion", "output_tokens"), ("cached", "cached_tokens"),
           ("reasoning", "reasoning_tokens"), ("cache_creation", "cache_creation_tokens"))
+
+
+_KNOWN_COMPACTION_KEYS = frozenset({
+    "invocation_id", "phase", "reason", "aborted", "willRetry", "tokensBefore", "estimatedTokensAfter",
+})
+
+
+def _compaction_metadata(raw: object, invocation_id: str) -> CompactionMetadata:
+    data = raw if isinstance(raw, dict) else {}
+    raw_phase = data.get("phase")
+    phase_label: str | None = (
+        None if raw_phase is None or raw_phase == ""
+        else raw_phase if isinstance(raw_phase, str) else "invalid")
+    raw_reason = data.get("reason")
+    reason: str | bool | None = raw_reason if isinstance(raw_reason, (str, bool)) else None
+    extras = {k: v for k, v in data.items() if isinstance(k, str) and k not in _KNOWN_COMPACTION_KEYS}
+    return CompactionMetadata.model_validate({
+        **extras,
+        "invocation_id": invocation_id,
+        "phase": phase_label,
+        "reason": reason,
+        "aborted": parse_compaction_flag(data.get("aborted")),
+        "willRetry": parse_compaction_flag(data.get("willRetry")),
+        "tokensBefore": nonneg_int(data.get("tokensBefore")),
+        "estimatedTokensAfter": nonneg_int(data.get("estimatedTokensAfter")),
+    })
 
 
 class AttemptAccumulator:
@@ -222,10 +258,9 @@ class AttemptAccumulator:
         self.sink.diagnostic(event)
         if event.code == "pi_compaction" and self.recorder is not None:
             # The host's invocation identity wins over the diagnostic's.
-            metadata = record.get("metadata")
-            self.recorder.emit_phase_event(
-                self.phase, "compaction", scope_id=self.recorder.next_id("event"),
-                metadata={**(metadata if isinstance(metadata, dict) else {}), "invocation_id": self.invocation_id})
+            self.recorder.emit_phase_event(Compaction(
+                phase=self.phase, scope_id=self.recorder.next_id("event"),
+                metadata=_compaction_metadata(record.get("metadata"), self.invocation_id)))
 
     def _tool_start(self, event: ToolStartEvent) -> None:
         turn = self._open()

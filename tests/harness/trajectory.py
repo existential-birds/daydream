@@ -7,13 +7,16 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
+from pydantic import ValidationError
+
 from daydream.backends import ResultEvent, TextEvent
 from daydream.evidence.journal import JournalWriter, TrajectoryDocumentReference, read_document_view
 from daydream.evidence.models import (
+    PHASE_RECORD,
     RUN_DOCUMENT_NAME,
     DaydreamRunFlow,
+    LegacyPhaseEvent,
     OpenRecord,
-    PhaseRecord,
     SealRecord,
     SnapshotRecord,
     StepRecord,
@@ -64,8 +67,21 @@ def read_trajectory(path: Path | TrajectoryDocumentReference) -> dict[str, Any]:
     return read_document_view(path.read_bytes())
 
 
+def _append_phase_event(writer: JournalWriter, event: object, *, allow_legacy: bool) -> None:
+    cleaned = {k: v for k, v in event.items() if k != "trajectory_id"} if isinstance(event, dict) else event
+    try:
+        record: Any = PHASE_RECORD.validate_python(cleaned)
+    except ValidationError:
+        if not allow_legacy:
+            raise
+        record = LegacyPhaseEvent.model_validate(cleaned)
+    if not isinstance(record.timestamp, str) or not record.timestamp:
+        raise ValueError("phase_event requires a non-empty timestamp string")
+    writer.append(record)
+
+
 def write_evidence(path: Path, payload: Mapping[str, Any], *, parent: str | None = None,
-                   sealed: bool = True) -> TrajectoryDocumentReference:
+                   sealed: bool = True, allow_legacy_phase_events: bool = False) -> TrajectoryDocumentReference:
     """Write a document view as real evidence records; ``extra.snapshot_at`` leaves it unsealed behind a
     snapshot, ``extra.partial`` seals it aborted, and *sealed* false leaves it unsealed."""
     extra = dict(payload.get("extra") or {})
@@ -84,7 +100,7 @@ def write_evidence(path: Path, payload: Mapping[str, Any], *, parent: str | None
     for index, step in enumerate(payload.get("steps") or [], start=1):
         writer.append(StepRecord(step={"step_id": index, **step}))
     for event in phase_events:
-        writer.append(PhaseRecord.model_validate(event, strict=False))
+        _append_phase_event(writer, event, allow_legacy=allow_legacy_phase_events)
     for summary in subtrajectories:
         writer.append(SummaryRecord(summary=summary))
     if snapshot_at is not None:

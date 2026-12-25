@@ -47,6 +47,7 @@ from daydream.backends.policy import display_shell_command
 from daydream.config import BUDGET_CLEANUP_GRACE_S
 from daydream.evidence.accumulator import accumulate
 from daydream.evidence.lifecycle import TRACE_EVENT
+from daydream.evidence.models import HostEvent, RetryBackoff, RetryBackoffMetadata
 from daydream.evidence.recorder import get_current_recorder
 from daydream.observability.spans import attempt_scope
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
@@ -331,8 +332,9 @@ class AttemptLadder:
         if not decision.veto:
             return None
         if (recorder := get_current_recorder()) is not None:
-            recorder.emit_phase_event(self.call.phase, "tool_veto",
-                                      metadata={"tool_name": event.name, "reason": decision.reason})
+            recorder.emit_phase_event(HostEvent(
+                phase=self.call.phase, event="tool_veto",
+                metadata={"tool_name": event.name, "reason": decision.reason}))
         return ReasonCode.POLICY_VETO
 
     async def _abort(self, code: ReasonCode, scope: EventStreamScope, observers: Observers,
@@ -395,15 +397,17 @@ class AttemptLadder:
     def _record_retry_backoff(self, attempt: int, delay: float, exc: Exception) -> None:
         """Record the planned retry wait as bounded local evidence and an active-span event."""
         delay_s = round(delay, 3)
-        metadata = {"delay_s": delay_s, "attempt": attempt + 1,
-                    "failure_class": classify_failure(exc).failure_class.value}
+        failure_class = classify_failure(exc).failure_class.value
         if (recorder := get_current_recorder()) is not None:
             with suppress(Exception):  # recording never interrupts retry recovery
-                recorder.emit_phase_event(self.call.phase, "retry_backoff", scope_id=recorder.next_id("event"),
-                                          metadata=metadata)
+                recorder.emit_phase_event(RetryBackoff(
+                    phase=self.call.phase, scope_id=recorder.next_id("event"),
+                    metadata=RetryBackoffMetadata(delay_s=delay_s, attempt=attempt + 1, failure_class=failure_class)))
         if (record := TRACE_EVENT.get()) is not None:
             with suppress(Exception):  # recording never interrupts retry recovery
-                record("daydream.retry.backoff", {f"daydream.retry.{key}": value for key, value in metadata.items()})
+                record("daydream.retry.backoff", {
+                    "daydream.retry.delay_s": delay_s, "daydream.retry.attempt": attempt + 1,
+                    "daydream.retry.failure_class": failure_class})
 
     async def _backoff(self, exc: Exception, attempt: int, cap: int, display: AgentDisplay) -> bool:
         """Wait the planned delay; False re-raises when no delay fits the deadline."""

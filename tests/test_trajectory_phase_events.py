@@ -32,18 +32,22 @@ def test_phase_wall_seconds_unions_identified_intervals_and_skips_malformed_ones
     """Overlapping scopes count once; duplicate, orphaned, backward, unscoped and unparsable intervals never count:
     review [-1s, 4s], [3, 6], [5, 7] and [9, 11] union to [-1, 7] + [9, 11], 10s; fix [6, 8] is its own 2s."""
     def event(kind: str, scope: str | None, timestamp: object, phase: str = "review",
-              **extra: object) -> dict[str, Any]:
-        return {"phase": phase, "event": kind, "session_id": "s", "scope_id": scope, "timestamp": timestamp, **extra}
+              session: str | None = "s", **extra: object) -> dict[str, Any]:
+        return {"phase": phase, "event": kind, "session_id": session, "scope_id": scope,
+                "timestamp": timestamp, **extra}
     def at(seconds: float) -> str:
         return f"2026-01-01T00:00:{seconds:09.6f}Z"
-    def interval(scope: str | None, start: object, end: object, phase: str = "review") -> list[dict[str, Any]]:
-        return [event("phase_start", scope, start, phase), event("phase_end", scope, end, phase, status="succeeded")]
+    def interval(scope: str | None, start: object, end: object, phase: str = "review",
+                 session: str | None = "s") -> list[dict[str, Any]]:
+        return [event("phase_start", scope, start, phase, session),
+                event("phase_end", scope, end, phase, session, status="succeeded")]
     events = [
         *interval("early", "2025-12-31T23:59:59Z", at(4)), *interval("a", at(3), at(6)),
         *interval("b", at(5), at(7)), *interval("late", at(9), "2026-01-01T00:00:11Z"),
         *interval("fix", at(6), at(8), "fix"),
         *interval("duplicate", at(0), at(10)), event("phase_start", "duplicate", at(0)),
         event("phase_start", "orphan", at(0)), *interval("backward", at(10), at(0)), *interval(None, at(0), at(10)),
+        *interval("no-session", at(0), at(20), session=""), *interval("none-session", at(0), at(20), session=None),
         *interval("invalid-time", "not-a-time", at(10)), *interval("non-text-time", 0, at(10)),
         event("phase_start", "bad-status", at(0)), event("phase_end", "bad-status", at(10), status="unknown"),
         "not an event",

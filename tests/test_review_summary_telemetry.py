@@ -14,8 +14,24 @@ from daydream import clock, review_enrichments, system1 as s1
 from daydream.backends import DiagnosticEvent, TextEvent, TokenUsage, TurnEndEvent, UsageEvent
 from daydream.backends.openai_compat import OneShotConfig
 from daydream.committed_review_model import SealedReview
+from daydream.evidence.accumulator import accumulate
+from daydream.evidence.journal import read_journal
 from daydream.evidence.lifecycle import TRACE_EVENT
-from daydream.evidence.models import DaydreamPhase, DaydreamRunFlow, LifecycleStatus
+from daydream.evidence.models import (
+    PHASE_RECORD,
+    Compaction,
+    CompactionMetadata,
+    DaydreamPhase,
+    DaydreamRunFlow,
+    LegacyPhaseEvent,
+    LifecycleStatus,
+    PhaseBoundary,
+    RetryBackoff,
+    RetryBackoffMetadata,
+    System1Call,
+    System1CallMetadata,
+    parse_phase_record,
+)
 from daydream.repo_config import RepoConfig
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_enrichment_models import SummaryAnswer
@@ -71,7 +87,9 @@ def _sealed_review(
 
 
 def _event(recorder: EvidenceRecorder, phase: DaydreamPhase, event: str, metadata: Mapping[str, object]) -> None:
-    recorder.emit_phase_event(phase, event, scope_id=recorder.next_id("event"), metadata=dict(metadata))
+    recorder.emit_phase_event(PHASE_RECORD.validate_python(
+        {"phase": phase, "event": event, "scope_id": recorder.next_id("event"), "metadata": dict(metadata)},
+        strict=False))
 
 
 def _assert_v2_telemetry(summary: ReviewSummary) -> None:
@@ -98,14 +116,14 @@ def _assert_v2_telemetry(summary: ReviewSummary) -> None:
     assert (telemetry.timing.phases.review, telemetry.timing.phases.arbiter) == (2.5, 4.0)
     assert telemetry.timing.retry_backoff_seconds == 1.75
     assert telemetry.timing.ttft_ns.model_dump() == {"median": 250.0, "max": 500.0}
-    assert telemetry.timing.compactions == 1
+    assert telemetry.timing.compactions == 2
     assert telemetry.one_shot.model_dump() == {
         "attempts": 3, "settled": 1, "escalations": 2, "by_reason": {"http_429": 1, "need_more_context": 1}}
     assert telemetry.system1.model_dump() == {
         "calls": 5, "errors": {"http_error": 1, "timeout": 1}, "latency_s": {"median": 0.25, "max": 0.5},
         "triage_skips": 1, "prefetch": 2, "cross_gate": 1, "challenge_triage": 1}
     assert telemetry.warnings == {
-        "change_summary": {"judge_failed": 1}, "diagram": {"stage_error": 1}, "system1": {"system1_timeout": 1}}
+        "change_summary": {"judge_failed": 1}, "diagram": {"stage_error": 1}, "system1": {"system1_timeout": 2}}
     dumped = summary.model_dump(mode="json")
     assert set(dumped) == {
         "schema_version", "run_id", "result_schema_version", "daydream_version", "profile", "terminal", "counts",
@@ -151,12 +169,34 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
             mp.setattr(clock, "now_iso", lambda: next(stamps))
             for phase in (DaydreamPhase.REVIEW, DaydreamPhase.CHALLENGE):
                 scope = recorder.next_id("phase")
-                recorder.emit_phase_event(phase, "phase_start", scope_id=scope)
-                recorder.emit_phase_event(phase, "phase_end", scope_id=scope, status=LifecycleStatus.SUCCEEDED)
-        _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": 0.5})
-        _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": 1.25})
-        _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": "not-a-number"})
-        _event(recorder, DaydreamPhase.REVIEW, "compaction", {"invocation_id": "inv-1"})
+                recorder.emit_phase_event(PhaseBoundary(
+                    phase=phase, event="phase_start", scope_id=scope,
+                    metadata={"note": "Bearer sk-secret-canary"}))
+                recorder.emit_phase_event(PhaseBoundary(phase=phase, event="phase_end", scope_id=scope,
+                                                        status=LifecycleStatus.SUCCEEDED))
+        recorder.emit_phase_event(RetryBackoff(
+            phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
+            metadata=RetryBackoffMetadata(delay_s=0.5, failure_class="Bearer sk-secret-canary")))
+        recorder.emit_phase_event(RetryBackoff(phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
+                                               metadata=RetryBackoffMetadata(delay_s=1.25)))
+        async with accumulate(recorder, DaydreamPhase.REVIEW) as acc:
+            compaction_inv_id = acc.invocation_id
+            acc.observe(DiagnosticEvent("pi_compaction", "compaction", {
+                "phase": "end", "reason": "Bearer sk-secret-canary", "aborted": "no", "willRetry": "0",
+                "providerNote": "Bearer sk-secret-canary"}))
+            acc.observe(DiagnosticEvent("pi_compaction", "compaction", {
+                "phase": "end", "aborted": "unknown", "willRetry": "Bearer sk-secret-canary"}))
+            acc.observe(DiagnosticEvent("pi_compaction", "compaction", {
+                "phase": "weird", "reason": 123, "aborted": "   ", "willRetry": 9,
+                "tokensBefore": -1, "estimatedTokensAfter": 2**63}))
+            acc.observe(DiagnosticEvent("pi_compaction", "compaction", {
+                "phase": "start", "reason": True, "aborted": "no", "willRetry": "0"}))
+        recorder.emit_phase_event(Compaction(
+            phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
+            metadata=CompactionMetadata(phase="start", invocation_id="Bearer sk-secret-canary")))
+        recorder.emit_phase_event(Compaction(
+            phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
+            metadata=CompactionMetadata(phase="end", aborted="false", willRetry="0")))
         for metadata in (
             {"purpose": "prefetch", "outcome": "decided", "latency_s": 0.2},
             {"purpose": "prefetch", "outcome": "fallback", "reason": "http_error", "latency_s": 0.1},
@@ -165,24 +205,70 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
             {"purpose": "score", "outcome": "decided", "latency_s": 0.3},
         ):
             _event(recorder, DaydreamPhase.CHALLENGE, "system1_call", metadata)
-        for metadata in (
-            {"component": "change_summary", "code": "judge_failed"},
-            {"component": "diagram", "code": "stage_error"},
-            {"component": "system1", "code": "system1_timeout"},
-            {"component": "sk-secret-canary", "code": "raw sk-secret-canary"},
-            {"component": "sk-secret-canary", "code": "stage_error"},
-            {"component": "diagram", "code": "raw sk-secret-canary"},
-        ):
-            _event(recorder, DaydreamPhase.CHALLENGE, "diagnostic_warning", metadata)
+        for component, code in (("change_summary", "judge_failed"), ("diagram", "stage_error"),
+                                ("system1", "system1_timeout")):
+            _event(recorder, DaydreamPhase.CHALLENGE, "diagnostic_warning",
+                   {"component": component, "code": code})
         recorder.append_summary({"invocation_id": "inv-1", "phase": "review", "ttft_ns": [100, 300, 200]})
-        recorder.append_summary({"trajectory_id": "fork-1", "invocations": [
-            {"invocation_id": "inv-2", "phase": "review", "ttft_ns": [500, True, -5, "bad"]}]})
+        recorder.append_summary({"trajectory_id": "fork-1", "phase_events": [
+            {"phase": "challenge", "event": "diagnostic_warning", "timestamp": "2026-01-01T00:00:00Z",
+             "metadata": {"component": "sk-secret-canary", "code": "stage_error"}},
+            {"phase": "challenge", "event": "diagnostic_warning", "timestamp": "2026-01-01T00:00:00Z",
+             "trajectory_id": "fork-1", "metadata": {"component": "system1", "code": "system1_timeout"}}],
+            "invocations": [{"invocation_id": "inv-2", "phase": "review", "ttft_ns": [500, True, -5, "bad"]}]})
         summary = build_review_summary(sealed, models=_MODELS, recorder=recorder, delivered=1)
+        fork_warnings = [e for e in recorder.typed_phase_events()
+                         if e.event == "diagnostic_warning" and e.metadata.component == "system1"]
+        assert len(fork_warnings) == 2
 
     _assert_v2_telemetry(summary)
+    journal_text = recorder.path.read_text(encoding="utf-8")
+    phase_rows = [row for line in journal_text.splitlines()
+                  if (row := json.loads(line)).get("kind") == "phase_event"]
+    assert phase_rows
+    assert "sk-secret-canary" not in journal_text
+    assert all(all(v is not None for v in meta.values())
+               for row in phase_rows if isinstance(meta := row.get("metadata"), dict))
+    _assert_compaction_rows(phase_rows, compaction_inv_id)
 
 
-def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads() -> None:
+def _assert_compaction_rows(phase_rows: list[dict[str, Any]], compaction_inv_id: str) -> None:
+    assert CompactionMetadata(aborted=False, willRetry=False).model_dump() == {"aborted": False, "willRetry": False}
+    compaction_start = next(
+        row["metadata"] for row in phase_rows
+        if row.get("event") == "compaction" and row.get("metadata", {}).get("phase") == "start"
+        and row.get("metadata", {}).get("reason") is True)
+    assert compaction_start == {"invocation_id": compaction_inv_id, "phase": "start",
+                                "reason": True, "aborted": False, "willRetry": False}
+    compaction_inv_redacted = next(
+        row["metadata"] for row in phase_rows
+        if row.get("event") == "compaction" and row.get("metadata", {}).get("reason") is None
+        and row.get("metadata", {}).get("phase") == "start")
+    assert compaction_inv_redacted["invocation_id"] == "Bearer [REDACTED_API_KEY]"
+    compaction_end = next(
+        row["metadata"] for row in phase_rows
+        if row.get("event") == "compaction" and row.get("metadata", {}).get("phase") == "end"
+        and row.get("metadata", {}).get("aborted") is False)
+    assert compaction_end["reason"] == "Bearer [REDACTED_API_KEY]"
+    assert compaction_end["providerNote"] == "Bearer [REDACTED_API_KEY]"
+    compaction_unknown = next(
+        row["metadata"] for row in phase_rows
+        if row.get("event") == "compaction" and row.get("metadata", {}).get("aborted") == "unknown")
+    assert compaction_unknown["willRetry"] == "Bearer [REDACTED_API_KEY]"
+    assert any(
+        row.get("event") == "compaction" and row.get("metadata") == {
+            "invocation_id": compaction_inv_id, "phase": "weird", "aborted": True, "willRetry": True}
+        for row in phase_rows)
+    assert any(
+        row.get("event") == "compaction" and row.get("metadata") == {
+            "phase": "end", "aborted": "false", "willRetry": "0"}
+        for row in phase_rows)
+    assert any(
+        row.get("event") == "phase_start" and (row.get("metadata") or {}).get("note") == "Bearer [REDACTED_API_KEY]"
+        for row in phase_rows)
+
+
+def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(tmp_path: Path) -> None:
     """Only schema v2 and bounded RuntimeTelemetry shapes validate."""
     summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=None, delivered=0)
     dumped = summary.model_dump(mode="json")
@@ -199,6 +285,126 @@ def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(
             RuntimeTelemetry.model_validate(invalid, strict=False)
         with pytest.raises(ValidationError):
             ReviewSummary.model_validate({**dumped, "runtime_telemetry": invalid}, strict=False)
+    for bad_event in (
+        {"phase": "review", "event": "retry_backoff", "metadata": {}},
+        {"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": "not-a-number"}},
+        {"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": 1.0, "attempt": 2**63}},
+        {"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": 10**400}},
+        {"phase": "review", "event": "compaction", "metadata": {"tokensBefore": 2**63}},
+        {"phase": "review", "event": "system1_call", "metadata": {"outcome": "decided"}},
+        {"phase": "review", "event": "system1_call", "metadata": {"purpose": "prefetch"}},
+        {"phase": "review", "event": "system1_call", "metadata": {"purpose": "bogus", "outcome": "decided"}},
+        {"phase": "review", "event": "system1_call", "metadata": {"purpose": "prefetch", "outcome": "bogus"}},
+        {"phase": "review", "event": "system1_call",
+         "metadata": {"purpose": "prefetch", "outcome": "decided", "latency_s": 10**400}},
+        {"phase": "review", "event": "system1_call",
+         "metadata": {"purpose": "prefetch", "outcome": "fallback", "reason": "bogus"}},
+        {"phase": "review", "event": "system1_call",
+         "metadata": {"purpose": "prefetch", "outcome": "fallback"}},
+        {"phase": "challenge", "event": "diagnostic_warning",
+         "metadata": {"component": "sk-secret-canary", "code": "stage_error"}},
+        {"phase": "challenge", "event": "diagnostic_warning",
+         "metadata": {"component": "diagram", "code": "raw sk-secret-canary"}},
+        {"phase": "review", "event": "unknown_event", "metadata": {}},
+    ):
+        with pytest.raises(ValidationError):
+            PHASE_RECORD.validate_python(bad_event, strict=False)
+    ts = "2026-01-01T00:00:00Z"
+    assert parse_phase_record({"phase": "review", "event": "retry_backoff", "timestamp": ts,
+                               "metadata": {"delay_s": "1.5"}}) is None
+    assert parse_phase_record({"phase": "review", "event": "retry_backoff", "timestamp": ts,
+                               "metadata": {"delay_s": True}}) is None
+    parsed_extra = parse_phase_record({"phase": "review", "event": "retry_backoff", "timestamp": ts,
+                                       "metadata": {"delay_s": 1.5, "extra_v1": 1}})
+    assert parsed_extra is not None
+    assert parsed_extra.model_dump(mode="json")["metadata"]["extra_v1"] == 1
+    no_ts_line = (json.dumps({"kind": "phase_event", "seq": 0, "phase": "review", "event": "compaction",
+                              "metadata": {"reason": True}}) + "\n").encode()
+    assert read_journal(no_ts_line).problem == "malformed record"
+    empty_ts_line = (json.dumps({"kind": "phase_event", "seq": 0, "phase": "review", "event": "compaction",
+                                 "timestamp": "", "metadata": {"reason": True}}) + "\n").encode()
+    assert read_journal(empty_ts_line).problem == "malformed record"
+    legacy_line = (json.dumps({
+        "kind": "phase_event", "seq": 0, "phase": "review", "event": "compaction",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "metadata": {"aborted": 123, "willRetry": "true", "reason": True, "extra_v1": 1}}) + "\n").encode()
+    contents = read_journal(legacy_line)
+    assert isinstance(contents.records[0], LegacyPhaseEvent)
+    assert contents.problem == "journal is not sealed"
+    from tests.harness.trajectory import write_evidence  # noqa: PLC0415
+    legacy_events: list[dict[str, Any]] = [
+        {"phase": "review", "event": "legacy_ev", "timestamp": "2026-01-01T00:00:00Z", "metadata": {"k": 1}},
+        {"phase": "review", "event": "compaction", "timestamp": "2026-01-01T00:00:00Z",
+         "metadata": {"aborted": 123, "willRetry": "true", "reason": True}},
+    ]
+    legacy_doc: dict[str, Any] = {"session_id": "s", "trajectory_id": "t", "extra": {"phase_events": legacy_events}}
+    for idx, bad_ev in enumerate(legacy_events):
+        with pytest.raises(ValidationError):
+            write_evidence(tmp_path / f"strict_{idx}.jsonl", {"session_id": "s", "trajectory_id": "t",
+                                                               "extra": {"phase_events": [bad_ev]}})
+    with pytest.raises(ValueError, match="timestamp"):
+        write_evidence(tmp_path / "no_ts.jsonl", {"session_id": "s", "trajectory_id": "t", "extra": {
+            "phase_events": [{"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": 1.0}}]}})
+    _assert_empty_phase_timestamps(tmp_path)
+    write_evidence(tmp_path / "legacy.jsonl", legacy_doc, allow_legacy_phase_events=True)
+    decoded = read_journal((tmp_path / "legacy.jsonl").read_bytes())
+    assert decoded.problem is None
+    assert any(isinstance(r, LegacyPhaseEvent) and r.event == "legacy_ev" for r in decoded.records)
+    assert any(isinstance(r, LegacyPhaseEvent) and r.event == "compaction" for r in decoded.records)
+
+
+def _assert_empty_phase_timestamps(tmp_path: Path) -> None:
+    from daydream.evidence.journal import EvidenceEncodingError, encode  # noqa: PLC0415
+    from daydream.json_utils import nonneg_int  # noqa: PLC0415
+    from tests.harness.trajectory import write_evidence  # noqa: PLC0415
+
+    bare_event = PhaseBoundary(phase=DaydreamPhase.REVIEW, event="phase_start")
+    with pytest.raises(ValueError, match="timestamp"):
+        write_evidence(tmp_path / "bare_ts.jsonl", {"session_id": "s", "trajectory_id": "t",
+                                                    "extra": {"phase_events": [bare_event]}})
+    with pytest.raises(EvidenceEncodingError, match="timestamp"):
+        encode(bare_event)
+    with pytest.raises(ValueError, match="timestamp"):
+        make_recorder(tmp_path / "rec_bare").record(bare_event)
+    assert (nonneg_int(2**63 - 1), nonneg_int(2**63)) == (2**63 - 1, None)
+    assert RetryBackoffMetadata(delay_s=1.0, attempt=2**63 - 1).attempt == 2**63 - 1
+    assert CompactionMetadata(tokensBefore=2**63 - 1).tokensBefore == 2**63 - 1
+    write_evidence(tmp_path / "fork_strip.jsonl", {"session_id": "s", "trajectory_id": "t", "extra": {
+        "phase_events": [{"phase": "review", "event": "retry_backoff", "timestamp": "2026-01-01T00:00:00Z",
+                          "trajectory_id": "fork-1", "metadata": {"delay_s": 1.0}}]}})
+    decoded = read_journal((tmp_path / "fork_strip.jsonl").read_bytes())
+    assert decoded.problem is None
+    assert any(isinstance(r, RetryBackoff) for r in decoded.records)
+    assert isinstance(parse_phase_record({
+        "phase": "review", "event": "retry_backoff", "timestamp": "2026-01-01T00:00:00Z",
+        "trajectory_id": "fork-1", "metadata": {"delay_s": 1.0}}), RetryBackoff)
+    from daydream.evidence.journal import read_document_view  # noqa: PLC0415
+    for bad_payload in (
+        {"kind": "phase_event", "seq": 0, "phase": "review", "event": "compaction",
+         "timestamp": 123, "metadata": {"reason": True}},
+        {"kind": "phase_event", "seq": 0, "phase": "review", "event": "compaction",
+         "timestamp": None, "metadata": {"reason": True}},
+        {"kind": "phase_event", "seq": 0, "phase": "review", "event": 123,
+         "timestamp": "2026-01-01T00:00:00Z", "metadata": {}},
+    ):
+        assert read_journal((json.dumps(bad_payload) + "\n").encode()).problem == "malformed record"
+    write_evidence(tmp_path / "legacy_view.jsonl", {"session_id": "s", "trajectory_id": "t", "extra": {
+        "phase_events": [{"phase": "review", "event": "legacy_ev", "timestamp": "2026-01-01T00:00:00Z",
+                          "metadata": {"k": 1}}]}}, allow_legacy_phase_events=True)
+    view = cast("dict[str, Any]", read_document_view((tmp_path / "legacy_view.jsonl").read_bytes()))
+    assert [e["event"] for e in view["extra"]["phase_events"]] == ["legacy_ev"]
+    nested: dict[str, object] = {}
+    leaf = nested
+    for _ in range(1500):
+        nxt: dict[str, object] = {}
+        leaf["x"] = nxt
+        leaf = nxt
+    assert parse_phase_record({"phase": "review", "event": "retry_backoff", "timestamp": "2026-01-01T00:00:00Z",
+                               "metadata": {"delay_s": 1.0, "deep": nested}}) is None
+    assert parse_phase_record({"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": 1.5}}) is None
+    assert parse_phase_record({"phase": "review", "event": "retry_backoff", "timestamp": "",
+                               "metadata": {"delay_s": 1.5}}) is None
+    assert parse_phase_record(bare_event) is None
 
 
 async def test_review_summary_reads_root_ledger_with_folded_fork_usage(
@@ -222,8 +428,9 @@ async def test_review_summary_reads_root_ledger_with_folded_fork_usage(
             mp.setattr(clock, "now_iso", lambda: next(stamps))
             for phase in (DaydreamPhase.REVIEW, DaydreamPhase.CHALLENGE):
                 scope = fork.next_id("phase")
-                fork.emit_phase_event(phase, "phase_start", scope_id=scope)
-                fork.emit_phase_event(phase, "phase_end", scope_id=scope, status=LifecycleStatus.SUCCEEDED)
+                fork.emit_phase_event(PhaseBoundary(phase=phase, event="phase_start", scope_id=scope))
+                fork.emit_phase_event(PhaseBoundary(phase=phase, event="phase_end", scope_id=scope,
+                                                    status=LifecycleStatus.SUCCEEDED))
         child_summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=fork, delivered=0)
         root_summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=root, delivered=0)
     telemetry = child_summary.runtime_telemetry
@@ -316,17 +523,29 @@ def test_review_summary_without_recorder_nulls_evidence_values_and_sanitizes_one
     unscored = build_review_summary(_sealed_review(), models=_MODELS, recorder=None, delivered=0)
     assert unscored.runtime_telemetry.one_shot.model_dump() == {
         "attempts": None, "settled": None, "escalations": None, "by_reason": {}}
+    overflowed = build_review_summary(_sealed_review(settings={
+        "one_shot": {"by_reason": {"foreign_a": 2**63 - 1, "foreign_b": 1, "foreign_c": 5, "timeout": 1}}}),
+        models=_MODELS, recorder=None, delivered=0)
+    assert overflowed.runtime_telemetry.one_shot.by_reason == {"timeout": 1}
 
 
 async def test_runtime_telemetry_sanitizes_overflowing_evidence_numbers(tmp_path: Path) -> None:
-    """Out-of-range JSON integers in evidence sanitize to null/zero instead of crashing summary builds."""
+    """Out-of-range JSON integers drop invalid phase events and sanitize usage/ttft to null/zero."""
     huge = 10**400
+    huge_events: list[Any] = [
+        {"phase": "review", "event": "retry_backoff", "timestamp": "2026-01-01T00:00:00Z",
+         "metadata": {"delay_s": huge}},
+        {"phase": "review", "event": "system1_call", "timestamp": "2026-01-01T00:00:00Z",
+         "metadata": {"purpose": "prefetch", "outcome": "decided", "latency_s": huge}},
+    ]
+    assert all(parse_phase_record(ev) is None for ev in huge_events)
     recorder = make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW)
     async with recorder:
         recorder.usage.charge(DaydreamPhase.REVIEW.value, prompt=1, cost=huge, cost_source="reported")
-        _event(recorder, DaydreamPhase.REVIEW, "retry_backoff", {"delay_s": huge})
-        _event(recorder, DaydreamPhase.REVIEW, "system1_call",
-               {"purpose": "prefetch", "outcome": "decided", "latency_s": huge})
+        recorder.emit_phase_event(System1Call(
+            phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
+            metadata=System1CallMetadata(purpose="prefetch", outcome="decided")))
+        recorder.append_summary({"trajectory_id": "fork-huge", "phase_events": huge_events})
         recorder.append_summary({"invocation_id": "inv-huge", "phase": "review", "ttft_ns": [huge]})
         summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=recorder, delivered=0)
     telemetry = summary.runtime_telemetry
@@ -384,13 +603,18 @@ def test_runtime_telemetry_timing_open_recorder_defaults_and_unparseable(
     (({"phase": "start"}, {"phase": "end", "aborted": False, "willRetry": False}), 1),
     (({"phase": "start"}, {"phase": "end", "aborted": True}), 0),
     (({"phase": "start"}, {"phase": "end", "willRetry": True}), 0),
+    (({"phase": "start"}, {"phase": "end", "aborted": "true"}), 0),
+    (({"phase": "start"}, {"phase": "end", "willRetry": "true"}), 0),
+    (({"phase": "start"}, {"phase": "end", "aborted": "false", "willRetry": "false"}), 1),
     (({"phase": "start"}, {"phase": "end", "aborted": True},
       {"phase": "start"}, {"phase": "end", "willRetry": True},
       {"phase": "start"}, {"phase": "end"}), 1),
     (({},), 1),
+    (({"phase": "weird"}, {"phase": 123}, {"phase": "end", "aborted": "   "}, {"phase": "end", "willRetry": 9}), 0),
     (({"phase": "start"}, {"phase": "end"}, {"phase": "start"}, {"phase": "end"}), 2),
-], ids=["start-end-pair", "successful-end-false-flags", "aborted-end", "will-retry-end", "mixed-cycles",
-        "legacy-no-phase", "two-cycles"])
+], ids=["start-end-pair", "successful-end-false-flags", "aborted-end", "will-retry-end", "aborted-str-true",
+        "will-retry-str-true", "false-str-flags", "mixed-cycles", "legacy-no-phase", "malformed-excluded",
+        "two-cycles"])
 async def test_runtime_telemetry_counts_completed_compaction_cycles(
     tmp_path: Path, metadata_events: Sequence[Mapping[str, Any]], expected: int,
 ) -> None:

@@ -207,6 +207,9 @@ async def test_runner_improve_claude_strict_uses_audit_root_and_inline_sanctione
     assert len(probe.prompt.encode()) <= 12_288
     explicit, public_run = _assert_public_run(repo, trajectory, backend="claude")
     assert explicit["extra"].get("partial") is not True
+    cmd_ev = [e for e in explicit["extra"]["phase_events"] if e["event"] == "command_validation"]
+    assert cmd_ev
+    assert set(cmd_ev[0]["metadata"]) == {"counts", "reasons"}
     assert [path.name for path in (public_run / SIBLINGS_DIRNAME).iterdir()]
     assert not (public_run / SIBLINGS_DIRNAME / dropped[0]).exists()
     # Incomplete trajectory evidence is never captured as a record.

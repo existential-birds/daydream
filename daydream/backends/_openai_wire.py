@@ -22,6 +22,7 @@ from daydream.committed_review_model import (
     DiscoverySubmission,
     Identifier,
 )
+from daydream.json_utils import nonneg_int
 from daydream.output_schema import strict_model_schema
 from daydream.pricing import compute_cost_from_totals, effective_prices
 from daydream.redaction import is_sensitive_key, redact
@@ -37,7 +38,6 @@ if TYPE_CHECKING:
 REASONING_EFFORTS: frozenset[str] = frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max"})
 _REASONING_EFFORT_WIRE: dict[str, str] = {"off": "none", "max": "xhigh"}
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-_MAX_TOKEN_COUNT = 2**63 - 1
 
 
 def require_nonblank(value: object, name: str) -> None:
@@ -89,10 +89,6 @@ def validate_headers(headers: object) -> MappingProxyType[str, str]:
             raise ValueError("one-shot headers must map clean non-blank string names to single-line string values")
         copied[key] = value
     return MappingProxyType(copied)
-
-
-def nonneg_int(value: object) -> int | None:
-    return value if type(value) is int and 0 <= value <= _MAX_TOKEN_COUNT else None
 
 
 def nested_int(mapping: dict[str, object], outer: str, inner: str) -> int | None:

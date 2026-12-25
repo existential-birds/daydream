@@ -14,7 +14,9 @@ from enum import StrEnum
 from pathlib import Path  # noqa: TC003 - runtime layout helpers
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, model_validator
+
+from daydream.json_utils import MAX_NONNEG_INT
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -127,22 +129,172 @@ class ModelRecord(_Record):
     model_name: str
 
 
-class PhaseRecord(_Record):
+type NonNegInt = Annotated[int, Field(ge=0, le=MAX_NONNEG_INT)]
+type NonNegFloat = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+type WarningComponent = Literal["change_summary", "diagram", "risk", "confidence", "system1"]
+type WarningCode = Literal[
+    "stage_error", "judge_failed", "no_usable_answer", "budget_exhausted",
+    "system1_disabled", "system1_missing_api_key", "system1_context_limit",
+    "system1_timeout", "system1_http_error", "system1_transport_error",
+    "system1_malformed_response",
+]
+type System1FallbackReason = Literal[
+    "disabled", "missing_api_key", "context_limit", "timeout", "http_error",
+    "transport_error", "malformed_response",
+]
+type System1Purpose = Literal[
+    "triage", "prefetch", "cross_gate", "challenge_triage", "score", "dedup", "decision",
+]
+type ScheduleEventName = Literal[
+    "review_plan", "work_round", "work_dispatch", "fast_route_disabled",
+    "one_shot_circuit_open", "fast_tier_failover",
+]
+type HostEventName = Literal[
+    "stop", "tool_veto", "file_group_budget_exceeded", "evidence_reuse", "command_validation",
+]
+
+
+def _is_none(value: object) -> bool:
+    return value is None
+
+
+class _PhaseMeta(BaseModel):
+    model_config = ConfigDict(extra="allow", frozen=True, strict=True)
+
+
+class RetryBackoffMetadata(_PhaseMeta):
+    delay_s: NonNegFloat
+    attempt: NonNegInt | None = Field(default=None, exclude_if=_is_none)
+    failure_class: str | None = Field(default=None, exclude_if=_is_none)
+
+
+_TRUE_COMPACTION_TOKENS = frozenset({"true", "1", "yes", "on", "t"})
+_FALSE_COMPACTION_TOKENS = frozenset({"false", "0", "no", "off", "f"})
+
+
+def parse_compaction_flag(value: object) -> bool | str | None:
+    """Normalize compaction flags: canonical tokens map to bool, unknown non-empty strings stay strings,
+    and other non-None values follow Python truthiness."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in _TRUE_COMPACTION_TOKENS:
+            return True
+        if lowered in _FALSE_COMPACTION_TOKENS:
+            return False
+        return value if lowered else (True if value else None)
+    return bool(value)
+
+
+class CompactionMetadata(_PhaseMeta):
+    invocation_id: str | None = Field(default=None, exclude_if=_is_none)
+    phase: str | None = Field(default=None, exclude_if=_is_none)
+    reason: str | bool | None = Field(default=None, exclude_if=_is_none)
+    aborted: bool | str | None = Field(default=None, exclude_if=_is_none)
+    willRetry: bool | str | None = Field(default=None, exclude_if=_is_none)
+    tokensBefore: NonNegInt | None = Field(default=None, exclude_if=_is_none)
+    estimatedTokensAfter: NonNegInt | None = Field(default=None, exclude_if=_is_none)
+
+
+class System1CallMetadata(_PhaseMeta):
+    purpose: System1Purpose
+    outcome: Literal["decided", "fallback"]
+    reason: System1FallbackReason | None = Field(default=None, exclude_if=_is_none)
+    latency_s: NonNegFloat | None = Field(default=None, exclude_if=_is_none)
+
+    @model_validator(mode="after")
+    def _require_fallback_reason(self) -> System1CallMetadata:
+        if self.outcome == "fallback" and self.reason is None:
+            raise ValueError("system1_call with outcome='fallback' requires reason")
+        return self
+
+
+class DiagnosticWarningMetadata(_PhaseMeta):
+    component: WarningComponent
+    code: WarningCode
+
+
+class PhaseRecordBase(_Record):
     """A phase boundary or host event; identified scopes pair start and end by ``scope_id``."""
 
     kind: Literal["phase_event"] = "phase_event"
     phase: Annotated[DaydreamPhase, Field(strict=False)]
-    event: str
-    timestamp: str
+    timestamp: str = ""
     session_id: str | None = None
     scope_id: str | None = None
     status: Annotated[LifecycleStatus | None, Field(strict=False)] = None
     reason_code: Annotated[LifecycleReasonCode | None, Field(strict=False)] = None
-    metadata: JsonObject | None = None
 
     def view(self) -> JsonObject:
         return self.model_dump(mode="json", exclude_none=True,
                                exclude={"kind", "seq", "time_unix_nano", "trace_id", "span_id"})
+
+
+class PhaseBoundary(PhaseRecordBase):
+    event: Literal["phase_start", "phase_end"]
+    metadata: JsonObject | None = None
+
+
+class RetryBackoff(PhaseRecordBase):
+    event: Literal["retry_backoff"] = "retry_backoff"
+    metadata: RetryBackoffMetadata
+
+
+class Compaction(PhaseRecordBase):
+    event: Literal["compaction"] = "compaction"
+    metadata: CompactionMetadata
+
+
+class System1Call(PhaseRecordBase):
+    event: Literal["system1_call"] = "system1_call"
+    metadata: System1CallMetadata
+
+
+class DiagnosticWarning(PhaseRecordBase):
+    event: Literal["diagnostic_warning"] = "diagnostic_warning"
+    metadata: DiagnosticWarningMetadata
+
+
+class ScheduleEvent(PhaseRecordBase):
+    event: ScheduleEventName
+    metadata: JsonObject | None = None
+
+
+class HostEvent(PhaseRecordBase):
+    event: HostEventName
+    metadata: JsonObject | None = None
+
+
+class LegacyPhaseEvent(PhaseRecordBase):
+    """Historical ``daydream.evidence.v1`` phase event accepted on journal read without breaking its seal."""
+
+    event: str
+    metadata: JsonObject | None = None
+
+
+_PHASE_RECORD_TYPES = (
+    PhaseBoundary, RetryBackoff, Compaction, System1Call, DiagnosticWarning, ScheduleEvent, HostEvent,
+)
+type PhaseRecord = Annotated[
+    PhaseBoundary | RetryBackoff | Compaction | System1Call | DiagnosticWarning | ScheduleEvent | HostEvent,
+    Field(discriminator="event"),
+]
+PHASE_RECORD = TypeAdapter[PhaseRecord](PhaseRecord)
+
+
+def parse_phase_record(raw: object) -> PhaseRecord | None:
+    """Validate an in-run fork summary phase-event dict (ignoring ``trajectory_id``) into a typed ``PhaseRecord``."""
+    if isinstance(raw, _PHASE_RECORD_TYPES):
+        return raw if raw.timestamp else None
+    if not isinstance(raw, dict):
+        return None
+    payload = {key: value for key, value in raw.items() if key != "trajectory_id"}
+    try:
+        record = PHASE_RECORD.validate_json(json.dumps(payload))
+    except (ValidationError, TypeError, ValueError, RecursionError):
+        return None
+    return record if record.timestamp else None
 
 
 class SummaryRecord(_Record):
@@ -201,6 +353,7 @@ class SealRecord(_Record):
 type EvidenceRecord = Annotated[
     OpenRecord | StepRecord | ModelRecord | PhaseRecord | SummaryRecord | RequestContextRecord | ProfileRecord
     | SnapshotRecord | SealRecord, Field(discriminator="kind")]
+type JournalRecord = EvidenceRecord | LegacyPhaseEvent
 RECORD = TypeAdapter[EvidenceRecord](EvidenceRecord)
 
 # Layout: <root>/runs/<session_id>/evidence.jsonl plus <root>/runs/<session_id>/forks/<name>.jsonl,

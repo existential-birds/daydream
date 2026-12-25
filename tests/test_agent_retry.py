@@ -242,7 +242,7 @@ async def test_retry_backoff_recording_failure_never_interrupts_recovery(
     healthy_calls: list[str] = []
 
     def broken_record(*args: object, **_kwargs: object) -> None:
-        calls.append(str(args[1 if broken == "recorder" else 0]))
+        calls.append(str(getattr(args[0], "event", args[0])))
         raise RuntimeError("journal I/O failed")
 
     def healthy_record(*args: object, **_kwargs: object) -> None:

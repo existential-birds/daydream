@@ -29,10 +29,12 @@ from daydream.evidence.models import (
     GENERIC_MODEL_LABELS,
     RECORD,
     EvidenceRecord,
+    JournalRecord,
     JsonObject,
+    LegacyPhaseEvent,
     ModelRecord,
     OpenRecord,
-    PhaseRecord,
+    PhaseRecordBase,
     ProfileRecord,
     RequestContextRecord,
     SealRecord,
@@ -56,6 +58,8 @@ def encode(record: EvidenceRecord) -> bytes:
     """One canonical line: ``kind`` first, absent trace ids omitted, ASCII and finite.
 
     Dumping in Python mode keeps a non-finite or non-JSON value an encoding failure, never a silent null."""
+    if isinstance(record, PhaseRecordBase) and not record.timestamp:
+        raise EvidenceEncodingError("phase_event requires a non-empty timestamp")
     body = record.model_dump()
     try:
         line = json.dumps({"kind": body.pop("kind"), **{key: value for key, value in body.items()
@@ -169,7 +173,7 @@ class JournalWriter:
 class JournalContents:
     """The decoded records of one document; ``problem`` is ``None`` only for a verified seal."""
 
-    records: tuple[EvidenceRecord, ...]
+    records: tuple[JournalRecord, ...]
     problem: str | None = None
 
     @property
@@ -182,10 +186,24 @@ class JournalContents:
         return last if isinstance(last, SealRecord) else None
 
 
-def _decode(line: bytes, records: list[EvidenceRecord], digest: str) -> EvidenceRecord:
+def _require_phase_timestamp(payload: object) -> None:
+    if isinstance(payload, dict) and payload.get("kind") == "phase_event":
+        ts = payload.get("timestamp")
+        if not isinstance(ts, str) or not ts:
+            raise ValueError("malformed record")
+
+
+def _decode(line: bytes, records: list[JournalRecord], digest: str) -> JournalRecord:
     if not line.endswith(b"\n"):
         raise ValueError("journal ends with a truncated record")
-    record = RECORD.validate_python(json.loads(line))
+    payload: object = json.loads(line)
+    _require_phase_timestamp(payload)
+    try:
+        record: JournalRecord = RECORD.validate_python(payload)
+    except ValidationError:
+        if not isinstance(payload, dict) or payload.get("kind") != "phase_event":
+            raise
+        record = LegacyPhaseEvent.model_validate(payload)
     if record.seq != len(records):
         raise ValueError("journal record sequence is broken")
     if records and isinstance(records[-1], SealRecord):
@@ -201,7 +219,7 @@ def read_journal(raw: bytes) -> JournalContents:
 
     A seal verifies only as the last record whose count and digest match the bytes before it;
     a mismatched seal is kept as the last record of unsealed contents."""
-    records: list[EvidenceRecord] = []
+    records: list[JournalRecord] = []
     digest = hashlib.sha256()
     for line in raw.splitlines(keepends=True):
         try:
@@ -244,7 +262,7 @@ class _View:
         self.snapshot: SnapshotRecord | None = None
         self.finished_after_snapshot: set[str] = set()
 
-    def reduce(self, record: EvidenceRecord) -> None:
+    def reduce(self, record: JournalRecord) -> None:
         match record:
             case StepRecord(step=step):
                 self.steps[step_id(step)] = step
@@ -253,7 +271,7 @@ class _View:
                 self.steps = {key: {**step, "model_name": name} if step.get("source") == "agent"
                               and (step.get("model_name") or "") in GENERIC_MODEL_LABELS else step
                               for key, step in self.steps.items()}
-            case PhaseRecord():
+            case PhaseRecordBase():
                 self.phase_events.append(record.view())
             case SummaryRecord(summary=summary):
                 self.summaries.append(summary)
@@ -262,7 +280,7 @@ class _View:
             case _:
                 self._reduce_state(record)
 
-    def _reduce_state(self, record: EvidenceRecord) -> None:
+    def _reduce_state(self, record: JournalRecord) -> None:
         match record:
             case RequestContextRecord():
                 context = record.model_dump(include={"context_sha256", "system_prompt_sha256", "tools_sha256",

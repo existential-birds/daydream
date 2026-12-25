@@ -27,7 +27,7 @@ from daydream.agent_stream import (
 from daydream.backends import AgentRequest, Backend, ContinuationToken, HostToolOutput, JsonOutput, TextOutput
 from daydream.config import BUDGET_CLEANUP_GRACE_S
 from daydream.diagnostics import exception_text, sanitize_verbose_message
-from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.models import DaydreamPhase, HostEvent
 from daydream.evidence.recorder import get_current_recorder
 from daydream.observability.spans import agent_scope
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
@@ -226,7 +226,7 @@ def _retain_stop(phase: DaydreamPhase, stop: StopRecord) -> None:
     """Write a stop's one local-evidence record; recording never changes the run."""
     try:
         if (recorder := get_current_recorder()) is not None:
-            recorder.emit_phase_event(phase, "stop", metadata=stop.to_dict())
+            recorder.emit_phase_event(HostEvent(phase=phase, event="stop", metadata=stop.to_dict()))
     except Exception:
         _logger.exception("failed to record a stop")
 

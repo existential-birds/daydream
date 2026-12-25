@@ -25,6 +25,7 @@ from daydream.evidence.models import (
     JsonObject,
     LifecycleReasonCode,
     LifecycleStatus,
+    PhaseBoundary,
     run_directory,
     sibling_document_path,
 )
@@ -129,7 +130,8 @@ async def phase_scope(phase: DaydreamPhase, *, stage: str | None = None,
     handle = PhaseScopeHandle(scope_id="" if recorder is None else recorder.next_id("phase"))
     started = time.monotonic()
     if recorder is not None:
-        recorder.emit_phase_event(phase, "phase_start", scope_id=handle.scope_id, metadata=metadata)
+        recorder.emit_phase_event(PhaseBoundary(phase=phase, event="phase_start", scope_id=handle.scope_id,
+                                                metadata=metadata))
         _trace_event("daydream.phase.start", {"daydream.phase": phase, "daydream.phase_scope.id": handle.scope_id})
     try:
         yield handle
@@ -150,8 +152,9 @@ async def phase_scope(phase: DaydreamPhase, *, stage: str | None = None,
                 "daydream.phase": phase, "daydream.phase_scope.id": handle.scope_id,
                 "daydream.phase_scope.status": handle.status, "daydream.phase_scope.reason_code": handle.reason_code})
             try:
-                recorder.emit_phase_event(phase, "phase_end", scope_id=handle.scope_id, status=handle.status,
-                                          reason_code=handle.reason_code, metadata=metadata)
+                recorder.emit_phase_event(PhaseBoundary(phase=phase, event="phase_end", scope_id=handle.scope_id,
+                                                        status=handle.status, reason_code=handle.reason_code,
+                                                        metadata=metadata))
             except Exception as exc:  # noqa: BLE001 - recording never masks the body
                 ui.print_warning(_console, f"Trajectory phase recording failed: {type(exc).__name__}")
 

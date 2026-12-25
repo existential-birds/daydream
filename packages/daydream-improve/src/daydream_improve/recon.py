@@ -20,7 +20,7 @@ from daydream.agent import console, run_agent
 from daydream.config import DEFAULT_WALL_BUDGET_S
 from daydream.diff_parser import changed_files, iter_diff_blocks
 from daydream.evidence.lifecycle import phase_scope
-from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.models import DaydreamPhase, HostEvent
 from daydream.evidence.recorder import get_current_recorder
 from daydream.git.repo import GitRepo
 from daydream.output_schema import strict_model_schema
@@ -321,9 +321,9 @@ def _record_commands(state: ImproveState, candidates: int, errors: list[str]) ->
                                "commands": [command.model_dump() for command in state.recon.commands],
                                "command_rejections": rejections}, phase=DaydreamPhase.RECON)
     if (recorder := get_current_recorder()) is not None:
-        recorder.emit_phase_event(DaydreamPhase.RECON, "command_validation", metadata={"counts": {
+        recorder.emit_phase_event(HostEvent(phase=DaydreamPhase.RECON, event="command_validation", metadata={"counts": {
             "total_candidates": candidates, "accepted": len(state.recon.commands),
-            "rejected": candidates - len(state.recon.commands)}, "reasons": dict(sorted(reasons.items()))})
+            "rejected": candidates - len(state.recon.commands)}, "reasons": dict(sorted(reasons.items()))}))
     if not state.recon.commands:
         summary = ", ".join(f"{code}: {count}" for code, count in sorted(reasons.items())) or "none returned"
         print_warning(console, f"No repository command survived validation ({candidates} candidates; {summary}). "
