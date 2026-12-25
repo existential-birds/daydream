@@ -222,7 +222,9 @@ class PiStream:
         return [DiagnosticEvent("pi_compaction", f"Pi native {event.type}", {
             "phase": event.type.removeprefix("compaction_"), **counts, **flags})]
 
-    def _mark_ready(self) -> None:
+    def _mark_ready(self, *, only_if_endpoint: bool = False) -> None:
+        if only_if_endpoint and (self.endpoint is None or not self.endpoint.ready):
+            return
         self._ready = True
         if (lifecycle := current_lifecycle()) is not None:
             lifecycle.ready()
@@ -426,8 +428,6 @@ class PiStream:
             raise PiError("Native stream did not settle", category="STREAM_TRUNCATION", retryable=True)
 
     def _pre_call_launch_stage(self, error: Exception) -> LifecycleStage | None:
-        if self.endpoint is not None and self.endpoint.ready:
-            self._mark_ready()
         if (not isinstance(error, StreamStalledError) or self.deadline_bound
                 or self._ready or self._provider_started or self._turn_error is not None):
             return None
@@ -438,6 +438,7 @@ class PiStream:
         yield from self._totals()
         yield DiagnosticEvent("pi_process_failure", "Pi process failure context", {
             "process_returncode": status.returncode, "diagnostic_tail": list(self._tail)})
+        self._mark_ready(only_if_endpoint=True)
         fatal = self.binding.fatal_error if self.binding is not None else None
         if fatal is not None:
             yield DiagnosticEvent("pi_host_tool_fatal", redact_structured_text(str(fatal))[:1024],

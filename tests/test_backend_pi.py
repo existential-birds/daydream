@@ -458,8 +458,10 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProces
             procs.append(proc)
             return proc
         if not is_version and case in {"stall-first-line", "stall-ready", "stall-after-provider",
-                                       "stall-post-ready", "stall-endpoint-ready", "stall-deadline-bound"}:
-            if case in {"stall-post-ready", "stall-endpoint-ready"}:
+                                       "stall-after-provider-response", "stall-post-ready",
+                                       "stall-endpoint-ready", "stall-deadline-bound",
+                                       "stall-deadline-bound-ready"}:
+            if case in {"stall-post-ready", "stall-endpoint-ready", "stall-deadline-bound-ready"}:
                 packet = json.loads(Path(env["DAYDREAM_PI_PACKET"]).read_text())
                 host = packet["host"]
                 async with httpx.AsyncClient(base_url=host["url"], trust_env=False,
@@ -467,11 +469,12 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProces
                     ready = (await client.post("/ready", json={"schemas": packet["schemas"],
                                                                "native_limits": {}})).json()
                     assert ready["ready"] is True
-                lines = [] if case == "stall-endpoint-ready" else ["{}", _row("daydream_host_tools_ready")]
+                lines = (["{}", _row("daydream_host_tools_ready")] if case == "stall-post-ready" else [])
             else:
                 lines = {
                     "stall-first-line": [],
                     "stall-after-provider": ["{}", _row("daydream_provider_request", system_prompt="p")],
+                    "stall-after-provider-response": ["{}", _row("daydream_provider_response", status=200)],
                 }.get(case, ["{}"])
             proc = FakeCliProcess(lines, hang=True)
             procs.append(proc)
@@ -579,7 +582,44 @@ async def _assert_zero_and_cancelled_spawn(monkeypatch: pytest.MonkeyPatch) -> N
     assert cancel_snap is not None
     assert cancel_snap.process_started_s is not None
     assert (cancel_proc.terminate_calls, cancel_proc.reaped) == (1, True)
+    await _assert_hung_spawn_detached_and_reaped(monkeypatch)
     await _assert_fatal_beats_launch_stall(monkeypatch)
+
+
+async def _assert_hung_spawn_detached_and_reaped(monkeypatch: pytest.MonkeyPatch) -> None:
+    reaped_done = asyncio.Event()
+
+    class _WatchedProc(FakeCliProcess):
+        async def wait(self) -> int:
+            code = await super().wait()
+            reaped_done.set()
+            return code
+
+    hung_proc = _WatchedProc([], hang=True)
+    release = asyncio.Event()
+
+    async def _hung_exec(*_args: object, **_kwargs: object) -> FakeCliProcess:
+        await release.wait()
+        return hung_proc
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(_SPAWN, _hung_exec)
+        orig = asyncio.timeout
+        ctx.setattr("daydream.backends.driver.asyncio.timeout",
+                    lambda delay: orig(0.0) if delay == 62.0 else orig(delay))
+        lc = LifecycleCollector(attempt=5, started_at=clock.monotonic())
+        lc.activate("pi")
+        wrapper = CliProcess("pi", SpawnSpec(["pi"], {}), lc)
+        with pytest.raises(StreamStalledError) as err:
+            await wrapper.start(62.0)
+        assert (err.value.stage, err.value.pre_call) == ("launch_process_start", True)
+        assert await wrapper.close(0.0) is True
+        snap = lc.finalize()
+        assert snap is not None
+        assert snap.process_started_s is None
+        release.set()
+        await asyncio.wait_for(reaped_done.wait(), timeout=2.0)
+    assert (hung_proc.terminate_calls, hung_proc.reaped) == (1, True)
 
 
 async def _assert_fatal_beats_launch_stall(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -628,7 +668,7 @@ async def _assert_launch_stall(
     case: str, stall: StreamStalledError, snap: AttemptLifecycle | None,
     timeouts: list[float | None], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if case in {"stall-after-provider", "stall-post-ready", "stall-endpoint-ready"}:
+    if case in {"stall-after-provider", "stall-after-provider-response", "stall-post-ready", "stall-endpoint-ready"}:
         assert (stall.stage, stall.pre_call) == (None, False)
         assert snap is not None
         assert snap.expired is None
@@ -692,14 +732,15 @@ def _assert_launch_timestamps(snap: AttemptLifecycle | None, monkeypatch: pytest
     "case",
     ["accepted", "resent", "unsubmitted", "old-version", "refused", "fatal",
      "stall-process-start", "stall-first-line", "stall-ready",
-     "stall-after-provider", "stall-post-ready", "stall-endpoint-ready", "stall-deadline-bound"],
+     "stall-after-provider", "stall-after-provider-response", "stall-post-ready",
+     "stall-endpoint-ready", "stall-deadline-bound", "stall-deadline-bound-ready"],
 )
 async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
     monkeypatch: pytest.MonkeyPatch, case: str, tmp_path: Path,
 ) -> None:
     """Readiness precedes provider work; only a host-accepted submission is the result, also after a resend."""
     ttl = (900 if case in {"stall-post-ready", "stall-endpoint-ready"} else
-           10 if case == "stall-deadline-bound" else
+           10 if case in {"stall-deadline-bound", "stall-deadline-bound-ready"} else
            (120 if case.startswith("stall-") else 60))
     binding = HostToolBinding(deadline=clock.monotonic() + ttl, accept=lambda value: value)
     procs = _host_peer(monkeypatch, case)
@@ -709,8 +750,9 @@ async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
         "unsubmitted": UnsubmittedTurn, "old-version": PiError, "refused": PiError, "fatal": PiError,
         "stall-process-start": StreamStalledError, "stall-first-line": StreamStalledError,
         "stall-ready": StreamStalledError, "stall-after-provider": StreamStalledError,
+        "stall-after-provider-response": StreamStalledError,
         "stall-post-ready": StreamStalledError, "stall-endpoint-ready": StreamStalledError,
-        "stall-deadline-bound": BudgetExhausted,
+        "stall-deadline-bound": BudgetExhausted, "stall-deadline-bound-ready": BudgetExhausted,
     }.get(case)
     collector = LifecycleCollector(attempt=1, started_at=clock.monotonic())
     token = collector.bind()
@@ -722,10 +764,13 @@ async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
                 with pytest.raises(expected) as raised:
                     await collect(PiBackend(model="m").execute(Path("/tmp"), request), events)
             assert (binding.accepted, binding.accepted_result, "fatal-canary" in repr(events)) == (False, None, False)
-            if case == "stall-deadline-bound":
+            if case in {"stall-deadline-bound", "stall-deadline-bound-ready"}:
                 snap = collector.finalize()
                 assert snap is not None
                 assert snap.expired is None
+                assert (snap.ready_s is not None) == (case == "stall-deadline-bound-ready")
+                if case == "stall-deadline-bound-ready":
+                    assert snap.first_line_s is None
                 assert isinstance(raised.value.__cause__, StreamStalledError)
             elif case.startswith("stall-"):
                 await _assert_launch_stall(case, cast("StreamStalledError", raised.value), collector.finalize(),

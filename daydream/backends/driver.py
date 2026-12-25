@@ -47,6 +47,12 @@ _EXCERPT_LINES, _EXCERPT_CHARS = 20, 256
 # A stripped Rust backtrace frame (`N: symbol`) or its location (`at path:line`).
 _BACKTRACE_FRAME = re.compile(r"\d+: |at ")
 _PEM = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----")
+_ORPHAN_REAPS: set[asyncio.Task[None]] = set()
+
+
+async def _terminate_orphan(proc: asyncio.subprocess.Process) -> None:
+    with contextlib.suppress(Exception):
+        await terminate_process(proc)
 
 
 def _soft(value: object, handler: ValidatorFunctionWrapHandler) -> object:
@@ -259,6 +265,7 @@ class CliProcess:
         self.cli, self._spec, self.lifecycle = cli, spec, lifecycle
         self.excerpt: deque[str] = deque(maxlen=_EXCERPT_LINES)
         self.proc: asyncio.subprocess.Process | None = None
+        self._spawn: asyncio.Task[asyncio.subprocess.Process] | None = None
         self._drain: asyncio.Task[None] | None = None
         self._in_key = self._in_backtrace = False
         self._closed: asyncio.Future[bool] | None = None
@@ -278,13 +285,34 @@ class CliProcess:
         if not self._in_backtrace and not self._in_key and line:
             self.excerpt.append(redact_structured_text(line)[:_EXCERPT_CHARS])
 
-    async def _reclaim_spawn(self, spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
+    async def _reclaim_spawn(self) -> None:
         # Never cancel spawn: cancelling create_subprocess_exec mid-setup closes pipes without
-        # terminating the child and awaits transp._wait(). Let the shielded spawn settle so close() reaps it.
-        with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
-            self.proc = await spawn
+        # terminating the child and awaits transp._wait(). Reclaim inside close()'s bounded timeout.
+        spawn = self._spawn
+        if spawn is None:
+            return
+        with contextlib.suppress(Exception):
+            self.proc = await asyncio.shield(spawn)
+        self._spawn = None
         if self.proc is not None:
             self.lifecycle.process_started()
+
+    def _detach_pending_spawn(self) -> None:
+        spawn = self._spawn
+        if spawn is None:
+            return
+        self._spawn = None
+
+        def _cleanup_orphan(done: asyncio.Task[asyncio.subprocess.Process]) -> None:
+            if done.cancelled() or done.exception() is not None:
+                return
+            proc = done.result()
+            with contextlib.suppress(RuntimeError):
+                task = asyncio.get_running_loop().create_task(_terminate_orphan(proc))
+                _ORPHAN_REAPS.add(task)
+                task.add_done_callback(_ORPHAN_REAPS.discard)
+
+        spawn.add_done_callback(_cleanup_orphan)
 
     async def start(self, timeout_s: float | None = None) -> None:
         if timeout_s is not None and timeout_s <= 0:
@@ -296,15 +324,13 @@ class CliProcess:
             stderr=asyncio.subprocess.STDOUT if spec.merge_stderr else asyncio.subprocess.PIPE,
             start_new_session=True, limit=STDOUT_LIMIT_BYTES, env=spec.env,
             cwd=None if spec.cwd is None else str(spec.cwd)))
+        self._spawn = spawn
         try:
             async with asyncio.timeout(timeout_s):
                 self.proc = await asyncio.shield(spawn)
         except TimeoutError as exc:
-            await self._reclaim_spawn(spawn)
             raise StreamStalledError(self.cli, timeout_s or 0, stage="launch_process_start", pre_call=True) from exc
-        except asyncio.CancelledError:
-            await self._reclaim_spawn(spawn)
-            raise
+        self._spawn = None
         self.lifecycle.process_started()
         if spec.stdin is not None and self.proc.stdin is not None:
             self.proc.stdin.write(spec.stdin)
@@ -369,12 +395,14 @@ class CliProcess:
         with anyio.CancelScope(shield=True):
             try:
                 async with asyncio.timeout(cleanup_timeout_s):
+                    await self._reclaim_spawn()
                     if self.proc is not None:
                         await terminate_process(self.proc, cleanup_timeout_s=cleanup_timeout_s)
                     if self._drain is not None:
                         await asyncio.gather(self._drain, return_exceptions=True)
             except TimeoutError:
                 expired = True  # recorded by the driver after the codec names any earlier expiry
+                self._detach_pending_spawn()
             if self.returncode is not None:
                 self.lifecycle.exited(self.returncode)
         self._closed.set_result(expired)

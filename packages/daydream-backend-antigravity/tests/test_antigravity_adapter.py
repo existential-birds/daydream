@@ -436,12 +436,19 @@ async def _assert_agy_process_start_stall(
         await release.wait()
         return late_proc
 
+    seen: list[float | None] = []
     with monkeypatch.context() as ctx:
         ctx.setattr(CliProcess, "_readline", orig_readline)
         ctx.setattr("daydream.backends.driver.asyncio.create_subprocess_exec", _late_agy)
         orig_timeout = asyncio.timeout
-        ctx.setattr("daydream.backends.driver.asyncio.timeout",
-                    lambda delay: orig_timeout(0.0) if delay == 2700.0 else orig_timeout(delay))
+
+        def _timeout(delay: float | None) -> asyncio.Timeout:
+            if delay is not None and delay > 60.0:
+                seen.append(delay)
+                return orig_timeout(0.0)
+            return orig_timeout(delay)
+
+        ctx.setattr("daydream.backends.driver.asyncio.timeout", _timeout)
         lc = LifecycleCollector(attempt=1, started_at=clock.monotonic())
         token = lc.bind()
         try:
@@ -449,6 +456,7 @@ async def _assert_agy_process_start_stall(
                 await _events(_backend(), tmp_path, "Review", read_only=True)
         finally:
             LifecycleCollector.reset(token)
+    assert seen
     snap = lc.finalize()
     assert snap is not None
     assert (raised.value.stage, raised.value.pre_call, snap.expired) == (

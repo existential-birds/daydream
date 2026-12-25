@@ -287,8 +287,6 @@ async def test_bound_invocation_stops_report_what_happened(
         [event async for event in _codex().execute(tmp_path, request)]
     assert (getattr(stopped.value, "code", None), bound.fatal_error) == (code, stopped.value if code else None)
     assert (bound.closed, bound.cleanup_complete, bound.possibly_accepted) == (code is not None, True, False)
-    if code == "native_readiness":
-        await _assert_codex_launch_stalls(tmp_path, monkeypatch)
 
 
 async def _assert_codex_fatal_beats_stall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -328,11 +326,18 @@ async def _assert_codex_process_start_stall(tmp_path: Path, monkeypatch: pytest.
         await release.wait()
         return late_proc
 
+    seen: list[float | None] = []
     with monkeypatch.context() as ctx:
         ctx.setattr("daydream.backends.driver.asyncio.create_subprocess_exec", _late_exec)
         orig_timeout = asyncio.timeout
-        ctx.setattr("daydream.backends.driver.asyncio.timeout",
-                    lambda delay: orig_timeout(0.0) if delay == 600.0 else orig_timeout(delay))
+
+        def _timeout(delay: float | None) -> asyncio.Timeout:
+            if delay is not None and delay > 60.0:
+                seen.append(delay)
+                return orig_timeout(0.0)
+            return orig_timeout(delay)
+
+        ctx.setattr("daydream.backends.driver.asyncio.timeout", _timeout)
         lc = LifecycleCollector(attempt=1, started_at=clock.monotonic())
         token = lc.bind()
         try:
@@ -340,6 +345,7 @@ async def _assert_codex_process_start_stall(tmp_path: Path, monkeypatch: pytest.
                 [event async for event in _codex().execute(tmp_path, make_request("stall"))]
         finally:
             LifecycleCollector.reset(token)
+    assert seen
     snap = lc.finalize()
     assert snap is not None
     assert (raised.value.stage, raised.value.pre_call, snap.expired) == (
@@ -348,7 +354,8 @@ async def _assert_codex_process_start_stall(tmp_path: Path, monkeypatch: pytest.
     assert late_proc.reaped
 
 
-async def _assert_codex_launch_stalls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_codex_launch_stalls_fatal_and_process_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    FakeClock(monotonic_value=100.0).install(monkeypatch)
     started = json.dumps({"type": "thread.started", "thread_id": "t"})
     turn_started = json.dumps({"type": "turn.started"})
     orig_start = McpHostEndpoint.start
