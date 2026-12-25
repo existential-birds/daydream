@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
+from daydream.json_utils import MAX_NONNEG_INT
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
@@ -127,7 +129,7 @@ class ModelRecord(_Record):
     model_name: str
 
 
-type NonNegInt = Annotated[int, Field(ge=0)]
+type NonNegInt = Annotated[int, Field(ge=0, le=MAX_NONNEG_INT)]
 type NonNegFloat = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 type WarningComponent = Literal["change_summary", "diagram", "risk", "confidence", "system1"]
 type WarningCode = Literal[

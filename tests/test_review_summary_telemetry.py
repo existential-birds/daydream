@@ -278,7 +278,9 @@ def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(
     for bad_event in (
         {"phase": "review", "event": "retry_backoff", "metadata": {}},
         {"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": "not-a-number"}},
+        {"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": 1.0, "attempt": 2**63}},
         {"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": 10**400}},
+        {"phase": "review", "event": "compaction", "metadata": {"tokensBefore": 2**63}},
         {"phase": "review", "event": "system1_call", "metadata": {"outcome": "decided"}},
         {"phase": "review", "event": "system1_call", "metadata": {"purpose": "prefetch"}},
         {"phase": "review", "event": "system1_call", "metadata": {"purpose": "bogus", "outcome": "decided"}},
@@ -350,6 +352,8 @@ def _assert_empty_phase_timestamps(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="timestamp"):
         make_recorder(tmp_path / "rec_bare").record(bare_event)
     assert (nonneg_int(2**63 - 1), nonneg_int(2**63)) == (2**63 - 1, None)
+    assert RetryBackoffMetadata(delay_s=1.0, attempt=2**63 - 1).attempt == 2**63 - 1
+    assert CompactionMetadata(tokensBefore=2**63 - 1).tokensBefore == 2**63 - 1
     write_evidence(tmp_path / "fork_strip.jsonl", {"session_id": "s", "trajectory_id": "t", "extra": {
         "phase_events": [{"phase": "review", "event": "retry_backoff", "timestamp": "2026-01-01T00:00:00Z",
                           "trajectory_id": "fork-1", "metadata": {"delay_s": 1.0}}]}})
