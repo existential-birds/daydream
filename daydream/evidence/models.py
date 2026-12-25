@@ -14,7 +14,7 @@ from enum import StrEnum
 from pathlib import Path  # noqa: TC003 - runtime layout helpers
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, model_validator
 
 from daydream.json_utils import MAX_NONNEG_INT
 
@@ -202,6 +202,12 @@ class System1CallMetadata(_PhaseMeta):
     reason: System1FallbackReason | None = Field(default=None, exclude_if=_is_none)
     latency_s: NonNegFloat | None = Field(default=None, exclude_if=_is_none)
 
+    @model_validator(mode="after")
+    def _require_fallback_reason(self) -> System1CallMetadata:
+        if self.outcome == "fallback" and self.reason is None:
+            raise ValueError("system1_call with outcome='fallback' requires reason")
+        return self
+
 
 class DiagnosticWarningMetadata(_PhaseMeta):
     component: WarningComponent
@@ -285,7 +291,7 @@ def parse_phase_record(raw: object) -> PhaseRecord | None:
     payload = {key: value for key, value in raw.items() if key != "trajectory_id"}
     try:
         return PHASE_RECORD.validate_json(json.dumps(payload))
-    except (ValidationError, TypeError, ValueError):
+    except (ValidationError, TypeError, ValueError, RecursionError):
         return None
 
 

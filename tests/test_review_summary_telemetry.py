@@ -289,6 +289,8 @@ def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(
          "metadata": {"purpose": "prefetch", "outcome": "decided", "latency_s": 10**400}},
         {"phase": "review", "event": "system1_call",
          "metadata": {"purpose": "prefetch", "outcome": "fallback", "reason": "bogus"}},
+        {"phase": "review", "event": "system1_call",
+         "metadata": {"purpose": "prefetch", "outcome": "fallback"}},
         {"phase": "challenge", "event": "diagnostic_warning",
          "metadata": {"component": "sk-secret-canary", "code": "stage_error"}},
         {"phase": "challenge", "event": "diagnostic_warning",
@@ -375,6 +377,14 @@ def _assert_empty_phase_timestamps(tmp_path: Path) -> None:
                           "metadata": {"k": 1}}]}}, allow_legacy_phase_events=True)
     view = cast("dict[str, Any]", read_document_view((tmp_path / "legacy_view.jsonl").read_bytes()))
     assert [e["event"] for e in view["extra"]["phase_events"]] == ["legacy_ev"]
+    nested: dict[str, object] = {}
+    leaf = nested
+    for _ in range(1500):
+        nxt: dict[str, object] = {}
+        leaf["x"] = nxt
+        leaf = nxt
+    assert parse_phase_record({"phase": "review", "event": "retry_backoff",
+                               "metadata": {"delay_s": 1.0, "deep": nested}}) is None
 
 
 async def test_review_summary_reads_root_ledger_with_folded_fork_usage(
