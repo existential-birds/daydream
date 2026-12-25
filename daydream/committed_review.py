@@ -330,12 +330,15 @@ class _Run:
         try:
             async with open_recorder(run_session, artifacts, DaydreamRunFlow.COMMITTED_REVIEW,
                                      immutable_input=None if imm is None else imm.to_dict()) as recorder:
+                fanout_ceiling = min(
+                    (inp.fanout_override for inp in self.inputs.values() if inp.fanout_override is not None),
+                    default=None)
                 program = await review_planning.plan_review(profile, work, self.backends, settings, ReviewPlan(
                     run_id=run_id, subject=self._subject(original, captured), change=change, started=self.started,
                     historical_context=historical, immutable_input=imm, requested=request.requested(),
                     allowed_tools=None if hosted is None else HOSTED_PI_TOOLS, guidance=self.guidance,
                     system1_env=None if hosted is None else hosted.environment, acceleration=self.acceleration,
-                    fanout_ceiling=self.inputs["discovery"].fanout_override))
+                    fanout_ceiling=fanout_ceiling))
                 staged = _Staged(program, session, _Outputs.register(session, hosted, immutable=imm is not None),
                                  capture, run_session, recorder, captured)
                 await review_planning.execute_committed_review(program, recorder)

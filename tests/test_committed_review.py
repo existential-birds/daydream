@@ -1571,9 +1571,17 @@ async def test_hosted_phase_overrides_dispatch_and_summarize_each_stage(
 
     monkeypatch.setattr(PiBackend, "validate_hosted_policy", record_ready)
     monkeypatch.setattr(committed_review, "create_backend", record_create)
+    seen_ceilings, real_plan = list[int | None](), review_planning.plan_review
+
+    async def record_plan(*args: object) -> object:
+        seen_ceilings.append(cast("SimpleNamespace", args[4]).fanout_ceiling)
+        return await real_plan(*cast("tuple[Any, Any, Any, Any, Any]", args))
+
+    monkeypatch.setattr(review_planning, "plan_review", record_plan)
     result = await run_committed_review(CommittedReviewRequest(
         source, git(source, "rev-parse", "main"), hosted_policy=policy, change_summary=True, diagram=True))
     value = sealed_of(result)
+    assert seen_ceilings == [2]
     dispatched = {(call["kind"], providers[call["backend"]], call["backend"].model, call["backend"].reasoning_effort)
                   for call in reviewer.calls}
     assert dispatched == {
@@ -1598,6 +1606,45 @@ async def test_hosted_phase_overrides_dispatch_and_summarize_each_stage(
             summary["phases"]["review"]["reasoning_effort"], summary["phases"]["arbiter"]["provider"],
             summary["phases"]["arbiter"]["model"], summary["phases"]["arbiter"]["reasoning_effort"]) == (
         expected_phases, "nous", "disc-m", "high", "openrouter", "chal-m", "medium")
+    await _assert_deep_fanout_ceiling_propagation(tmp_path, monkeypatch)
+
+
+async def _assert_deep_fanout_ceiling_propagation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from daydream.deep import review_terminal  # noqa: PLC0415
+    from daydream.run_session import BackendInputs  # noqa: PLC0415
+
+    seen, bound_fast = list[int | None](), [False]
+    monkeypatch.setattr(review_terminal, "_author_description", lambda _ctx: None)
+    monkeypatch.setattr(review_planning, "review_settings", lambda _p: {})
+
+    async def fake_bind(*_a: object, **_kw: object) -> tuple[dict[str, object], dict[str, object]]:
+        return ({"discovery": object(), "discovery_fast": object()} if bound_fast[0] else {"discovery": object()}), {}
+
+    async def fake_plan(_p: object, _w: object, _b: object, _s: object, plan: object) -> object:
+        seen.append(cast("SimpleNamespace", plan).fanout_ceiling)
+        return object()
+
+    monkeypatch.setattr(review_planning, "bind_standard_backends", fake_bind)
+    monkeypatch.setattr(review_planning, "plan_review", fake_plan)
+    monkeypatch.setenv("DAYDREAM_FANOUT_CONCURRENCY", "2")
+    for inputs, fast in (
+        (None, False),
+        (BackendInputs(BackendExecutionInput.from_environment(
+            {"DAYDREAM_FANOUT_CONCURRENCY": "3"}, backend="pi")), False),
+        (BackendInputs(BackendExecutionInput.from_environment({}, backend="pi")), True),
+    ):
+        bound_fast[0] = fast
+        session = SimpleNamespace(
+            profile=object(), models=SimpleNamespace(backend=lambda _phase: "pi"),
+            work=SimpleNamespace(source=tmp_path, repo=tmp_path, reviewed_worktree=None),
+            backends=SimpleNamespace(inputs=inputs, fresh=lambda: None),
+            audit_workspace=None, change_summary=False, risk=False)
+        ctx = SimpleNamespace(
+            session=session, input=SimpleNamespace(diff_path=tmp_path / "d.patch", changed_files=[], graph=None),
+            review=SimpleNamespace(program=None))
+        await review_terminal.plan_committed_review(cast("Any", ctx), run_id="r", subject=cast("Any", object()),
+                                                    started=0.0)
+    assert seen == [2, 3, 2]
 
 
 def _oneshot_http_response(payload: dict[str, Any]) -> httpx.Response:
