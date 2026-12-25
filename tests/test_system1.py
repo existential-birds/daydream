@@ -38,6 +38,7 @@ from daydream.repository_paths import path_is_hard_denied
 from daydream.review_admission import Attempt
 from daydream.run_spec import FrozenAuthorDescription, ModelChoice, ModelPolicy, ReviewOptions, RunSpec
 from daydream.tree_sitter_index import (
+    LANGUAGE_BY_SUFFIX,
     build_import_graph_with_status,
     call_sites,
     direct_import_paths_for_source,
@@ -920,6 +921,13 @@ def _assert_modern_syntax_parsing() -> None:
     js_idx = file_index("javascript", js_invalid)
     assert js_idx is not None
     assert js_idx.has_error is True
+    assert LANGUAGE_BY_SUFFIX[".jsx"] == "jsx"
+    jsx_ok = file_index("jsx", b"export const App = () => <div/>;\n")
+    jsx_bad = file_index("jsx", js_invalid)
+    assert jsx_ok is not None
+    assert jsx_ok.has_error is False
+    assert jsx_bad is not None
+    assert jsx_bad.has_error is True
     assert direct_import_paths_for_source("q.js", js_invalid) is None
     assert direct_import_paths_for_source("q.ts", ts_src) == ["dep.ts", "dep.tsx", "dep.d.ts", "dep.js", "dep.jsx"]
     empty_py = file_index("python", b"")

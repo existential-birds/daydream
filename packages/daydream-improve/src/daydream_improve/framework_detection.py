@@ -298,11 +298,10 @@ class FrameworkInspection:
 
     def _source_evidence(self, path: Path, text: str) -> str:
         suffix = path.suffix.lower()
-        lang = ("typescript" if suffix in {".ts", ".mts", ".cts"}
-                else "javascript" if suffix in {".js", ".mjs", ".cjs"}
-                else "tsx")
+        lang = {".ts": "typescript", ".mts": "typescript", ".cts": "typescript",
+                ".mjs": "javascript", ".cjs": "javascript", ".tsx": "tsx"}.get(suffix, "jsx")
         idx = file_index(lang, text.encode("utf-8"))
-        if idx is None or (idx.tree.root_node.has_error if suffix == ".jsx" else idx.has_error):
+        if idx is None or idx.has_error:
             return "generic"
         evidence: set[str] = set()
         jsx = False

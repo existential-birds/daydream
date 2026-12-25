@@ -56,6 +56,7 @@ _TYPESCRIPT = LanguageSpec(
         "(variable_declarator name: (identifier) value: [(arrow_function) (function_expression)]) @def"
     ),
 )
+_TSX = replace(_TYPESCRIPT, grammar=_grammar("tree_sitter_typescript", "language_tsx"))
 LANGUAGE_SPECS: Mapping[str, LanguageSpec] = {
     "python": LanguageSpec(
         grammar=_grammar("tree_sitter_python", "language"),
@@ -68,8 +69,9 @@ LANGUAGE_SPECS: Mapping[str, LanguageSpec] = {
         definition_query="(function_definition) @def (class_definition) @def",
     ),
     "typescript": _TYPESCRIPT,
-    "tsx": replace(_TYPESCRIPT, grammar=_grammar("tree_sitter_typescript", "language_tsx")),
+    "tsx": _TSX,
     "javascript": _TYPESCRIPT,
+    "jsx": _TSX,
     "go": LanguageSpec(
         grammar=_grammar("tree_sitter_go", "language"),
         import_query="(import_spec path: (interpreted_string_literal) @import)",
@@ -96,7 +98,7 @@ _IMPORT_SCOPE_BARRIERS = frozenset({"arrow_function", "function_expression", "fu
 # Exact, case-sensitive file suffix -> language id.
 LANGUAGE_BY_SUFFIX: Mapping[str, str] = {
     ".py": "python", ".ts": "typescript", ".tsx": "tsx", ".mts": "typescript", ".cts": "typescript",
-    ".js": "javascript", ".jsx": "tsx", ".mjs": "javascript", ".cjs": "javascript",
+    ".js": "javascript", ".jsx": "jsx", ".mjs": "javascript", ".cjs": "javascript",
     ".go": "go", ".rs": "rust",
 }
 IMPORT_PARSE_WALL_BUDGET_S = 5.0
@@ -360,7 +362,7 @@ class FileAstIndex:
 
     @cached_property
     def has_error(self) -> bool:
-        """Whether this file has a real syntax error, accounting for known grammar gaps."""
+        """Whether tree-sitter reported a syntax error that is not a known grammar gap."""
         if not self.tree.root_node.has_error:
             return False
         if self.language_id == "python" or (not self.language_id and self.spec is LANGUAGE_SPECS["python"]):

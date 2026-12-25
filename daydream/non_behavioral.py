@@ -95,7 +95,7 @@ def _is_language_behavioral_comment(language_id: str, node: Node, text: str) -> 
                 or bool(_GO_DIRECTIVE_RE.search(text))
                 or any(marker in text for marker in _GO_MARKERS)
             )
-        case "typescript" | "tsx" | "javascript":
+        case "typescript" | "tsx" | "javascript" | "jsx":
             return (
                 (text.startswith("/*") and (
                     (text.startswith("/**") and text != "/**/")
