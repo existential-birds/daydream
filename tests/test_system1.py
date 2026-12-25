@@ -949,6 +949,9 @@ def _assert_modern_syntax_parsing() -> None:
         b"const q = a?.b.tag<{ id: string }>`select 1`;\n",
         b"const q = a?.b!.tag<{ id: string }>`select 1`;\n",
         b"const q = (a?.b).tag<{ id: string }>`select 1`;\n",
+        b"const q = (a?.b as T).tag<{ id: string }>`select 1`;\n",
+        b"const q = (a?.b satisfies T).tag<{ id: string }>`select 1`;\n",
+        b"const q = (<T>a?.b).tag<{ id: string }>`select 1`;\n",
     ):
         bad_idx = file_index("typescript", bad_ts)
         assert bad_idx is not None

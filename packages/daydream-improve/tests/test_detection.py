@@ -186,13 +186,13 @@ def _assert_ts_module_suffix_detection(tmp_path: Path) -> None:
         ("react_jsx.js", jsx_body), ("bad_ts_in_js.js", js_body), ("bad_ts_in_jsx.jsx", js_body),
     ):
         (tmp_path / name).write_text(body)
-    result = detect_stacks(
-        ["react_tpl.mts", "react_tpl.cts", "react_jsx.js", "bad_ts_in_js.js", "bad_ts_in_jsx.jsx"],
-        target_dir=tmp_path)
-    assert {stack.stack_name: stack.files for stack in result} == {
-        "react": ["react_jsx.js", "react_tpl.cts", "react_tpl.mts"],
-        "generic": ["bad_ts_in_js.js", "bad_ts_in_jsx.jsx"],
-    }
+    # Check each suffix independently so ambiguous-file fallback cannot inherit "react" from another file.
+    for filename, expected_stack in (
+        ("react_tpl.mts", "react"), ("react_tpl.cts", "react"), ("react_jsx.js", "react"),
+        ("bad_ts_in_js.js", "generic"), ("bad_ts_in_jsx.jsx", "generic"),
+    ):
+        result = detect_stacks([filename], target_dir=tmp_path)
+        assert {stack.stack_name: stack.files for stack in result} == {expected_stack: [filename]}
 
 
 def test_workspace_inventory_keeps_each_unowned_child_generic(tmp_path: Path) -> None:
