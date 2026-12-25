@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import secrets
 import time
 from dataclasses import replace
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING
 import anyio
 
 from daydream import review_capacity as cap, review_oneshot as oneshot, review_streaming as streaming
+from daydream.backends import fanout_concurrency_from_env
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review_model import section
 from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE
@@ -49,7 +51,9 @@ class Schedule(AttemptDispatch):
         settings["assignment_policy"] = {
             "name": "broad", "decomposed": self._budgets.decompose, "planned_assignments": self.planned_assignments,
             "cross_assignment": "required" if self._budgets.decompose else "not_applicable"}
-        self._gate, self._discovery_entered = cap.PriorityLimiter(FANOUT_CEILING), anyio.Event()
+        env = os.environ if plan.system1_env is None else plan.system1_env
+        ceiling = min(FANOUT_CEILING, fanout_concurrency_from_env(env, FANOUT_CEILING))
+        self._gate, self._discovery_entered = cap.PriorityLimiter(ceiling), anyio.Event()
         self._unsupplied: set[str] = set()
         self._cross_pairs: tuple[CoupledBatchPair, ...] = ()
         self._one_shot = oneshot.OneShotPool(self.plan.prepared.one_shot, self.review, self.plan.system1_env)

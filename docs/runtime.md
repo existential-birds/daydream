@@ -576,7 +576,7 @@ production batch starts at `t=0`. Otherwise one discovery attempt holds every ta
 only host-decided targets plans no attempt. No setting selects another rule; a profile
 that still sets `[pipeline] assignment_policy` is refused before any review work. Split
 attempts, streaming micro-challenges, and optional background enrichments share one review-wide `PriorityLimiter` bounded by
-the review-wide ceiling (ten, `FANOUT_CEILING`) and independent per-backend
+the review-wide ceiling (`min(10, DAYDREAM_FANOUT_CONCURRENCY)` when set, otherwise ten, `FANOUT_CEILING`) and independent per-backend
 `effective_fanout_concurrency(10, backend)` caps so priority work always precedes background work without one low-cap
 backend throttling another higher-cap backend
 (by default ten at a time on Pi, eight on Claude and Codex and two on Antigravity;
