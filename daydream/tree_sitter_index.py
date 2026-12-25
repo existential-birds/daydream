@@ -89,6 +89,9 @@ LANGUAGE_SPECS: Mapping[str, LanguageSpec] = {
 _IMPORT_STATEMENT_NODES = frozenset({"import_statement", "import_from_statement", "import_declaration",
                                      "use_declaration", "lexical_declaration", "variable_declaration",
                                      "expression_statement"})
+_IMPORT_SCOPE_BARRIERS = frozenset({"arrow_function", "function_expression", "function_declaration",
+                                    "generator_function_declaration", "method_definition", "class_body",
+                                    "statement_block"})
 # Exact, case-sensitive file suffix -> language id.
 LANGUAGE_BY_SUFFIX: Mapping[str, str] = {
     ".py": "python", ".ts": "typescript", ".tsx": "tsx", ".mts": "typescript", ".cts": "typescript",
@@ -310,15 +313,12 @@ class FileAstIndex:
     @cached_property
     def import_ranges(self) -> list[tuple[int, int]]:
         """Sorted 1-based inclusive ranges of top-level statements holding imports."""
-        ranges: set[tuple[int, int]] = set()
-        for node in self._captures(self.spec.import_query, "import"):
-            statement: Node | None = node
-            while statement is not None and statement.type not in _IMPORT_STATEMENT_NODES:
-                statement = statement.parent
-            # The file's import block: imports nested in a body are that body's code.
-            if statement is not None and statement.parent is not None and statement.parent.parent is None:
-                ranges.add((statement.start_point[0] + 1, statement.end_point[0] + 1))
-        return sorted(ranges)
+        # The file's import block: imports nested in a body are that body's code.
+        return sorted({
+            (stmt.start_point[0] + 1, stmt.end_point[0] + 1)
+            for node in self._captures(self.spec.import_query, "import")
+            if (stmt := _top_level_import_statement(node)) is not None
+        })
 
     @cached_property
     def definitions(self) -> list[Definition]:
@@ -361,6 +361,15 @@ class FileAstIndex:
         return defs
 
 
+def _top_level_import_statement(node: Node) -> Node | None:
+    stmt: Node | None = node.parent if node.parent is not None and node.parent.type == "export_statement" else node
+    while stmt is not None and stmt.type not in _IMPORT_STATEMENT_NODES and stmt.type != "export_statement":
+        if stmt.type in _IMPORT_SCOPE_BARRIERS:
+            return None
+        stmt = stmt.parent
+    return stmt if stmt is not None and stmt.parent is not None and stmt.parent.parent is None else None
+
+
 def _text(node: Node) -> str:
     return (node.text or b"").decode("utf-8", errors="replace")
 
@@ -382,50 +391,56 @@ def index_for_path(path: str, source: bytes) -> FileAstIndex | None:
     return file_index(LANGUAGE_BY_SUFFIX.get(Path(path).suffix), source)
 
 
-def _source_import_paths(file: str, source: bytes, *, require_clean: bool) -> list[str] | None:
+def _source_import_groups(file: str, source: bytes) -> list[list[str]] | None:
     suffix = PurePosixPath(file).suffix.lower()
     if suffix == ".py":
-        return python_import_paths(file, source)
+        py_paths = python_import_paths(file, source)
+        return None if py_paths is None else [[path] for path in py_paths]
     if suffix not in CANDIDATE_TAILS:
         return None
     index = file_index(LANGUAGE_BY_SUFFIX[suffix], source)
-    if index is None or (require_clean and index.tree.root_node.has_error):
+    if index is None or index.tree.root_node.has_error:
         return None
-    return list(dict.fromkeys(candidate for imp in index.imports for candidate in resolve_import(imp, file)))
+    return [resolve_import(imp, file) for imp in index.imports]
 
 
-def _file_import_paths(repo_root: Path, file: str) -> list[str] | None:
+def _file_import_groups(repo_root: Path, file: str) -> list[list[str]] | None:
     suffix = PurePosixPath(file).suffix.lower()
     try:
         source = (repo_root / file).read_bytes() if suffix in CANDIDATE_TAILS else None
     except OSError:
         return None
-    return None if source is None else _source_import_paths(file, source, require_clean=False)
+    return None if source is None else _source_import_groups(file, source)
+
+
+def _flatten_groups(groups: list[list[str]] | None) -> list[str] | None:
+    return None if groups is None else list(dict.fromkeys(c for group in groups for c in group))
 
 
 def direct_import_paths_for_source(file: str, source: bytes) -> list[str] | None:
     """Candidate repository paths for every direct import of frozen *source*, or None if unsupported/unparsable."""
-    return _source_import_paths(file, source, require_clean=True)
+    return _flatten_groups(_source_import_groups(file, source))
 
 
 def direct_import_paths(repo: Path, changed_file: str) -> list[str]:
     """Candidate repository paths for every direct import of a confined *changed_file*."""
-    found = _file_import_paths(repo, changed_file) if git_observed_path_is_confined(repo, changed_file) else None
-    return found or []
+    groups = _file_import_groups(repo, changed_file) if git_observed_path_is_confined(repo, changed_file) else None
+    return _flatten_groups(groups) or []
 
 
 def build_import_graph_with_status(changed_files: list[str], repo_root: Path) -> tuple[dict[str, set[str]], bool]:
     """Return ``(graph, complete)``: the first changed candidate of each import, within a five-second wall budget.
 
     ``complete`` is ``True`` only when every file had a supported grammar, an available parser and query,
-    readable bytes, and finished within the wall budget.
+    readable bytes, no syntax errors, and finished within the wall budget.
     """
     changed, graph, complete = set(changed_files), dict[str, set[str]](), True
     deadline = time.monotonic() + IMPORT_PARSE_WALL_BUDGET_S
     for index, file in enumerate(changed_files):
-        found = None if time.monotonic() > deadline else _file_import_paths(repo_root, file)
-        graph[file] = {c for c in found or () if c in changed}
-        complete = complete and found is not None
+        groups = None if time.monotonic() > deadline else _file_import_groups(repo_root, file)
+        hits = (next((c for c in group if c in changed), None) for group in groups or ())
+        graph[file] = {hit for hit in hits if hit is not None}
+        complete = complete and groups is not None
         if time.monotonic() > deadline:
             return graph, complete and index + 1 == len(changed_files)
     return graph, complete

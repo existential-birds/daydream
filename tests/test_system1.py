@@ -962,6 +962,20 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
     assert py_idx.imports == ("os.path",)
     assert ts_idx is not None
     assert set(ts_idx.imports) == {"./w", "./a", "./dyn", "./req"}
+    assert ts_idx.import_ranges == [(1, 1), (2, 2), (3, 3), (4, 4)]
+    lazy_idx = file_index("javascript", b'track("./x.js");\nconst load = () => import("./lazy.js");\n')
+    assert lazy_idx is not None
+    assert lazy_idx.imports == ("./lazy.js",)
+    assert lazy_idx.import_ranges == []
+    assert direct_import_paths_for_source("bom.py", b"\xef\xbb\xbfimport dep\n") == ["dep.py", "dep/__init__.py"]
+    assert direct_import_paths_for_source(
+        "pep263.py", b"# -*- coding: latin-1 -*-\n# caf\xe9\nimport dep\n",
+    ) == ["dep.py", "dep/__init__.py"]
+    _write(tmp_path, {"imp.ts": 'import "./dep.js";\n', "dep.ts": "export const a = 1;\n", "dep.js": "export {};\n",
+                      "bad.mjs": "export const x = (\n"})
+    assert build_import_graph_with_status(["imp.ts", "dep.ts", "dep.js"], tmp_path) == (
+        {"imp.ts": {"dep.ts"}, "dep.ts": set(), "dep.js": set()}, True)
+    assert build_import_graph_with_status(["bad.mjs"], tmp_path) == ({"bad.mjs": set()}, False)
 
 
 async def test_cross_assignment_noop_fails_closed_and_edges_rank_first() -> None:

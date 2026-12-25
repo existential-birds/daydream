@@ -71,9 +71,9 @@ def _import_from_candidates(node: ast.ImportFrom, base: tuple[str, ...]) -> list
 
 
 def python_import_paths(file: str, source: bytes) -> list[str] | None:
-    """Candidate repository paths for every import in Python *source*, or ``None`` on decode/syntax error."""
+    """Candidate repository paths for every import in Python *source*, or ``None`` on syntax/encoding error."""
     try:
-        tree = ast.parse(source.decode("utf-8"))
+        tree = ast.parse(source)
     except (SyntaxError, UnicodeDecodeError, ValueError):
         return None
     base = tuple(part for part in PurePosixPath(file).parent.parts if part != ".")
