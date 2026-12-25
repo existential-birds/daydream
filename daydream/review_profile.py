@@ -138,10 +138,7 @@ _DEFAULT_STRATEGIES: dict[str, tuple[str, str]] = {
         "source shows it. Reject claims that only cite intentionally deleted behavior or harness "
         "tests as regressions when no live caller or active contract breaks. Weigh edge cases "
         "confined to local developer tooling or test-harness scripts below equivalent product-code "
-        "issues. Keep genuinely independent defects separate (the same defect at two places is two "
-        "claims, not duplicates), but mark redundant symptom claims from one mechanism as duplicate "
-        "only when an already-confirmed consolidated design-level claim covers that exact trigger "
-        "and consequence.",
+        "issues. The same defect at two places is two claims, not duplicates.",
         "authored: #1845 committed review challenge",
     ),
     "verification": (

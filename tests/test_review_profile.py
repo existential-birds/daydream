@@ -49,7 +49,7 @@ def test_precedence_and_repo_confinement(tmp_path: Path, monkeypatch: pytest.Mon
     for needle in ("Deliberate removals:", "local developer tooling", "group them into one design-level claim",
                    "On re-review"):
         assert needle in discovery
-    for needle in ("intentionally deleted behavior", "local developer tooling", "consolidated design-level claim"):
+    for needle in ("intentionally deleted behavior", "local developer tooling"):
         assert needle in challenge
     # An escaping repository value would expose host profile text to the model.
     for escaping in ("../evil.toml", "/etc/host-marker.toml"):
