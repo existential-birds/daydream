@@ -426,14 +426,14 @@ class PiStream:
             raise PiError("Native stream did not settle", category="STREAM_TRUNCATION", retryable=True)
 
     def _pre_call_launch_stage(self, error: Exception) -> tuple[LifecycleCollector | None, LifecycleStage] | None:
-        if (not isinstance(error, StreamStalledError) or self.deadline_bound or self.binding is None
+        if (not isinstance(error, StreamStalledError) or self.deadline_bound
                 or self._ready or self._provider_started or self._turn_error is not None):
             return None
-        stage: LifecycleStage = (
-            "launch_process_start" if error.stage == "launch_process_start"
-            else ("launch_ready" if self._saw_line else "launch_first_line")
-        )
-        return current_lifecycle(), stage
+        if error.stage == "launch_process_start":
+            return current_lifecycle(), "launch_process_start"
+        if not self._saw_line:
+            return current_lifecycle(), "launch_first_line"
+        return (current_lifecycle(), "launch_ready") if self.binding is not None else None
 
     def failed(self, error: Exception, status: ExitStatus) -> Iterator[AgentEvent]:
         fatal = self.binding.fatal_error if self.binding is not None else None

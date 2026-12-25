@@ -4,7 +4,7 @@ import copy
 import hashlib
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, get_args
 
 import pytest
 
@@ -42,7 +42,7 @@ from daydream.host_tool_state import HostToolRejected
 from daydream.host_tools import HostToolEndpoint
 from daydream.json_utils import canonical_json
 from daydream.repository_rules import validate_repository_rules
-from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
+from daydream.review_budget import BudgetLedger, LifecycleStage, ReasonCode, StopRecord
 from daydream.review_diagram import UnavailableDiagram
 from daydream.review_engine import Review
 from daydream.review_enrichment_models import UnavailableChangeSummary, UnratedRisk, UnscoredConfidence
@@ -305,13 +305,14 @@ async def _assert_export_fit_exactness(
                        .model_dump(mode="json") for n in ("discovery", "cross_assignment", "challenge")},
             "targets": dict.fromkeys(("reviewed", "not_reviewed", *HOST_STATUSES), 999_999_999),
             "cause": StopRecord.model_validate({
-                "code": ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "owner": "d" * 64, "bound": "b" * 64,
-                "limit": 120.0, "spent": 120.0, "attempts": 12,
-                "error": {"type": "RateLimitError", "failure_class": "NOT_RETRYABLE",
-                          "category": "RATE_LIMIT", "status": 429, "retryable": False},
-                "progress": {"idle_s": 120.0, "active_tools": 3},
-                "expired_stage": "preterminal_stream", "returncode": -9, "stdout_eof": False,
-                "lines": 42, "elapsed_s": 120.0, "retry_suppressed": "possibly_accepted",
+                "code": ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "owner": "d" * 128, "bound": "b" * 128,
+                "limit": 1.2345678901234567e+100, "spent": 1.2345678901234567e+100, "attempts": 999_999_999_999,
+                "error": {"type": "E" * 128, "failure_class": "NOT_RETRYABLE",
+                          "category": "C" * 64, "status": 599, "retryable": False},
+                "progress": {"idle_s": 1.2345678901234567e+100, "active_tools": 999_999_999_999},
+                "expired_stage": max(get_args(LifecycleStage), key=len), "returncode": -2_147_483_648,
+                "stdout_eof": False, "lines": 999_999_999_999, "elapsed_s": 1.2345678901234567e+100,
+                "retry_suppressed": "possibly_accepted",
             }).model_dump(mode="json"),
         },
         strict=False,

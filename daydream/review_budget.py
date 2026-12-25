@@ -94,9 +94,6 @@ class AttemptLifecycle:
     attempt: int
     backend: str = ""
     elapsed_s: float = 0.0
-    process_started_s: float | None = None
-    first_line_s: float | None = None
-    ready_s: float | None = None
     lines: int = 0
     last_progress_s: float | None = None
     active_tools: int = 0
@@ -104,6 +101,9 @@ class AttemptLifecycle:
     stdout_eof: bool = False
     returncode: int | None = None
     expired: LifecycleStage | None = None
+    process_started_s: float | None = None
+    first_line_s: float | None = None
+    ready_s: float | None = None
 
     def progress_facts(self) -> ProgressFacts:
         idle = None if self.last_progress_s is None else round(max(0.0, self.elapsed_s - self.last_progress_s), 3)

@@ -20,6 +20,7 @@ from daydream.backends import (
     AgentEvent,
     AgentRequest,
     BackendExecutionInput,
+    CodexSettings,
     ContinuationToken,
     DiagnosticEvent,
     HostToolOutput,
@@ -31,8 +32,10 @@ from daydream.backends import (
     TurnEndEvent,
     UsageEvent,
 )
+from daydream.backends.codex_stream import CodexCodec
 from daydream.backends.driver import (
     CliProcess,
+    ExitStatus,
     LifecycleCollector,
     SpawnSpec,
     StreamStalledError,
@@ -531,20 +534,75 @@ async def _assert_late_spawn_reaped(monkeypatch: pytest.MonkeyPatch) -> None:
             return late_proc
         raise AssertionError("unreachable")
 
-    monkeypatch.setattr(_SPAWN, _late_exec)
-    orig = asyncio.timeout
-    monkeypatch.setattr("daydream.backends.driver.asyncio.timeout",
-                        lambda delay: orig(0.0) if delay == 62.0 else orig(delay))
-    lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
-    lifecycle.activate("codex")
-    wrapper = CliProcess("codex", SpawnSpec(["codex"], {}), lifecycle)
-    with pytest.raises(StreamStalledError) as raised:
-        await wrapper.start(62.0)
-    assert (raised.value.stage, raised.value.pre_call) == ("launch_process_start", True)
-    assert await wrapper.close(2.0) is False
-    snap = lifecycle.finalize()
-    assert snap is not None
-    assert (late_proc.terminate_calls, late_proc.reaped) == (1, True)
+    with monkeypatch.context() as ctx:
+        ctx.setattr(_SPAWN, _late_exec)
+        orig = asyncio.timeout
+        ctx.setattr("daydream.backends.driver.asyncio.timeout",
+                    lambda delay: orig(0.0) if delay == 62.0 else orig(delay))
+        lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+        lifecycle.activate("codex")
+        wrapper = CliProcess("codex", SpawnSpec(["codex"], {}), lifecycle)
+        with pytest.raises(StreamStalledError) as raised:
+            await wrapper.start(62.0)
+        assert (raised.value.stage, raised.value.pre_call) == ("launch_process_start", True)
+        assert await wrapper.close(2.0) is False
+        snap = lifecycle.finalize()
+        assert snap is not None
+        assert (late_proc.terminate_calls, late_proc.reaped) == (1, True)
+    await _assert_codex_and_unbound_launch_stage(monkeypatch, raised.value)
+
+
+async def _assert_unbound_pi_launch_stage(monkeypatch: pytest.MonkeyPatch) -> None:
+    unbound_lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+    unbound_token = unbound_lifecycle.bind()
+    try:
+        install_fake_cli_process(monkeypatch, "pi", lines=[], hang=True)
+        patch_stall_when_blocked(monkeypatch)
+        with pytest.raises(StreamStalledError) as unbound_err:
+            await collect(PiBackend(model="m").execute(Path("/tmp"), AgentRequest("p")), [])
+    finally:
+        LifecycleCollector.reset(unbound_token)
+    unbound_snap = unbound_lifecycle.finalize()
+    assert (unbound_err.value.stage, unbound_err.value.pre_call) == ("launch_first_line", True)
+    assert unbound_snap is not None
+    assert unbound_snap.expired == "launch_first_line"
+    spawn_lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+    spawn_token = spawn_lifecycle.bind()
+    try:
+        with monkeypatch.context() as ctx:
+            async def _hang_exec(*_args: object, **_kwargs: object) -> FakeCliProcess:
+                await asyncio.Event().wait()
+                raise AssertionError("unreachable")
+
+            ctx.setattr(_SPAWN, _hang_exec)
+            orig = asyncio.timeout
+            ctx.setattr("daydream.backends.driver.asyncio.timeout",
+                        lambda delay: orig(0.0) if delay is not None and delay > 60.5 else orig(delay))
+            with pytest.raises(StreamStalledError) as spawn_stall:
+                await collect(PiBackend(model="m").execute(Path("/tmp"), AgentRequest("p")), [])
+    finally:
+        LifecycleCollector.reset(spawn_token)
+    spawn_snap = spawn_lifecycle.finalize()
+    assert (spawn_stall.value.stage, spawn_stall.value.pre_call) == ("launch_process_start", True)
+    assert spawn_snap is not None
+    assert spawn_snap.expired == "launch_process_start"
+
+
+async def _assert_codex_and_unbound_launch_stage(monkeypatch: pytest.MonkeyPatch,
+                                                   spawn_err: StreamStalledError) -> None:
+    codex_lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+    codex_lifecycle.activate("codex")
+    token = codex_lifecycle.bind()
+    try:
+        codec = CodexCodec(SpawnSpec(["codex", "--cd", "/tmp", "--model", "m"], {}), CodexSettings(),
+                           idle_s=60.0, host=None, resumable=False)
+        list(codec.failed(spawn_err, ExitStatus(-15, cleanup_expired=False)))
+    finally:
+        LifecycleCollector.reset(token)
+    codex_snap = codex_lifecycle.finalize()
+    assert codex_snap is not None
+    assert codex_snap.expired == "launch_process_start"
+    await _assert_unbound_pi_launch_stage(monkeypatch)
 
 
 async def _assert_launch_stall(case: str, stall: StreamStalledError, snap: AttemptLifecycle | None,
@@ -627,7 +685,6 @@ async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
            (120 if case.startswith("stall-") else 60))
     binding = HostToolBinding(deadline=clock.monotonic() + ttl, accept=lambda value: value)
     procs = _host_peer(monkeypatch, case)
-    spawn_timeouts = _patch_spawn_timeout(monkeypatch, case)
     if case.startswith("stall-"):
         patch_stall_when_blocked(monkeypatch)
     request = AgentRequest("Review", HostToolOutput(_SCHEMA, binding), read_only=True, persist_session=False)
@@ -643,8 +700,10 @@ async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
     try:
         if expected is not None:
             events: list[AgentEvent] = []
-            with pytest.raises(expected) as raised:
-                await collect(PiBackend(model="m").execute(Path("/tmp"), request), events)
+            with monkeypatch.context() as exec_ctx:
+                spawn_timeouts = _patch_spawn_timeout(exec_ctx, case)
+                with pytest.raises(expected) as raised:
+                    await collect(PiBackend(model="m").execute(Path("/tmp"), request), events)
             assert (binding.accepted, binding.accepted_result, "fatal-canary" in repr(events)) == (False, None, False)
             if case == "stall-deadline-bound":
                 snap = None if collector is None else collector.finalize()
