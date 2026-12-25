@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable, MutableMapping
 from contextlib import nullcontext, suppress
 from typing import TYPE_CHECKING
 
+from daydream.backends.driver import current_lifecycle
 from daydream.host_tools import (
     MAX_FRAME_BYTES,
     NATIVE_SUBMIT,
@@ -82,6 +83,7 @@ class McpHostEndpoint(HostToolEndpoint):
 
     def __init__(self, binding: HostToolBinding, *, native_owner: str,
                  tool_meta: dict[str, JsonValue] | None = None) -> None:
+        self._lifecycle = current_lifecycle()
         super().__init__(binding)
         self._tool_meta = tool_meta
         self.token = secrets.token_urlsafe(32)
@@ -90,6 +92,10 @@ class McpHostEndpoint(HostToolEndpoint):
         self._calls = 0
         self._stop = asyncio.Event()
         self._serving: asyncio.Task[None] | None = None
+
+    def _on_ready(self) -> None:
+        if self._lifecycle is not None:
+            self._lifecycle.ready()
 
     @property
     def mcp_url(self) -> str:

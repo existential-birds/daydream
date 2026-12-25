@@ -414,7 +414,21 @@ class HostToolEndpoint:
 
     def __init__(self, binding: HostToolBinding) -> None:
         self.binding = binding
-        self.ready = self.closed = self._closing = False
+        self._ready_flag = False
+        self.closed = self._closing = False
+
+    @property
+    def ready(self) -> bool:
+        return self._ready_flag
+
+    @ready.setter
+    def ready(self, value: bool) -> None:
+        self._ready_flag = value
+        if value:
+            self._on_ready()
+
+    def _on_ready(self) -> None:
+        pass
 
     def schemas(self) -> JsonObject:
         """Exact model-visible schemas: nonterminal host tools, then the terminal submission."""

@@ -491,6 +491,8 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProces
 
 
 def _assert_lifecycle_idempotency(monkeypatch: pytest.MonkeyPatch) -> None:
+    from daydream.backends.host_endpoint import McpHostEndpoint  # noqa: PLC0415
+
     fake = FakeClock(monotonic_value=10.0).install(monkeypatch)
     lc = LifecycleCollector(attempt=2, started_at=10.0)
     lc.activate("pi")
@@ -508,6 +510,20 @@ def _assert_lifecycle_idempotency(monkeypatch: pytest.MonkeyPatch) -> None:
     assert snap is not None
     assert (snap.process_started_s, snap.first_line_s, snap.ready_s, snap.last_progress_s, snap.lines) == (
         1.0, 2.0, 3.0, 10.0, 2)
+    ep_lc = LifecycleCollector(attempt=3, started_at=fake.monotonic_value)
+    ep_lc.activate("pi")
+    token = ep_lc.bind()
+    try:
+        endpoint = McpHostEndpoint(HostToolBinding(deadline=fake.monotonic_value + 60.0, accept=lambda v: v),
+                                   native_owner="Pi")
+        fake.advance(2.5)
+        endpoint.ready = True
+        fake.advance(50.0)
+    finally:
+        LifecycleCollector.reset(token)
+    ep_snap = ep_lc.finalize()
+    assert ep_snap is not None
+    assert (ep_snap.ready_s, ep_snap.elapsed_s) == (2.5, 52.5)
 
 
 async def _assert_late_spawn_reaped(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -587,6 +603,13 @@ async def _assert_zero_and_cancelled_spawn(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 async def _assert_hung_spawn_detached_and_reaped(monkeypatch: pytest.MonkeyPatch) -> None:
+    await _assert_hung_spawn_case(monkeypatch, close_timeout=0.0, attempt=5)
+    await _assert_hung_spawn_case(monkeypatch, close_timeout=None, attempt=6)
+
+
+async def _assert_hung_spawn_case(
+    monkeypatch: pytest.MonkeyPatch, *, close_timeout: float | None, attempt: int,
+) -> None:
     reaped_done = asyncio.Event()
 
     class _WatchedProc(FakeCliProcess):
@@ -606,14 +629,14 @@ async def _assert_hung_spawn_detached_and_reaped(monkeypatch: pytest.MonkeyPatch
         ctx.setattr(_SPAWN, _hung_exec)
         orig = asyncio.timeout
         ctx.setattr("daydream.backends.driver.asyncio.timeout",
-                    lambda delay: orig(0.0) if delay == 62.0 else orig(delay))
-        lc = LifecycleCollector(attempt=5, started_at=clock.monotonic())
+                    lambda delay: orig(0.0) if delay is not None and delay >= 2.0 else orig(delay))
+        lc = LifecycleCollector(attempt=attempt, started_at=clock.monotonic())
         lc.activate("pi")
         wrapper = CliProcess("pi", SpawnSpec(["pi"], {}), lc)
         with pytest.raises(StreamStalledError) as err:
             await wrapper.start(62.0)
         assert (err.value.stage, err.value.pre_call) == ("launch_process_start", True)
-        assert await wrapper.close(0.0) is True
+        assert await wrapper.close(close_timeout) is True
         snap = lc.finalize()
         assert snap is not None
         assert snap.process_started_s is None
@@ -623,7 +646,7 @@ async def _assert_hung_spawn_detached_and_reaped(monkeypatch: pytest.MonkeyPatch
 
 
 async def _assert_fatal_beats_launch_stall(monkeypatch: pytest.MonkeyPatch) -> None:
-    binding = HostToolBinding(deadline=clock.monotonic() + 60, accept=lambda value: value)
+    binding = HostToolBinding(deadline=clock.monotonic() + 120, accept=lambda value: value)
     _host_peer(monkeypatch, "stall-first-line")
     orig = CliProcess._readline  # noqa: SLF001 - inject fatal error right as the invocation read stalls
     with monkeypatch.context() as ctx:
@@ -724,7 +747,8 @@ def _assert_launch_timestamps(snap: AttemptLifecycle | None, monkeypatch: pytest
     assert snap.process_started_s is not None
     assert snap.first_line_s is not None
     assert snap.ready_s is not None
-    assert 0.0 <= snap.process_started_s <= snap.first_line_s <= snap.ready_s <= snap.elapsed_s
+    assert 0.0 <= snap.process_started_s <= snap.ready_s <= snap.elapsed_s
+    assert snap.process_started_s <= snap.first_line_s <= snap.elapsed_s
     _assert_lifecycle_idempotency(monkeypatch)
 
 

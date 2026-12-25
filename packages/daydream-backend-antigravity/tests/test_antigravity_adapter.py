@@ -351,7 +351,7 @@ async def _assert_agy_post_ready_stall(
     assert snap.ready_s is not None
     assert (snap.first_line_s is not None) is feed_init
     if feed_init and snap.first_line_s is not None:
-        assert snap.first_line_s <= snap.ready_s <= snap.elapsed_s
+        assert 0.0 <= snap.ready_s <= snap.first_line_s <= snap.elapsed_s
 
 
 async def _assert_agy_fatal_beats_stall(

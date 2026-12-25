@@ -48,6 +48,7 @@ _EXCERPT_LINES, _EXCERPT_CHARS = 20, 256
 _BACKTRACE_FRAME = re.compile(r"\d+: |at ")
 _PEM = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----")
 _ORPHAN_REAPS: set[asyncio.Task[None]] = set()
+_SPAWN_RECLAIM_TIMEOUT_S = 2.0
 
 
 async def _terminate_orphan(proc: asyncio.subprocess.Process) -> None:
@@ -285,14 +286,16 @@ class CliProcess:
         if not self._in_backtrace and not self._in_key and line:
             self.excerpt.append(redact_structured_text(line)[:_EXCERPT_CHARS])
 
-    async def _reclaim_spawn(self) -> None:
+    async def _reclaim_spawn(self, timeout_s: float | None) -> None:
         # Never cancel spawn: cancelling create_subprocess_exec mid-setup closes pipes without
-        # terminating the child and awaits transp._wait(). Reclaim inside close()'s bounded timeout.
+        # terminating the child and awaits transp._wait(). Always bound the reclaim wait.
         spawn = self._spawn
         if spawn is None:
             return
-        with contextlib.suppress(Exception):
-            self.proc = await asyncio.shield(spawn)
+        limit = _SPAWN_RECLAIM_TIMEOUT_S if timeout_s is None else timeout_s
+        async with asyncio.timeout(limit):
+            with contextlib.suppress(Exception):
+                self.proc = await asyncio.shield(spawn)
         self._spawn = None
         if self.proc is not None:
             self.lifecycle.process_started()
@@ -395,7 +398,7 @@ class CliProcess:
         with anyio.CancelScope(shield=True):
             try:
                 async with asyncio.timeout(cleanup_timeout_s):
-                    await self._reclaim_spawn()
+                    await self._reclaim_spawn(cleanup_timeout_s)
                     if self.proc is not None:
                         await terminate_process(self.proc, cleanup_timeout_s=cleanup_timeout_s)
                     if self._drain is not None:
