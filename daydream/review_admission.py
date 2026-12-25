@@ -23,10 +23,6 @@ from daydream.committed_review_model import (
     DuplicateVerdict,
     NotReviewedDecision,
     ReviewedDecision,
-    RuleChallengeSubmission,
-    RuleClaimSubmission,
-    RuleDiscoverySubmission,
-    RulePayloadSubmission,
     TargetDecision,
     TargetSubmission,
     VerdictSubmission,
@@ -91,10 +87,7 @@ class ReviewTables:
     allowed_rule_ids: frozenset[str]
 
 
-type AnyClaimSubmission = ClaimSubmission | RuleClaimSubmission
-type AnyReviewSubmission = (
-    DiscoverySubmission | RuleDiscoverySubmission | ChallengeSubmission | RuleChallengeSubmission
-)
+type AnyReviewSubmission = DiscoverySubmission | ChallengeSubmission
 
 
 @dataclass
@@ -103,7 +96,7 @@ class Batch:
 
     decisions: dict[str, TargetDecision] = field(default_factory=dict)
     verdicts: dict[str, ChallengeVerdict] = field(default_factory=dict)
-    claims: list[tuple[AnyClaimSubmission, ClaimPayload]] = field(default_factory=list)
+    claims: list[tuple[ClaimSubmission, ClaimPayload]] = field(default_factory=list)
     refused: dict[str, list[str]] = field(default_factory=dict)
 
     def check(self, label: str, run: Callable[[], None]) -> None:
@@ -185,14 +178,16 @@ class _Validation:
             current = latest.duplicate_of if isinstance(latest, DuplicateVerdict) else None
         return chain
 
-    def claim(self, submitted: AnyClaimSubmission) -> None:
+    def claim(self, submitted: ClaimSubmission) -> None:
         proposed = submitted.payload
         if not proposed.grounds.strip():
             raise HostToolRejected("claim.payload.grounds: retain concrete supporting grounds")
         if proposed.file not in self.review.files:
             raise HostToolRejected("claim.payload.file: choose a file from the changed-target inventory")
-        rule_id = proposed.rule_id if isinstance(proposed, RulePayloadSubmission) else None
-        if rule_id is not None and rule_id not in self.review.allowed_rule_ids:
+        rule_id = proposed.rule_id
+        if rule_id is not None and (
+            self.attempt.repository_rules is None or rule_id not in self.review.allowed_rule_ids
+        ):
             raise HostToolRejected("claim.payload.rule_id: cite only an id from the supplied repository rules, or null")
         refs = self.sources.resolve(proposed.evidence_refs)
         payload = ClaimPayload(**{**proposed.model_dump(exclude={"evidence_refs"}), "evidence_refs": refs})
@@ -208,14 +203,14 @@ class _Validation:
             raise HostToolRejected("claim.payload: a retained claim already states exactly this claim; omit it")
         self.batch.claims.append((submitted, payload))
 
-    def _revision(self, submitted: AnyClaimSubmission, payload: ClaimPayload) -> ClaimPayload:
+    def _revision(self, submitted: ClaimSubmission, payload: ClaimPayload) -> ClaimPayload:
         existing = self.review.claims.get(submitted.uid)
         if (submitted.uid in self.updated or existing is None or existing.revision != submitted.revision
                 or self.attempt.claims.get(submitted.uid) != submitted.revision):
             raise HostToolRejected("claim.uid/revision: revise a claim assigned to this work at its current "
                                    "revision, at most once per submission")
         self.updated.add(submitted.uid)
-        if isinstance(submitted.payload, RulePayloadSubmission) or existing.payload.rule_id is None:
+        if self.attempt.repository_rules is not None or existing.payload.rule_id is None:
             return payload
         return payload.model_copy(update={"rule_id": existing.payload.rule_id})
 
@@ -226,15 +221,15 @@ def validate(review: ReviewTables, attempt: Attempt, submission: AnyReviewSubmis
     run = _Validation(review, attempt, sources)
     batch = run.batch
     match submission:
-        case DiscoverySubmission() | RuleDiscoverySubmission():
+        case DiscoverySubmission():
             for target in submission.targets:
                 batch.check(target.target_id, partial(run.decide, target))
-        case ChallengeSubmission() | RuleChallengeSubmission():
+        case ChallengeSubmission():
             for verdict in submission.verdicts:
                 batch.check(verdict.uid, partial(run.judge, verdict))
         case _:
             assert_never(submission)
-    claims: Sequence[AnyClaimSubmission] = submission.claims
+    claims: Sequence[ClaimSubmission] = submission.claims
     for index, claim in enumerate(claims):
         batch.check(claim.uid or f"claims[{index}]", partial(run.claim, claim))
     batch.raise_refused()

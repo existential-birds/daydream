@@ -30,8 +30,6 @@ from daydream.committed_review_model import (
     HostStop,
     LookupRequest,
     RejectedVerdict,
-    RuleChallengeSubmission,
-    RuleDiscoverySubmission,
     SourceRef,
     System1SkippedDecision,
     TargetDecision,
@@ -77,10 +75,10 @@ __all__ = [
     "unrecovered_challenge_attempt", "unrecovered_discovery_attempt",
 ]
 
-SCHEMAS = {kind: strict_model_schema(model) for kind, model in (("discovery", DiscoverySubmission),
-                                                                 ("challenge", ChallengeSubmission))}
-RULE_SCHEMAS = {kind: strict_model_schema(model) for kind, model in (("discovery", RuleDiscoverySubmission),
-                                                                     ("challenge", RuleChallengeSubmission))}
+SCHEMAS = {kind: strict_model_schema(model, exclude_fields=frozenset({"rule_id"}))
+           for kind, model in (("discovery", DiscoverySubmission), ("challenge", ChallengeSubmission))}
+RULE_SCHEMAS = {kind: strict_model_schema(model) for kind, model in (("discovery", DiscoverySubmission),
+                                                                     ("challenge", ChallengeSubmission))}
 SUBMISSION_MAX_BYTES = 128 * 1024
 CLAIMS_MAX_BYTES = MAX_ARTIFACT_BYTES
 LARGEST_TOOL_RESULT_BYTES = 64 * 1024
@@ -323,11 +321,11 @@ class Review(ReviewTables):
                       else "reduce optional prose or selectors so structured_output fits")
             raise HostToolRejected(f"submission exceeds {SUBMISSION_MAX_BYTES} UTF-8 bytes; {remedy}")
         has_rules = attempt.repository_rules is not None
-        model = ((RuleChallengeSubmission if has_rules else ChallengeSubmission) if attempt.kind == "challenge"
-                 else (RuleDiscoverySubmission if has_rules else DiscoverySubmission))
+        model = ChallengeSubmission if attempt.kind == "challenge" else DiscoverySubmission
         sources = SourceResolver(self.subject, self.root, self.inputs.options(), captured=self.inputs.captured,
                                  worktree_snapshot=self.worktree_snapshot)
-        batch = validate(self, attempt, model.model_validate(value, strict=False), sources)
+        validated = model.model_validate(value, strict=False, context={"allow_rule_id": has_rules})
+        batch = validate(self, attempt, validated, sources)
         if not binding.validated:
             self._validate_input()
         return self._install(attempt, batch, final=final)
