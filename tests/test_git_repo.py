@@ -183,6 +183,31 @@ def test_pre_push_hook_discovery(tmp_path: Path, git_repo: Path) -> None:
     assert not repo.has_executable_pre_push_hook()
 
 
+def _assert_unborn_sha256_copy(tmp_path: Path) -> None:
+    unborn = tmp_path / "unborn_sha256"
+    unborn.mkdir()
+    git(unborn, "init", "--quiet", "--object-format=sha256", "-b", "main")
+    write_and_stage(unborn, "a.py", "x = 1\n")
+    unborn_copy = writable_copy(unborn, tmp_path / "unborn_copy", include_untracked=False).repo
+    assert git(unborn_copy, "rev-parse", "--show-object-format") == "sha256"
+    assert (unborn_copy / "a.py").read_text() == "x = 1\n"
+    assert GitRepo(unborn_copy).staged_patch() == GitRepo(unborn).staged_patch()
+
+
+def _assert_refuses_symlinked_parent(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "child.txt").write_text("untouched")
+    init_repo(linked := tmp_path / "linked")
+    write_and_stage(linked, "parent/child.txt", "tracked\n")
+    commit(linked, "tracked parent")
+    shutil.rmtree(linked / "parent")
+    (linked / "parent").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(SnapshotPreparationError, match="symlinked parent"):
+        writable_copy(linked, tmp_path / "refused", include_untracked=False)
+    assert (outside / "child.txt").read_text() == "untouched"
+
+
 def test_writable_copy_preserves_mixed_index_and_worktree_and_refuses_symlinked_parents(
     tmp_path: Path, git_repo: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -220,15 +245,5 @@ def test_writable_copy_preserves_mixed_index_and_worktree_and_refuses_symlinked_
     assert not (copy / " scratch ").exists()
     assert GitRepo(copy).remote_urls() == {}
     assert _identity(git_repo) == before
-    # A tracked parent replaced by a symlink to outside is refused before anything is copied through it.
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "child.txt").write_text("untouched")
-    init_repo(linked := tmp_path / "linked")
-    write_and_stage(linked, "parent/child.txt", "tracked\n")
-    commit(linked, "tracked parent")
-    shutil.rmtree(linked / "parent")
-    (linked / "parent").symlink_to(outside, target_is_directory=True)
-    with pytest.raises(SnapshotPreparationError, match="symlinked parent"):
-        writable_copy(linked, tmp_path / "refused", include_untracked=False)
-    assert (outside / "child.txt").read_text() == "untouched"
+    _assert_refuses_symlinked_parent(tmp_path)
+    _assert_unborn_sha256_copy(tmp_path)

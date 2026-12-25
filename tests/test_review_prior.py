@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -693,6 +694,7 @@ def _assert_edge_files_fail_closed(tmp_path: Path) -> None:
     base_files: dict[str, str | bytes] = {
         "auth/login.py": "TOKEN = 1\n",
         "real_dep.py": "V = 1\n",
+        "removed.py": "GONE = 1\n",
         "latin.py": b"# old\nimport real_dep\nX = 1\n",
         "broken.py": "import real_dep\nY = 1\n",
         "uses_link.py": "import sym_dep\nZ = 1\n",
@@ -704,6 +706,7 @@ def _assert_edge_files_fail_closed(tmp_path: Path) -> None:
     edge_base = commit(edge_repo, "base")
     git(edge_repo, "checkout", "-b", "feat")
     git(edge_repo, "mv", "auth/login.py", "plain.py")
+    git(edge_repo, "rm", "removed.py")
     feat_files: dict[str, str | bytes] = {
         "latin.py": b"# caf\xe9\nimport real_dep\nX = 2\n",
         "broken.py": "x = (\nimport real_dep\n)\n",
@@ -718,16 +721,48 @@ def _assert_edge_files_fail_closed(tmp_path: Path) -> None:
     edge_keys = compute_target_cache_keys(
         edge_snap.inputs, root=edge_snap.captured.root, subject=edge_snap.subject,
     )
-    # Only plain.py has a key: latin.py (non-UTF-8) and broken.py (syntax error) fail closed, and so does an
-    # importer of a symlink whether the symlink is unchanged (uses_link.py) or part of the change (uses_new_link.py).
-    assert set(edge_keys) == {"plain.py"}
-    # The files whose imports cannot be read are neighbors of the unrelated plain.py.
+    # plain.py and deleted removed.py have keys; latin.py (non-UTF-8), broken.py (syntax error), and
+    # symlink importers (uses_link.py, uses_new_link.py) fail closed.
+    assert set(edge_keys) == {"plain.py", "removed.py"}
+    # The files whose imports cannot be read are neighbors of unrelated targets (including deletions).
     assert edge_keys["plain.py"].neighbors == {"broken.py", "latin.py", "new_link.py"}
+    assert edge_keys["removed.py"].neighbors == {"broken.py", "latin.py", "new_link.py"}
+    # Pin removed.py's v2 neighborhood digest: absent new side hashes as missing:absent, distinct from non_regular.
+    old_removed_oid = git(edge_repo, "rev-parse", f"{edge_base}:removed.py")
+    broken_oid = git(edge_repo, "rev-parse", f"{edge_head}:broken.py")
+    latin_oid = git(edge_repo, "rev-parse", f"{edge_head}:latin.py")
+    diff_by_file = {t.file: edge_snap.inputs.diffs[t.target_id] for t in edge_snap.inputs.targets}
+    expected_payload = {
+        "version": 2,
+        "file": "removed.py",
+        "old": [["removed.py", f"text:{old_removed_oid}:100644"]],
+        "new": "missing:absent",
+        "neighbors": [
+            ["broken.py", f"text:{broken_oid}:100644", hashlib.sha256(diff_by_file["broken.py"].encode()).hexdigest()],
+            ["latin.py", f"binary:{latin_oid}", hashlib.sha256(diff_by_file["latin.py"].encode()).hexdigest()],
+            ["new_link.py", "missing:non_regular", hashlib.sha256(diff_by_file["new_link.py"].encode()).hexdigest()],
+        ],
+    }
+    expected_digest = hashlib.sha256(
+        json.dumps(expected_payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    assert edge_keys["removed.py"].neighborhood_sha256 == expected_digest
+    edge_prior = _prior_from_keys(edge_keys)
     edge_res = verify_prior_decisions(
-        _prior_from_keys(edge_keys), edge_snap.inputs,
+        edge_prior, edge_snap.inputs,
         profile_digest=_PROFILE_A, operator_sha256=None, root=edge_snap.captured.root, subject=edge_snap.subject,
     )
-    assert (edge_res.admitted, edge_res.rejected) == ({}, 1)
+    assert (set(edge_res.admitted), edge_res.rejected) == ({"removed.py"}, 1)
+    assert edge_res.admitted["removed.py"].status == "host_cached_unchanged"
+    # Modifying a neighbor of the deleted file rejects its cached decision.
+    write_and_stage(edge_repo, "broken.py", "x = (\nimport real_dep\n# changed\n)\n")
+    edge_head_2 = commit(edge_repo, "change neighbor")
+    edge_snap_2 = _capture(edge_repo, tmp_path / "edge_cap_2", base_sha=edge_base, head_sha=edge_head_2)
+    edge_res_2 = verify_prior_decisions(
+        edge_prior, edge_snap_2.inputs,
+        profile_digest=_PROFILE_A, operator_sha256=None, root=edge_snap_2.captured.root, subject=edge_snap_2.subject,
+    )
+    assert (edge_res_2.admitted, edge_res_2.rejected) == ({}, 2)
 
 
 def test_validate_prior_decisions() -> None:
