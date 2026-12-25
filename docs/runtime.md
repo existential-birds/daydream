@@ -623,15 +623,17 @@ deduplicated against already-supplied and already-emitted non-diagnostic spans, 
 context note uniformly for supplied discovery/follow-up and challenge dispatches whenever any
 verified block exists so sibling discovery prefixes remain byte-identical.
 
-The host adds its own blocks ahead of any embedder's, verified the same way. For each changed
-`.sql` file (not `*.down.sql`), [`review_sql_locks.py`](../daydream/review_sql_locks.py) groups
-the up-migration's statements into the transactions PostgreSQL runs (the whole file unless a
-goose, sql-migrate, Flyway or Atlas directive opts out, or `BEGIN`/`COMMIT` split it) and, for a
-transaction that takes ACCESS EXCLUSIVE on more than one table or rewrites rows while holding
-one, anchors a `diagnostic` block to the migration's target. Other repository SQL outside
-migration paths, string literals in code included, that reaches two of the transaction's
-strongly locked tables in the reverse order is cited as `context` blocks holding its exact
-lines. `settings.migration_lock_diagnostics` counts the diagnostics.
+The host runs any registered `Hooks.precompiled_analyzers` ahead of any embedder's blocks,
+verified the same way. [`review_sql_locks.py`](../daydream/review_sql_locks.py) provides an opt-in
+`migration_lock_context` analyzer (off by default unless registered on `Hooks.precompiled_analyzers`).
+For each changed `.sql` file (not `*.down.sql`), it groups the up-migration's statements into the
+transactions PostgreSQL runs (the whole file unless a goose, sql-migrate, Flyway or Atlas directive
+opts out, or `BEGIN`/`COMMIT` split it) and, for a transaction that takes ACCESS EXCLUSIVE on more
+than one table or rewrites rows while holding one, anchors a `diagnostic` block to the migration's
+target. Other repository SQL outside migration paths, string literals in code included, that reaches
+two of the transaction's strongly locked tables in the reverse order is cited as `context` blocks
+holding its exact lines. `settings.host_analyzer_diagnostics` counts the diagnostics produced by
+registered host analyzers.
 
 An embedder may also opt into a stateless 1–2 turn fast path via
 `CommittedReviewRequest.one_shot` ([`OneShotConfig`](../daydream/backends/openai_compat.py);

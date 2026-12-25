@@ -18,6 +18,7 @@ defaults to Daydream's own behavior:
 | `tool_supervisor` | `(name, tool_input, phase) -> ToolDecision`, see [tool supervision](#tool-supervision) |
 | `filter_findings` | `(items) -> items` over the canonical findings after review, before publication and fixing; preserve [finding identity](#finding-identity) |
 | `comment_renderer` | `ReviewRenderers`, see [renderers](#renderers) |
+| `precompiled_analyzers` | `tuple[(targets, resolver) -> Sequence[PrecompiledContextBlock], ...]` opt-in host analyzers run before model work (e.g. `daydream.review_sql_locks.migration_lock_context`); diagnostic counts are recorded under `settings.host_analyzer_diagnostics` |
 | `trace_exporters` | Named `--trace-to` destinations, see [trace exporters](#trace-exporters) |
 
 `filter_findings` runs in the `review` step, including when the review ends early, and

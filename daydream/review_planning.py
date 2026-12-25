@@ -39,7 +39,6 @@ from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_publish import placement
 from daydream.review_scheduler import FINALIZATION_S, ReviewPlan, Schedule, Window
 from daydream.review_sealing import seal
-from daydream.review_sql_locks import migration_lock_context
 from daydream.review_stage_inputs import SourceResolver, StageInputs
 from daydream.review_system1_hooks import triage_skips
 from daydream.run_context import resolve_run_context
@@ -55,6 +54,7 @@ if TYPE_CHECKING:
     from daydream.backends import Backend
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.git.snapshot import IsolatedRepo
+    from daydream.review_precompiled import PrecompiledContextBlock
     from daydream.review_publish.models import PRInfo
     from daydream.review_result import JsonObject
     from daydream.run_session import GitHubTarget
@@ -273,6 +273,18 @@ class ReviewProgram:
         return any(isinstance(entry, crm.HostStop) and entry.kind == "source_integrity" for entry in self.review.log)
 
 
+async def _run_precompiled_analyzers(
+    inputs: StageInputs, work: WorkContext, plan: ReviewPlan,
+) -> list[PrecompiledContextBlock]:
+    analyzers = resolve_run_context().hooks.precompiled_analyzers
+    if not analyzers:
+        return []
+    resolver = SourceResolver(plan.subject, work.repo, {}, captured=inputs.captured,
+                              worktree_snapshot=plan.change.worktree_snapshot)
+    return await anyio.to_thread.run_sync(
+        lambda: [block for analyze in analyzers for block in analyze(inputs.targets, resolver)])
+
+
 async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dict[str, Backend],
                       settings: crm.Settings, plan: ReviewPlan) -> ReviewProgram:
     """Plan the complete target population, its allowances and its schedule before any model work."""
@@ -286,8 +298,7 @@ async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dic
     if non_behavioral:
         settings["host_non_behavioral"] = {tid: dec.category for tid, dec in non_behavioral.items()}
     operator, rules = plan.guidance.operator, plan.guidance.repository_rules
-    host_blocks = await anyio.to_thread.run_sync(migration_lock_context, inputs.targets, SourceResolver(
-        plan.subject, work.repo, {}, captured=inputs.captured, worktree_snapshot=change.worktree_snapshot))
+    host_blocks = await _run_precompiled_analyzers(inputs, work, plan)
     cached, prepared = await anyio.to_thread.run_sync(lambda: prepare_review_acceleration(
         plan.acceleration, inputs=inputs, profile_digest=profile.digest,
         operator_sha256=None if operator is None else str(operator.descriptor["sha256"]),
