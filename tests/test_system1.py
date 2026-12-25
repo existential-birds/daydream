@@ -917,8 +917,9 @@ def _assert_import_resolution_edge_cases(tmp_path: Path) -> None:
         "pkg/x.py", "pkg/x/__init__.py"]
     assert direct_import_paths_for_source("mod.py", b"from . import x\n") == ["x.py", "x/__init__.py"]
     assert direct_import_paths_for_source("pkg/mod.py", b"from ...util import h\n") == []
-    assert direct_import_paths_for_source("bad.py", b"def f(:\n") is None
-    assert direct_import_paths_for_source("deep.py", b"(" * 2000 + b"1" + b")" * 2000) is None
+    for bad in (b"def f(:\n", b"(" * 2000 + b"1" + b")" * 2000, b"x = 1\x00\n", b"# coding: utf-8\n\xff\n",
+                b"# coding: raw-unicode-escape\n\\u12\n"):
+        assert direct_import_paths_for_source("bad.py", bad) is None
     py_idx = file_index("python", b"import os.path as p\n")
     ts_idx = file_index(
         "typescript",
@@ -930,10 +931,19 @@ def _assert_import_resolution_edge_cases(tmp_path: Path) -> None:
     assert ts_idx is not None
     assert set(ts_idx.imports) == {"./w", "./a", "./dyn", "./req"}
     assert ts_idx.import_ranges == [(1, 1), (2, 2), (3, 3), (4, 4)]
-    lazy_idx = file_index("javascript", b'track("./x.js");\nconst load = () => import("./lazy.js");\n')
-    assert lazy_idx is not None
-    assert lazy_idx.imports == ("./lazy.js",)
-    assert lazy_idx.import_ranges == []
+    nested_idx = file_index(
+        "typescript",
+        b'track("./x.js");\n'
+        b'const a = () => import("./1");\n'
+        b'const b = function () { return import("./2"); };\n'
+        b'function c() { return import("./3"); }\n'
+        b'function* d() { yield import("./4"); }\n'
+        b'class E { m() { return import("./5"); } p = import("./6"); }\n'
+        b'{ import("./7"); }\n',
+    )
+    assert nested_idx is not None
+    assert len(nested_idx.imports) == 7
+    assert nested_idx.import_ranges == []
     assert direct_import_paths_for_source("bom.py", b"\xef\xbb\xbfimport dep\n") == ["dep.py", "dep/__init__.py"]
     assert direct_import_paths_for_source(
         "pep263.py", b"# -*- coding: latin-1 -*-\n# caf\xe9\nimport dep\n",

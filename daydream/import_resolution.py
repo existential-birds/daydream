@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import posixpath
+from functools import lru_cache
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -69,8 +70,8 @@ def _import_from_groups(node: ast.ImportFrom, base: tuple[str, ...]) -> list[lis
     return [*subs, ["/".join([*anchor, "__init__.py"])]] if anchor else subs
 
 
-def python_import_groups(file: str, source: bytes) -> list[list[str]] | None:
-    """Grouped candidate repository paths per Python import in *source*, or ``None`` on syntax/encoding error."""
+@lru_cache(maxsize=64)
+def _python_import_groups_cached(file: str, source: bytes) -> tuple[tuple[str, ...], ...] | None:
     try:
         tree = ast.parse(source)
     except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError):
@@ -83,4 +84,10 @@ def python_import_groups(file: str, source: bytes) -> list[list[str]] | None:
         elif isinstance(node, ast.ImportFrom):
             groups.extend(_import_from_groups(node, base))
     self_path = posixpath.normpath(file)
-    return [filtered for group in groups if (filtered := [c for c in group if c != self_path])]
+    return tuple(tuple(filtered) for group in groups if (filtered := [c for c in group if c != self_path]))
+
+
+def python_import_groups(file: str, source: bytes) -> list[list[str]] | None:
+    """Grouped candidate repository paths per Python import in *source*, or ``None`` on syntax/encoding error."""
+    cached = _python_import_groups_cached(file, source)
+    return None if cached is None else [list(group) for group in cached]
