@@ -7,16 +7,18 @@ architecture and runtime contracts. Start with the
 
 ## Setup
 
-From the repo root (requires Python >= 3.14 and [`uv`](https://docs.astral.sh/uv/);
-the gate needs no backend CLIs):
+From the repo root (requires Python >= 3.14, [`uv`](https://docs.astral.sh/uv/), Node `24.18.1`
+matching `tests/pi_extension/package.json`, e.g. via `mise install node@24.18.1`, and `rg` on `PATH`
+for the Pi extension `grep` proof; the gate needs no backend CLIs or model credentials):
 
 ```bash
 make install
 make hooks
 ```
 
-`make install` runs `uv sync --all-extras` (this does not add `daydream` to
-`PATH`; see [Quick start](README.md#quick-start)). `make hooks` installs
+`make install` runs `uv sync --all-extras` and installs the pinned `tests/pi_extension/` lockfile so
+`pi-extension-test` runs offline inside `make static` to verify Daydream's `pi_extension.ts` wrappers
+at the pinned Pi boundary (this does not add `daydream` to `PATH`; see [Quick start](README.md#quick-start)). `make hooks` installs
 `pre-commit` (ruff on staged `daydream/` and `tests/`) and `pre-push` (rejects
 unsigned commits, then runs `make check`; on an unsigned-commit failure it
 prints the exact SSH/GPG signing and re-sign commands).

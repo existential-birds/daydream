@@ -103,16 +103,34 @@ function scrubRootString(value: string, sourceRoot: string, rawRoot: string): st
   return out;
 }
 
-function scrubToolResult(result: any, sourceRoot: string, rawRoot: string): any {
-  // Preserve successful stock tool output verbatim so reviewed file bytes are never altered.
-  if (!isRecord(result) || result.isError !== true || !Array.isArray(result.content)) return result;
-  return {
-    ...result,
-    content: result.content.map(block =>
+function scrubOversizedNotice(value: string, sourceRoot: string, rawRoot: string): string {
+  const scrubbed = scrubRootString(value, sourceRoot, rawRoot);
+  return scrubbed.replace(
+    /\. Use bash: sed -n '\d+p' ([\s\S]+?) \| head -c \d+\]$/,
+    " for $1; cannot be displayed in read-only mode]",
+  );
+}
+
+export function scrubToolResult(result: any, sourceRoot: string, rawRoot: string): any {
+  if (!isRecord(result)) return result;
+  const oversizedFirstLine =
+    isRecord(result.details)
+    && isRecord(result.details.truncation)
+    && result.details.truncation.firstLineExceedsLimit === true;
+  // Preserve normal successful stock tool output verbatim so reviewed file bytes are never altered.
+  if (result.isError !== true && !oversizedFirstLine) return result;
+  const scrub = oversizedFirstLine ? scrubOversizedNotice : scrubRootString;
+  const next: Record<string, unknown> = { ...result };
+  if (Array.isArray(result.content)) {
+    next.content = result.content.map(block =>
       isRecord(block) && block.type === "text" && typeof block.text === "string"
-        ? { ...block, text: scrubRootString(block.text, sourceRoot, rawRoot) }
-        : block),
-  };
+        ? { ...block, text: scrub(block.text, sourceRoot, rawRoot) }
+        : block);
+  }
+  if (typeof result.structuredContent === "string") {
+    next.structuredContent = scrub(result.structuredContent, sourceRoot, rawRoot);
+  }
+  return next;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>

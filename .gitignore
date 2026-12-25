@@ -34,6 +34,7 @@ coverage.xml
 htmlcov/
 .pytest_cache/
 .hypothesis/
+tests/pi_extension/node_modules/
 
 # Type checking / Linting
 .mypy_cache/
