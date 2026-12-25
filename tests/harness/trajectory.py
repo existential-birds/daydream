@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypedDict, Unpack
+from typing import TYPE_CHECKING, Any, TypedDict, Unpack, cast
+
+from pydantic import ValidationError
 
 from daydream.backends import ResultEvent, TextEvent
 from daydream.evidence.journal import JournalWriter, TrajectoryDocumentReference, read_document_view
@@ -13,6 +15,7 @@ from daydream.evidence.models import (
     PHASE_RECORD,
     RUN_DOCUMENT_NAME,
     DaydreamRunFlow,
+    LegacyPhaseEvent,
     OpenRecord,
     SealRecord,
     SnapshotRecord,
@@ -65,7 +68,7 @@ def read_trajectory(path: Path | TrajectoryDocumentReference) -> dict[str, Any]:
 
 
 def write_evidence(path: Path, payload: Mapping[str, Any], *, parent: str | None = None,
-                   sealed: bool = True) -> TrajectoryDocumentReference:
+                   sealed: bool = True, allow_legacy_phase_events: bool = False) -> TrajectoryDocumentReference:
     """Write a document view as real evidence records; ``extra.snapshot_at`` leaves it unsealed behind a
     snapshot, ``extra.partial`` seals it aborted, and *sealed* false leaves it unsealed."""
     extra = dict(payload.get("extra") or {})
@@ -85,7 +88,13 @@ def write_evidence(path: Path, payload: Mapping[str, Any], *, parent: str | None
         writer.append(StepRecord(step={"step_id": index, **step}))
     for event in phase_events:
         cleaned = {k: v for k, v in event.items() if k != "trajectory_id"} if isinstance(event, dict) else event
-        writer.append(PHASE_RECORD.validate_python(cleaned, strict=False))
+        if not allow_legacy_phase_events:
+            writer.append(PHASE_RECORD.validate_python(cleaned, strict=False))
+            continue
+        try:
+            writer.append(PHASE_RECORD.validate_python(cleaned, strict=False))
+        except ValidationError:
+            writer.append(cast("Any", LegacyPhaseEvent.model_validate(cleaned)))
     for summary in subtrajectories:
         writer.append(SummaryRecord(summary=summary))
     if snapshot_at is not None:

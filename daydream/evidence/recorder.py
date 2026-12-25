@@ -298,7 +298,7 @@ class EvidenceRecorder:
             except (TypeError, ValueError, RecursionError):
                 safe = None
             return (safe or None) if isinstance(safe, dict) else None
-        if isinstance(event, Compaction) and event.metadata.reason is not None:
+        if isinstance(event, Compaction) and isinstance(event.metadata.reason, str):
             return event.metadata.model_copy(update={"reason": redact_structured_text(event.metadata.reason)})
         if isinstance(event, RetryBackoff) and event.metadata.failure_class is not None:
             return event.metadata.model_copy(

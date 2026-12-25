@@ -21,6 +21,7 @@ from daydream.evidence.models import (
     System1FallbackReason,
     WarningCode,
     WarningComponent,
+    nonneg_int,
 )
 from daydream.repo_config import StrictModel
 
@@ -102,10 +103,6 @@ class RuntimeTelemetry(StrictModel):
     warnings: dict[WarningComponent, dict[WarningCode, NonNegInt]] | None
 
 
-def _nonneg_int(value: object) -> int | None:
-    return value if type(value) is int and value >= 0 else None
-
-
 def _finite_nonneg(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -122,11 +119,11 @@ def usage_values(ledger: UsageLedger | None) -> dict[str, int | float | None]:
         return dict.fromkeys(USAGE_KEYS)
     observed = ledger.usage()
     return {
-        "prompt_tokens": _nonneg_int(observed.get("prompt_tokens")),
-        "cached_tokens": _nonneg_int(observed.get("cached_tokens")),
-        "completion_tokens": _nonneg_int(observed.get("completion_tokens")),
-        "reasoning_tokens": _nonneg_int(observed.get("reasoning_tokens")),
-        "cache_write_tokens": _nonneg_int(observed.get("cache_write_tokens")),
+        "prompt_tokens": nonneg_int(observed.get("prompt_tokens")),
+        "cached_tokens": nonneg_int(observed.get("cached_tokens")),
+        "completion_tokens": nonneg_int(observed.get("completion_tokens")),
+        "reasoning_tokens": nonneg_int(observed.get("reasoning_tokens")),
+        "cache_write_tokens": nonneg_int(observed.get("cache_write_tokens")),
         "cost_usd": _finite_nonneg(observed.get("cost_usd")),
     }
 
@@ -189,11 +186,11 @@ def _one_shot_summary(sealed: SealedReview) -> dict[str, object]:
     if isinstance(raw_reasons, dict):
         for reason, count in raw_reasons.items():
             bounded = bounded_escalation_reason(reason)
-            observed = _nonneg_int(count)
+            observed = nonneg_int(count)
             if observed is not None:
                 by_reason[bounded] = by_reason.get(bounded, 0) + observed
-    return {"attempts": _nonneg_int(raw.get("attempts")), "settled": _nonneg_int(raw.get("settled")),
-            "escalations": _nonneg_int(raw.get("escalations")), "by_reason": dict(sorted(by_reason.items()))}
+    return {"attempts": nonneg_int(raw.get("attempts")), "settled": nonneg_int(raw.get("settled")),
+            "escalations": nonneg_int(raw.get("escalations")), "by_reason": dict(sorted(by_reason.items()))}
 
 
 def _system1_summary(events: Iterable[PhaseRecord], recorder: EvidenceRecorder | None,

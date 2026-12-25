@@ -218,14 +218,14 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
         row["metadata"] for row in phase_rows
         if row.get("event") == "compaction" and row.get("metadata", {}).get("phase") == "start")
     assert compaction_start == {"invocation_id": compaction_start["invocation_id"], "phase": "start",
-                                "reason": "true", "aborted": False, "willRetry": False}
+                                "reason": True, "aborted": False, "willRetry": False}
     compaction_end = next(
         row["metadata"] for row in phase_rows
         if row.get("event") == "compaction" and row.get("metadata", {}).get("phase") == "end")
     assert compaction_end["reason"] == "Bearer [REDACTED_API_KEY]"
 
 
-def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads() -> None:
+def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(tmp_path: Path) -> None:
     """Only schema v2 and bounded RuntimeTelemetry shapes validate."""
     summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=None, delivered=0)
     dumped = summary.model_dump(mode="json")
@@ -264,13 +264,27 @@ def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(
             PHASE_RECORD.validate_python(bad_event, strict=False)
     assert parse_phase_record({"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": "1.5"}}) is None
     assert parse_phase_record({"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": True}}) is None
-    assert parse_phase_record({"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": 1.5}}) is not None
+    assert parse_phase_record({"phase": "review", "event": "retry_backoff",
+                               "metadata": {"delay_s": 1.5, "extra_v1": 1}}) is not None
+    no_ts_line = (json.dumps({"kind": "phase_event", "seq": 0, "phase": "review", "event": "compaction",
+                              "metadata": {"reason": True}}) + "\n").encode()
+    assert read_journal(no_ts_line).problem == "malformed record"
     legacy_line = (json.dumps({
         "kind": "phase_event", "seq": 0, "phase": "review", "event": "compaction",
+        "timestamp": "2026-01-01T00:00:00Z",
         "metadata": {"aborted": "false", "willRetry": "true", "reason": True, "extra_v1": 1}}) + "\n").encode()
     contents = read_journal(legacy_line)
     assert isinstance(contents.records[0], LegacyPhaseEvent)
     assert contents.problem == "journal is not sealed"
+    from tests.harness.trajectory import write_evidence  # noqa: PLC0415
+    legacy_doc = {"session_id": "s", "trajectory_id": "t", "extra": {"phase_events": [
+        {"phase": "review", "event": "legacy_ev", "timestamp": "2026-01-01T00:00:00Z", "metadata": {"k": 1}}]}}
+    with pytest.raises(ValidationError):
+        write_evidence(tmp_path / "strict.jsonl", legacy_doc)
+    write_evidence(tmp_path / "legacy.jsonl", legacy_doc, allow_legacy_phase_events=True)
+    decoded = read_journal((tmp_path / "legacy.jsonl").read_bytes())
+    assert decoded.problem is None
+    assert any(isinstance(r, LegacyPhaseEvent) and r.event == "legacy_ev" for r in decoded.records)
 
 
 async def test_review_summary_reads_root_ledger_with_folded_fork_usage(

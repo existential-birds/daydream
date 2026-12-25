@@ -184,10 +184,17 @@ class JournalContents:
         return last if isinstance(last, SealRecord) else None
 
 
+def _require_phase_timestamp(payload: object) -> None:
+    if isinstance(payload, dict) and payload.get("kind") == "phase_event" and not isinstance(
+            payload.get("timestamp"), str):
+        raise ValueError("malformed record")
+
+
 def _decode(line: bytes, records: list[JournalRecord], digest: str) -> JournalRecord:
     if not line.endswith(b"\n"):
         raise ValueError("journal ends with a truncated record")
     payload: object = json.loads(line)
+    _require_phase_timestamp(payload)
     try:
         record: JournalRecord = RECORD.validate_python(payload)
     except ValidationError:

@@ -129,6 +129,10 @@ class ModelRecord(_Record):
 
 type NonNegInt = Annotated[int, Field(ge=0)]
 type NonNegFloat = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+
+
+def nonneg_int(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
 type WarningComponent = Literal["change_summary", "diagram", "risk", "confidence", "system1"]
 type WarningCode = Literal[
     "stage_error", "judge_failed", "no_usable_answer", "budget_exhausted",
@@ -157,7 +161,7 @@ def _is_none(value: object) -> bool:
 
 
 class _PhaseMeta(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
 
 
 class RetryBackoffMetadata(_PhaseMeta):
@@ -169,7 +173,7 @@ class RetryBackoffMetadata(_PhaseMeta):
 class CompactionMetadata(_PhaseMeta):
     invocation_id: str | None = Field(default=None, exclude_if=_is_none)
     phase: Literal["start", "end"] | None = Field(default=None, exclude_if=_is_none)
-    reason: str | None = Field(default=None, exclude_if=_is_none)
+    reason: str | bool | None = Field(default=None, exclude_if=_is_none)
     aborted: bool | None = Field(default=None, exclude_if=_is_none)
     willRetry: bool | None = Field(default=None, exclude_if=_is_none)
     tokensBefore: NonNegInt | None = Field(default=None, exclude_if=_is_none)
