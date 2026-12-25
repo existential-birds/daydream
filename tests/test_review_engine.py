@@ -1663,9 +1663,9 @@ async def _assert_cancel_wakes_next_lane() -> None:
 
 
 async def _assert_no_barging_or_narrow_starvation() -> None:
-    """Wider-cap lower lanes never barge ahead of or starve a narrower-cap CROSS waiter."""
-    gate, narrow, wide = PriorityLimiter(2), cast("Backend", _CapBackend(2)), cast("Backend", _CapBackend(4))
-    two_wide, rel_w1, rel_w2, narrow_st, cross_en, cross_rel, barge_st = (anyio.Event() for _ in range(7))
+    """Wider-cap lower lanes never barge ahead of a queued narrower-cap CROSS waiter."""
+    gate, narrow, wide = PriorityLimiter(2), cast("Backend", _CapBackend(1)), cast("Backend", _CapBackend(4))
+    two_wide, rel_w1, rel_w2, barge_st, narrow_st, cross_en, cross_rel = (anyio.Event() for _ in range(7))
     entered, active_w = list[str](), 0
 
     def _on_wide() -> None:
@@ -1686,12 +1686,12 @@ async def _assert_no_barging_or_narrow_starvation() -> None:
             for rel in (rel_w1, rel_w2):
                 group.start_soon(_hold_slot, gate, wide, SlotPriority.BACKGROUND, rel, _on_wide)
             await two_wide.wait()
-            group.start_soon(waiting_cross)
-            await narrow_st.wait()
-            await anyio.lowlevel.checkpoint()
             group.start_soon(_wait_slot, gate, wide, SlotPriority.BACKGROUND, barge_st, anyio.Event(),
                              (entered, "BACKGROUND"))
             await barge_st.wait()
+            await anyio.lowlevel.checkpoint()
+            group.start_soon(waiting_cross)
+            await narrow_st.wait()
             await anyio.lowlevel.checkpoint()
             assert entered == []
             rel_w1.set()
