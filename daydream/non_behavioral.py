@@ -163,7 +163,10 @@ def is_ast_equivalent(language_id: str, old_bytes: bytes, new_bytes: bytes) -> b
     if old_index is None or new_index is None:
         return False
     old_root, new_root = old_index.tree.root_node, new_index.tree.root_node
-    if old_root.has_error or new_root.has_error:
+    has_error = (old_index.has_error or new_index.has_error
+                 if language_id in {"typescript", "tsx", "javascript"}
+                 else old_root.has_error or new_root.has_error)
+    if has_error:
         return False
     # Go cgo compiles comments immediately before ``import "C"`` as C code; never strip comments in cgo files.
     if language_id == "go" and ("C" in old_index.imports or "C" in new_index.imports):

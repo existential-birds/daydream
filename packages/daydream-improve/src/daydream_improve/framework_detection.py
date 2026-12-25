@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from daydream.tree_sitter_index import get_parser
+from daydream.tree_sitter_index import file_index
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -25,7 +25,7 @@ _MAX_SOURCE_BYTES = 256 * 1024
 _MAX_METADATA_FILES = 128
 _MAX_METADATA_BYTES = 64 * 1024
 _MAX_TOTAL_BYTES = 4 * 1024 * 1024
-JS_SOURCE_SUFFIXES = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"})
+JS_SOURCE_SUFFIXES = frozenset({".js", ".jsx", ".ts", ".tsx", ".mts", ".cts", ".mjs", ".cjs"})
 _JSON_COMMENTS = re.compile(r'("(?:\\.|[^"\\])*")|//[^\n\r]*|/\*[\s\S]*?\*/')
 _JSON_TRAILING_COMMAS = re.compile(r'("(?:\\.|[^"\\])*")|,\s*(?=[}\]])')
 _JSX_PRAGMA = re.compile(r"@jsx(ImportSource|Runtime|Factory)?\s+([^\s*]+)")
@@ -297,13 +297,13 @@ class FrameworkInspection:
         return self._sources[path]
 
     def _source_evidence(self, path: Path, text: str) -> str:
-        parser = get_parser("typescript" if path.suffix.lower() in {".ts", ".mjs", ".cjs"} else "tsx")
-        tree = None if parser is None else parser.parse(text.encode("utf-8"))
-        if tree is None or tree.root_node.has_error:
+        lang = "typescript" if path.suffix.lower() in {".ts", ".mts", ".cts", ".mjs", ".cjs"} else "tsx"
+        idx = file_index(lang, text.encode("utf-8"))
+        if idx is None or idx.has_error:
             return "generic"
         evidence: set[str] = set()
         jsx = False
-        nodes = [tree.root_node]
+        nodes = [idx.tree.root_node]
         while nodes:
             node = nodes.pop()
             nodes.extend(node.named_children)

@@ -7,9 +7,10 @@ an unknown name invalidates the whole query. JS uses the TS grammar and JSX uses
 
 from __future__ import annotations
 
+import ast
 import importlib
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cache, cached_property, lru_cache
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, NamedTuple
@@ -130,9 +131,45 @@ class CallSite(NamedTuple):
     symbol: str
 
 
+def _is_ts_generic_tagged_template_missing_bang(node: Node) -> bool:
+    if not (node.is_missing and node.type == "!"):
+        return False
+    parent = node.parent
+    if parent is None or parent.type != "non_null_expression":
+        return False
+    grandparent = parent.parent
+    if grandparent is None or grandparent.type != "call_expression":
+        return False
+    fn = grandparent.child_by_field_name("function")
+    args = grandparent.child_by_field_name("arguments")
+    named = parent.named_children
+    return (
+        fn == parent
+        and args is not None
+        and args.type == "template_string"
+        and len(named) == 1
+        and named[0].type == "instantiation_expression"
+    )
+
+
+def _has_real_ts_error(root: Node) -> bool:
+    if not root.has_error:
+        return False
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.is_error or (node.is_missing and not _is_ts_generic_tagged_template_missing_bang(node)):
+            return True
+        if node.has_error:
+            stack.extend(node.children)
+    return False
+
+
 def _unwrap_callee(target: Node) -> Node | None:
-    while target.type == "generic_function":
-        if (nxt := target.child_by_field_name("function")) is None:
+    while target.type in {"generic_function", "non_null_expression", "instantiation_expression"}:
+        nxt = (target.child_by_field_name("function") if target.type == "generic_function"
+               else (target.named_children[0] if target.named_children else None))
+        if nxt is None:
             return None
         target = nxt
     if target.type in _MEMBER_FIELDS:
@@ -297,6 +334,22 @@ class FileAstIndex:
     language: Language
     spec: LanguageSpec
     tree: Tree
+    source: bytes = field(default=b"", repr=False)
+
+    @cached_property
+    def has_error(self) -> bool:
+        """Whether this file has a real syntax error, accounting for known grammar gaps."""
+        if self.spec is LANGUAGE_SPECS["python"]:
+            if not self.source:
+                return True
+            try:
+                ast.parse(self.source)
+            except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError):
+                return True
+            return False
+        if self.spec.definition_query == _TYPESCRIPT.definition_query:
+            return _has_real_ts_error(self.tree.root_node)
+        return self.tree.root_node.has_error
 
     def _captures(self, query: str, name: str) -> list[Node]:
         try:
@@ -383,7 +436,7 @@ def file_index(language_id: str | None, source: bytes) -> FileAstIndex | None:
     if parser is None or parser.language is None:
         return None
     try:
-        return FileAstIndex(parser.language, LANGUAGE_SPECS[str(language_id)], parser.parse(source))
+        return FileAstIndex(parser.language, LANGUAGE_SPECS[str(language_id)], parser.parse(source), source)
     except Exception:  # noqa: BLE001 - a failed parse means "no index"
         return None
 
@@ -400,7 +453,7 @@ def _source_import_groups(file: str, source: bytes) -> list[list[str]] | None:
     if suffix not in CANDIDATE_TAILS:
         return None
     index = file_index(LANGUAGE_BY_SUFFIX[suffix], source)
-    if index is None or index.tree.root_node.has_error:
+    if index is None or index.has_error:
         return None
     return [resolve_import(imp, file) for imp in index.imports]
 
