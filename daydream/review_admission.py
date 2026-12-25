@@ -28,9 +28,8 @@ from daydream.committed_review_model import (
     VerdictSubmission,
 )
 from daydream.findings import (
-    committed_export_envelope_bytes,
-    committed_finding_export_bytes,
-    committed_findings_array_overhead,
+    committed_export_reserve_bytes,
+    committed_finding_bytes,
 )
 from daydream.host_tool_state import MAX_REJECTION_BYTES, HostToolRejected
 from daydream.redaction import redact_text
@@ -290,7 +289,7 @@ def _export_delta(
     for uid in set(batch.verdicts) | claimed:
         old, claim = existing_bytes.get(uid), claims[uid]
         new = (None if claim.disposition not in ACTIVE_DISPOSITIONS else
-               committed_finding_export_bytes(claim, include_rule_id=include_rule_id)
+               committed_finding_bytes(claim, include_rule_id=include_rule_id)
                if uid in claimed or old is None else old)
         if new != old:
             updates[uid] = new
@@ -311,8 +310,7 @@ def _offending_claim(
         if (size := updates.get(uid, existing_bytes.get(uid))) is None:
             continue
         new_count = count + int(uid not in existing_bytes)
-        growth = (size - existing_bytes.get(uid, 0)) + (
-            committed_findings_array_overhead(new_count) - committed_findings_array_overhead(count))
+        growth = (size - existing_bytes.get(uid, 0)) + (max(0, new_count - 1) - max(0, count - 1))
         count = new_count
         label = redact_text(sub.uid or f"claims[{index}]")[:160]
         if growth > best_growth:
@@ -328,15 +326,14 @@ class ClaimExportTracker:
 
     def __init__(self, run_id: str, subject: AnalyzedSubject, *, immutable_input: JsonObject | None,
                  include_rule_id: bool) -> None:
-        self._envelope = committed_export_envelope_bytes(
-            run_id, subject, immutable_input=immutable_input, include_rule_id=include_rule_id)
+        self._envelope = committed_export_reserve_bytes(run_id, subject, immutable_input=immutable_input)
         self._include_rule_id, self._claims, self._active_bytes = include_rule_id, dict[str, int](), 0
 
     def release(self, uid: str) -> None:
         self._active_bytes -= self._claims.pop(uid, 0)
 
     def _total(self, count: int, active: int) -> int:
-        return self._envelope + committed_findings_array_overhead(count) + active
+        return self._envelope + max(0, count - 1) + active
 
     def admit(self, kind: AttemptKind, batch: Batch, claims: Mapping[str, Claim], revised: Sequence[str],
               *, limit: int) -> None:

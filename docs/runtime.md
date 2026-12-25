@@ -237,8 +237,9 @@ another retained claim that is not itself recorded as a duplicate of the judged 
 sealed `findings`, which the report, the outcome line, the findings export, posting,
 approval and severity counts read, are exactly the confirmed claims; `claims` keep every
 claim with its disposition and verdicts. Active unresolved and confirmed claims share the 1 MiB (`MAX_ARTIFACT_BYTES`) findings export
-byte capacity (`findings.json` 4-space-indented serialization, excluding verdicts, with
-`rejected`/`duplicate` dispositions freeing capacity): installation refuses, correctably
+byte capacity (compact single-line `findings.json` serialization, reserved 8 KiB fixed envelope plus
+actual run/subject/immutable-input bytes, compact entry bounds and array commas, excluding verdicts, with `rejected`/`duplicate` dispositions
+freeing capacity): installation refuses, correctably
 (`claims_capacity_exceeded`), a growing batch past it, while verdict-only and non-growing
 batches always pass. Missing or failed challenge, or an unrecovered discovery/follow-up
 attempt whose targets remain under that attempt, is unfinished work.

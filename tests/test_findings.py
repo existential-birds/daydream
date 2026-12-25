@@ -28,10 +28,9 @@ from daydream.findings import (
     Handoff,
     build_committed_findings_artifact,
     build_findings_artifact,
-    committed_export_envelope_bytes,
-    committed_finding_export_bytes,
+    committed_export_reserve_bytes,
+    committed_finding_bytes,
     committed_finding_item,
-    committed_findings_array_overhead,
     load_findings_artifact,
     write_findings_artifact,
 )
@@ -47,7 +46,7 @@ from daydream.review_diagram import UnavailableDiagram
 from daydream.review_engine import Review
 from daydream.review_enrichment_models import UnavailableChangeSummary, UnratedRisk, UnscoredConfidence
 from daydream.review_planning import seal
-from daydream.review_publish.models import FindingPlacement, InlineComment, PRInfo, ReviewFinding, render_run_info
+from daydream.review_publish.models import PRInfo, ReviewFinding, placement_entry, render_run_info
 from daydream.review_publish.placement import place_findings
 from daydream.review_result import AnalyzedSubject, PhaseOutcome, TerminalResult, analyzed_subject
 from daydream.review_stage_inputs import StageInputs
@@ -174,7 +173,7 @@ def test_oversized_input_is_bounded_before_parsing(tmp_path: Path, monkeypatch: 
 
 
 def _size(artifact: dict[str, Any]) -> int:
-    return len((json.dumps(artifact, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    return len((json.dumps(artifact, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
 
 
 def test_optional_context_fits_remaining_budget_without_changing_findings(
@@ -285,14 +284,8 @@ def test_rule_id_schemas_and_earlier_schema_versions_load_cleanly(tmp_path: Path
     assert (rules_artifact["schema_version"], [entry["rule_id"] for entry in rule_entries]) == (10, ["rule_1", None])
 
 
-def _placement_slack(placement: FindingPlacement) -> int:
-    if isinstance(placement, InlineComment):
-        return 2 * (len("99999999") - len(str(placement.posted_line)))
-    return (len("inline") - len(placement.kind)) + (len("99999999") - len("null"))
-
-
 async def _assert_export_fit_exactness(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, captured: Any, subject: AnalyzedSubject,  # noqa: ANN401
+    tmp_path: Path, captured: Any, subject: AnalyzedSubject,  # noqa: ANN401
     immutable: dict[str, Any],
 ) -> None:
     head, base_sha = subject.head_sha, subject.merge_base_sha
@@ -345,38 +338,51 @@ async def _assert_export_fit_exactness(
             diagram=UnavailableDiagram(reason="not_requested"),
             settings=settings, immutable_input=immutable,
         )
-        default_env = committed_export_envelope_bytes(
-            "r", subject, immutable_input=immutable, include_rule_id=include_rule_id)
+        default_env = committed_export_reserve_bytes("r", subject, immutable_input=immutable)
         assert default_env >= _size(build_committed_findings_artifact(
             captured.git, base_sealed.model_copy(update={"terminal_result": incomplete_tr}),
             snapshot_diff=captured.diff))
-        with monkeypatch.context() as mp:
-            mp.setattr("daydream.findings._worst_case_terminal_result", lambda *_a: complete_tr.model_dump(mode="json"))
-            exact_env = committed_export_envelope_bytes(
-                "r", subject, immutable_input=immutable, include_rule_id=include_rule_id)
+        empty_actual = 0
         for count in (0, 1, 2):
             subset = claims[:count]
             sealed = base_sealed.model_copy(update={"claims": subset, "findings": subset})
             out = tmp_path / f"findings-{include_rule_id}-{count}.json"
             write_findings_artifact(out, build_committed_findings_artifact(
                 captured.git, sealed, snapshot_diff=captured.diff))
+            raw = out.read_bytes()
+            assert (raw.endswith(b"\n"), raw.count(b"\n")) == (True, 1)
             placements = place_findings(
                 captured.git, head,
                 [f for c in subset if (f := ReviewFinding.from_item(committed_finding_item(c)))],
                 diff=captured.diff,
             )
-            if count >= 1:
+            actual = len(raw)
+            if count == 0:
+                empty_actual = actual
+            else:
                 assert (placements[0].kind, getattr(placements[0], "posted_line", None)) == ("inline", 5)
-            predicted = (
-                exact_env
-                + committed_findings_array_overhead(len(placements))
-                + sum(committed_finding_export_bytes(c, include_rule_id=include_rule_id) - _placement_slack(p)
-                      for c, p in zip(subset, placements, strict=True))
-            )
-            actual = len(out.read_bytes())
-            assert actual - predicted == 0
-            assert default_env + committed_findings_array_overhead(len(placements)) + sum(
-                committed_finding_export_bytes(c, include_rule_id=include_rule_id) for c in subset) >= actual
+                assert max(0, len(placements) - 1) + sum(
+                    committed_finding_bytes(c, include_rule_id=include_rule_id) for c in subset
+                ) >= actual - empty_actual
+                assert all(
+                    committed_finding_bytes(claim, include_rule_id=include_rule_id) >= len(
+                        json.dumps(placement_entry(placement, include_rule_id=include_rule_id),
+                                   separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                    ) for claim, placement in zip(subset, placements, strict=True)
+                )
+            assert default_env + max(0, len(placements) - 1) + sum(
+                committed_finding_bytes(c, include_rule_id=include_rule_id) for c in subset) >= actual
+    # load_findings_artifact still accepts legacy pretty-printed artifacts <= MAX_ARTIFACT_BYTES.
+    pretty_path = tmp_path / "pretty.json"
+    pretty_path.write_text(json.dumps(findings_artifact([_FINDING]), indent=2) + "\n", encoding="utf-8")
+    assert _load(pretty_path).analysis_complete
+    _assert_worst_case_envelope_fits_reserve(tmp_path, captured, head, base_sha, incomplete_tr, _mk_claim)
+
+
+def _assert_worst_case_envelope_fits_reserve(
+    tmp_path: Path, captured: Any, head: str, base_sha: str, incomplete_tr: TerminalResult,  # noqa: ANN401
+    mk_claim: Any,  # noqa: ANN401
+) -> None:
     for include_rules in (False, True):
         rf = ReviewFinding.from_item({
             "id": 1, "uid": "r:claim:1", "item_uid": "r:item:1", "source_uids": ["r:claim:1"],
@@ -384,18 +390,47 @@ async def _assert_export_fit_exactness(
             **({"rule_id": "rule-1"} if include_rules else {}),
         })
         assert rf is not None
+        non_imm_tr = terminal_result("incomplete", head_sha=head)
         non_imm = build_findings_artifact(
             captured.git, PRInfo(42, head, base_sha, "", "", "org-name", "repo-name", ""), [rf],
-            Handoff(terminal_result("incomplete", head_sha=head), captured.diff,
-                    run_info=render_run_info(None), include_rule_id=include_rules),
+            Handoff(non_imm_tr, captured.diff, run_info=render_run_info(None), include_rule_id=include_rules),
         )
-        non_imm_bytes = _size(non_imm)
-        non_imm_subj = analyzed_subject("committed", head, base_sha, subject.diff_key)
-        bound = committed_export_envelope_bytes("r", non_imm_subj, immutable_input=None, include_rule_id=include_rules)
-        non_imm_claim = _mk_claim(1, file="a.py", line=8, rule_id="rule-1" if include_rules else None)
-        item_bound = committed_finding_export_bytes(
-            non_imm_claim, include_rule_id=include_rules) + committed_findings_array_overhead(1)
-        assert bound + item_bound >= non_imm_bytes
+        parsed_tr = TerminalResult.model_validate(non_imm_tr, strict=False)
+        bound = committed_export_reserve_bytes(parsed_tr.run_id, parsed_tr.analyzed_revision)
+        non_imm_claim = mk_claim(1, file="a.py", line=8, rule_id="rule-1" if include_rules else None)
+        assert bound + committed_finding_bytes(non_imm_claim, include_rule_id=include_rules) >= _size(non_imm)
+    max_stop = StopRecord.model_validate({
+        "code": ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "owner": "d" * 128, "bound": "b" * 128,
+        "limit": 1.2345678901234567e+100, "spent": 1.2345678901234567e+100, "attempts": 999_999_999_999,
+        "error": {"type": "E" * 128, "failure_class": "NOT_RETRYABLE", "category": "C" * 64,
+                  "status": 599, "retryable": False},
+        "progress": {"idle_s": 1.2345678901234567e+100, "active_tools": 999_999_999_999},
+        "expired_stage": "preterminal_stream", "returncode": -2_147_483_648, "stdout_eof": False,
+        "lines": 999_999_999_999, "elapsed_s": 1.2345678901234567e+100, "retry_suppressed": "possibly_accepted",
+    })
+    max_run_id = "🔥" * 512
+    max_head = "🚀" * 512
+    max_rev = incomplete_tr.analyzed_revision.model_copy(update={
+        "head_sha": max_head, "merge_base_sha": "🐍" * 512, "diff_key": "💎" * 512, "pr_base_sha": "🎯" * 512})
+    max_tr = incomplete_tr.model_copy(update={"run_id": max_run_id, "analyzed_revision": max_rev, "cause": max_stop})
+    max_pr = PRInfo(999_999_999, max_head, base_sha, "", "", "o" * 127, "r" * 128, "")
+    worst = build_findings_artifact(
+        captured.git,
+        max_pr,
+        [],
+        Handoff(max_tr.model_dump(mode="json"), captured.diff, run_info=f"Committed review {max_run_id}",
+                review_warnings=("w" * 256,) * 4, include_rule_id=True),
+    )
+    worst_path = tmp_path / "worst_envelope.json"
+    write_findings_artifact(worst_path, worst)
+    reserve = committed_export_reserve_bytes(max_tr.run_id, max_tr.analyzed_revision)
+    assert worst_path.stat().st_size <= reserve
+    worst_run_info = build_findings_artifact(
+        captured.git, max_pr, [],
+        Handoff(max_tr.model_dump(mode="json"), captured.diff, run_info="r" * 2048,
+                review_warnings=("w" * 256,) * 4, include_rule_id=True),
+    )
+    assert _size(worst_run_info) <= reserve
 
 
 async def _assert_over_512kib_review_export(
@@ -464,10 +499,8 @@ async def _assert_over_512kib_review_export(
             isinstance(sealed_big.decisions["a.py"], ReviewedDecision)) == ("complete", 72, True)
 
 
-async def test_committed_export_exact_byte_accounting_and_over_512kib_admission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Export byte helpers match written findings.json with diff==0 and >512 KiB raw claims export <= 1 MiB."""
+async def test_committed_export_exact_byte_accounting_and_over_512kib_admission(tmp_path: Path) -> None:
+    """Compact findings.json fits inside reserve + entry bounds, accepts legacy pretty input, and caps >512 KiB."""
     repo = tmp_path / "repo"
     # Line 2 (`    return 1`) has anchor `helper_0` 3 lines above hunk at line 5 (TARGET at line 8) -> snaps 2 -> 5.
     base_lines = ["def helper_0():", "    return 1", "A = 1", "B = 1", "C = 1", "D = 1", "E = 1", "TARGET = 1"]
@@ -487,5 +520,5 @@ async def test_committed_export_exact_byte_accounting_and_over_512kib_admission(
                             "comparison_tree_sha": comp_tree, "review_diff_key": diff_key, "bundle_sha256": None},
     }
     await _assert_export_fit_exactness(
-        tmp_path, monkeypatch, captured, analyzed_subject("immutable", head, base_sha, diff_key), immutable)
+        tmp_path, captured, analyzed_subject("immutable", head, base_sha, diff_key), immutable)
     await _assert_over_512kib_review_export(tmp_path, captured, head, base_sha, diff_key, immutable)

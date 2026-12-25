@@ -23,7 +23,7 @@ from daydream.committed_review_model import AttemptRecord, HostNonBehavioralDeci
 from daydream.evidence.lifecycle import finish_phase_for_stop, phase_scope
 from daydream.evidence.models import DaydreamPhase, DaydreamRunFlow
 from daydream.evidence.recorder import get_current_recorder
-from daydream.findings import MAX_ARTIFACT_BYTES, committed_export_envelope_bytes, committed_finding_export_bytes
+from daydream.findings import MAX_ARTIFACT_BYTES, committed_export_reserve_bytes, committed_finding_bytes
 from daydream.git.models import GitError, PathAbsentError, TextSource
 from daydream.git.repo import GitRepo
 from daydream.git.snapshot import capture_source, inert_env
@@ -462,27 +462,26 @@ async def test_active_claims_export_capacity_allows_verdicts_and_reclaims_reject
     uid_host = (await _discover(review, _claim(review, claim="Host rejected claim.")))[0]
     assert review.host_reject_claim(uid_host, FastPath("skip", 0.9, 0.1, 0.5)) is True
 
-    # Measure exact envelope + one claim, then set CLAIMS_MAX_BYTES to fit exactly two such claims.
-    env_bytes = committed_export_envelope_bytes(
-        review.run_id, review.subject, immutable_input=None, include_rule_id=False)
+    # Measure reserve + two claims, then set CLAIMS_MAX_BYTES to fit exactly those two compact entries.
+    env_bytes = committed_export_reserve_bytes(review.run_id, review.subject)
     async with _attempt(review, "cross_assignment") as binding:
         accepted = _submit(binding, {"targets": [], "claims": [_claim(review, claim="First active " + "a" * 300)]})
     u1 = accepted["admitted"]["claims"][0]["uid"]
-    c1_bytes = committed_finding_export_bytes(review.claims[u1], include_rule_id=False)
+    c1_bytes = committed_finding_bytes(review.claims[u1], include_rule_id=False)
     sample_2 = _claim(review, file="caller.py", claim="Second active " + "b" * 300)
     async with _attempt(review, "cross_assignment") as binding:
         a2 = _submit(binding, {"targets": [], "claims": [sample_2]})
     u2 = a2["admitted"]["claims"][0]["uid"]
-    c2_bytes = committed_finding_export_bytes(review.claims[u2], include_rule_id=False)
-    used_two = env_bytes + 6 + c1_bytes + c2_bytes  # 2 active claims -> +6 array framing
+    c2_bytes = committed_finding_bytes(review.claims[u2], include_rule_id=False)
+    used_two = env_bytes + 1 + c1_bytes + c2_bytes  # 2 active claims -> 1 comma separator
     monkeypatch.setattr(review_engine, "CLAIMS_MAX_BYTES", used_two)
     await _assert_capacity_exceeded_guidance(
         review, u1, u2, _claim(review, file="caller.py", claim="Too big " + "c" * 400), used_two)
 
     # Verdicts with large grounds/evidence_refs (claims=[]) succeed even at exact cap,
     # and rejected/duplicate verdicts immediately free active export capacity for new claims.
-    short_bytes = committed_finding_export_bytes(review.claims[u2], include_rule_id=False)
-    monkeypatch.setattr(review_engine, "CLAIMS_MAX_BYTES", env_bytes + 6 + c1_bytes + short_bytes)
+    short_bytes = committed_finding_bytes(review.claims[u2], include_rule_id=False)
+    monkeypatch.setattr(review_engine, "CLAIMS_MAX_BYTES", env_bytes + 1 + c1_bytes + short_bytes)
     await _challenge(review, [_verdict(review.claims[u2], "rejected", grounds="Counterevidence " + "x" * 1000)])
     assert review.claims[u2].disposition == "rejected"
     async with _attempt(review, "cross_assignment") as binding:
@@ -495,8 +494,8 @@ async def test_active_claims_export_capacity_allows_verdicts_and_reclaims_reject
     async with _attempt(review, "cross_assignment") as binding:
         a4 = _submit(binding, {"targets": [], "claims": [_claim(review, file="caller.py", claim="Freed " + "k" * 200)]})
     u4 = a4["admitted"]["claims"][0]["uid"]
-    u4_bytes = committed_finding_export_bytes(review.claims[u4], include_rule_id=False)
-    monkeypatch.setattr(review_engine, "CLAIMS_MAX_BYTES", env_bytes + 6 + c1_bytes + u4_bytes)
+    u4_bytes = committed_finding_bytes(review.claims[u4], include_rule_id=False)
+    monkeypatch.setattr(review_engine, "CLAIMS_MAX_BYTES", env_bytes + 1 + c1_bytes + u4_bytes)
     u4_copy = _claim(review, uid=u4, revision=review.claims[u4].revision, file="caller.py",
                      claim="Freed " + "k" * 200)
     async with _attempt(review, "challenge", claims={u4: 1}) as cb:
