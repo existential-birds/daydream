@@ -1,4 +1,4 @@
-"""Host lock analysis of changed SQL migrations, offered to reviewers as verified precompiled context (#2137).
+"""Opt-in host lock analysis of changed SQL migrations, passed via ``Hooks.precompiled_analyzers`` (#2137).
 
 PostgreSQL semantics. A migration file runs as one transaction (golang-migrate's multi-statement exec, Flyway,
 goose) unless a directive opts out or explicit ``BEGIN``/``COMMIT`` split it. In each transaction the analysis
@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 
     from daydream.committed_review_model import ReviewTarget
     from daydream.review_stage_inputs import SourceResolver
+
+__all__ = ["migration_lock_context"]
 
 _NAME = r'(?:"[^"]+"|[A-Za-z_][\w$]*)(?:\.(?:"[^"]+"|[A-Za-z_][\w$]*))?'
 _NAMES = rf"(?!CONCURRENTLY\b|IF\b|ONLY\b){_NAME}(?:\s*,\s*{_NAME})*"

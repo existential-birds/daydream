@@ -112,7 +112,7 @@ def prepare_review_acceleration(  # noqa: PLR0913 -- coordinates frozen precompi
         settings["prior_decisions"] = verified_prior.descriptor
     verified_precompiled: VerifiedPrecompiledContext | None = None
     if host_blocks:
-        settings["migration_lock_diagnostics"] = sum(block.kind == "diagnostic" for block in host_blocks)
+        settings["host_analyzer_diagnostics"] = sum(block.kind == "diagnostic" for block in host_blocks)
     if blocks := (*host_blocks, *acceleration.precompiled):
         verified_precompiled = prepare_precompiled_context(
             blocks, root=root, subject=subject, captured=inputs.captured,

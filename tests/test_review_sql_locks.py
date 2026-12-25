@@ -9,8 +9,10 @@ import pytest
 
 from daydream.committed_review import CommittedReviewRequest, run_committed_review
 from daydream.committed_review_model import FileTarget
+from daydream.hooks import Hooks
 from daydream.review_precompiled import PRECOMPILED_CONTEXT_LABEL
 from daydream.review_sql_locks import migration_lock_context
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from tests.harness.git_helpers import git, seed_feature_branch
 from tests.harness.review_agent import Reviewer, install
 
@@ -85,10 +87,20 @@ async def test_review_dispatch_carries_migration_lock_diagnostic_and_reversed_sq
     seed_feature_branch(repo, base=base, feature={**base, "migrations/0002_x.up.sql": _MIGRATION})
     reviewer = Reviewer(claimed=lambda _file: False)
     install(monkeypatch, reviewer)
-    result = await run_committed_review(CommittedReviewRequest(repo, git(repo, "rev-parse", "main")))
+    default_result = await run_committed_review(CommittedReviewRequest(repo, git(repo, "rev-parse", "main")))
+    (default_prompt,) = [call["prompt"] for call in reviewer.calls if call["kind"] == "discovery"]
+    default_settings = cast("dict[str, object]", default_result.to_dict()["settings"])
+    assert "host_analyzer_diagnostics" not in default_settings
+    assert PRECOMPILED_CONTEXT_LABEL not in default_prompt
+    reviewer.calls.clear()
+    with bind_run_context(RunContext(
+        InteractionPolicy(interactive=False),
+        hooks=Hooks(precompiled_analyzers=(migration_lock_context,)),
+    )):
+        result = await run_committed_review(CommittedReviewRequest(repo, git(repo, "rev-parse", "main")))
     (prompt,) = [call["prompt"] for call in reviewer.calls if call["kind"] == "discovery"]
     settings = cast("dict[str, object]", result.to_dict()["settings"])
-    assert (settings["migration_lock_diagnostics"], PRECOMPILED_CONTEXT_LABEL in prompt) == (1, True)
+    assert (settings["host_analyzer_diagnostics"], PRECOMPILED_CONTEXT_LABEL in prompt) == (1, True)
     for expected in ("lines 2-9 run as one transaction",
                      "ACCESS EXCLUSIVE on hot_a (line 3), hot_b (line 8)",
                      "line 5 rewrites rows of hot_a while ACCESS EXCLUSIVE is held on hot_a since line 3",

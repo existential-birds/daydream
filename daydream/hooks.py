@@ -13,9 +13,14 @@ from typing import TYPE_CHECKING
 from daydream.generated_files import match_suffix_glob
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from daydream.committed_review_model import ReviewTarget
     from daydream.evidence.models import DaydreamPhase
     from daydream.observability.config import TraceExporterFactory
+    from daydream.review_precompiled import PrecompiledContextBlock
     from daydream.review_publish.models import ReviewRenderers
+    from daydream.review_stage_inputs import SourceResolver
 
 
 @dataclass(frozen=True)
@@ -32,6 +37,7 @@ class ToolDecision:
 
 type ToolSupervisor = Callable[[str, Mapping[str, object], DaydreamPhase], ToolDecision]
 type FindingsFilter = Callable[[list[dict[str, object]]], list[dict[str, object]]]
+type PrecompiledAnalyzer = Callable[[Sequence[ReviewTarget], SourceResolver], Sequence[PrecompiledContextBlock]]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -44,6 +50,7 @@ class Hooks:
     tool_supervisor: ToolSupervisor | None = None
     filter_findings: FindingsFilter | None = None
     comment_renderer: ReviewRenderers | None = None
+    precompiled_analyzers: tuple[PrecompiledAnalyzer, ...] = ()
     trace_exporters: Mapping[str, TraceExporterFactory] = field(default_factory=dict)
 
 
