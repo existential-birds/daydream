@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import heapq
 import logging
-import secrets
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -153,12 +152,12 @@ def _unverdicted_pending(review: Review, uid: str, rev: int) -> bool:
             and not any(v.revision == rev for v in claim.verdicts))
 
 
-def retryable_claims(review: Review, prev: Sequence[str], resolve: Callable[[str], str],
+def retryable_claims(review: Review, prev: Sequence[str],
     *, retried_stops: Collection[tuple[str, int]] = ()) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
     """Return ``(progressed, stopped)`` unverdicted pending claim revisions from *prev* attempts."""
     prog, stopped = set[tuple[str, int]](), set[tuple[str, int]]()
     for aid in prev:
-        att = review.attempts[resolved := resolve(aid)]
+        att = review.attempts[resolved := review.resolve_attempt(aid)]
         if not (att.progress or review.stopped(resolved) is not None):
             continue
         target = prog if att.progress else stopped
@@ -230,30 +229,19 @@ def _attempt_follow_ups(review: Review, system1: System1Hooks, attempt_id: str,
     return [(system1.order(left, review), True)] if attempt.progress else []
 
 
-def follow_up_groups(review: Review, system1: System1Hooks, followed: set[str], retried_unsupplied: set[str],
+def follow_up_groups(review: Review, system1: System1Hooks, retried_unsupplied: set[str],
                      *, attempt_ids: Collection[str] | None = None) -> list[tuple[list[str], bool]]:
     """Collect ``(targets, supply)`` follow-up groups from closed attempts that progressed or hit capacity."""
     groups: list[tuple[list[str], bool]] = []
     for attempt in list(review.attempts.values()):
         aid = attempt.attempt_id
         match = aid in attempt_ids if attempt_ids is not None else attempt.kind in {"discovery", "follow_up"}
-        if aid not in review.closed_attempts or not match or aid in followed:
+        if (aid not in review.closed_attempts or not match
+                or attempt.dispatch.followed or attempt.superseded_by is not None):
             continue
-        followed.add(aid)
+        attempt.dispatch.followed = True
         groups.extend(_attempt_follow_ups(review, system1, aid, retried_unsupplied))
     return groups
-
-
-@contextmanager
-def shared_round_tokens(round_tokens: dict[str, str], kind: str, attempt_ids: Sequence[str]) -> Iterator[None]:
-    """Bind one shared framing token across the sibling attempts of a round; follow-ups keep their own."""
-    if kind != "follow_up":
-        round_tokens.update(dict.fromkeys(attempt_ids, secrets.token_hex(16)))
-    try:
-        yield
-    finally:
-        for attempt_id in attempt_ids:
-            round_tokens.pop(attempt_id, None)
 
 
 class SlotPriority(IntEnum):

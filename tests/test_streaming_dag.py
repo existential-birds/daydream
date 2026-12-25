@@ -723,17 +723,17 @@ async def test_open_attempts_and_pump_min_work_calls(
     """follow_up_groups ignores open attempts; pool enforces MIN_WORK_CALLS and reaches full 5-slot concurrency."""
     files = ["a.py", "b.py", "c.py", "d.py", "e.py"]
     with _open_review(pump_repo, tmp_path / "open_pump") as (review, _):
-        (a_prog, a_cap), followed, unsup = review.plan("discovery", [["a.py"], ["b.py"]]), set[str](), set[str]()
+        (a_prog, a_cap), unsup = review.plan("discovery", [["a.py"], ["b.py"]]), set[str]()
         led = BudgetLedger("loc", limit=20, deadline=clock.monotonic() + 60.0)
         review.open(a_prog, budget=led, reserves=None, incremental=True)
         review.open(a_cap, budget=led, reserves=None, incremental=False)
         review.attempts[a_prog].progress = 1
         review.attempts[a_cap].bound().state = Failed(HostToolFatal("cap", code="native_capacity"))
-        g0 = cap.follow_up_groups(review, System1Hooks(None, {}), followed, unsup)
+        g0 = cap.follow_up_groups(review, System1Hooks(None, {}), unsup)
         review.close(a_prog)
-        g1 = cap.follow_up_groups(review, System1Hooks(None, {}), followed, unsup)
+        g1 = cap.follow_up_groups(review, System1Hooks(None, {}), unsup)
         review.close(a_cap)
-        g2 = cap.follow_up_groups(review, System1Hooks(None, {}), followed, unsup)
+        g2 = cap.follow_up_groups(review, System1Hooks(None, {}), unsup)
 
         await _admit_pump_claims(review, files[:3])
         allocs, target_n, ready, hold, bk = (
@@ -1097,7 +1097,9 @@ async def test_post_escalation_continuation_refuses_in_dispatch_multi(
         mp.setattr(sched._one_shot, "get", lambda: None)  # noqa: SLF001
         res = await sched._slot_dispatch(sched._gate.slot(sched.backends["discovery"]), aid,  # noqa: SLF001
                                          cap.DispatchSpec(parent, {}))
-        cont_id = sched._escalated_to[aid]  # noqa: SLF001
+        cont_id = rev.attempts[aid].superseded_by
+        assert cont_id is not None
+        assert rev.resolve_attempt(aid) == cont_id
         assert (res, seen, parent.stopped, cont_id in rev.closed_attempts, rev.owners, _stop_fact(rev, cont_id)) == (
             True, [f"msg:{aid}", f"ann:{aid}"], None, True, {}, (_W, "committed:discovery", None, False))
 
@@ -1523,7 +1525,7 @@ async def test_one_shot_circuit_rechecked_after_async_prompt_prep(
                                                                       _oneshot_http_response({}))[1]))
         sched = _make_schedule(review, diff, [("r0.py",)], prepared=oneshot.PreparedAcceleration(one_shot=cfg))
         (aid,) = review.plan("discovery", [("r0.py",)])
-        sched._round_tokens[aid] = "tok-keep"  # noqa: SLF001
+        review.attempts[aid].dispatch.framing_token = "tok-keep"
         orig_first = sched._first_message  # noqa: SLF001
 
         async def _paused_first(*args: object, **kwargs: object) -> tuple[str, str]:
@@ -1549,7 +1551,7 @@ async def test_one_shot_circuit_rechecked_after_async_prompt_prep(
             async with anyio.create_task_group() as tg:
                 tg.start_soon(_run_try)
                 tg.start_soon(_trip_while_preparing)
-        assert (result, http_calls[0], sched._round_tokens.get(aid), review.log) == (  # noqa: SLF001
+        assert (result, http_calls[0], review.attempts[aid].dispatch.framing_token, review.log) == (
             [False], 0, "tok-keep", [])
         await sched._one_shot.aclose()  # noqa: SLF001
 
