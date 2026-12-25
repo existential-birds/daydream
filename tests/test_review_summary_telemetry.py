@@ -307,7 +307,9 @@ def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(
     assert contents.problem == "journal is not sealed"
     from tests.harness.trajectory import write_evidence  # noqa: PLC0415
     legacy_doc = {"session_id": "s", "trajectory_id": "t", "extra": {"phase_events": [
-        {"phase": "review", "event": "legacy_ev", "timestamp": "2026-01-01T00:00:00Z", "metadata": {"k": 1}}]}}
+        {"phase": "review", "event": "legacy_ev", "timestamp": "2026-01-01T00:00:00Z", "metadata": {"k": 1}},
+        {"phase": "review", "event": "compaction", "timestamp": "2026-01-01T00:00:00Z",
+         "metadata": {"aborted": 123, "willRetry": "true", "reason": True}}]}}
     with pytest.raises(ValidationError):
         write_evidence(tmp_path / "strict.jsonl", legacy_doc)
     with pytest.raises(ValueError, match="timestamp"):
@@ -318,6 +320,7 @@ def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(
     decoded = read_journal((tmp_path / "legacy.jsonl").read_bytes())
     assert decoded.problem is None
     assert any(isinstance(r, LegacyPhaseEvent) and r.event == "legacy_ev" for r in decoded.records)
+    assert any(isinstance(r, LegacyPhaseEvent) and r.event == "compaction" for r in decoded.records)
 
 
 def _assert_empty_phase_timestamps(tmp_path: Path) -> None:
