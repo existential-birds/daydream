@@ -391,6 +391,7 @@ async def test_unrefreshable_report_is_a_diagnostic(review: ReviewRun, capsys: p
 
     review.patch.setattr('daydream.deep.review_terminal.refresh_review_report', unavailable)
     review.patch.setattr('daydream.deep.review_terminal.atomic_write_json', fail_merged_items)
+    store = review.capture()
     review.grounded()
     assert await review.run() == 0
     panel = collapse_panel_text(capsys)
@@ -399,6 +400,10 @@ async def test_unrefreshable_report_is_a_diagnostic(review: ReviewRun, capsys: p
     data = review.load()
     assert [finding['title'] for finding in data['findings']] == ['Grounded defect']
     assert data['terminal_result']['analysis_state'] == 'complete'
+    (captured,) = read_runs(store)
+    assert captured['findings'] == {'status': 'failed', 'value': None, 'reason': None}
+    assert captured['provenance']['collection_diagnostics']['merged-items.json'] == {
+        'status': 'failed', 'reason': 'missing_artifact'}
 
 
 async def test_flow_failure_after_review_seals_it_unfinished(

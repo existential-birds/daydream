@@ -297,7 +297,7 @@ def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | Non
         recorder=get_current_recorder(), delivered=len(items) if handed_over else 0)
     ctx.review.terminal = TerminalReview(result=result, items=items, confidence=sealed.confidence, risk=sealed.risk,
                                          change_summary=sealed.change_summary)  # fmt: skip
-    _write_derived_items(dd, items, write=bool(program.review.targets and result["projection_valid"]))
+    _write_derived_items(dd, items, write=bool(result["projection_valid"] and not result.get("no_diff")))
     # The run outcome records every sealed state; embedded evaluation consumes the same validated result as
     # publication, before optional rendering.
     context = current_run_context()

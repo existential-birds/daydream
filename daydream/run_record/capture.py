@@ -281,9 +281,13 @@ class _ArtifactReader:  # reads a run's review artifacts, recording each acquisi
             recommended = {"patch": patch, "sha256": hashlib.sha256(patch.encode()).hexdigest(),
                            "capture": outcomes.get("recommended_capture") if isinstance(outcomes, dict) else None}
         invalid_projection = isinstance(coverage, dict) and coverage.get("projection_valid") is False
+        missing_items = (items is None and isinstance(coverage, dict)
+                         and coverage.get("projection_valid") is True and coverage.get("no_diff") is not True)
         if invalid_projection:
             self.failures.setdefault("merged-items.json", {"status": "failed", "reason": "invalid_projection"})
-        findings = None if invalid_projection or (items is None and coverage is None) else {
+        elif missing_items:
+            self.failures.setdefault("merged-items.json", {"status": "failed", "reason": "missing_artifact"})
+        findings = None if invalid_projection or missing_items or (items is None and coverage is None) else {
             "items": items or [], "terminal_coverage": coverage}
         return {
             "recommended_patch": evidence(recommended),
