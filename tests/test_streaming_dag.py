@@ -1394,7 +1394,7 @@ async def test_stream_floor_concurrency_cross_precedence_and_narrow_cap(
 
 async def _assert_lease_cancel_wakes_queued() -> None:
     gate, bk = cap.PriorityLimiter(1), create_backend("claude", model="fake")
-    held, release, cancelled = gate.slot(bk), anyio.Event(), [False]
+    held, cancelled = gate.slot(bk), [False]
     async with held:
         queued = gate.slot(bk)
 
@@ -1411,7 +1411,6 @@ async def _assert_lease_cancel_wakes_queued() -> None:
                 while cap.SlotPriority.BACKGROUND not in _waiting_counts(gate):
                     await anyio.lowlevel.checkpoint()
                 queued.cancel()
-        release.set()
     assert (cancelled[0], gate.active_count, _waiting_counts(gate)) == (True, 0, {})
 
 
