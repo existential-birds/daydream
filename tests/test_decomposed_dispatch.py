@@ -261,6 +261,17 @@ def test_chunk_headers_track_zero_count_line_positions(monkeypatch: pytest.Monke
     assert headers == [(10, 2, 20, 1), (12, 1, 20, 0), (12, 0, 21, 1), (13, 1, 22, 2)]
     assert [line for _, text in targets for line in _chunk_payload(text)] == payload
     assert (sum(header[1] for header in headers), sum(header[3] for header in headers)) == (4, 4)
+    # Multi-block paths keep each block header and malformed "@@ " lines do not truncate the hunk.
+    multi = (
+        "diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n@@ -1,1 +1,1 @@\n-a = 1\n+a = 2\n@@ not a hunk\n"
+        "diff --git a/m.py b/m.py\nold mode 100644\nnew mode 100755\n--- a/m.py\n+++ b/m.py\n"
+        "@@ -2,1 +2,1 @@\n-b = 1\n+b = 2\n"
+    )
+    multi_targets = plan_targets(multi, ["m.py"])
+    assert len(multi_targets) == 2
+    assert "old mode 100644\n" not in multi_targets[0][1]
+    assert "@@ not a hunk\n" in multi_targets[0][1]
+    assert "old mode 100644\n" in multi_targets[1][1]
 
 
 def test_chunking_splits_lf_only_and_counts_unprefixed_empty_context(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -136,30 +136,35 @@ def changed_files(diff: str) -> list[str]:
 
 
 @dataclass(frozen=True)
-class _RawDiffHunk:
-    """One raw unified-diff hunk with its block header and old/new spans (``None`` when count is 0)."""
+class DiffHunk:
+    """One raw unified-diff hunk with its block header, parsed bounds, and full hunk text."""
     header: str
-    old_span: tuple[int, int] | None
-    new_span: tuple[int, int] | None
     old_start: int
+    old_count: int
     new_start: int
+    new_count: int
     text: str
 
+    @property
+    def bounds(self) -> tuple[int, int, int, int]:
+        return (self.old_start, self.old_count, self.new_start, self.new_count)
+    @property
+    def old_span(self) -> tuple[int, int] | None:
+        return (self.old_start, self.old_start + self.old_count - 1) if self.old_count > 0 else None
+    @property
+    def new_span(self) -> tuple[int, int] | None:
+        return (self.new_start, self.new_start + self.new_count - 1) if self.new_count > 0 else None
 
-def _optional_span(start: int, raw_count: str | None) -> tuple[int, int] | None:
-    count = 1 if raw_count is None else int(raw_count)
-    return (start, start + count - 1) if count > 0 else None
 
-
-def _split_file_diff_hunks(file_diff: str) -> tuple[str, list[_RawDiffHunk]]:
-    lead, hunks = "", list[_RawDiffHunk]()
+def split_file_diff_hunks(file_diff: str) -> tuple[str, list[DiffHunk]]:
+    """Split a file's unified diff blocks into lead header and parsed hunks."""
+    lead, hunks = "", list[DiffHunk]()
     for block in _BLOCK_SPLIT.split(file_diff):
         if not block:
             continue
         block_header, *pieces = _HUNK_SPLIT.split(block)
         lead = lead or block_header
-        hunks.extend(_RawDiffHunk(block_header, _optional_span(int(m[1]), m[2]), _optional_span(int(m[3]), m[4]),
-                                  int(m[1]), int(m[3]), piece)
+        hunks.extend(DiffHunk(block_header, int(m[1]), int(m[2] or 1), int(m[3]), int(m[4] or 1), piece)
                      for piece in pieces if (m := HUNK_HEADER.match(piece)) is not None)
     return lead, hunks
 
@@ -299,7 +304,7 @@ def chunk_diff_hunk(
     return output
 
 
-def _hunk_distance(hunk: _RawDiffHunk, cited: Sequence[tuple[Literal["old", "new"], int, int]]) -> tuple[int, int]:
+def _hunk_distance(hunk: DiffHunk, cited: Sequence[tuple[Literal["old", "new"], int, int]]) -> tuple[int, int]:
     scores: list[tuple[int, int]] = []
     for side, start, end in cited:
         span, anchor = (hunk.old_span, hunk.old_start) if side == "old" else (hunk.new_span, hunk.new_start)
@@ -308,7 +313,7 @@ def _hunk_distance(hunk: _RawDiffHunk, cited: Sequence[tuple[Literal["old", "new
     return min(scores)
 
 
-def _render_hunks(hunks: Sequence[_RawDiffHunk]) -> str:
+def _render_hunks(hunks: Sequence[DiffHunk]) -> str:
     parts, last_header = list[str](), None
     for hunk in hunks:
         if hunk.header and hunk.header != last_header:
@@ -322,7 +327,7 @@ def select_cited_hunks(file_diff: str, cited_ranges: Sequence[tuple[Literal["old
     """Select and deduplicate the nearest unified-diff hunk(s) in *file_diff* for *cited_ranges*."""
     if not file_diff:
         return ""
-    lead, hunks = _split_file_diff_hunks(file_diff)
+    lead, hunks = split_file_diff_hunks(file_diff)
     if not hunks:
         return lead
     if not cited_ranges:

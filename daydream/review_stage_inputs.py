@@ -28,11 +28,11 @@ from daydream.committed_review_model import (
     SupportingSelector,
 )
 from daydream.diff_parser import (
-    HUNK_HEADER,
     MINUS_HEADER,
     PLUS_HEADER,
     chunk_diff_hunk,
     iter_diff_blocks,
+    split_file_diff_hunks,
     unquote_git_path,
 )
 from daydream.git.models import FrozenSourceRejected, GitError, PathAbsentError, blob_bytes
@@ -44,7 +44,7 @@ from daydream.repository_paths import git_observed_path_is_confined, is_test_pat
 from daydream.review_result import LocalSubject, WorktreeSubject, source_revision
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from pathlib import Path
 
     from daydream.committed_review_model import Side
@@ -169,20 +169,12 @@ def _side_paths(file: str, blocks: list[str]) -> tuple[str, str]:
     return (unquote_git_path(renamed[1]) if renamed else paths[0]), paths[1]
 
 
-def _hunks(blocks: list[str]) -> Iterator[tuple[str, Hunk, str]]:
-    for block in blocks:
-        header, *pieces = re.split(r"(?m)^(?=@@ )", block)
-        for piece in pieces:
-            if (match := HUNK_HEADER.match(piece)) is not None:
-                yield header, (int(match[1]), int(match[2] or 1), int(match[3]), int(match[4] or 1)), piece
-
-
 def _plan_file(path: str, blocks: list[str], ids: Iterable[int], parts: Iterable[int],
                reserved: set[str]) -> list[tuple[ReviewTarget, str]]:
     """A whole-file target when its diff fits, else one target per hunk or bounded sub-hunk chunk."""
     old_path, new_path = _side_paths(path, blocks)
     whole = "".join(blocks)
-    split = list(_hunks(blocks))
+    _, split = split_file_diff_hunks(whole)
     binary = not split and any(line.startswith("Binary files ") for line in whole.split("\n"))
     source_ids = iter(f"source:{n}" for n in ids)
 
@@ -198,15 +190,15 @@ def _plan_file(path: str, blocks: list[str], ids: Iterable[int], parts: Iterable
 
     if len(whole.encode()) <= TARGET_MAX_BYTES or not split:
         return [(FileTarget(target_id=path, file=path, binary=binary,
-                            source_options=refs(path, [hunk for _, hunk, _ in split])), whole)]
+                            source_options=refs(path, [hunk.bounds for hunk in split])), whole)]
     planned: list[tuple[ReviewTarget, str]] = []
-    for header, hunk, body in split:
-        for chunk, piece in chunk_diff_hunk(body, hunk, TARGET_MAX_BYTES):
+    for hunk in split:
+        for chunk, piece in chunk_diff_hunk(hunk.text, hunk.bounds, TARGET_MAX_BYTES):
             target_id = next(name for n in parts if (name := f"part:{n:06d}") not in reserved)
             planned.append((HunkTarget(target_id=target_id, file=path, hunk_index=len(planned),
                                        old_start=chunk[0], old_count=chunk[1], new_start=chunk[2],
                                        new_count=chunk[3], source_options=refs(target_id, [chunk])),
-                            header + piece))
+                            hunk.header + piece))
     return planned
 
 
