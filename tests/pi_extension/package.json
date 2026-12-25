@@ -4,6 +4,6 @@
   "type": "module",
   "engines": { "node": "24.18.1" },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.10.0"
+    "@earendil-works/pi-coding-agent": "1.11.0"
   }
 }
