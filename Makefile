@@ -6,6 +6,7 @@ PYTEST_WORKERS ?= logical
 install:
 	# All extras so `make check` runs every test with the dependencies it exercises.
 	uv sync --all-extras
+	bash scripts/check-pi-extension.sh --install
 
 package-check:
 	bash scripts/check-packaged-runtimes.sh

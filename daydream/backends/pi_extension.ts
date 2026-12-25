@@ -105,14 +105,13 @@ function scrubRootString(value: string, sourceRoot: string, rawRoot: string): st
 
 function scrubOversizedNotice(value: string, sourceRoot: string, rawRoot: string): string {
   const scrubbed = scrubRootString(value, sourceRoot, rawRoot);
-  const match = scrubbed.match(
-    /^(\[Line \d+ is [^,]+, exceeds [^\]]+?)\. Use bash: sed -n '\d+p' (.+?) \| head -c \d+\]$/,
+  return scrubbed.replace(
+    /\. Use bash: sed -n '\d+p' (.+?) \| head -c \d+\]$/,
+    " for $1; cannot be displayed in read-only mode]",
   );
-  if (match) return `${match[1]} for ${match[2]}; cannot be displayed in read-only mode]`;
-  return scrubbed.replace(/\. Use bash:[^\]]*\]/g, "; cannot be displayed in read-only mode]");
 }
 
-function scrubToolResult(result: any, sourceRoot: string, rawRoot: string): any {
+export function scrubToolResult(result: any, sourceRoot: string, rawRoot: string): any {
   if (!isRecord(result)) return result;
   const oversizedFirstLine =
     isRecord(result.details)

@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Prove daydream/backends/pi_extension.ts against the exact pinned Node and Pi runtime (#2233, #2232).
+# Pass --install to sync tests/pi_extension/node_modules from package-lock.json; default mode is offline.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+
+INSTALL=0
+if [[ "${1:-}" == "--install" ]]; then
+  INSTALL=1
+fi
 
 EXPECTED_NODE="$(python3 - <<'PY'
 import json
@@ -52,6 +58,14 @@ if [[ -z "$NODE_BIN" ]]; then
   exit 1
 fi
 
+LOCK_FILE="tests/pi_extension/package-lock.json"
+MARKER_FILE="tests/pi_extension/node_modules/.daydream-lock-sha256"
+LOCK_SHA="$(python3 - "$LOCK_FILE" <<'PY'
+import hashlib, sys
+from pathlib import Path
+print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())
+PY
+)"
 INSTALLED_PI="$(python3 - <<'PY'
 import json
 from pathlib import Path
@@ -59,12 +73,28 @@ p = Path("tests/pi_extension/node_modules/@earendil-works/pi-coding-agent/packag
 print(json.loads(p.read_text(encoding="utf-8"))["version"] if p.is_file() else "")
 PY
 )"
-if [[ "$INSTALLED_PI" != "$EXPECTED_PI" ]]; then
-  if [[ -z "$NPM_BIN" || ! -x "$NPM_BIN" ]]; then
-    echo "check-pi-extension: pinned Pi ${EXPECTED_PI} is missing and npm was not found beside ${NODE_BIN}" >&2
-    exit 1
+INSTALLED_SHA="$(cat "$MARKER_FILE" 2>/dev/null || true)"
+
+IN_SYNC=0
+if [[ "$INSTALLED_PI" == "$EXPECTED_PI" && "$INSTALLED_SHA" == "$LOCK_SHA" ]]; then
+  IN_SYNC=1
+fi
+
+if [[ "$INSTALL" -eq 1 ]]; then
+  if [[ "$IN_SYNC" -eq 0 ]]; then
+    if [[ -z "$NPM_BIN" || ! -x "$NPM_BIN" ]]; then
+      echo "check-pi-extension: npm was not found beside ${NODE_BIN}" >&2
+      exit 1
+    fi
+    PATH="$(dirname "$NODE_BIN"):$PATH" "$NPM_BIN" --prefix tests/pi_extension ci --ignore-scripts
+    printf '%s\n' "$LOCK_SHA" > "$MARKER_FILE"
   fi
-  PATH="$(dirname "$NODE_BIN"):$PATH" "$NPM_BIN" --prefix tests/pi_extension ci --ignore-scripts
+  exit 0
+fi
+
+if [[ "$IN_SYNC" -eq 0 ]]; then
+  echo "check-pi-extension: tests/pi_extension/node_modules is missing or stale; run make install" >&2
+  exit 1
 fi
 
 exec "$NODE_BIN" --test tests/pi_extension/test_pi_extension.ts

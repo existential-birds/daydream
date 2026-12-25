@@ -22,7 +22,7 @@ registerHooks({
 });
 
 const extensionUrl = pathToFileURL(join(repoRoot, "daydream/backends/pi_extension.ts")).href;
-const { default: loadExtension } = await import(extensionUrl);
+const { default: loadExtension, scrubToolResult } = await import(extensionUrl);
 
 type RegisteredTool = {
   name: string;
@@ -83,10 +83,15 @@ test("pi_extension confines stock read-only tools, scrubs roots and oversized no
   const hostState = readFileSync(join(repoRoot, "daydream/host_tool_state.py"), "utf8");
   const piVersionMatch = hostState.match(/^PI_VERSION\s*=\s*"([^"]+)"/m);
   assert.ok(piVersionMatch, "PI_VERSION must exist in daydream/host_tool_state.py");
+  const pkg = JSON.parse(readFileSync(pkgJsonPath, "utf8")) as {
+    engines: { node: string };
+    devDependencies: Record<string, string>;
+  };
   const installedPkg = JSON.parse(
     readFileSync(join(here, "node_modules/@earendil-works/pi-coding-agent/package.json"), "utf8"),
   ) as { version: string };
-  assert.equal(process.versions.node, "24.18.1");
+  assert.equal(process.versions.node, pkg.engines.node);
+  assert.equal(installedPkg.version, pkg.devDependencies["@earendil-works/pi-coding-agent"]);
   assert.equal(installedPkg.version, piVersionMatch[1]);
 
   const base = mkdtempSync(join(tmpdir(), "daydream-pi-ext-"));
@@ -190,6 +195,17 @@ test("pi_extension confines stock read-only tools, scrubs roots and oversized no
     assert.ok((grepOk.content[0].text ?? "").includes("short.txt:2: l2"));
     const grepEsc = await grep.execute("g2", { pattern: "TOP_SECRET", path: ".." });
     assert.equal(grepEsc.isError, true);
+
+    // scrubToolResult scrubs error results in both content and structuredContent, leaving normal reads verbatim.
+    const errRes = scrubToolResult(
+      { content: [{ type: "text", text: `boom at ${root}/f.txt` }], structuredContent: `err ${root}/f.txt`, isError: true },
+      root,
+      root,
+    );
+    assert.equal(errRes.content[0].text, "boom at /workspace/f.txt");
+    assert.equal(errRes.structuredContent, "err /workspace/f.txt");
+    const okRes = { content: [{ type: "text", text: `literal ${root}` }], structuredContent: `literal ${root}` };
+    assert.equal(scrubToolResult(okRes, root, root), okRes);
 
     // Host tool bridge returns terminate:true with structured details when host endpoint is absent.
     const submitted = await structured.execute("s1", { ok: true });
