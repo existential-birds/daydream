@@ -591,8 +591,8 @@ fit within one inline batch's file-count and byte bounds (`StageInputs.fits_inli
 supplies each of its targets, in order, as a
 `review_source` call returns its first page: the target as JSON, then its captured diff
 bytes. References to them use `basis: "supplied_diff"`, and Pi's capacity preflight counts
-them. If an unsplit discovery attempt stops on `native_capacity` before admitting anything,
-the host re-plans it once with nothing supplied and `review_admit` exposed, so it navigates
+them. If an unsplit discovery attempt stops on `native_capacity` with undecided targets remaining,
+the host re-plans the remaining targets once with nothing supplied and `review_admit` exposed, so it navigates
 with `review_source`; both attempt records are kept. Each supplied target is followed by
 bounded context the host reads from the captured revision, with no model or network
 call, when its file has a tree-sitter language (`LANGUAGE_BY_SUFFIX` in

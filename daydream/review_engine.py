@@ -428,15 +428,14 @@ class Review(ReviewTables):
         attempt = self.attempts[attempt_id]
         context: JsonObject = {"attempt_id": attempt_id, "kind": attempt.kind,
                                "targets": {"total": len(attempt.targets), "ids": list(attempt.targets[:256])}}
-        if attempt.kind == "cross_assignment":
+        if attempt.kind == "cross_assignment" or (attempt.kind == "follow_up" and self.claims):
             summaries = self.summaries(self.claims.values())
             context["retained_conclusions"] = {"claims": summaries, "claims_omitted": len(self.claims) - len(summaries)}
         elif attempt.kind == "challenge":
             others = [c for c in self.pending() if attempt.claims.get(c.uid) != c.revision]
             context["other_pending"] = {"claims": (s := self.summaries(others)), "omitted": len(others) - len(s)}
-        elif attempt.admitted_claims or (attempt.kind == "follow_up" and self.claims):
-            prior = ([self.claims[u] for u in dict.fromkeys(attempt.admitted_claims)]
-                     if attempt.admitted_claims else list(self.claims.values()))
+        elif attempt.admitted_claims:
+            prior = [self.claims[u] for u in dict.fromkeys(attempt.admitted_claims)]
             summaries = self.summaries(prior)
             context["retained_conclusions"] = {"claims": summaries, "claims_omitted": len(prior) - len(summaries)}
         return context

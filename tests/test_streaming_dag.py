@@ -1791,6 +1791,10 @@ async def test_single_batch_incremental_claim_overlaps_challenge_and_keeps_one_s
             [(d["route"], d["incremental_admission"]) for d in os_dispatches]) == (
         "complete", [("one_shot", False)])
 
+    _assert_retained_claim_continuations(tmp_path)
+
+
+def _assert_retained_claim_continuations(tmp_path: Path) -> None:
     with _temp_review(tmp_path / "cont_claim", "cont_claim", ["a.py", "b.py"]) as (rev, _):
         (aid,) = rev.plan("discovery", [["a.py", "b.py"]])
         b, _ = rev.open(aid, budget=BudgetLedger("d", limit=10, deadline=clock.monotonic() + 30.0),
@@ -1802,3 +1806,13 @@ async def test_single_batch_incremental_claim_overlaps_challenge_and_keeps_one_s
         retained = cast("dict[str, Any]", rev.context(cont_id)["retained_conclusions"])
         assert ([c["title"] for c in retained["claims"]],
                 len(cast("list[dict[str, Any]]", rev.admitted(cont_id)["claims"]))) == (["Early"], 1)
+        rev.close(cont_id)
+        (fu_id,) = rev.plan("follow_up", [["b.py"]])
+        fb, _ = rev.open(fu_id, budget=BudgetLedger("f", limit=10, deadline=clock.monotonic() + 30.0),
+                         reserves=None, incremental=True)
+        fb.state = Open()
+        fb.admit("ad2", "review_admit", None)
+        fb.call("ad2", "review_admit", {"targets": [], "claims": [_claim("Follow", "b.py", _ref(rev, "b.py"))]})
+        fu_cont = rev.continue_attempt(fu_id, targets=["b.py"])
+        fu_retained = cast("dict[str, Any]", rev.context(fu_cont)["retained_conclusions"])
+        assert [c["title"] for c in fu_retained["claims"]] == ["Early", "Follow"]
