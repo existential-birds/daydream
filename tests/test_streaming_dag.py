@@ -671,15 +671,16 @@ async def test_unsupported_cancel_and_solo_capacity_retry(tmp_path: Path, monkey
 
     def _cap_once(b: HostToolBinding, w: dict[str, Any], _: int) -> dict[str, Any]:
         if tuple(t["target_id"] for t in w["targets"]) == ("z.py",):
-            calls.append(inc := "review_admit" in b.host_tools)
-            if not inc:
+            calls.append(supplied := "Supplied target," in reviewer.calls[-1]["prompt"])
+            if supplied:
                 raise b.fail(HostToolFatal("overflow", code="native_capacity", preacceptance=True))
         return w
 
-    install(monkeypatch, Reviewer(hooks={"discovery": _cap_once, "follow_up": _cap_once}))
+    reviewer = Reviewer(hooks={"discovery": _cap_once, "follow_up": _cap_once})
+    install(monkeypatch, reviewer)
     s_ok = sealed_of(await run_committed_review(request_for(repo, profile=_profile(60))))
     assert (cancelled, s_ok["terminal_result"]["analysis_state"], calls) == (
-        {"inv": True, "loc": True}, "complete", [False, True])
+        {"inv": True, "loc": True}, "complete", [True, False])
 
 
 async def test_open_attempts_and_pump_min_work_calls(
@@ -1666,3 +1667,58 @@ async def test_fast_route_breaker_disables_sibling_routes_and_primary_seals_miss
             {"route": "discovery_fast", "backend_type": "ScriptedBackend", "model": "fast-m",
              "threshold": FAST_MISSING_OUTPUT_THRESHOLD},
             "discovery", 2, False, ReasonCode.MISSING_OUTPUT, True)
+
+
+async def test_single_batch_incremental_claim_overlaps_challenge_and_keeps_one_shot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-batch discovery admits claims mid-flight to overlap challenge while keeping one-shot eligible."""
+    seed_feature_branch(
+        repo := tmp_path / "single_batch_stream",
+        base={"a.py": "def f(x: int) -> int:\n    return x + 1\n",
+              "b.py": "def g(x: int) -> int:\n    return x + 2\n"},
+        feature={"a.py": "def f(x: int) -> int:\n    return x / 0\n",
+                 "b.py": "def g(x: int) -> int:\n    return x + 3\n"},
+    )
+    chal_entered, seen = anyio.Event(), dict[str, bool]()
+
+    async def disc_hook(b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
+        seen["disc_admit"] = "review_admit" in b.host_tools
+        b.admit("admit-1", "review_admit", None)
+        b.call("admit-1", "review_admit", {"targets": [], "claims": val["claims"]})
+        with anyio.fail_after(5.0):
+            await chal_entered.wait()
+        return {"targets": val["targets"], "claims": []}
+
+    def chal_hook(b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
+        seen["chal_admit"] = "review_admit" in b.host_tools
+        chal_entered.set()
+        return val
+
+    install(monkeypatch, Reviewer(claimed=lambda p: p == "a.py",
+                                  hooks={"discovery": disc_hook, "challenge": chal_hook}))
+    sealed = sealed_of(await run_committed_review(request_for(repo, profile=_profile(60))))
+    dispatches = [e["metadata"] for e in root_trajectory(repo)["extra"]["phase_events"]
+                  if e["event"] == "work_dispatch"]
+    assert (seen, sealed["settings"]["assignment_policy"]["decomposed"],
+            sealed["terminal_result"]["analysis_state"], len(sealed["findings"]),
+            [(d["kind"], d["incremental_admission"]) for d in dispatches]) == (
+        {"disc_admit": True, "chal_admit": False}, False, "complete", 1,
+        [("discovery", True), ("challenge", False)])
+
+    seed_feature_branch(
+        os_repo := tmp_path / "single_batch_oneshot",
+        base={"a.py": "def f(x: int) -> int:\n    return x + 1\n"},
+        feature={"a.py": "def f(x: int) -> int:\n    return x + 2\n"},
+    )
+    os_cfg = OneShotConfig(
+        endpoint_url="https://x/v1", model="os-m", provider="deepseek", api_key="k",
+        transport=httpx.MockTransport(lambda _r: _oneshot_http_response(
+            {"targets": [{"target_id": "a.py", "status": "reviewed", "reason": "", "evidence_refs": []}],
+             "claims": []})))
+    os_sealed = sealed_of(await run_committed_review(request_for(os_repo, profile=_profile(60), one_shot=os_cfg)))
+    os_dispatches = [e["metadata"] for e in root_trajectory(os_repo)["extra"]["phase_events"]
+                     if e["event"] == "work_dispatch"]
+    assert (os_sealed["terminal_result"]["analysis_state"],
+            [(d["route"], d["incremental_admission"]) for d in os_dispatches]) == (
+        "complete", [("one_shot", False)])

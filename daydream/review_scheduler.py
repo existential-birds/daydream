@@ -208,11 +208,9 @@ class Schedule(AttemptDispatch):
         await self.system1.dedup_confirmed_claims(self.review, b.ledger)
 
     async def _investigate_and_challenge(self, recorder: EvidenceRecorder | None) -> None:
-        if self._budgets.decompose or sum(len(batch) for batch in self.batches) > 16:
+        if self.batches:
             await self._investigate_streaming(recorder)
         else:
-            if self.batches:
-                await self._investigate_single()
             await self._challenge(recorder)
         if self.system1.routes:
             self.settings["system1_routing"] = dict(self.system1.routes)

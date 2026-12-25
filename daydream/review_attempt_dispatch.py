@@ -10,7 +10,7 @@ import anyio
 
 from daydream import agent, review_capacity as cap, review_oneshot as oneshot
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
-from daydream.committed_review_model import AttemptRecord
+from daydream.committed_review_model import INVESTIGATION_KINDS, AttemptRecord
 from daydream.committed_review_prompts import instruction_json
 from daydream.evidence.lifecycle import finish_phase_for_stop, phase_scope
 from daydream.evidence.models import DaydreamPhase
@@ -88,8 +88,12 @@ class AttemptDispatch:
         def diff_by_file(self) -> dict[str, str]: ...
 
     @staticmethod
-    def _is_incremental(attempt: Attempt, *, supply: bool) -> bool:
+    def _requires_batching(attempt: Attempt, *, supply: bool) -> bool:
         return not supply or len(attempt.claims if attempt.kind == "challenge" else attempt.targets) > 16
+
+    @staticmethod
+    def _is_incremental(attempt: Attempt, *, supply: bool) -> bool:
+        return attempt.kind in INVESTIGATION_KINDS or AttemptDispatch._requires_batching(attempt, supply=supply)
 
     def _abort_attempt(self, attempt_id: str, dispatch: DispatchSpec, code: ReasonCode) -> None:
         if any(isinstance(e, AttemptRecord) and e.attempt_id == attempt_id for e in self.review.log):
@@ -111,7 +115,7 @@ class AttemptDispatch:
 
     async def _try_one_shot(self, attempt: Attempt, dispatch: DispatchSpec) -> bool:
         if ((cfg := self.plan.prepared.one_shot) is None or not self._one_shot.allow_attempt(kind := attempt.kind)
-                or self._is_incremental(attempt, supply=dispatch.supply)):
+                or self._requires_batching(attempt, supply=dispatch.supply)):
             return False
         token = self._round_tokens.get(aid := attempt.attempt_id) or secrets.token_hex(16)
         if ((msg := await prepare_one_shot_attempt(cfg, self.review, attempt, self.diff_by_file,
@@ -121,7 +125,7 @@ class AttemptDispatch:
             return False
         self._round_tokens.pop(aid, None)
         budget = dispatch.budget or dispatch.parent.carve(f"committed:{kind}", limit=dispatch.allocation)
-        self._announce(attempt, "one_shot", budget, supply=dispatch.supply, assignment_id=dispatch.assignment_id)
+        self._announce(attempt, "one_shot", budget, incremental=False, assignment_id=dispatch.assignment_id)
         outcome = await oneshot.run_one_shot_attempt(cfg, self.review, attempt, instructions=msg[0], prompt=msg[1],
             budget=budget, reserves=dispatch.reserves, env=self.plan.system1_env, backend=self._one_shot.get(),
             recorded_system_prompt=self.plan.guidance.recorded_for(attempt.repository_rules), keep_ownership=True)
@@ -204,8 +208,8 @@ class AttemptDispatch:
         orig_limit = (budget.limit, budget.limit_owner)
         if route == "challenge_fast":
             budget.cap_remaining(self.system1.fast_challenge_allocation(cap.remaining_calls(budget), MIN_WORK_CALLS))
-        incremental = self._announce(attempt, route, budget, supply=dispatch.supply,
-                                     assignment_id=dispatch.assignment_id)
+        incremental = self._is_incremental(attempt, supply=dispatch.supply)
+        self._announce(attempt, route, budget, incremental=incremental, assignment_id=dispatch.assignment_id)
         binding, _ = review.open(attempt_id, budget=budget, reserves=dispatch.reserves, incremental=incremental)
         binding.retry_unsubmitted = not route.endswith("_fast")
         binding.retry_context = lambda: (f"\n{token} Admitted by earlier attempts of this work: "
@@ -221,10 +225,10 @@ class AttemptDispatch:
             review.close(attempt_id)
             budget.release()
 
-    def _announce(self, attempt: Attempt, route: str, budget: BudgetLedger, *, supply: bool,
-                  assignment_id: str | None = None) -> bool:
-        """Emit the dispatch event; review_admit is exposed when one batch may not hold the work, or without supply."""
-        incremental, recorder = self._is_incremental(attempt, supply=supply), get_current_recorder()
+    def _announce(self, attempt: Attempt, route: str, budget: BudgetLedger, *, incremental: bool,
+                  assignment_id: str | None = None) -> None:
+        """Emit the dispatch event for this attempt."""
+        recorder = get_current_recorder()
         if recorder is not None:
             # Host callbacks run outside the attempt's task context, so they read this captured recorder.
             attempt.origin = lambda: (recorder.trajectory_id, recorder.active_invocation_id)
@@ -234,7 +238,6 @@ class AttemptDispatch:
             "wall_remaining_s": cap.round_seconds(budget.remaining_s()),
             "queue_wait_ns": self._queued.pop(attempt.attempt_id, 0), "incremental_admission": incremental,
             **({} if assignment_id is None else {"assignment_id": assignment_id})})
-        return incremental
 
     def _settle(self, attempt_id: str, budget: BudgetLedger, stop: StopRecord | None, *, settled: bool,
                 cleaned: bool, route: str | None = None) -> None:

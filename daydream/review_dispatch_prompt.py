@@ -122,6 +122,12 @@ def _dispatch_lead(kind: str, *, incremental: bool, one_shot: bool) -> str:
     if one_shot:
         return (f"Begin the one-shot committed review {kind} assignment. Submit verified results directly, or return "
                 "need_more_context to escalate.")
+    if incremental and kind != "challenge":
+        return (f"Begin the committed review {kind} assignment. Navigate with review_source. Do not wait until all "
+                "targets are checked before admitting claims: the moment you verify one concrete defect while other "
+                "targets or checks remain, call review_admit immediately (targets=[], claims=[...]) alongside your "
+                "next read/grep calls so independent challenge overlaps your remaining work; finish with "
+                "structured_output for all target decisions and any final claim.")
     admit = ", admit batches with review_admit" if incremental else ""
     return (f"Begin the committed review {kind} assignment. Navigate with review_source{admit} and finish with "
             "structured_output.")

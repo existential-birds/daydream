@@ -154,10 +154,31 @@ _SUBMISSION_TAIL = (
     "allowance. Undecided targets remain typed unfinished work. Empty findings are legitimate.\n"
 )
 
-_SUBMISSION_INCREMENTAL = (
+_SUBMISSION_INCREMENTAL_INVESTIGATION = (
+    "Submission: keep each batch under 32 KiB of arguments. review_admit admits verified claims or completed\n"
+    "batches now without ending the assignment and returns a receipt; admitted claims and decisions are final\n"
+    "and retained even if later work fails (each target is decided at most once). Pass targets=[] when admitting\n"
+    "claims mid-investigation so targets are not locked early.\n"
+    + _SUBMISSION_TAIL
+)
+
+_EARLY_CLAIM_WORKFLOW = (
+    "\n\nEarly claim admission (required workflow):\n"
+    "Never wait until you have finished investigating all targets to make your first review_admit call, and\n"
+    "never hold an already-verified claim to bundle it with later targets. Investigate targets incrementally:\n"
+    "as soon as you verify one concrete claim against captured source (trigger, consequence, file/line, and\n"
+    "assigned source_id) and still have other targets, callers, or tests to inspect, call\n"
+    "review_admit(targets=[], claims=[...]) IMMEDIATELY in that turn (alongside your read/grep calls for the\n"
+    "next target). Every review_admit immediately launches an independent challenge worker in parallel with\n"
+    "your remaining investigation. Only admit claims already verified from source (admitted claims are final\n"
+    "and cannot be withdrawn or revised here), and keep targets=[] on mid-investigation admissions so no\n"
+    "target is locked early; finish with structured_output for all target decisions and any final claim.\n"
+)
+
+_SUBMISSION_INCREMENTAL_CHALLENGE = (
     "Submission: keep each batch under 32 KiB of arguments. review_admit admits one bounded batch now\n"
-    "and returns a receipt; admitted decisions and claims are retained even if later work fails, and each\n"
-    "target is decided at most once. Admit decisions as you reach them; the final batch may be small or empty.\n"
+    "and returns a receipt; admitted verdicts and claims are retained even if later work fails. Admit\n"
+    "verdicts as you reach them; the final batch may be small or empty.\n"
     + _SUBMISSION_TAIL
 )
 
@@ -356,10 +377,14 @@ def build_dispatch_instructions(kind: str, strategy_text: str, token: str, optio
                 (_PRECOMPILED_CONTEXT_INSTRUCTIONS, options.precompiled_context),
                 (_ONE_SHOT_INSTRUCTIONS, options.one_shot))
     operator, rules = options.operator, options.repository_rules
+    submission = (_SUBMISSION_SINGLE_BATCH if not incremental
+                  else _SUBMISSION_INCREMENTAL_CHALLENGE if kind == "challenge"
+                  else _SUBMISSION_INCREMENTAL_INVESTIGATION)
     return "".join([
-        _INSTRUCTIONS_HEAD, _SUBMISSION_INCREMENTAL if incremental else _SUBMISSION_SINGLE_BATCH, _LIMITS_COMMON,
+        _INSTRUCTIONS_HEAD, submission, _LIMITS_COMMON,
         capacity, _INSTRUCTIONS_TAIL, _KIND_INSTRUCTIONS.get(kind, ""), _ASSIGNMENT_INSTRUCTIONS,
         *(text for text, on in optional if on), "\nReview strategy:\n", strategy_text,
+        _EARLY_CLAIM_WORKFLOW if incremental and kind != "challenge" else "",
         "" if operator is None else f"{OPERATOR_GUIDANCE_INSTRUCTIONS}{OPERATOR_GUIDANCE_LINE}"
                                     f"{instruction_json(operator.text)}",
         "" if rules is None else f"{REPOSITORY_RULES_INSTRUCTIONS}{REPOSITORY_RULES_LINE}"
