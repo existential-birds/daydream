@@ -20,6 +20,7 @@ from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
 from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.findings import load_findings_artifact
 from daydream.git.repo import GitRepo
+from daydream.hooks import Hooks
 from daydream.host_tools import HostToolRejected
 from daydream.review_result import review_warnings
 from daydream.run_spec import EvidenceOptions, FindingsExportMode, FixLoopMode, PinnedPRTarget, PRCommentMode, RunMode
@@ -86,11 +87,11 @@ class ReviewRun:
         patch.setattr('daydream.run_session.create_backend', lambda *_a, **_k: self.backend)
 
     async def run(self, mode: RunMode | None = None, *, worktree: bool = False, change_summary: bool | None = None,
-                  risk: bool | None = None, approve_on_clean: bool = False) -> int:
+                  risk: bool | None = None, approve_on_clean: bool = False, hooks: Hooks | None = None) -> int:
         """Run the findings export, or ``mode``, with the named review options."""
         review = replace(self.spec.review, change_summary=change_summary, risk=risk, approve_on_clean=approve_on_clean)
         git = replace(self.target, worktree=worktree)
-        return await runner.run(replace(self.spec, mode=mode or self.spec.mode, review=review, git=git))
+        return await runner.run(replace(self.spec, mode=mode or self.spec.mode, review=review, git=git), hooks=hooks)
 
     def load(self, path: Path | None = None) -> dict[str, Any]:
         artifact = load_findings_artifact(path or self.output, expected_repo='o/r', expected_pr_number=7,
@@ -381,13 +382,28 @@ async def test_unrefreshable_report_is_a_diagnostic(review: ReviewRun, capsys: p
     def unavailable(*_a: object, **_k: object) -> NoReturn:
         raise OSError('report refresh failed')
 
+    write_json = _original('daydream.deep.review_terminal.atomic_write_json')
+
+    def fail_merged_items(path: Path, *args: object, **kwargs: object) -> None:
+        if path.name == 'merged-items.json':
+            raise OSError('merged items write failed')
+        write_json(path, *args, **kwargs)
+
     review.patch.setattr('daydream.deep.review_terminal.refresh_review_report', unavailable)
+    review.patch.setattr('daydream.deep.review_terminal.atomic_write_json', fail_merged_items)
+    store = review.capture()
     review.grounded()
     assert await review.run() == 0
-    assert 'Review report unavailable: OSError' in collapse_panel_text(capsys)
+    panel = collapse_panel_text(capsys)
+    assert 'Review report unavailable: OSError' in panel
+    assert 'Merged items artifact unavailable: OSError' in panel
     data = review.load()
     assert [finding['title'] for finding in data['findings']] == ['Grounded defect']
     assert data['terminal_result']['analysis_state'] == 'complete'
+    (captured,) = read_runs(store)
+    assert captured['findings'] == {'status': 'failed', 'value': None, 'reason': None}
+    assert captured['provenance']['collection_diagnostics']['merged-items.json'] == {
+        'status': 'failed', 'reason': 'missing_artifact'}
 
 
 async def test_flow_failure_after_review_seals_it_unfinished(
@@ -428,20 +444,24 @@ async def test_unusable_items_are_never_delivered(
     """Items on an unconfined path or a retired lens are neither exported nor posted; the sealed result keeps them."""
     read = Path.read_text
 
-    def faulty_read(path: Path, *args: str | None, **kwargs: str | None) -> str:
-        """An extension step rewrote the merged items the terminal projection reads."""
-        text = read(path, *args, **kwargs)
-        if path.name != 'merged-items.json':
-            return text
-        payload = json.loads(text)
-        for item in payload['items']:
-            item[key] = value
-        return json.dumps(payload)
+    def forbid_items_read(path: Path, *args: str | None, **kwargs: str | None) -> str:
+        """Sealing validates items in memory and never reads ``merged-items.json`` back from disk."""
+        assert path.name != 'merged-items.json', 'sealing read merged-items.json from disk'
+        return read(path, *args, **kwargs)
 
-    review.patch.setattr(Path, 'read_text', faulty_read)
+    review.patch.setattr(Path, 'read_text', forbid_items_read)
     comment = key == 'lens'
+    store = None if comment else review.capture()
+    hooks = Hooks(filter_findings=lambda items: [{**item, key: value} for item in items])
     review.grounded()
-    assert await review.run(PRCommentMode() if comment else None) == 1
+    assert await review.run(PRCommentMode() if comment else None, hooks=hooks) == 1
+    assert not (review.repo / '.daydream/deep/merged-items.json').exists()
+    if store is not None:
+        (captured,) = read_runs(store)
+        assert captured['findings'] == {'status': 'failed', 'value': None, 'reason': None}
+        assert captured['provenance']['collection_diagnostics']['merged-items.json'] == {
+            'status': 'failed', 'reason': 'invalid_projection'}
+        assert captured['completeness']['artifact_acquisition'] == 'failed'
     sealed, panel = review.sealed(), collapse_panel_text(capsys)
     assert [finding['payload']['file'] for finding in sealed['findings']] == ['api.py']
     if comment:

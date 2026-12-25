@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 from daydream.artifacts.session import ArtifactSession, artifact_dir_for
 
@@ -22,12 +22,13 @@ if TYPE_CHECKING:
     from daydream.run_session import RunSession
 
 type DeepMode = Literal["review", "comment", "loop"]
+UNPROJECTED: Final[object] = object()
 
 
 class DeepArtifact(StrEnum):
     """Fixed session-private review files; the fix loop's own live in ``daydream.fix.models.FixArtifact``."""
 
-    # Canonical merged JSON drives fixes and posting; markdown is a derived view.
+    # Derived merged JSON written after in-memory validation for run-record capture; markdown is a derived view.
     MERGED_REPORT = "review-output.md"
     MERGED_ITEMS = "merged-items.json"
     # Coverage binds positive scope evidence to the analyzed revision.
@@ -67,11 +68,6 @@ class ReviewInput:
     analyzed_pr: PRInfo | None = None
     findings_out: Path | None = None
 
-    @property
-    def items_file(self) -> Path:
-        """The canonical merged items; ``review-output.md`` is render-only."""
-        return DeepArtifact.MERGED_ITEMS.at(self.dd)
-
 
 @dataclass(frozen=True, kw_only=True)
 class TerminalReview:
@@ -90,6 +86,7 @@ class ReviewState:
 
     program: ReviewProgram | None = None
     terminal: TerminalReview | None = None
+    projected_items: object = UNPROJECTED
     report_context: ReviewContext | None = None
     author_context_unavailable: bool = False
     report_diagnostic: str | None = None

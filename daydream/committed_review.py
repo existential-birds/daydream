@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
 import uuid
 from collections.abc import Mapping
 from contextlib import AsyncExitStack
@@ -32,13 +31,12 @@ from daydream.observability.spans import trace_run
 from daydream.repo_config import PhaseSettings, RepoConfig, load_repo_config
 from daydream.review_enrichments import RequestedOutputs
 from daydream.review_oneshot import ReviewAcceleration, validate_acceleration
-from daydream.review_output import build_review_summary, write_committed_review_output
 from daydream.review_profile import ResolvedProfile, resolve_profile
 from daydream.review_result import ImmutableReviewInput, analyzed_subject
 from daydream.review_scheduler import ReviewChange, ReviewPlan
 from daydream.run_artifacts import RunArtifacts, RunWriteCapture, open_recorder
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_run_context
-from daydream.run_session import BackendPool, GitHubTarget, RunSession, resolve_backend
+from daydream.run_session import BackendPool, GitHubTarget, RunSession
 from daydream.run_spec import ModelChoice, ModelPolicy, RunSpec, RunTelemetryIdentity, effective_telemetry
 from daydream.workspace import WorkContext, WorkspaceRequest, open_workspace
 
@@ -176,22 +174,21 @@ async def _review_immutable(request: CommittedReviewRequest, immutable: Immutabl
 
 @dataclass
 class _Outputs:
-    report: Path
-    result: Path
-    summary: Path
+    paths: review_planning.CommittedOutputPaths
     findings: Path | None = None
     run_record: tuple[Path, Path] | None = None
 
     @classmethod
     def register(cls, session: ArtifactSession, hosted: HostedReviewPolicy | None, *, immutable: bool) -> _Outputs:
         if hosted is None:
-            return cls(session.review_output, session.daydream_dir / "committed-review.json",
-                       session.daydream_dir / "review-summary.json")
+            return cls(review_planning.CommittedOutputPaths(
+                session.review_output, session.daydream_dir / "committed-review.json",
+                session.daydream_dir / "review-summary.json"))
         paths = [session.register_destination(hosted.output_dir / name).write_path for name in (
             "review-output.md", "committed-review.json", "review-summary.json", "run-record.jsonl",
             partial_document_path(Path("run-record.jsonl")).name)]
         findings = session.register_destination(hosted.output_dir / "findings.json").write_path if immutable else None
-        return cls(paths[0], paths[1], paths[2], findings, (paths[3], paths[4]))
+        return cls(review_planning.CommittedOutputPaths(paths[0], paths[1], paths[2]), findings, (paths[3], paths[4]))
 
 
 @dataclass(frozen=True)
@@ -258,21 +255,12 @@ class _Run:
 
     async def _bind(self, models: ModelPolicy, settings: Settings) -> None:
         hosted = self.hosted
-        await (self._bind_hosted(hosted, settings) if hosted is not None else self._bind_standard(models, settings))
+        if hosted is None:
+            self.backends, self.inputs = await review_planning.bind_standard_backends(models, settings, self.source)
+            return
+        await self._bind_hosted(hosted, settings)
         await review_planning.bind_optional_fast_backends(
-            models, settings, self.backends, self.source, env=None if hosted is None else hosted.environment,
-            hosted_inputs=None if hosted is None else self.inputs)
-
-    async def _bind_standard(self, models: ModelPolicy, settings: Settings) -> None:
-        for kind, phase in review_planning.REVIEW_PHASES:
-            name = models.backend(phase)
-            try:
-                self.inputs[kind] = BackendExecutionInput.from_environment(dict(os.environ), backend=name)
-            except ValueError:
-                raise ValueError(review_planning.host_tools_refusal(kind, name)) from None
-            backend = resolve_backend(models, phase, cwd=self.source, execution_input=self.inputs[kind])
-            review_planning.bind_native_context(settings, kind, phase, name, backend, self.source)
-            self.backends[kind] = backend
+            models, settings, self.backends, self.source, env=hosted.environment, hosted_inputs=self.inputs)
 
     async def _work(self, lifetime: AsyncExitStack, spec: RunSpec, owner: PrivateWorkspaceOwner, run_id: str,
                     historical: dict[str, str] | None) -> tuple[WorkContext, WorkContext, dict[str, str] | None]:
@@ -349,13 +337,10 @@ class _Run:
                     system1_env=None if hosted is None else hosted.environment, acceleration=self.acceleration))
                 staged = _Staged(program, session, _Outputs.register(session, hosted, immutable=imm is not None),
                                  capture, run_session, recorder, captured)
-                await program.dispatch(recorder)
+                await review_planning.execute_committed_review(program, recorder)
         except (asyncio.CancelledError, UnsupportedHostedPolicy) as exc:
             # Retain interrupted evidence; finalize admitted work before propagating cancellation or blocker.
             self.raised = exc
-        finally:
-            if staged is not None:
-                await staged.program.quiesce()
         if staged is None:
             assert self.raised is not None
             raise self.raised
@@ -390,10 +375,9 @@ class _Run:
             with anyio.CancelScope(shield=True):
                 _require_allowance(program, "output staging")
                 # A cancelled or unsupported run raises instead of returning: it hands nothing over.
-                built = build_review_summary(sealed, models=self.models, recorder=staged.recorder,
-                                             delivered=len(sealed.findings) if self.raised is None else 0)
-                write_committed_review_output(session, sealed, report_path=outputs.report, result_path=outputs.result,
-                                              summary=built, summary_path=outputs.summary)
+                built = review_planning.stage_committed_outputs(
+                    session, sealed, outputs.paths, models=self.models, recorder=staged.recorder,
+                    delivered=len(sealed.findings) if self.raised is None else 0)
                 summary = built.model_dump(mode="json")
                 if outputs.findings is not None:
                     from daydream.findings import build_committed_findings_artifact, write_findings_artifact  # noqa: PLC0415
