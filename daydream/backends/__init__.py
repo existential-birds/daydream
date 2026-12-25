@@ -44,7 +44,7 @@ ENTRY_POINT_GROUP = "daydream.backends"
 _logger = logging.getLogger(__name__)
 # Idle windows reset on each complete stdout line; zero disables detection.
 STREAM_IDLE_TIMEOUT_ENV = "DAYDREAM_STREAM_IDLE_TIMEOUT_S"
-_PI_RESPONSE_IDLE_S = 600.0
+_PI_RESPONSE_IDLE_S = 180.0
 
 
 class InputTransport(StrEnum):
