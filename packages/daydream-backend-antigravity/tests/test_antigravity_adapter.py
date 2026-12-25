@@ -305,6 +305,18 @@ async def test_a_result_without_stream_close_is_not_retried(monkeypatch: pytest.
     snap = lifecycle.finalize()
     assert snap is not None
     assert snap.expired == "launch_process_start"
+    fl_lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+    fl_lifecycle.activate("antigravity")
+    fl_token = fl_lifecycle.bind()
+    try:
+        with pytest.raises(StreamStalledError) as fl_err:
+            list(codec.failed(StreamStalledError("agy", 60.0), ExitStatus(-15, cleanup_expired=False)))
+    finally:
+        LifecycleCollector.reset(fl_token)
+    assert (fl_err.value.stage, fl_err.value.pre_call) == ("launch_first_line", True)
+    fl_snap = fl_lifecycle.finalize()
+    assert fl_snap is not None
+    assert fl_snap.expired == "launch_first_line"
 
 
 async def test_shapes_outside_the_recorded_contract_are_reported_not_interpreted(

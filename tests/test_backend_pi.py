@@ -607,6 +607,20 @@ async def _assert_codex_and_unbound_launch_stage(monkeypatch: pytest.MonkeyPatch
     codex_snap = codex_lifecycle.finalize()
     assert codex_snap is not None
     assert codex_snap.expired == "launch_process_start"
+    codex_fl = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+    codex_fl.activate("codex")
+    fl_token = codex_fl.bind()
+    try:
+        fl_codec = CodexCodec(SpawnSpec(["codex", "--cd", "/tmp", "--model", "m"], {}), CodexSettings(),
+                              idle_s=60.0, host=None, resumable=False)
+        with pytest.raises(StreamStalledError) as fl_err:
+            list(fl_codec.failed(StreamStalledError("codex", 60.0), ExitStatus(-15, cleanup_expired=False)))
+    finally:
+        LifecycleCollector.reset(fl_token)
+    assert (fl_err.value.stage, fl_err.value.pre_call) == ("launch_first_line", True)
+    fl_snap = codex_fl.finalize()
+    assert fl_snap is not None
+    assert fl_snap.expired == "launch_first_line"
     await _assert_unbound_pi_launch_stage(monkeypatch)
 
 

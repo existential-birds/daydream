@@ -224,9 +224,8 @@ class AgyCodec:
             self.seen.coverage["malformed_step"] += 1
             return
         step_id = f"step-{index}"
-        if step_type in ("agent_response", "tool") and self.host is not None and not self.host.ready:
-            raise self.host.fatal("Antigravity did not list the host tools before model work",
-                                  code="native_readiness")
+        if step_type in ("agent_response", "tool"):
+            self._require_host_ready()
         if step_type == "agent_response":
             yield from self._response(body, index, step_id)
         elif step_type == "tool":
@@ -349,12 +348,30 @@ class AgyCodec:
                            model_name=self.seen.native_model or self.model, session_id=self.seen.conversation_id,
                            duration_ms=_milliseconds(terminal.get("duration_seconds")))
 
+    def _require_host_ready(self) -> None:
+        if self.host is None:
+            return
+        if not self.host.ready:
+            raise self.host.fatal("Antigravity did not list the host tools before model work", code="native_readiness")
+        if (lifecycle := current_lifecycle()) is not None:
+            lifecycle.ready()
+
+    def _expire_stall(self, error: StreamStalledError, *, done: bool) -> None:
+        lifecycle = current_lifecycle()
+        snap = None if lifecycle is None else lifecycle.snapshot()
+        if error.stage == "launch_process_start":
+            _expire("launch_process_start")
+        elif not done and snap is not None and snap.first_line_s is None:
+            _expire("launch_first_line")
+            raise StreamStalledError(error.cli, error.timeout_s, stage="launch_first_line", pre_call=True) from error
+        else:
+            _expire("terminal_drain" if done else "preterminal_stream")
+
     def failed(self, error: Exception, status: ExitStatus) -> Iterator[AgentEvent]:
         del status  # a stall or reap expiry is classified from protocol state alone
         done = self.seen.terminal is not None
         if isinstance(error, StreamStalledError):
-            _expire("launch_process_start" if error.stage == "launch_process_start" else
-                    ("terminal_drain" if done else "preterminal_stream"))
+            self._expire_stall(error, done=done)
             if done:
                 # The turn may have completed its work: a fresh attempt could repeat a mutation.
                 raise AntigravityError("agy reported its result but did not close its output; the turn was not "

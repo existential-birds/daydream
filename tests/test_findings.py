@@ -42,6 +42,7 @@ from daydream.host_tool_state import HostToolRejected
 from daydream.host_tools import HostToolEndpoint
 from daydream.json_utils import canonical_json
 from daydream.repository_rules import validate_repository_rules
+from daydream.retry import FailureClass
 from daydream.review_budget import BudgetLedger, LifecycleStage, ReasonCode, StopRecord
 from daydream.review_diagram import UnavailableDiagram
 from daydream.review_engine import Review
@@ -307,7 +308,7 @@ async def _assert_export_fit_exactness(
             "cause": StopRecord.model_validate({
                 "code": ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "owner": "d" * 128, "bound": "b" * 128,
                 "limit": 1.2345678901234567e+100, "spent": 1.2345678901234567e+100, "attempts": 999_999_999_999,
-                "error": {"type": "E" * 128, "failure_class": "NOT_RETRYABLE",
+                "error": {"type": "E" * 128, "failure_class": max((m.value for m in FailureClass), key=len),
                           "category": "C" * 64, "status": 599, "retryable": False},
                 "progress": {"idle_s": 1.2345678901234567e+100, "active_tools": 999_999_999_999},
                 "expired_stage": max(get_args(LifecycleStage), key=len), "returncode": -2_147_483_648,

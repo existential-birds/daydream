@@ -21,6 +21,7 @@ from daydream.git.models import RepoId
 from daydream.json_utils import atomic_write_bytes
 from daydream.repo_config import StrictModel
 from daydream.repository_rules import RuleId
+from daydream.retry import FailureClass
 from daydream.review_budget import LifecycleStage, ReasonCode, StopRecord
 from daydream.review_output import ReviewContext
 from daydream.review_publish.models import (
@@ -292,8 +293,8 @@ def _worst_case_terminal_result(run_id: str, subject: AnalyzedSubject) -> JsonOb
     cause = StopRecord.model_validate({
         "code": ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "owner": "x" * 128, "bound": "x" * 128,
         "limit": 1.2345678901234567e+100, "spent": 1.2345678901234567e+100, "attempts": 999_999_999_999,
-        "error": {"type": "E" * 128, "failure_class": "NOT_RETRYABLE", "category": "C" * 64,
-                  "status": 599, "retryable": False},
+        "error": {"type": "E" * 128, "failure_class": max((m.value for m in FailureClass), key=len),
+                  "category": "C" * 64, "status": 599, "retryable": False},
         "progress": {"idle_s": 1.2345678901234567e+100, "active_tools": 999_999_999_999},
         "expired_stage": max(get_args(LifecycleStage), key=len), "returncode": -2147483648, "stdout_eof": False,
         "lines": 999_999_999_999, "elapsed_s": 1.2345678901234567e+100, "retry_suppressed": "possibly_accepted",
