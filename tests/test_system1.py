@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 import anyio
 import httpx
@@ -30,7 +30,14 @@ from daydream.committed_review import (
 from daydream.committed_review_prompts import instruction_json
 from daydream.config import DEFAULT_SYSTEM1_MODEL
 from daydream.evidence.lifecycle import TRACE_EVENT
-from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamPhase, DaydreamRunFlow, run_directory, run_document_path
+from daydream.evidence.models import (
+    RUN_DOCUMENT_NAME,
+    DaydreamPhase,
+    DaydreamRunFlow,
+    System1FallbackReason,
+    run_directory,
+    run_document_path,
+)
 from daydream.evidence.recorder import EvidenceRecorder
 from daydream.first_message_context import claim_context, extract_claim_enclosing_source, preinlined_claim_blocks
 from daydream.repo_config import RepoConfig
@@ -348,6 +355,27 @@ async def test_review_system1_emits_bounded_fallback_warnings_and_purposes(tmp_p
     warning_traces = [(name, attrs) for name, attrs in traces if name == "daydream.diagnostic_warning"]
     assert len(warning_traces) == len(warnings)
     assert [attrs for _, attrs in warning_traces] == [event["metadata"] for event in warnings]
+    await _assert_all_fallback_warning_codes(tmp_path)
+
+
+async def _assert_all_fallback_warning_codes(tmp_path: Path) -> None:
+    reasons: tuple[s1.FallbackReason, ...] = get_args(System1FallbackReason.__value__)
+    assert len(reasons) == 7
+
+    class _FallbackClient:
+        async def evaluate_many(self, items: list[Any], **_kw: object) -> list[s1.DecisionOutcome]:
+            return [s1.FallbackError(reason=reason) for reason in reasons[:len(items)]]
+
+    rec = EvidenceRecorder(path=run_document_path(run_directory(tmp_path, "run-s1-all-fallbacks")),
+                           agent_model_name="", run_flow=DaydreamRunFlow.DEEP, target_dir=tmp_path,
+                           session_id="run-s1-all-fallbacks")
+    async with rec:
+        await rs1.triage_targets(
+            client=cast("s1.System1Client", _FallbackClient()),
+            target_diffs={f"t{i}": (f"f{i}.py", "+x\n") for i in range(len(reasons))}, session_id="run")
+    codes = [cast("dict[str, Any]", e)["metadata"]["code"] for e in rec.phase_event_summaries()
+             if cast("dict[str, Any]", e)["event"] == "diagnostic_warning"]
+    assert codes == [f"system1_{reason}" for reason in reasons]
 
 
 async def test_review_system1_score_skips_classify_disabled_keyless_and_budget(

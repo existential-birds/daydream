@@ -178,6 +178,7 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
         recorder.emit_phase_event(RetryBackoff(phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
                                                metadata=RetryBackoffMetadata(delay_s=1.25)))
         async with accumulate(recorder, DaydreamPhase.REVIEW) as acc:
+            compaction_inv_id = acc.invocation_id
             acc.observe(DiagnosticEvent("pi_compaction", "compaction", {
                 "phase": "end", "reason": "Bearer sk-secret-canary", "aborted": "no", "willRetry": "0",
                 "providerNote": "Bearer sk-secret-canary"}))
@@ -215,19 +216,19 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
     phase_rows = [row for line in journal_text.splitlines()
                   if (row := json.loads(line)).get("kind") == "phase_event"]
     assert phase_rows
-    assert all("sk-secret-canary" not in json.dumps(row) for row in phase_rows)
+    assert "sk-secret-canary" not in journal_text
     assert all(all(v is not None for v in meta.values())
                for row in phase_rows if isinstance(meta := row.get("metadata"), dict))
-    _assert_compaction_rows(phase_rows)
+    _assert_compaction_rows(phase_rows, compaction_inv_id)
 
 
-def _assert_compaction_rows(phase_rows: list[dict[str, Any]]) -> None:
+def _assert_compaction_rows(phase_rows: list[dict[str, Any]], compaction_inv_id: str) -> None:
     assert CompactionMetadata(aborted=False, willRetry=False).model_dump() == {"aborted": False, "willRetry": False}
     compaction_start = next(
         row["metadata"] for row in phase_rows
         if row.get("event") == "compaction" and row.get("metadata", {}).get("phase") == "start"
         and row.get("metadata", {}).get("reason") is True)
-    assert compaction_start == {"invocation_id": compaction_start["invocation_id"], "phase": "start",
+    assert compaction_start == {"invocation_id": compaction_inv_id, "phase": "start",
                                 "reason": True, "aborted": False, "willRetry": False}
     compaction_inv_redacted = next(
         row["metadata"] for row in phase_rows
@@ -286,6 +287,9 @@ def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(
     no_ts_line = (json.dumps({"kind": "phase_event", "seq": 0, "phase": "review", "event": "compaction",
                               "metadata": {"reason": True}}) + "\n").encode()
     assert read_journal(no_ts_line).problem == "malformed record"
+    empty_ts_line = (json.dumps({"kind": "phase_event", "seq": 0, "phase": "review", "event": "compaction",
+                                 "timestamp": "", "metadata": {"reason": True}}) + "\n").encode()
+    assert read_journal(empty_ts_line).problem == "malformed record"
     legacy_line = (json.dumps({
         "kind": "phase_event", "seq": 0, "phase": "review", "event": "compaction",
         "timestamp": "2026-01-01T00:00:00Z",

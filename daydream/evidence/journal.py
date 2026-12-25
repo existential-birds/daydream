@@ -185,9 +185,10 @@ class JournalContents:
 
 
 def _require_phase_timestamp(payload: object) -> None:
-    if isinstance(payload, dict) and payload.get("kind") == "phase_event" and not isinstance(
-            payload.get("timestamp"), str):
-        raise ValueError("malformed record")
+    if isinstance(payload, dict) and payload.get("kind") == "phase_event":
+        ts = payload.get("timestamp")
+        if not isinstance(ts, str) or not ts:
+            raise ValueError("malformed record")
 
 
 def _decode(line: bytes, records: list[JournalRecord], digest: str) -> JournalRecord:
