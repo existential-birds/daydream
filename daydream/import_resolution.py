@@ -56,30 +56,29 @@ def _py_candidates(parts: list[str]) -> list[str]:
     return [f"{stem}.py", f"{stem}/__init__.py"]
 
 
-def _import_from_candidates(node: ast.ImportFrom, base: tuple[str, ...]) -> list[str]:
-    if node.level - 1 > len(base):
+def _import_from_groups(node: ast.ImportFrom, base: tuple[str, ...]) -> list[list[str]]:
+    if node.level > len(base):
         return []
     anchor = list(base[:len(base) - (node.level - 1)]) if node.level > 0 else []
     prefix = [*anchor, *node.module.split(".")] if node.module else anchor
-    subs = [path for alias in node.names if alias.name != "*" for path in _py_candidates([*prefix, alias.name])]
+    subs = [_py_candidates([*prefix, alias.name]) for alias in node.names if alias.name != "*"]
     if node.module:
-        return [*_py_candidates(prefix), *subs]
-    return [*subs, "/".join([*anchor, "__init__.py"])] if anchor else subs
+        return [_py_candidates(prefix), *subs]
+    return [*subs, ["/".join([*anchor, "__init__.py"])]] if anchor else subs
 
 
-def python_import_paths(file: str, source: bytes) -> list[str] | None:
-    """Candidate repository paths for every import in Python *source*, or ``None`` on syntax/encoding error."""
+def python_import_groups(file: str, source: bytes) -> list[list[str]] | None:
+    """Grouped candidate repository paths per Python import in *source*, or ``None`` on syntax/encoding error."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, UnicodeDecodeError, ValueError):
         return None
     base = tuple(part for part in PurePosixPath(file).parent.parts if part != ".")
-    candidates: list[str] = []
+    groups: list[list[str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                candidates.extend(_py_candidates(alias.name.split(".")))
+            groups.extend(_py_candidates(alias.name.split(".")) for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
-            candidates.extend(_import_from_candidates(node, base))
+            groups.extend(_import_from_groups(node, base))
     self_path = posixpath.normpath(file)
-    return [candidate for candidate in dict.fromkeys(candidates) if candidate != self_path]
+    return [filtered for group in groups if (filtered := [c for c in group if c != self_path])]

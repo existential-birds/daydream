@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from tree_sitter import Language, Parser, Query, QueryCursor
 
-from daydream.import_resolution import CANDIDATE_TAILS, python_import_paths, resolve_import
+from daydream.import_resolution import CANDIDATE_TAILS, python_import_groups, resolve_import
 from daydream.repository_paths import git_observed_path_is_confined
 
 if TYPE_CHECKING:
@@ -394,8 +394,7 @@ def index_for_path(path: str, source: bytes) -> FileAstIndex | None:
 def _source_import_groups(file: str, source: bytes) -> list[list[str]] | None:
     suffix = PurePosixPath(file).suffix.lower()
     if suffix == ".py":
-        py_paths = python_import_paths(file, source)
-        return None if py_paths is None else [[path] for path in py_paths]
+        return python_import_groups(file, source)
     if suffix not in CANDIDATE_TAILS:
         return None
     index = file_index(LANGUAGE_BY_SUFFIX[suffix], source)

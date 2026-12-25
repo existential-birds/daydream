@@ -954,6 +954,7 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
         "pkg/x.py", "pkg/x/__init__.py", "pkg/__init__.py", "os/path.py", "os/path/__init__.py"]
     assert direct_import_paths_for_source("pkg/__init__.py", b"from . import x\n") == [
         "pkg/x.py", "pkg/x/__init__.py"]
+    assert direct_import_paths_for_source("pkg/mod.py", b"from ..util import h\n") == []
     py_idx = file_index("python", b"import os.path as p\n")
     ts_idx = file_index(
         "typescript",
@@ -974,9 +975,12 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
         "pep263.py", b"# -*- coding: latin-1 -*-\n# caf\xe9\nimport dep\n",
     ) == ["dep.py", "dep/__init__.py"]
     _write(tmp_path, {"imp.ts": 'import "./dep.js";\n', "dep.ts": "export const a = 1;\n", "dep.js": "export {};\n",
-                      "bad.mjs": "export const x = (\n"})
-    assert build_import_graph_with_status(["imp.ts", "dep.ts", "dep.js"], tmp_path) == (
-        {"imp.ts": {"dep.ts"}, "dep.ts": set(), "dep.js": set()}, True)
+                      "bad.mjs": "export const x = (\n",
+                      "p.py": "import q\n", "q.py": "X = 1\n", "q/__init__.py": "Y = 2\n"})
+    assert build_import_graph_with_status(["imp.ts", "dep.ts", "dep.js", "p.py", "q.py", "q/__init__.py"],
+                                          tmp_path) == (
+        {"imp.ts": {"dep.ts"}, "dep.ts": set(), "dep.js": set(),
+         "p.py": {"q.py"}, "q.py": set(), "q/__init__.py": set()}, True)
     assert build_import_graph_with_status(["bad.mjs"], tmp_path) == ({"bad.mjs": set()}, False)
 
 
