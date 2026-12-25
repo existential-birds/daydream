@@ -34,6 +34,7 @@ from daydream.non_behavioral import detect_non_behavioral_targets
 from daydream.review_budget import ReasonCode, StopRecord
 from daydream.review_engine import SUBMISSION_MAX_BYTES, Review
 from daydream.review_oneshot import prepare_review_acceleration
+from daydream.review_output import build_review_summary, write_committed_review_output
 from daydream.review_prior import build_import_graph
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_publish import placement
@@ -42,30 +43,34 @@ from daydream.review_sealing import seal
 from daydream.review_stage_inputs import SourceResolver, StageInputs
 from daydream.review_system1_hooks import triage_skips
 from daydream.run_context import resolve_run_context
+from daydream.run_session import resolve_backend
 from daydream.run_spec import FindingsExportMode, FixLoopMode, LocalReviewMode, PRCommentMode, RunSpec
 from daydream.ui import print_info, print_warning
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator, Callable, Mapping
     from pathlib import Path
 
     from daydream import github_app
+    from daydream.artifacts.session import ArtifactSession
     from daydream.artifacts.storage import PrivateWorkspaceOwner
     from daydream.backends import Backend
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.git.snapshot import IsolatedRepo
+    from daydream.review_output import ReviewSummary
     from daydream.review_precompiled import PrecompiledContextBlock
     from daydream.review_publish.models import PRInfo
     from daydream.review_result import JsonObject
-    from daydream.run_session import GitHubTarget
+    from daydream.run_session import BackendPool, GitHubTarget
     from daydream.run_spec import ModelPolicy
-    from daydream.workspace import WorkContext
+    from daydream.workspace import AuditWorkspace, WorkContext
 
 _JSON_OBJECT: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 __all__ = [
-    "REVIEW_PHASES", "ReviewProgram", "bind_native_context", "bind_optional_fast_backends",
-    "capture_review_workspace", "host_tools_refusal", "pinned_pr", "plan_review",
-    "remove_capture", "review_settings", "seal", "validate_hosted",
+    "REVIEW_PHASES", "CommittedOutputPaths", "ReviewProgram", "bind_native_context", "bind_optional_fast_backends",
+    "bind_standard_backends", "capture_review_workspace", "execute_committed_review", "host_tools_refusal",
+    "pinned_pr", "plan_review", "remove_capture", "review_settings", "seal", "stage_committed_outputs",
+    "validate_hosted",
 ]
 # Each required kind of work and the configuration phase that selects its backend.
 REVIEW_PHASES = (("discovery", "review"), ("challenge", "arbiter"))
@@ -220,6 +225,66 @@ async def bind_optional_fast_backends(models: ModelPolicy, settings: crm.Setting
                 models, config, phase, hosted=hosted_inputs is not None)) is not None:
             backends[kind] = await _bind_one_fast(
                 (kind, label), spec, settings, source, effective_env=effective_env, hosted_inputs=hosted_inputs)
+
+
+async def bind_standard_backends(
+    models: ModelPolicy, settings: crm.Settings, source: Path, *,
+    pool: BackendPool | None = None, work_repo: Path | None = None, audit: AuditWorkspace | None = None,
+) -> tuple[dict[str, Backend], dict[str, BackendExecutionInput]]:
+    """Bind standard discovery/challenge and optional fast backends on *source*."""
+    backends: dict[str, Backend] = {}
+    inputs: dict[str, BackendExecutionInput] = {}
+    for kind, phase in REVIEW_PHASES:
+        name = models.backend(phase)
+        if pool is not None:
+            backend = pool.get(phase, cwd=work_repo or source, audit=audit)
+        else:
+            try:
+                execution = inputs[kind] = BackendExecutionInput.from_environment(dict(os.environ), backend=name)
+            except ValueError:
+                raise ValueError(host_tools_refusal(kind, name)) from None
+            backend = resolve_backend(models, phase, cwd=source, execution_input=execution)
+        bind_native_context(settings, kind, phase, name, backend, source)
+        backends[kind] = backend
+    await bind_optional_fast_backends(models, settings, backends, source)
+    return backends, inputs
+
+
+@dataclass(frozen=True)
+class CommittedOutputPaths:
+    """Output destinations for a sealed committed review's report, result JSON, and summary JSON."""
+
+    report: Path
+    result: Path
+    summary: Path
+
+
+async def execute_committed_review(
+    program: ReviewProgram, recorder: EvidenceRecorder | None, *,
+    on_interrupted: Callable[[], None] | None = None,
+) -> None:
+    """Dispatch a planned committed review and always quiesce native contexts before returning or raising."""
+    try:
+        await program.dispatch(recorder)
+    except BaseException:
+        await program.quiesce()
+        if on_interrupted is not None:
+            on_interrupted()
+        raise
+    await program.quiesce()
+
+
+def stage_committed_outputs(
+    session: ArtifactSession | None, sealed: crm.SealedReview, paths: CommittedOutputPaths, *,
+    models: ModelPolicy, recorder: EvidenceRecorder | None, delivered: int,
+) -> ReviewSummary:
+    """Build ``ReviewSummary`` and atomically stage report, sealed result, and summary."""
+    summary = build_review_summary(sealed, models=models, recorder=recorder, delivered=delivered)
+    write_committed_review_output(
+        session, sealed, report_path=paths.report, result_path=paths.result,
+        summary=summary, summary_path=paths.summary,
+    )
+    return summary
 
 
 def _scale_for_diff(diff: str) -> int:

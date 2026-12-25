@@ -254,8 +254,13 @@ def _sealed_has_rules(sealed: SealedReview) -> bool:
     return "repository_rules" in sealed.settings or any(claim.rule_id is not None for claim in sealed.findings)
 
 
+def findings_from_items(items: Sequence[Mapping[str, object]]) -> list[ReviewFinding]:
+    """The postable findings of canonical items; an item without a file path has none."""
+    return [finding for item in items if (finding := ReviewFinding.from_item(item)) is not None]
+
+
 def _committed_findings(sealed: SealedReview) -> list[ReviewFinding]:
-    return [finding for claim in sealed.findings if (finding := ReviewFinding.from_item(committed_finding_item(claim)))]
+    return findings_from_items([committed_finding_item(claim) for claim in sealed.findings])
 
 
 def build_committed_findings_artifact(git: GitRepo, sealed: SealedReview, *, snapshot_diff: str) -> Artifact:

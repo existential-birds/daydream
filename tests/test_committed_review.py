@@ -29,6 +29,7 @@ from daydream import (
     host_tools,
     review_diagram,
     review_enrichments,
+    review_planning,
 )
 from daydream.backends import Backend, BackendCapabilities, BackendExecutionInput, PiSettings
 from daydream.backends.pi import PiBackend
@@ -694,7 +695,7 @@ async def test_requests_without_review_authority_are_refused_before_source_prepa
             await run_committed_review(CommittedReviewRequest(repo, base, **fields))
     with pytest.raises(ValueError, match="exceeds its encoded UTF-8 bound"):
         await run_committed_review(request_for(repo, author="é" * HISTORICAL_CONTEXT_MAX_BYTES))
-    monkeypatch.setattr(committed_review, "resolve_backend",
+    monkeypatch.setattr(review_planning, "resolve_backend",
                         lambda *_a, **_k: SimpleNamespace(capabilities=BackendCapabilities()))
     with pytest.raises(ValueError, match=r"requires a backend with native host tools .* 'custom' does not serve"):
         await run_committed_review(CommittedReviewRequest(repo, base, spec=RunSpec(models=ModelChoice(

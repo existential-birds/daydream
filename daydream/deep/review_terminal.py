@@ -23,7 +23,7 @@ from daydream.deep.report import (
     replace_section,
     retain_author_context,
 )
-from daydream.deep.review_state import DeepArtifact, DeepRun, TerminalReview
+from daydream.deep.review_state import UNPROJECTED, DeepArtifact, DeepRun, TerminalReview
 from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import get_current_recorder, root_usage
@@ -32,6 +32,7 @@ from daydream.findings import (
     Handoff,
     build_findings_artifact,
     committed_finding_item,
+    findings_from_items,
     write_findings_artifact,
 )
 from daydream.git.github import GitHubClient, pull_request
@@ -47,13 +48,11 @@ from daydream.review_budget import ReasonCode, StopRecord
 from daydream.review_output import (
     ReviewContext,
     allowance_sentence,
-    build_review_summary,
     confidence_sentence,
     render_change_summary_section,
     render_github_review_context,
     render_review_run_id,
     risk_sentence,
-    write_committed_review_output,
 )
 from daydream.review_publish import publish
 from daydream.review_publish.models import (
@@ -71,7 +70,6 @@ from daydream.run_session import Stop
 from daydream.ui import print_error, print_info, print_success, print_warning
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
     from daydream.committed_review_model import SealedReview
@@ -117,9 +115,11 @@ class _Items(TypedDict):
 _ITEMS = TypeAdapter(_Items)
 
 
-def _load_canonical_items(repo: Path, path: Path) -> list[dict[str, JsonValue]]:
-    """Read merged items; raise on any malformed or unconfined record, never normalizing it away."""
-    payload = json.loads(path.read_text(encoding="utf-8"))
+def _validate_canonical_items(repo: Path, raw_items: object) -> list[dict[str, JsonValue]]:
+    """Validate projected items in memory; raise on any malformed, non-JSON, or unconfined record."""
+    if raw_items is UNPROJECTED:
+        raise ValueError("canonical items were not projected")
+    payload = json.loads(json.dumps({"items": raw_items}, allow_nan=False))
     _ITEMS.validate_python(payload)
     items: list[dict[str, JsonValue]] = payload["items"]
     if not all(git_observed_path_is_confined(repo, str(item["file"]), allow_leaf_symlink=True) for item in items):
@@ -202,14 +202,10 @@ async def plan_committed_review(ctx: DeepRun, *, run_id: str, subject: AnalyzedS
     session = ctx.session
     settings = review_planning.review_settings(session.profile)
     description = _author_description(ctx)
-    backends = {}
     # A bound review context stays on its adapter instance, so the reviewer never shares one with a later phase.
-    reviewers = replace(session, backends=session.backends.fresh())
-    for kind, phase in review_planning.REVIEW_PHASES:
-        backends[kind] = reviewers.backend_for(phase)
-        review_planning.bind_native_context(
-            settings, kind, phase, session.models.backend(phase), backends[kind], session.work.source)
-    await review_planning.bind_optional_fast_backends(session.models, settings, backends, session.work.source)
+    backends, _ = await review_planning.bind_standard_backends(
+        session.models, settings, session.work.source,
+        pool=session.backends.fresh(), work_repo=session.work.repo, audit=session.audit_workspace)
     requested = frozenset(name for name, on in (("change_summary", session.change_summary), ("risk", session.risk))
                           if on)
     change = ReviewChange(ctx.input.diff_path, list(ctx.input.changed_files), ctx.input.graph,
@@ -226,20 +222,14 @@ async def step_committed_review(ctx: DeepRun) -> None:
     assert program is not None, "the review is planned before its step runs"
     filter_findings = resolve_run_context().hooks.filter_findings
 
-    def publish_items() -> None:
+    def project_items() -> None:
         items = [committed_finding_item(finding) for finding in program.review.findings()]
-        atomic_write_json(ctx.input.items_file, {"items": items if filter_findings is None else filter_findings(items)})
+        ctx.review.projected_items = items if filter_findings is None else filter_findings(items)
 
-    try:
-        await program.dispatch(get_current_recorder())
-    except BaseException:
-        await program.quiesce()
-        publish_items()
-        raise
-    await program.quiesce()
+    await review_planning.execute_committed_review(program, get_current_recorder(), on_interrupted=project_items)
     # The host projection is this flow's merge: it alone produces the canonical items.
     async with phase_scope(DaydreamPhase.MERGE, stage="committed-findings"):
-        publish_items()
+        project_items()
 
 
 def _print_outcome(sealed: SealedReview, delivered: int) -> None:
@@ -267,12 +257,15 @@ def _seal(ctx: DeepRun, program: ReviewProgram, pipeline_state: str,
     projection_valid = not program.review.targets
     if not projection_valid:
         try:
-            items = _load_canonical_items(ctx.session.work.repo, ctx.input.items_file)
+            items = _validate_canonical_items(ctx.session.work.repo, ctx.review.projected_items)
             projection_valid = True
-        # Unreadable, undecodable, too deeply nested, unconfined or schema-invalid items.
-        except (OSError, ValueError, RecursionError) as exc:
+        # Undecodable, too deeply nested, unconfined or schema-invalid items.
+        except (ValueError, TypeError, RecursionError) as exc:
             print_warning(console, f"Cannot validate terminal findings: {type(exc).__name__}")
     sealed = program.seal(projection_valid=projection_valid)
+    if program.review.targets and projection_valid:
+        # Derived artifact for run-record capture; sealing already validated items in memory.
+        atomic_write_json(DeepArtifact.MERGED_ITEMS.at(ctx.input.dd), {"items": items})
     if program.integrity_failed:
         print_warning(console, "Captured source integrity failed; rerun the review.")
     return sealed, items
@@ -288,13 +281,13 @@ def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | Non
     _print_outcome(sealed, len(items))
     # A cancelled run hands nothing over, to its embedder or to a poster: the published files hold the sealed result.
     handed_over = pipeline_state != "cancelled"
-    summary = build_review_summary(sealed, models=ctx.session.models, recorder=get_current_recorder(),
-                                   delivered=len(items) if handed_over else 0)  # fmt: skip
     # Under ``deep/``, a registered public directory: a top-level file would be an unknown public
     # name that refuses the next run, on this build and on an earlier one, once its private proof is gone.
-    write_committed_review_output(ctx.session.artifacts, sealed, report_path=DeepArtifact.MERGED_REPORT.at(dd),
-                                  result_path=dd / "committed-review.json", summary=summary,
-                                  summary_path=dd / "review-summary.json")  # fmt: skip
+    paths = review_planning.CommittedOutputPaths(
+        DeepArtifact.MERGED_REPORT.at(dd), dd / "committed-review.json", dd / "review-summary.json")
+    summary = review_planning.stage_committed_outputs(
+        ctx.session.artifacts, sealed, paths, models=ctx.session.models,
+        recorder=get_current_recorder(), delivered=len(items) if handed_over else 0)
     ctx.review.terminal = TerminalReview(result=result, items=items, confidence=sealed.confidence, risk=sealed.risk,
                                          change_summary=sealed.change_summary)  # fmt: skip
     # The run outcome records every sealed state; embedded evaluation consumes the same validated result as
@@ -338,11 +331,6 @@ def review_git(work: WorkContext) -> GitRepo:
     """Git for the reviewed tree: the captured source's own storage when there is one."""
     captured = work.captured_source
     return captured.git if captured is not None and captured.root == work.repo else GitRepo(work.repo)
-
-
-def findings_from_items(items: Sequence[Mapping[str, object]]) -> list[ReviewFinding]:
-    """The postable findings of canonical items; an item without a file path has none."""
-    return [finding for item in items if (finding := ReviewFinding.from_item(item)) is not None]
 
 
 def write_findings_for(git: GitRepo, out_path: Path, findings: list[ReviewFinding], *, captured_pr: PRInfo,
