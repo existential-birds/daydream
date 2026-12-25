@@ -57,7 +57,8 @@ def _py_candidates(parts: list[str]) -> list[str]:
 
 
 def _import_from_groups(node: ast.ImportFrom, base: tuple[str, ...]) -> list[list[str]]:
-    if node.level > len(base):
+    """Resolve relative imports staying within the repository root (level - 1 <= len(base))."""
+    if node.level - 1 > len(base):
         return []
     anchor = list(base[:len(base) - (node.level - 1)]) if node.level > 0 else []
     prefix = [*anchor, *node.module.split(".")] if node.module else anchor

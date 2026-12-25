@@ -908,6 +908,46 @@ async def test_challenge_triage_rules_clustering_and_grouping(tmp_path: Path) ->
         True, False, True, False)
 
 
+def _assert_import_resolution_edge_cases(tmp_path: Path) -> None:
+    assert direct_import_paths_for_source("pkg/sub/m.py", b"from ..util import h\nfrom ....b import x\n") == [
+        "pkg/util.py", "pkg/util/__init__.py", "pkg/util/h.py", "pkg/util/h/__init__.py"]
+    assert direct_import_paths_for_source("pkg/m.py", b"from . import x\nimport os.path as p\n") == [
+        "pkg/x.py", "pkg/x/__init__.py", "pkg/__init__.py", "os/path.py", "os/path/__init__.py"]
+    assert direct_import_paths_for_source("pkg/__init__.py", b"from . import x\n") == [
+        "pkg/x.py", "pkg/x/__init__.py"]
+    assert direct_import_paths_for_source("mod.py", b"from . import x\n") == ["x.py", "x/__init__.py"]
+    assert direct_import_paths_for_source("pkg/mod.py", b"from ...util import h\n") == []
+    assert direct_import_paths_for_source("bad.py", b"def f(:\n") is None
+    py_idx = file_index("python", b"import os.path as p\n")
+    ts_idx = file_index(
+        "typescript",
+        b"export * from './w';\nexport { a } from './a';\n"
+        b"const k = await import('./dyn');\nimport z = require('./req');\n",
+    )
+    assert py_idx is not None
+    assert py_idx.imports == ("os.path",)
+    assert ts_idx is not None
+    assert set(ts_idx.imports) == {"./w", "./a", "./dyn", "./req"}
+    assert ts_idx.import_ranges == [(1, 1), (2, 2), (3, 3), (4, 4)]
+    lazy_idx = file_index("javascript", b'track("./x.js");\nconst load = () => import("./lazy.js");\n')
+    assert lazy_idx is not None
+    assert lazy_idx.imports == ("./lazy.js",)
+    assert lazy_idx.import_ranges == []
+    assert direct_import_paths_for_source("bom.py", b"\xef\xbb\xbfimport dep\n") == ["dep.py", "dep/__init__.py"]
+    assert direct_import_paths_for_source(
+        "pep263.py", b"# -*- coding: latin-1 -*-\n# caf\xe9\nimport dep\n",
+    ) == ["dep.py", "dep/__init__.py"]
+    _write(tmp_path, {"imp.ts": 'import "./dep.js";\n', "dep.ts": "export const a = 1;\n", "dep.js": "export {};\n",
+                      "bad.mjs": "export const x = (\n", "bad.py": "def f(:\n",
+                      "p.py": "import q\n", "q.py": "X = 1\n", "q/__init__.py": "Y = 2\n"})
+    assert build_import_graph_with_status(["imp.ts", "dep.ts", "dep.js", "p.py", "q.py", "q/__init__.py"],
+                                          tmp_path) == (
+        {"imp.ts": {"dep.ts"}, "dep.ts": set(), "dep.js": set(),
+         "p.py": {"q.py"}, "q.py": set(), "q/__init__.py": set()}, True)
+    assert build_import_graph_with_status(["bad.mjs"], tmp_path) == ({"bad.mjs": set()}, False)
+    assert build_import_graph_with_status(["bad.py"], tmp_path) == ({"bad.py": set()}, False)
+
+
 def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
     """The import graph cross-assignment gating reads resolves each language and retains no-edge siblings."""
     bodies = {"a.py": "import b as b_alias\n", "b.py": "x = 1\n",
@@ -916,8 +956,9 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
               "notes.txt": "no grammar\n", "a.ts": 'export * from "./b";\n',
               "b.ts": "export const b = 1;\n", "a.go": 'package a\nimport "b"\n', "b.go": "package b\n",
               "ui/kit/c.tsx": 'import { b } from "../../b.js"\nexport { a } from "../../a.ts"\n'
-                              'const k = await import("../../../b");\n',
-              "r.ts": 'import z = require("../b");\n',
+                              'const k = await import("../../dyn");\n',
+              "dyn.ts": "export const d = 1;\n", "req.ts": "export const r = 1;\n",
+              "r.ts": 'import z = require("./req");\n', "esc.ts": 'import "../b";\n',
               "ui/d.tsx": 'import "./kit"\nimport "../m.mjs"\nimport "."\n',
               "ui/kit/index.js": 'import "./leaf.js";\n', "ui/kit/leaf.js": "export const l = 1;\n",
               "m.mts": 'import "./b.mjs";\n', "m.cts": 'import "./b.cjs";\n', "b.cjs": "module.exports = {};\n",
@@ -925,7 +966,7 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
               "a.rs": "use b::c;\n", "b.rs": "pub fn c() {}\n"}
     _write(tmp_path, bodies)
     edges = {"a.py": {"b.py"}, "pkg/mod.py": {"pkg/util.py", "pkg/sub.py"},
-             "a.ts": {"b.ts"}, "ui/kit/c.tsx": {"a.ts", "b.ts"},
+             "a.ts": {"b.ts"}, "ui/kit/c.tsx": {"a.ts", "b.ts", "dyn.ts"}, "r.ts": {"req.ts"},
              "ui/d.tsx": {"ui/kit/index.js", "m.mts", "ui/index.ts"},
              "ui/kit/index.js": {"ui/kit/leaf.js"}, "m.mts": {"b.mjs"}, "m.cts": {"b.cjs"},
              "a.go": {"b.go"}, "a.rs": {"b.rs"}}
@@ -948,40 +989,7 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
     for directory, stem in (("..", "ui"), ("../..", ""), ("./", "ui/kit"), ("../../..", None)):
         expected = [] if stem is None else [f"{stem}{tail}".lstrip("/") for tail in index]
         assert direct_import_paths_for_source("ui/kit/c.ts", f'import "{directory}"\n'.encode()) == expected, directory
-    assert direct_import_paths_for_source("pkg/sub/m.py", b"from ..util import h\nfrom ....b import x\n") == [
-        "pkg/util.py", "pkg/util/__init__.py", "pkg/util/h.py", "pkg/util/h/__init__.py"]
-    assert direct_import_paths_for_source("pkg/m.py", b"from . import x\nimport os.path as p\n") == [
-        "pkg/x.py", "pkg/x/__init__.py", "pkg/__init__.py", "os/path.py", "os/path/__init__.py"]
-    assert direct_import_paths_for_source("pkg/__init__.py", b"from . import x\n") == [
-        "pkg/x.py", "pkg/x/__init__.py"]
-    assert direct_import_paths_for_source("pkg/mod.py", b"from ..util import h\n") == []
-    py_idx = file_index("python", b"import os.path as p\n")
-    ts_idx = file_index(
-        "typescript",
-        b"export * from './w';\nexport { a } from './a';\n"
-        b"const k = await import('./dyn');\nimport z = require('./req');\n",
-    )
-    assert py_idx is not None
-    assert py_idx.imports == ("os.path",)
-    assert ts_idx is not None
-    assert set(ts_idx.imports) == {"./w", "./a", "./dyn", "./req"}
-    assert ts_idx.import_ranges == [(1, 1), (2, 2), (3, 3), (4, 4)]
-    lazy_idx = file_index("javascript", b'track("./x.js");\nconst load = () => import("./lazy.js");\n')
-    assert lazy_idx is not None
-    assert lazy_idx.imports == ("./lazy.js",)
-    assert lazy_idx.import_ranges == []
-    assert direct_import_paths_for_source("bom.py", b"\xef\xbb\xbfimport dep\n") == ["dep.py", "dep/__init__.py"]
-    assert direct_import_paths_for_source(
-        "pep263.py", b"# -*- coding: latin-1 -*-\n# caf\xe9\nimport dep\n",
-    ) == ["dep.py", "dep/__init__.py"]
-    _write(tmp_path, {"imp.ts": 'import "./dep.js";\n', "dep.ts": "export const a = 1;\n", "dep.js": "export {};\n",
-                      "bad.mjs": "export const x = (\n",
-                      "p.py": "import q\n", "q.py": "X = 1\n", "q/__init__.py": "Y = 2\n"})
-    assert build_import_graph_with_status(["imp.ts", "dep.ts", "dep.js", "p.py", "q.py", "q/__init__.py"],
-                                          tmp_path) == (
-        {"imp.ts": {"dep.ts"}, "dep.ts": set(), "dep.js": set(),
-         "p.py": {"q.py"}, "q.py": set(), "q/__init__.py": set()}, True)
-    assert build_import_graph_with_status(["bad.mjs"], tmp_path) == ({"bad.mjs": set()}, False)
+    _assert_import_resolution_edge_cases(tmp_path)
 
 
 async def test_cross_assignment_noop_fails_closed_and_edges_rank_first() -> None:
