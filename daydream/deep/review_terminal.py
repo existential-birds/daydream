@@ -263,12 +263,19 @@ def _seal(ctx: DeepRun, program: ReviewProgram, pipeline_state: str,
         except (ValueError, TypeError, RecursionError) as exc:
             print_warning(console, f"Cannot validate terminal findings: {type(exc).__name__}")
     sealed = program.seal(projection_valid=projection_valid)
-    if program.review.targets and projection_valid:
-        # Derived artifact for run-record capture; sealing already validated items in memory.
-        atomic_write_json(DeepArtifact.MERGED_ITEMS.at(ctx.input.dd), {"items": items})
     if program.integrity_failed:
         print_warning(console, "Captured source integrity failed; rerun the review.")
     return sealed, items
+
+
+def _write_derived_items(dd: Path, items: list[dict[str, JsonValue]], *, write: bool) -> None:
+    """Write ``merged-items.json`` for run-record capture without letting a derived write fail sealing."""
+    if not write:
+        return
+    try:
+        atomic_write_json(DeepArtifact.MERGED_ITEMS.at(dd), {"items": items})
+    except OSError as exc:
+        print_warning(console, f"Merged items artifact unavailable: {type(exc).__name__}")
 
 
 def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | None = None) -> int:
@@ -290,6 +297,7 @@ def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | Non
         recorder=get_current_recorder(), delivered=len(items) if handed_over else 0)
     ctx.review.terminal = TerminalReview(result=result, items=items, confidence=sealed.confidence, risk=sealed.risk,
                                          change_summary=sealed.change_summary)  # fmt: skip
+    _write_derived_items(dd, items, write=bool(program.review.targets and result["projection_valid"]))
     # The run outcome records every sealed state; embedded evaluation consumes the same validated result as
     # publication, before optional rendering.
     context = current_run_context()

@@ -382,10 +382,20 @@ async def test_unrefreshable_report_is_a_diagnostic(review: ReviewRun, capsys: p
     def unavailable(*_a: object, **_k: object) -> NoReturn:
         raise OSError('report refresh failed')
 
+    write_json = _original('daydream.deep.review_terminal.atomic_write_json')
+
+    def fail_merged_items(path: Path, *args: object, **kwargs: object) -> None:
+        if path.name == 'merged-items.json':
+            raise OSError('merged items write failed')
+        write_json(path, *args, **kwargs)
+
     review.patch.setattr('daydream.deep.review_terminal.refresh_review_report', unavailable)
+    review.patch.setattr('daydream.deep.review_terminal.atomic_write_json', fail_merged_items)
     review.grounded()
     assert await review.run() == 0
-    assert 'Review report unavailable: OSError' in collapse_panel_text(capsys)
+    panel = collapse_panel_text(capsys)
+    assert 'Review report unavailable: OSError' in panel
+    assert 'Merged items artifact unavailable: OSError' in panel
     data = review.load()
     assert [finding['title'] for finding in data['findings']] == ['Grounded defect']
     assert data['terminal_result']['analysis_state'] == 'complete'
@@ -436,10 +446,17 @@ async def test_unusable_items_are_never_delivered(
 
     review.patch.setattr(Path, 'read_text', forbid_items_read)
     comment = key == 'lens'
+    store = None if comment else review.capture()
     hooks = Hooks(filter_findings=lambda items: [{**item, key: value} for item in items])
     review.grounded()
     assert await review.run(PRCommentMode() if comment else None, hooks=hooks) == 1
     assert not (review.repo / '.daydream/deep/merged-items.json').exists()
+    if store is not None:
+        (captured,) = read_runs(store)
+        assert captured['findings'] == {'status': 'failed', 'value': None, 'reason': None}
+        assert captured['provenance']['collection_diagnostics']['merged-items.json'] == {
+            'status': 'failed', 'reason': 'invalid_projection'}
+        assert captured['completeness']['artifact_acquisition'] == 'failed'
     sealed, panel = review.sealed(), collapse_panel_text(capsys)
     assert [finding['payload']['file'] for finding in sealed['findings']] == ['api.py']
     if comment:
