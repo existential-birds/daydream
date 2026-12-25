@@ -234,8 +234,9 @@ class Review(ReviewTables):
         if self.sealed or len(set(items)) != len(items) or not self._valid_items(items, held, owner=attempt_id):
             raise ValueError("continuation takes only undecided targets and pending revisions held by the attempt")
         continuation_id = self._register_attempt(self.attempts[attempt_id].kind, items, held)
+        self.attempts[continuation_id].progress = self.attempts[attempt_id].progress
         self.attempts[continuation_id].admitted_claims.extend(self.attempts[attempt_id].admitted_claims)
-        self.attempts[continuation_id].judged.update(self.attempts[attempt_id].judged)
+        self.attempts[continuation_id].judged.update(self.attempts[attempt_id].judged - set(held))
         self.attempts[attempt_id].superseded_by = continuation_id
         self.close(attempt_id)
         return continuation_id
