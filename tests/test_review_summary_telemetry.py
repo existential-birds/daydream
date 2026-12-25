@@ -493,6 +493,10 @@ def test_review_summary_without_recorder_nulls_evidence_values_and_sanitizes_one
     unscored = build_review_summary(_sealed_review(), models=_MODELS, recorder=None, delivered=0)
     assert unscored.runtime_telemetry.one_shot.model_dump() == {
         "attempts": None, "settled": None, "escalations": None, "by_reason": {}}
+    overflowed = build_review_summary(_sealed_review(settings={
+        "one_shot": {"by_reason": {"foreign_a": 2**63 - 1, "foreign_b": 1, "foreign_c": 5, "timeout": 1}}}),
+        models=_MODELS, recorder=None, delivered=0)
+    assert overflowed.runtime_telemetry.one_shot.by_reason == {"timeout": 1}
 
 
 async def test_runtime_telemetry_sanitizes_overflowing_evidence_numbers(tmp_path: Path) -> None:

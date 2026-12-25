@@ -184,16 +184,17 @@ def _one_shot_summary(sealed: SealedReview) -> dict[str, object]:
     raw = sealed.settings.get("one_shot")
     if not isinstance(raw, dict):
         return {"attempts": None, "settled": None, "escalations": None, "by_reason": {}}
-    by_reason: dict[str, int] = {}
+    by_reason: dict[str, int | None] = {}
     raw_reasons = raw.get("by_reason")
     if isinstance(raw_reasons, dict):
         for reason, count in raw_reasons.items():
             bounded = bounded_escalation_reason(reason)
-            observed = nonneg_int(count)
-            if observed is not None:
-                by_reason[bounded] = by_reason.get(bounded, 0) + observed
+            if (observed := nonneg_int(count)) is not None:
+                prev = by_reason.get(bounded, 0)
+                by_reason[bounded] = None if prev is None else nonneg_int(prev + observed)
     return {"attempts": nonneg_int(raw.get("attempts")), "settled": nonneg_int(raw.get("settled")),
-            "escalations": nonneg_int(raw.get("escalations")), "by_reason": dict(sorted(by_reason.items()))}
+            "escalations": nonneg_int(raw.get("escalations")),
+            "by_reason": {k: v for k, v in sorted(by_reason.items()) if v is not None}}
 
 
 def _system1_summary(events: Iterable[PhaseRecord], recorder: EvidenceRecorder | None,
