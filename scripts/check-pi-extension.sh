@@ -72,11 +72,16 @@ if [[ -z "$NODE_BIN" ]]; then
 fi
 
 LOCK_FILE="tests/pi_extension/package-lock.json"
+MANIFEST_FILE="tests/pi_extension/package.json"
 MARKER_FILE="tests/pi_extension/node_modules/.daydream-lock-sha256"
-LOCK_SHA="$("$PYTHON" - "$LOCK_FILE" <<'PY'
+LOCK_SHA="$("$PYTHON" - "$MANIFEST_FILE" "$LOCK_FILE" <<'PY'
 import hashlib, sys
 from pathlib import Path
-print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())
+digest = hashlib.sha256()
+for arg in sys.argv[1:]:
+    digest.update(Path(arg).read_bytes())
+    digest.update(b"\0")
+print(digest.hexdigest())
 PY
 )"
 INSTALLED_PI="$("$PYTHON" - <<'PY'
