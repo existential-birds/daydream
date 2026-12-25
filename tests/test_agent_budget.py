@@ -753,11 +753,12 @@ def test_carve_pool_validates_limit_and_preserves_uncapped_pool() -> None:
     capped = eq_parent.carve("stage:eq/cap")
     capped.cap_remaining(3)
     capped_rem = (capped.limit, capped.remaining_tool_calls)
-    capped.restore_cap()
-    capped.restore_cap()
+    capped_dst = capped.transfer("stage:eq/cap-cont")
+    capped_dst.restore_cap()
+    capped_dst.restore_cap()
     root_src = BudgetLedger("stage:root", deadline=1_060.0, limit=4)
     root_dst = root_src.transfer("stage:root-cont")
-    assert (capped_rem, (capped.limit, capped.limit_owner is eq_parent, capped.remaining_tool_calls),
+    assert (capped_rem, (capped_dst.limit, capped_dst.limit_owner is eq_parent, capped_dst.remaining_tool_calls),
             (root_dst.pool is root_src.pool, root_src.pool.bucket(root_src.bucket_id).released)) == (
         (3, 3), (8, True, 8), (True, True))
 

@@ -278,6 +278,9 @@ class BudgetPool:
         dst = self.add(ledger, owner, parent=parent, limit=src_b.limit, limit_owner=limit_owner)
         dst_b = self._buckets[dst]
         dst_b.charged, dst_b.minimum = src_b.charged, src_b.minimum
+        if src_b.uncapped is not None:
+            orig_limit, orig_owner = src_b.uncapped
+            dst_b.uncapped = (orig_limit, dst if orig_owner == src else orig_owner)
         if own := self._reserved.pop(src, 0):
             self._reserved[dst] = own
         src_b.released = True
