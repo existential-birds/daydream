@@ -274,7 +274,6 @@ class CliProcess:
             return await asyncio.shield(spawn)
 
     def _spawn_stalled(self, timeout_s: float) -> StreamStalledError:
-        self.lifecycle.expiry("launch_process_start")
         return StreamStalledError(self.cli, timeout_s, stage="launch_process_start", pre_call=True)
 
     async def start(self, timeout_s: float | None = None) -> None:

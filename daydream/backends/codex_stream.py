@@ -418,8 +418,8 @@ class CodexCodec:
         if isinstance(error, StreamStalledError):
             if self._terminal is not None:
                 raise self._expired("terminal_drain", self._drain_s, status, stdout_eof=False) from error
-            if error.stage is None:
-                self._lifecycle.expiry("preterminal_stream")
+            self._lifecycle.expiry("launch_process_start" if error.stage == "launch_process_start"
+                                   else "preterminal_stream")
         if type(error) is TimeoutError:  # the reap outlived its allowance
             raise self._expired("process_reap", self.reap_timeout_s, status, stdout_eof=True) from error
         if isinstance(error, OSError) and error.errno == errno.E2BIG and self._host is not None:
