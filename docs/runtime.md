@@ -1250,14 +1250,16 @@ large-plan parity.
 ## Budget ledger
 
 Each budget owner (an invocation, or committed work such as `committed:challenge`) has one
-[`BudgetLedger`](../daydream/review_budget.py): an absolute `clock.monotonic()` deadline
+[`BudgetLedger`](../daydream/review_budget.py): a handle onto its tree's flat single-owner
+[`BudgetPool`](../daydream/review_budget.py), with an absolute `clock.monotonic()` deadline
 and one charged tool-call count. `run_agent` takes it as `budget=` and has no other
 time, tool-call or turn limit; no backend receives a turn limit. A relative `wall_s` is
 anchored once when `run_agent` starts after admission, so queue time is not charged,
 and is never re-based. A carved child allocation charges and refunds its ancestors
 too. For a pooled round (`carve_pool`), each live sibling with `c` net charges protects
-`max(1, 2 - c)` starts (dropping `1 -> 0` only while a held terminal start consumed the last
-spendable start, in which case the charge itself holds the slot pending validation): its first
+`max(1, 2 - c)` starts in the pool's active reservation map (when a protected last terminal
+start consumes the final spendable start, `HostToolBinding` tracks that reserved submission
+and refunds it on rejection so the reservation returns cleanly): its first
 read consumes its own minimum, further reads draw shared surplus in host admission order, and
 its spendable balance equals the parent balance less all other outstanding reservations, unless
 capped by an optional per-sibling `limit` (`>= minimum`, setting `limit_owner` to that child).
