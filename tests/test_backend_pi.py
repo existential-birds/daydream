@@ -669,20 +669,22 @@ async def _assert_codex_ready_stall() -> None:
         try:
             codec = CodexCodec(
                 spec, CodexSettings(), idle_s=60.0,
-                host=cast("Any", SimpleNamespace(binding=SimpleNamespace(fatal_error=None))) if bound else None,
+                host=cast("Any", SimpleNamespace(ready=True, binding=SimpleNamespace(fatal_error=None)))
+                if bound else None,
                 resumable=False)
             list(codec.decode('{"type":"thread.started","thread_id":"t1"}'))
             if bound:
                 with pytest.raises(StreamStalledError) as err:
                     list(codec.failed(StreamStalledError("codex", 60.0), ExitStatus(-15, cleanup_expired=False)))
                 assert (err.value.stage, err.value.pre_call) == ("launch_ready", True)
+                list(codec.decode('{"type":"turn.started"}'))
             else:
                 list(codec.failed(StreamStalledError("codex", 60.0), ExitStatus(-15, cleanup_expired=False)))
         finally:
             LifecycleCollector.reset(tok)
         snap = lc.finalize()
         assert snap is not None
-        assert snap.expired == expected_stage
+        assert (snap.expired, snap.ready_s is not None) == (expected_stage, bound)
 
 
 async def _assert_launch_stall(case: str, stall: StreamStalledError, snap: AttemptLifecycle | None,

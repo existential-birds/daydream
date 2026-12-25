@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import logging
 import re
 import tempfile
 from collections import deque
@@ -47,6 +48,7 @@ _EXCERPT_LINES, _EXCERPT_CHARS = 20, 256
 # A stripped Rust backtrace frame (`N: symbol`) or its location (`at path:line`).
 _BACKTRACE_FRAME = re.compile(r"\d+: |at ")
 _PEM = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----")
+_logger = logging.getLogger(__name__)
 
 
 def _soft(value: object, handler: ValidatorFunctionWrapHandler) -> object:
@@ -394,7 +396,13 @@ class CliProcess:
             reaper = asyncio.get_running_loop().create_task(
                 terminate_process(proc, cleanup_timeout_s=cleanup_timeout_s))
             self._late_reaps.add(reaper)
-            reaper.add_done_callback(self._late_reaps.discard)
+
+            def _reap_done(done: asyncio.Task[None]) -> None:
+                self._late_reaps.discard(done)
+                if not done.cancelled() and (exc := done.exception()) is not None:
+                    _logger.warning("late spawn cleanup failed for %s: %s", self.cli, exc)
+
+            reaper.add_done_callback(_reap_done)
 
         if spawn.done():
             _reap_late(spawn)

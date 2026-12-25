@@ -134,7 +134,6 @@ class _Stream:
     native_model: str | None = None
     initialized: bool = False
     saw_line: bool = False
-    ready: bool = False
     terminal: Json | None = None
     turn: _Turn = field(default_factory=_Turn)
 
@@ -363,16 +362,13 @@ class AgyCodec:
             return
         if not self.host.ready:
             raise self.host.fatal("Antigravity did not list the host tools before model work", code="native_readiness")
-        self.seen.ready = True
-        if (lifecycle := current_lifecycle()) is not None:
-            lifecycle.ready()
 
     def _expire_stall(self, error: StreamStalledError, *, done: bool) -> None:
         if done:
             _expire("terminal_drain")
             return
-        stage = pre_call_launch_stage(
-            error, saw_line=self.seen.saw_line, ready=self.seen.ready, bound=self.host is not None)
+        # agy emits no pre-model stdout readiness signal, so post-init stalls stay preterminal_stream.
+        stage = pre_call_launch_stage(error, saw_line=self.seen.saw_line, ready=True, bound=False)
         if stage is None:
             _expire("preterminal_stream")
             return
