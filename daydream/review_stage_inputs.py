@@ -277,6 +277,19 @@ class SourceResolver:
         return SupportingRef(path=selector.path, side=selector.side, source_range=selector.source_range,
                              basis=selector.basis)
 
+    def _has_utf8_old_blob(self, path: str) -> bool:
+        try:
+            self._contents("old", path).decode("utf-8")
+        except (GitError, OSError, FrozenSourceRejected, PathAbsentError, UnicodeDecodeError, _UnfrozenWorktree):
+            return False
+        return True
+
+    def _absent_message(self, side: str, path: str, label: str) -> str:
+        if side == "new" and self._has_utf8_old_blob(path):
+            return (f"{label}: file was deleted in head (no new-side blob); "
+                    "use side 'old' or the target's assigned source_id")
+        return f"{label}: no UTF-8 regular blob at the pinned revision; {_SUPPORTING_HINT}"
+
     def line_count(self, side: str, path: str, label: str) -> int:
         """Lines of the UTF-8 blob at the side's pinned revision; storage failure ends the invocation."""
         key = side, path
@@ -287,7 +300,9 @@ class SourceResolver:
             except _UnfrozenWorktree as exc:
                 raise HostToolRejected(f"{label}: new-side source is unavailable because the reviewed working edits "
                                        "were not frozen; choose side old") from exc
-            except (FrozenSourceRejected, PathAbsentError, UnicodeDecodeError) as exc:
+            except PathAbsentError as exc:
+                raise HostToolRejected(self._absent_message(side, path, label)) from exc
+            except (FrozenSourceRejected, UnicodeDecodeError) as exc:
                 raise HostToolRejected(f"{label}: no UTF-8 regular blob at the pinned revision; "
                                        f"{_SUPPORTING_HINT}") from exc
             except (GitError, OSError) as exc:

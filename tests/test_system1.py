@@ -947,8 +947,8 @@ def _assert_modern_syntax_parsing() -> None:
     assert py_idx is not None
     assert py_idx.has_error is False
     assert direct_import_paths_for_source("x.py", py_src) == ["dep.py", "dep/__init__.py"]
-    assert direct_import_paths_for_source("pkg/mod.py", b"from . import *\nfrom pkg import *\n") == [
-        "pkg/__init__.py", "pkg.py"]
+    assert direct_import_paths_for_source("pkg/mod.py", b"from . import *\n") == ["pkg/__init__.py"]
+    assert direct_import_paths_for_source("pkg/mod.py", b"from pkg import *\n") == ["pkg.py", "pkg/__init__.py"]
     for bad_ts in (
         b"const q = sql<{ id: string }>`select ${`;\n",
         b"const q = sql<{ id: string }>`select 1`; const y = (\n",

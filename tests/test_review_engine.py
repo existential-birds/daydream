@@ -1144,6 +1144,27 @@ def _seed_mixed_non_behavioral_repo(repo: Path) -> tuple[str, str]:
     return base_sha, commit(repo, "feature")
 
 
+def _assert_deleted_file_line_count(tmp_path: Path, review: Review, captured: Any) -> None:  # noqa: ANN401
+    resolver = review_stage_inputs.SourceResolver(review.subject, captured.root, {}, captured=captured)
+    with pytest.raises(HostToolRejected, match=r"deleted in head.*side 'old'"):
+        resolver.line_count("new", "docs/deleted.md", "deleted")
+    with pytest.raises(HostToolRejected, match="no UTF-8 regular blob"):
+        resolver.line_count("new", "docs/never_existed.md", "missing")
+    bin_repo = tmp_path / "del_bin"
+    init_repo(bin_repo)
+    (bin_repo / "raw.bin").write_bytes(b"\xff\xfe")
+    git(bin_repo, "add", "raw.bin")
+    bin_base = commit(bin_repo, "bin base")
+    git(bin_repo, "rm", "raw.bin")
+    bin_head = commit(bin_repo, "bin del")
+    bin_cap = capture_source(bin_repo, tmp_path / "del_bin_cap", base_sha=bin_base, head_sha=bin_head,
+                             local=False, exclude=[])
+    bin_resolver = review_stage_inputs.SourceResolver(
+        analyzed_subject("committed", bin_head, bin_base, "0" * 64), bin_cap.root, {}, captured=bin_cap)
+    with pytest.raises(HostToolRejected, match="no UTF-8 regular blob"):
+        bin_resolver.line_count("new", "raw.bin", "deleted bin")
+
+
 def _assert_doc_allowlist_and_source_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify doc allowlist, nested secret/ fail-closed, live-symlink isolation and source_text caching."""
     extra = tmp_path / "extra_fail_closed"
@@ -1226,6 +1247,7 @@ async def test_detect_non_behavioral_and_plan_review_fail_closed(
         "VALUE = 1\n", "# reformat\nVALUE =   1\n")
     assert (review.source_text("old", "docs/added.md"), review.source_text("new", "docs/deleted.md"),
             review.source_text("new", "../escape.py")) == (None, None, None)
+    _assert_deleted_file_line_count(tmp_path, review, captured)
     # Uncaptured subjects: LocalSubject and unfrozen WorktreeSubject fail closed; Committed/frozen Worktree work.
     uncaptured = StageInputs.capture(diff_path, ["fmt.py", "real.py"], None)
     local_subj = analyzed_subject("local", head, base_sha, diff_key, source_id="a" * 64)
