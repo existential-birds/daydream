@@ -911,11 +911,15 @@ async def test_challenge_triage_rules_clustering_and_grouping(tmp_path: Path) ->
 
 def _assert_modern_syntax_parsing() -> None:
     ts_src = b"const q = sql<{ id: string }>`select 1`;\nconst m = await import('./dep.js');\n"
-    ts_idx = file_index("typescript", ts_src)
-    assert ts_idx is not None
-    assert ts_idx.has_error is False
-    assert any(site.symbol == "sql" for site in call_sites(ts_idx.tree.root_node))
+    for lang in ("typescript", "tsx", "javascript"):
+        ts_idx = file_index(lang, ts_src)
+        assert ts_idx is not None
+        assert ts_idx.has_error is False
+        assert any(site.symbol == "sql" for site in call_sites(ts_idx.tree.root_node))
     assert direct_import_paths_for_source("q.ts", ts_src) == ["dep.ts", "dep.tsx", "dep.d.ts", "dep.js", "dep.jsx"]
+    empty_py = file_index("python", b"")
+    assert empty_py is not None
+    assert empty_py.has_error is False
     py_src = b"import dep\nclass X[T = int]:\n    pass\n"
     py_idx = file_index("python", py_src)
     assert py_idx is not None

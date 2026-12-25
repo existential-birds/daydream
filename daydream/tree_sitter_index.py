@@ -334,13 +334,13 @@ class FileAstIndex:
     language: Language
     spec: LanguageSpec
     tree: Tree
-    source: bytes = field(default=b"", repr=False)
+    source: bytes | None = field(default=None, repr=False)
 
     @cached_property
     def has_error(self) -> bool:
         """Whether this file has a real syntax error, accounting for known grammar gaps."""
         if self.spec is LANGUAGE_SPECS["python"]:
-            if not self.source:
+            if self.source is None:
                 return True
             try:
                 ast.parse(self.source)

@@ -132,6 +132,8 @@ def test_unavailable_package_evidence_cannot_borrow_a_valid_siblings_framework(
     bodies.update(
         {
             "react.ts": 'import React from "react";',
+            "react_tpl.mts": 'import React from "react";\nexport const q = sql<{ id: string }>`select 1`;\n',
+            "react_tpl.cts": 'import React from "react";\nexport const q = sql<{ id: string }>`select 1`;\n',
             "malformed/package.json": "{broken",
             "invalid-workspace-date/pnpm-workspace.yaml": 'packages: ["apps/*"]\ninvalid: 2026-99-99\n',
             "cycle/tsconfig.json": '{"extends":"./base.json"}',
@@ -163,11 +165,14 @@ def test_unavailable_package_evidence_cannot_borrow_a_valid_siblings_framework(
         return original_open(candidate, flags)
 
     monkeypatch.setattr("daydream_improve.framework_detection.os.open", inspect_open)
-    changed = ["react.ts", *(f"{name}/App.tsx" for name in packages), f"../{outside_source.name}"]
+    changed = [
+        "react.ts", "react_tpl.mts", "react_tpl.cts",
+        *(f"{name}/App.tsx" for name in packages), f"../{outside_source.name}",
+    ]
     result = detect_stacks(changed, target_dir=tmp_path)
     assert {stack.stack_name: stack.files for stack in result} == {
-        "react": ["react.ts"],
-        "generic": sorted(changed[1:]),
+        "react": ["react.ts", "react_tpl.cts", "react_tpl.mts"],
+        "generic": sorted(changed[3:]),
     }
     assert tmp_path / "unreadable/package.json" in opened
     assert not {escaped, metadata_link, outside_source, outside_metadata}.intersection(opened)
