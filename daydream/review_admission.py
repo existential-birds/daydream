@@ -49,7 +49,20 @@ if TYPE_CHECKING:
 _VERDICT: TypeAdapter[ChallengeVerdict] = TypeAdapter(ChallengeVerdict)
 # The ``(trajectory_id, invocation_id)`` of the evidence document an admission came from.
 type EvidenceContext = tuple[str | None, str | None]
+if TYPE_CHECKING:
+    type CachedPromptBlocks = tuple[list[tuple[JsonObject, str]] | None, list[tuple[JsonObject, str]] | None]
 NO_CONTEXT: EvidenceContext = (None, None)
+
+
+@dataclass
+class DispatchState:
+    """Per-attempt scheduler and prompt-preparation state kept off ``Schedule``."""
+
+    followed: bool = False
+    queue_wait_ns: int = 0
+    framing_token: str | None = None
+    cached_blocks: CachedPromptBlocks | None = None
+    cross_scope: tuple[str, ...] = ()
 
 
 @dataclass
@@ -66,6 +79,8 @@ class Attempt:
     admitted_claims: list[str] = field(default_factory=list)
     progress: int = 0
     origin: Callable[[], EvidenceContext] = lambda: NO_CONTEXT
+    superseded_by: str | None = None
+    dispatch: DispatchState = field(default_factory=DispatchState)
 
     def bound(self) -> HostToolBinding:
         assert self.binding is not None

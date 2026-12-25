@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 import time
 from dataclasses import replace
 from functools import cached_property, partial
@@ -28,7 +29,6 @@ if TYPE_CHECKING:
     from daydream.committed_review_model import Settings
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.review_engine import Review
-    from daydream.review_result import JsonObject
     from daydream.review_system1_hooks import System1Hooks
     from daydream.system1_triage import CoupledBatchPair
 
@@ -49,18 +49,10 @@ class Schedule(AttemptDispatch):
         settings["assignment_policy"] = {
             "name": "broad", "decomposed": self._budgets.decompose, "planned_assignments": self.planned_assignments,
             "cross_assignment": "required" if self._budgets.decompose else "not_applicable"}
-        self._gate, self._discovery_entered = cap.CapacityGate(FANOUT_CEILING), anyio.Event()
-        self._followed, self._unsupplied = set[str](), set[str]()
-        self._queued, self._round_tokens, self._escalated_to = dict[str, int](), dict[str, str](), dict[str, str]()
-        self._cached_blocks: dict[
-            str, tuple[list[tuple[JsonObject, str]] | None, list[tuple[JsonObject, str]] | None]] = {}
+        self._gate, self._discovery_entered = cap.PriorityLimiter(FANOUT_CEILING), anyio.Event()
+        self._unsupplied: set[str] = set()
         self._cross_pairs: tuple[CoupledBatchPair, ...] = ()
-        self._cross_scopes: dict[str, tuple[str, ...]] = {}  # each concurrent attempt's share of the changed files
         self._one_shot = oneshot.OneShotPool(self.plan.prepared.one_shot, self.review, self.plan.system1_env)
-    def _resolved(self, attempt_id: str) -> str:
-        while attempt_id in self._escalated_to:
-            attempt_id = self._escalated_to[attempt_id]
-        return attempt_id
     @property
     def finish(self) -> float:
         """When finalization must end: its allowance after the review ledger's deadline, which credited waits move."""
@@ -75,10 +67,9 @@ class Schedule(AttemptDispatch):
         return by_file
 
     async def _slot_dispatch(self, slot: AbstractAsyncContextManager[None], attempt_id: str, dispatch: DispatchSpec, *,
-        recorder: EvidenceRecorder | None = None, on_enter: Callable[[], None] | None = None,
-        on_skip: Callable[[], None] | None = None) -> bool:
+        recorder: EvidenceRecorder | None = None, on_enter: Callable[[], None] | None = None) -> bool:
         try:
-            if self._refuse_if_expired(attempt_id, dispatch, on_skip=on_skip):
+            if self._refuse_if_expired(attempt_id, dispatch):
                 return False
             async with slot:
                 if on_enter is not None:
@@ -101,12 +92,10 @@ class Schedule(AttemptDispatch):
     async def _dispatch_challenge(self, slot: AbstractAsyncContextManager[None], attempt_id: str,
                                   dispatch: DispatchSpec, token: str, recorder: EvidenceRecorder | None) -> None:
         queued = time.monotonic_ns()
-        self._round_tokens[attempt_id] = token
-        try:
-            await self._slot_dispatch(slot, attempt_id, dispatch, recorder=recorder, on_enter=lambda:
-                self._queued.__setitem__(attempt_id, time.monotonic_ns() - queued))
-        finally:
-            self._round_tokens.pop(attempt_id, None)
+        state = self.review.attempts[attempt_id].dispatch
+        state.framing_token = token
+        await self._slot_dispatch(slot, attempt_id, dispatch, recorder=recorder,
+                                  on_enter=lambda: setattr(state, "queue_wait_ns", time.monotonic_ns() - queued))
 
     async def _dispatch_cross(self, ordered_batches: Sequence[Sequence[str]]) -> None:
         """Dispatch one ``cross_assignment`` that inherits the undecided targets, after local work."""
@@ -120,9 +109,10 @@ class Schedule(AttemptDispatch):
         size = -(-len(self.batches) // min(limit, -(-len(self.batches) // REVIEWER_BATCHES_PER_ALLOWANCE)))
         shares = [self.batches[start:start + size] for start in range(0, len(self.batches), size)]
         attempt_ids = self.review.plan("cross_assignment", [()] * len(shares))
-        self._cross_scopes = {
-            attempt_id: tuple(dict.fromkeys(self.review.targets[target].file for batch in share for target in batch))
-            for attempt_id, share in zip(attempt_ids, shares, strict=True) if len(shares) > 1}
+        if len(shares) > 1:
+            for attempt_id, share in zip(attempt_ids, shares, strict=True):
+                self.review.attempts[attempt_id].dispatch.cross_scope = tuple(
+                    dict.fromkeys(self.review.targets[target].file for batch in share for target in batch))
         return attempt_ids
 
     async def _investigate_decomposed(self, ordered_batches: list[list[str]],
@@ -167,18 +157,18 @@ class Schedule(AttemptDispatch):
             self._unsupplied.update(t for targets, supply in wave if not supply for t in targets)
             ids = r.plan("follow_up", [targets for targets, _ in wave])
             await self._round(ids, recorder, inv, b.cross_reserves, supplies=[supply for _, supply in wave])
-            nxt = cap.follow_up_groups(r, self.system1, self._followed, self._unsupplied, attempt_ids=ids)
+            nxt = cap.follow_up_groups(r, self.system1, self._unsupplied, attempt_ids=ids)
             groups = [*nxt, *((rem, s) for t, s in deferred if (rem := [x for x in t if x not in r.decisions]))]
 
     async def _investigate_single(self) -> None:
         b, discovery = self._budgets, self.backends["discovery"]
         ordered = self.system1.order([t for batch in self.batches for t in batch], self.review)
         (aid,) = self.review.plan("discovery", [ordered])
-        await self._slot_dispatch(self._gate.priority_slot(discovery, priority=cap.SlotPriority.DISCOVERY),
+        await self._slot_dispatch(self._gate.slot(discovery, priority=cap.SlotPriority.DISCOVERY),
                                   aid, DispatchSpec(b.local, b.local_reserves), on_enter=self._discovery_entered.set)
-        if (cap.capacity_stopped(self.review, self._resolved(aid))
+        if (cap.capacity_stopped(self.review, self.review.resolve_attempt(aid))
                 and (left := [t for t in ordered if t not in self.review.decisions])):
-            await self._slot_dispatch(self._gate.priority_slot(discovery, priority=cap.SlotPriority.DISCOVERY),
+            await self._slot_dispatch(self._gate.slot(discovery, priority=cap.SlotPriority.DISCOVERY),
                 self.review.plan("discovery", [left])[0], DispatchSpec(b.local, b.local_reserves, supply=False))
 
     def _new_challenge_pool(
@@ -188,8 +178,7 @@ class Schedule(AttemptDispatch):
         ctx = streaming.PumpContext(
             self.review, batches or self.batches, self.system1, self.settings, self._gate,
             self.backends["challenge"], ledger, self.diff_by_file,
-            lambda: self.system1.fast_available("challenge_fast", self.backends),
-            resolve=self._resolved)
+            lambda: self.system1.fast_available("challenge_fast", self.backends))
         return streaming.StreamingChallengePump(
             ctx, recorder, lambda slot, aid, spec, tok: self._dispatch_challenge(slot, aid, spec, tok, recorder),
             final_mode=final_mode, discovery_backend=self.backends["discovery"])
@@ -222,7 +211,7 @@ class Schedule(AttemptDispatch):
             await self.system1.prefetch(self.review, self.batches, decompose=b.decompose, ledger=b.local)
             enrichments = Enrichments(self.review, self.backends, self.settings, b.ledger, self.plan.system1_env,
                                       self.plan.requested, self.diff_by_file, self.system1.import_graph,
-                                      slot=self._gate.priority_slot, one_shot_backend=self._one_shot.get())
+                                      slot=self._gate.slot, one_shot_backend=self._one_shot.get())
             concurrent = ("change_summary" in self.plan.requested and bool(self.batches)
                           and self._gate.can_share(discovery, enrichments.summary_backend))
             async with cap.concurrent_summary(self._gate, enrichments.summary_backend, self._discovery_entered,
@@ -254,7 +243,7 @@ class Schedule(AttemptDispatch):
         """Local discovery, then follow-ups of closed local work that progressed, on the local ledger."""
         local, reserves = self._budgets.local, self._budgets.local_reserves
         await self._round(attempt_ids, recorder, local, reserves)
-        while groups := cap.follow_up_groups(self.review, self.system1, self._followed, self._unsupplied):
+        while groups := cap.follow_up_groups(self.review, self.system1, self._unsupplied):
             if self._refuse_if_spent("follow_up", local, min_calls=MIN_WORK_CALLS * len(groups)):
                 return
             self._unsupplied.update(t for targets, supply in groups if not supply for t in targets)
@@ -265,24 +254,32 @@ class Schedule(AttemptDispatch):
         record_stop(stop)
         self.review.host_stop(kind, stop)
 
+    def _assign_round_tokens(self, attempt_ids: list[str], kind: str) -> None:
+        if kind != "follow_up":
+            token = secrets.token_hex(16)
+            for attempt_id in attempt_ids:
+                self.review.attempts[attempt_id].dispatch.framing_token = token
+
     async def _run_batch(self, attempt_ids: list[str], dispatches: list[DispatchSpec], kind: str, backend: Backend,
                          recorder: EvidenceRecorder | None) -> None:
         unsupported: list[UnsupportedHostedPolicy] = []
-        async def slot(batch: cap.PriorityBatch, attempt_id: str, dispatch: DispatchSpec) -> None:
+        async def slot(lease: cap.SlotLease, attempt_id: str, dispatch: DispatchSpec) -> None:
             queued = time.monotonic_ns()
+            state = self.review.attempts[attempt_id].dispatch
             try:
-                await self._slot_dispatch(batch.slot(), attempt_id, dispatch, recorder=recorder, on_enter=lambda:
-                    self._queued.__setitem__(attempt_id, time.monotonic_ns() - queued), on_skip=batch.skip)
+                if not await self._slot_dispatch(lease, attempt_id, dispatch, recorder=recorder, on_enter=lambda:
+                        setattr(state, "queue_wait_ns", time.monotonic_ns() - queued)):
+                    lease.cancel()
             except UnsupportedHostedPolicy as exc:
                 unsupported.append(exc)
-        with (self._gate.priority_batch(backend, len(attempt_ids),
-                                         priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY)) as batch,
-              cap.shared_round_tokens(self._round_tokens, kind, attempt_ids)):
+        self._assign_round_tokens(attempt_ids, kind)
+        with self._gate.reserve(backend, len(attempt_ids),
+                                priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY)) as leases:
             if kind == "discovery":
                 self._discovery_entered.set()
             async with anyio.create_task_group() as group:
-                for attempt_id, dispatch in zip(attempt_ids, dispatches, strict=True):
-                    group.start_soon(slot, batch, attempt_id, dispatch)
+                for lease, attempt_id, dispatch in zip(leases, attempt_ids, dispatches, strict=True):
+                    group.start_soon(slot, lease, attempt_id, dispatch)
         if unsupported:
             raise unsupported[0]
 
@@ -293,7 +290,7 @@ class Schedule(AttemptDispatch):
                    if kind == "cross_assignment" else self.backends["discovery"])
         flags = list(supplies) if supplies is not None else [True] * len(attempt_ids)
         if len(attempt_ids) == 1 and ready is None:  # alone, it needs no evidence fork or carved share
-            slot = self._gate.priority_slot(backend, priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY))
+            slot = self._gate.slot(backend, priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY))
             await self._slot_dispatch(slot, attempt_ids[0], DispatchSpec(parent, reserves, supply=flags[0]))
             return
         dispatches = [replace(spec, supply=flag, ready=ready) for spec, flag in zip(cap.plan_round(

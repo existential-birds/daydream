@@ -270,6 +270,12 @@ class _ArtifactReader:  # reads a run's review artifacts, recording each acquisi
                               "fingerprint": finding.fingerprint})
         return canonical
 
+    @staticmethod
+    def _is_no_diff(coverage: JsonValue) -> bool:
+        phases = coverage.get("phases") if isinstance(coverage, dict) else None
+        entry = phases.get("no_diff") if isinstance(phases, dict) else None
+        return isinstance(entry, dict) and entry.get("status") == "complete"
+
     def sections(self) -> tuple[JsonObject, bool]:
         """The findings, verification and recommended-patch sections, and whether terminal coverage exists."""
         items, coverage = self.findings(), self.optional(self.deep / "review-coverage.json")
@@ -280,7 +286,15 @@ class _ArtifactReader:  # reads a run's review artifacts, recording each acquisi
             outcomes = verification.get("fix-outcomes.json")
             recommended = {"patch": patch, "sha256": hashlib.sha256(patch.encode()).hexdigest(),
                            "capture": outcomes.get("recommended_capture") if isinstance(outcomes, dict) else None}
-        findings = None if items is None and coverage is None else {"items": items or [], "terminal_coverage": coverage}
+        invalid_projection = isinstance(coverage, dict) and coverage.get("projection_valid") is False
+        missing_items = (items is None and isinstance(coverage, dict)
+                         and coverage.get("projection_valid") is True and not self._is_no_diff(coverage))
+        if invalid_projection:
+            self.failures.setdefault("merged-items.json", {"status": "failed", "reason": "invalid_projection"})
+        elif missing_items:
+            self.failures.setdefault("merged-items.json", {"status": "failed", "reason": "missing_artifact"})
+        findings = None if invalid_projection or missing_items or (items is None and coverage is None) else {
+            "items": items or [], "terminal_coverage": coverage}
         return {
             "recommended_patch": evidence(recommended),
             "findings": evidence(findings, failed="merged-items.json" in self.failures),

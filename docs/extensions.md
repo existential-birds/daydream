@@ -195,7 +195,7 @@ and real `diff_path` semantics retain their contracts.
 ## Working artifact paths
 
 Steps use the run's `RunSession.artifacts` session and the paths on `ReviewInput`
-(`diff_path`, `dd`, `items_file`) throughout a run; join writers before finalization. Pass
+(`diff_path`, `dd`) throughout a run; join writers before finalization. Pass
 that session and `allow_standalone=False` to artifact helpers. Run outputs belong under
 `runs/<session_id>/`; map live and durable paths with session methods instead of
 reconstructing public paths. Generated model inputs require `prepare_sanctioned_inputs`,

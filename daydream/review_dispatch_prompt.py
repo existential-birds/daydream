@@ -205,7 +205,6 @@ async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch 
 
 async def prepare_one_shot_attempt(  # noqa: PLR0913 -- gates one-shot eligibility, size cap, and fallback cache
     config: OneShotConfig, review: Review, attempt: Attempt, diff_by_file: Mapping[str, str], *, supply: bool,
-    cached_blocks: dict[str, tuple[list[tuple[JsonObject, str]] | None, list[tuple[JsonObject, str]] | None]],
     compose: Callable[[list[tuple[JsonObject, str]] | None, list[tuple[JsonObject, str]] | None],
                       Awaitable[tuple[str, str]]],
     budget_preview: tuple[int | None, bool] = (None, False),
@@ -222,5 +221,5 @@ async def prepare_one_shot_attempt(  # noqa: PLR0913 -- gates one-shot eligibili
                                remaining_calls=budget_preview[0], pooled=budget_preview[1]):
             return instructions, prompt
     if preinlined is not None or supplied is not None:
-        cached_blocks[attempt.attempt_id] = (preinlined, supplied)
+        attempt.dispatch.cached_blocks = (preinlined, supplied)
     return None

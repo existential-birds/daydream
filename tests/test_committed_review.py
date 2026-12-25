@@ -29,6 +29,7 @@ from daydream import (
     host_tools,
     review_diagram,
     review_enrichments,
+    review_planning,
 )
 from daydream.backends import Backend, BackendCapabilities, BackendExecutionInput, PiSettings
 from daydream.backends.pi import PiBackend
@@ -293,7 +294,7 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     _assert_canonical_captured_root(reviewer.calls, discovery["cwd"])
     # The challenge sees only the claim it judges, in its own dispatch, pooled on the remaining review ledger.
     challenge = next(call for call in reviewer.calls if call["kind"] == "challenge")
-    assert (challenge["budget"].limit, challenge["budget"].reserve.minimum,
+    assert (challenge["budget"].limit, challenge["budget"].minimum,
             [c["uid"] for c in challenge["work"]["claims"]], challenge["prompt"].count(SUPPLIED)) == (
         None, 1, [finding["uid"]], 0)
 
@@ -658,7 +659,7 @@ async def test_a_failed_diagram_never_changes_the_review(
         True, ["discovery", "challenge", "confidence"], {"risk", "diagram"}, 1, "rated",
         {"kind": "unavailable", "reason": "generation_failed"})
     if failure == "unanswered":
-        # DAYDREAM_FANOUT_CONCURRENCY=1 serializes concurrent post-confidence enrichments through CapacityGate.
+        # DAYDREAM_FANOUT_CONCURRENCY=1 serializes concurrent post-confidence enrichments through PriorityLimiter.
         monkeypatch.setenv("DAYDREAM_FANOUT_CONCURRENCY", "1")
         active = peak = 0
 
@@ -695,7 +696,7 @@ async def test_requests_without_review_authority_are_refused_before_source_prepa
             await run_committed_review(CommittedReviewRequest(repo, base, **fields))
     with pytest.raises(ValueError, match="exceeds its encoded UTF-8 bound"):
         await run_committed_review(request_for(repo, author="é" * HISTORICAL_CONTEXT_MAX_BYTES))
-    monkeypatch.setattr(committed_review, "resolve_backend",
+    monkeypatch.setattr(review_planning, "resolve_backend",
                         lambda *_a, **_k: SimpleNamespace(capabilities=BackendCapabilities()))
     with pytest.raises(ValueError, match=r"requires a backend with native host tools .* 'custom' does not serve"):
         await run_committed_review(CommittedReviewRequest(repo, base, spec=RunSpec(models=ModelChoice(
@@ -1951,7 +1952,7 @@ async def _assert_pooled_followup_and_queued_cancel(split: Path, monkeypatch: py
     cancelled = json.loads((split / ".daydream/committed-review.json").read_text())
     disc_attempts = [a for a in cancelled["attempts"] if a["kind"] == "discovery"]
     assert (len(disc_attempts) >= 2, all(a["allocation"] is None for a in disc_attempts),
-            observed_locals[0].reserve.subtree) == (True, True, 0)
+            observed_locals[0].pool.reserved_under(observed_locals[0].bucket_id)) == (True, True, 0)
 
 
 async def _assert_insufficient_capacity_and_followup_refusal(split: Path, monkeypatch: pytest.MonkeyPatch) -> None:
