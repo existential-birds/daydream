@@ -33,6 +33,7 @@ from daydream.evidence.models import (
     OpenRecord,
     PhaseBoundary,
     PhaseRecord,
+    PhaseRecordBase,
     ProfileRecord,
     RequestContextRecord,
     RetryBackoff,
@@ -281,6 +282,8 @@ class EvidenceRecorder:
         return accumulate(self, phase, sink)
 
     def record(self, record: EvidenceRecord, *, blocking: bool = True) -> bool:
+        if isinstance(record, PhaseRecordBase) and not record.timestamp:
+            raise ValueError("phase_event requires a non-empty timestamp")
         if self.writer is None:
             self._pending.append(record)
         elif not self.writer.append(record, blocking=blocking):
@@ -304,7 +307,7 @@ class EvidenceRecorder:
             return (_redact_json_map(event.metadata or {}) or None)
         extra = event.metadata.model_extra or {}
         if isinstance(event, Compaction):
-            updates = {k: redact_structured_text(v) for k in ("reason", "invocation_id")
+            updates = {k: redact_structured_text(v) for k in ("reason", "invocation_id", "aborted", "willRetry")
                        if isinstance(v := getattr(event.metadata, k), str)}
         elif isinstance(event, RetryBackoff) and event.metadata.failure_class is not None:
             updates = {"failure_class": redact_structured_text(event.metadata.failure_class)}

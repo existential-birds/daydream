@@ -183,6 +183,8 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
                 "phase": "end", "reason": "Bearer sk-secret-canary", "aborted": "no", "willRetry": "0",
                 "providerNote": "Bearer sk-secret-canary"}))
             acc.observe(DiagnosticEvent("pi_compaction", "compaction", {
+                "phase": "end", "aborted": "unknown", "willRetry": "Bearer sk-secret-canary"}))
+            acc.observe(DiagnosticEvent("pi_compaction", "compaction", {
                 "phase": "start", "reason": True, "aborted": "no", "willRetry": "0"}))
         recorder.emit_phase_event(Compaction(
             phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
@@ -232,13 +234,19 @@ def _assert_compaction_rows(phase_rows: list[dict[str, Any]], compaction_inv_id:
                                 "reason": True, "aborted": False, "willRetry": False}
     compaction_inv_redacted = next(
         row["metadata"] for row in phase_rows
-        if row.get("event") == "compaction" and row.get("metadata", {}).get("reason") is None)
+        if row.get("event") == "compaction" and row.get("metadata", {}).get("reason") is None
+        and row.get("metadata", {}).get("phase") == "start")
     assert compaction_inv_redacted["invocation_id"] == "Bearer [REDACTED_API_KEY]"
     compaction_end = next(
         row["metadata"] for row in phase_rows
-        if row.get("event") == "compaction" and row.get("metadata", {}).get("phase") == "end")
+        if row.get("event") == "compaction" and row.get("metadata", {}).get("phase") == "end"
+        and row.get("metadata", {}).get("aborted") is False)
     assert compaction_end["reason"] == "Bearer [REDACTED_API_KEY]"
     assert compaction_end["providerNote"] == "Bearer [REDACTED_API_KEY]"
+    compaction_unknown = next(
+        row["metadata"] for row in phase_rows
+        if row.get("event") == "compaction" and row.get("metadata", {}).get("aborted") == "unknown")
+    assert compaction_unknown["willRetry"] == "Bearer [REDACTED_API_KEY]"
 
 
 def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(tmp_path: Path) -> None:
@@ -293,7 +301,7 @@ def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(
     legacy_line = (json.dumps({
         "kind": "phase_event", "seq": 0, "phase": "review", "event": "compaction",
         "timestamp": "2026-01-01T00:00:00Z",
-        "metadata": {"aborted": "false", "willRetry": "true", "reason": True, "extra_v1": 1}}) + "\n").encode()
+        "metadata": {"aborted": 123, "willRetry": "true", "reason": True, "extra_v1": 1}}) + "\n").encode()
     contents = read_journal(legacy_line)
     assert isinstance(contents.records[0], LegacyPhaseEvent)
     assert contents.problem == "journal is not sealed"
@@ -305,10 +313,27 @@ def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(
     with pytest.raises(ValueError, match="timestamp"):
         write_evidence(tmp_path / "no_ts.jsonl", {"session_id": "s", "trajectory_id": "t", "extra": {
             "phase_events": [{"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": 1.0}}]}})
+    _assert_empty_phase_timestamps(tmp_path)
     write_evidence(tmp_path / "legacy.jsonl", legacy_doc, allow_legacy_phase_events=True)
     decoded = read_journal((tmp_path / "legacy.jsonl").read_bytes())
     assert decoded.problem is None
     assert any(isinstance(r, LegacyPhaseEvent) and r.event == "legacy_ev" for r in decoded.records)
+
+
+def _assert_empty_phase_timestamps(tmp_path: Path) -> None:
+    from daydream.evidence.journal import EvidenceEncodingError, encode  # noqa: PLC0415
+    from daydream.json_utils import nonneg_int  # noqa: PLC0415
+    from tests.harness.trajectory import write_evidence  # noqa: PLC0415
+
+    bare_event = PhaseBoundary(phase=DaydreamPhase.REVIEW, event="phase_start")
+    with pytest.raises(ValueError, match="timestamp"):
+        write_evidence(tmp_path / "bare_ts.jsonl", {"session_id": "s", "trajectory_id": "t",
+                                                    "extra": {"phase_events": [bare_event]}})
+    with pytest.raises(EvidenceEncodingError, match="timestamp"):
+        encode(bare_event)
+    with pytest.raises(ValueError, match="timestamp"):
+        make_recorder(tmp_path / "rec_bare").record(bare_event)
+    assert (nonneg_int(2**63 - 1), nonneg_int(2**63)) == (2**63 - 1, None)
 
 
 async def test_review_summary_reads_root_ledger_with_folded_fork_usage(

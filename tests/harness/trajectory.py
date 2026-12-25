@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypedDict, Unpack, cast
+from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
 from pydantic import ValidationError
 
@@ -69,15 +69,15 @@ def read_trajectory(path: Path | TrajectoryDocumentReference) -> dict[str, Any]:
 
 def _append_phase_event(writer: JournalWriter, event: object, *, allow_legacy: bool) -> None:
     cleaned = {k: v for k, v in event.items() if k != "trajectory_id"} if isinstance(event, dict) else event
-    if isinstance(cleaned, dict) and (not isinstance(cleaned.get("timestamp"), str) or not cleaned["timestamp"]):
-        raise ValueError("phase_event requires a non-empty timestamp string")
-    if not allow_legacy:
-        writer.append(PHASE_RECORD.validate_python(cleaned, strict=False))
-        return
     try:
-        writer.append(PHASE_RECORD.validate_python(cleaned, strict=False))
+        record: Any = PHASE_RECORD.validate_python(cleaned, strict=False)
     except ValidationError:
-        writer.append(cast("Any", LegacyPhaseEvent.model_validate(cleaned)))
+        if not allow_legacy:
+            raise
+        record = LegacyPhaseEvent.model_validate(cleaned)
+    if not isinstance(record.timestamp, str) or not record.timestamp:
+        raise ValueError("phase_event requires a non-empty timestamp string")
+    writer.append(record)
 
 
 def write_evidence(path: Path, payload: Mapping[str, Any], *, parent: str | None = None,

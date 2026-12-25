@@ -21,8 +21,8 @@ from daydream.evidence.models import (
     System1FallbackReason,
     WarningCode,
     WarningComponent,
-    nonneg_int,
 )
+from daydream.json_utils import nonneg_int
 from daydream.repo_config import StrictModel
 
 if TYPE_CHECKING:

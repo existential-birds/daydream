@@ -58,6 +58,8 @@ def encode(record: EvidenceRecord) -> bytes:
     """One canonical line: ``kind`` first, absent trace ids omitted, ASCII and finite.
 
     Dumping in Python mode keeps a non-finite or non-JSON value an encoding failure, never a silent null."""
+    if isinstance(record, PhaseRecordBase) and not record.timestamp:
+        raise EvidenceEncodingError("phase_event requires a non-empty timestamp")
     body = record.model_dump()
     try:
         line = json.dumps({"kind": body.pop("kind"), **{key: value for key, value in body.items()

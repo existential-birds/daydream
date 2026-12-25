@@ -37,7 +37,6 @@ from daydream.evidence.models import (
     RequestContextRecord,
     TraceSink,
     UsageLedger,
-    nonneg_int,
 )
 from daydream.evidence.steps import (
     InFlight,
@@ -57,6 +56,7 @@ from daydream.evidence.steps import (
     valid_ttft_ns,
     with_result,
 )
+from daydream.json_utils import nonneg_int
 from daydream.redaction import redact
 
 if TYPE_CHECKING:
@@ -79,12 +79,16 @@ _TRUE_TOKENS = frozenset({"true", "1", "yes", "on", "t"})
 _FALSE_TOKENS = frozenset({"false", "0", "no", "off", "f"})
 
 
-def _compaction_flag(value: object) -> bool | None:
+def _compaction_flag(value: object) -> bool | str | None:
     if isinstance(value, bool):
         return value
     if isinstance(value, str):
         lowered = value.strip().lower()
-        return True if lowered in _TRUE_TOKENS else False if lowered in _FALSE_TOKENS else None
+        if lowered in _TRUE_TOKENS:
+            return True
+        if lowered in _FALSE_TOKENS:
+            return False
+        return value if lowered else None
     return None
 
 

@@ -16,8 +16,14 @@ from typing import cast
 from pydantic import JsonValue
 
 JsonSchema = dict[str, JsonValue]  # as ``output_schema.strict_model_schema`` renders it
+MAX_NONNEG_INT = 2**63 - 1
 
 _UMASK_LOCK = threading.Lock()
+
+
+def nonneg_int(value: object) -> int | None:
+    """Return *value* when it is a plain non-negative int within signed 64-bit bounds, else None."""
+    return value if type(value) is int and 0 <= value <= MAX_NONNEG_INT else None
 
 
 def _fsync_directory(path: Path) -> None:
