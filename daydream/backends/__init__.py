@@ -79,7 +79,7 @@ def _env_float(environment: Mapping[str, str], name: str, default: float) -> flo
     return value
 
 
-def fanout_concurrency_from_env(environment: Mapping[str, str], default: int) -> int:
+def _fanout(environment: Mapping[str, str], default: int) -> int:
     """The positive endpoint concurrency hint; a malformed value warns and uses *default*."""
     raw = environment.get("DAYDREAM_FANOUT_CONCURRENCY", "").strip()
     if raw and (not raw.isdigit() or int(raw) == 0):
@@ -153,7 +153,7 @@ class BackendExecutionInput:
         settings: BackendSettings = (CodexSettings() if backend == "codex" else _pi_settings(copied)
                                      if backend == "pi" else CommonSettings())
         # Subscription-quota adapters register their own lower hint through the same variable.
-        fanout = fanout_concurrency_from_env(copied, {"pi": 10, "antigravity": 2}.get(backend, 8))
+        fanout = _fanout(copied, {"pi": 10, "antigravity": 2}.get(backend, 8))
         return cls(copied, retry_policy_from_environment(copied, backend=backend), fanout, idle or None, settings)
 
     def child_environment(self) -> dict[str, str]:
