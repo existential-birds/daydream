@@ -46,7 +46,7 @@ from daydream.review_diagram import UnavailableDiagram
 from daydream.review_engine import Review
 from daydream.review_enrichment_models import UnavailableChangeSummary, UnratedRisk, UnscoredConfidence
 from daydream.review_planning import seal
-from daydream.review_publish.models import PRInfo, ReviewFinding, render_run_info
+from daydream.review_publish.models import PRInfo, ReviewFinding, placement_entry, render_run_info
 from daydream.review_publish.placement import place_findings
 from daydream.review_result import AnalyzedSubject, PhaseOutcome, TerminalResult, analyzed_subject
 from daydream.review_stage_inputs import StageInputs
@@ -342,6 +342,7 @@ async def _assert_export_fit_exactness(
         assert default_env >= _size(build_committed_findings_artifact(
             captured.git, base_sealed.model_copy(update={"terminal_result": incomplete_tr}),
             snapshot_diff=captured.diff))
+        empty_actual = 0
         for count in (0, 1, 2):
             subset = claims[:count]
             sealed = base_sealed.model_copy(update={"claims": subset, "findings": subset})
@@ -349,16 +350,26 @@ async def _assert_export_fit_exactness(
             write_findings_artifact(out, build_committed_findings_artifact(
                 captured.git, sealed, snapshot_diff=captured.diff))
             raw = out.read_bytes()
-            assert raw.endswith(b"\n")
-            assert raw.count(b"\n") == 1
+            assert (raw.endswith(b"\n"), raw.count(b"\n")) == (True, 1)
             placements = place_findings(
                 captured.git, head,
                 [f for c in subset if (f := ReviewFinding.from_item(committed_finding_item(c)))],
                 diff=captured.diff,
             )
-            if count >= 1:
-                assert (placements[0].kind, getattr(placements[0], "posted_line", None)) == ("inline", 5)
             actual = len(raw)
+            if count == 0:
+                empty_actual = actual
+            else:
+                assert (placements[0].kind, getattr(placements[0], "posted_line", None)) == ("inline", 5)
+                assert max(0, len(placements) - 1) + sum(
+                    committed_finding_bytes(c, include_rule_id=include_rule_id) for c in subset
+                ) >= actual - empty_actual
+                assert all(
+                    committed_finding_bytes(claim, include_rule_id=include_rule_id) >= len(
+                        json.dumps(placement_entry(placement, include_rule_id=include_rule_id),
+                                   separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                    ) for claim, placement in zip(subset, placements, strict=True)
+                )
             assert default_env + max(0, len(placements) - 1) + sum(
                 committed_finding_bytes(c, include_rule_id=include_rule_id) for c in subset) >= actual
     # load_findings_artifact still accepts legacy pretty-printed artifacts <= MAX_ARTIFACT_BYTES.
@@ -412,13 +423,10 @@ async def _assert_over_512kib_review_export(
         }
 
     async with binding.attempt(HostToolEndpoint):
-        for batch_idx in range(8):
+        for batch_idx in range(9):
             binding.admit(f"ra-{batch_idx}", "review_admit", None)
             binding.call(f"ra-{batch_idx}", "review_admit", {
                 "targets": [], "claims": [_big_claim(f"Big claim {batch_idx}-{k}") for k in range(8)]})
-        binding.admit("ra-8", "review_admit", None)
-        binding.call("ra-8", "review_admit", {
-            "targets": [], "claims": [_big_claim(f"Big claim 8-{k}") for k in range(7)]})
         binding.admit("fill-over", "review_admit", None)
         with pytest.raises(HostToolRejected) as cap_err:
             binding.call("fill-over", "review_admit", {"targets": [], "claims": [_big_claim("Over cap")]})
@@ -450,7 +458,7 @@ async def _assert_over_512kib_review_export(
         captured.git, sealed_big, snapshot_diff=captured.diff))
     assert big_out.stat().st_size <= MAX_ARTIFACT_BYTES
     assert (sealed_big.terminal_result.analysis_state, len(sealed_big.findings),
-            isinstance(sealed_big.decisions["a.py"], ReviewedDecision)) == ("complete", 71, True)
+            isinstance(sealed_big.decisions["a.py"], ReviewedDecision)) == ("complete", 72, True)
 
 
 async def test_committed_export_exact_byte_accounting_and_over_512kib_admission(tmp_path: Path) -> None:

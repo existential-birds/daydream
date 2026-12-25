@@ -53,7 +53,7 @@ _SUPPORTED_VERSIONS = frozenset({
     IMMUTABLE_RULES_FINDINGS_SCHEMA_VERSION,
 })
 MAX_ARTIFACT_BYTES = 1_048_576
-FINDINGS_ENVELOPE_RESERVE_BYTES = 16 * 1024
+FINDINGS_ENVELOPE_RESERVE_BYTES = 8 * 1024
 # Verification artifacts dropped first to fit the cap; the test verdict goes last.
 _KEEP_PRIORITY = {"test-verdict.json": 2, "remote-ci-verdict.json": 1}
 _PLACEMENT_ORDER = ("inline", "file", "body")
