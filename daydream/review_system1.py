@@ -281,6 +281,10 @@ def _target_triage(outcome: DecisionOutcome) -> TargetTriage:
                         decided.noul("cross_file_contract"), model=model)
 
 
+def _outcome_warning_code(outcome: DecisionOutcome) -> str:
+    return f"system1_{outcome.reason}" if isinstance(outcome, FallbackError) else "no_usable_answer"
+
+
 async def triage_targets(
     *, client: System1Client, target_diffs: TargetDiffs, session_id: str | None = None,
 ) -> tuple[dict[str, TargetTriage], tuple[DecisionUsage, ...]]:
@@ -298,8 +302,7 @@ async def triage_targets(
     triages |= {tid: _target_triage(outcome) for tid, outcome in zip(scored, outcomes, strict=True)}
     for tid, outcome in zip(scored, outcomes, strict=True):
         if triages[tid].fallback or triages[tid].injection_flagged:
-            code = f"system1_{outcome.reason}" if isinstance(outcome, FallbackError) else "no_usable_answer"
-            emit_diagnostic_warning(DaydreamPhase.REVIEW, "system1", code)
+            emit_diagnostic_warning(DaydreamPhase.REVIEW, "system1", _outcome_warning_code(outcome))
     pending = () if has_recorder else tuple(o.response.usage for o in outcomes if not isinstance(o, FallbackError))
     return (triages if any(not t.fallback for t in triages.values()) else {}), pending
 
@@ -316,13 +319,8 @@ def _historical_hint(outcomes: Mapping[str, DecisionOutcome]) -> dict[str, JsonV
 
 
 def _emit_prefetch_warning(outcome: DecisionOutcome, answer_key: str) -> None:
-    if isinstance(outcome, FallbackError):
-        code = f"system1_{outcome.reason}"
-    elif (decided := usable(outcome)) is None or decided.noul(answer_key) is None:
-        code = "no_usable_answer"
-    else:
-        return
-    emit_diagnostic_warning(DaydreamPhase.REVIEW, "system1", code)
+    if isinstance(outcome, FallbackError) or (decided := usable(outcome)) is None or decided.noul(answer_key) is None:
+        emit_diagnostic_warning(DaydreamPhase.REVIEW, "system1", _outcome_warning_code(outcome))
 
 
 async def prepare_review_prefetch_hints(
@@ -389,14 +387,9 @@ async def _score_review(client: System1Client, packet: Mapping[str, object], que
     decided = usable(outcome)
     answer = None if decided is None else decided.choice(label) or decided.score(label)
     if decided is None or answer is None:
-        log_reason: str
-        if isinstance(outcome, FallbackError):
-            log_reason = outcome.reason
-            code = f"system1_{outcome.reason}"
-        else:
-            log_reason, code = "refused, injection-flagged or missing", "no_usable_answer"
+        log_reason = outcome.reason if isinstance(outcome, FallbackError) else "refused, injection-flagged or missing"
         logger.warning("daydream system1: %s unusable (%s)", label, log_reason)
-        emit_diagnostic_warning(DaydreamPhase.CHALLENGE, "system1", code)
+        emit_diagnostic_warning(DaydreamPhase.CHALLENGE, "system1", _outcome_warning_code(outcome))
         return None
     meta: dict[str, JsonValue] = {"model": decided.response.model,
                                   "injection_probability": decided.noul(INJECTION_QUESTION_KEY),
