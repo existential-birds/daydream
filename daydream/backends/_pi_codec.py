@@ -39,6 +39,7 @@ from daydream.backends.driver import (
     StagedRequestEvent,
     StreamStalledError,
     current_lifecycle,
+    pre_call_launch_stage,
     process_exit_message,
 )
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
@@ -424,11 +425,8 @@ class PiStream:
         if (not isinstance(error, StreamStalledError) or self.deadline_bound
                 or self._ready or self._provider_started or self._turn_error is not None):
             return None
-        if error.stage == "launch_process_start":
-            return "launch_process_start"
-        if not self._saw_line:
-            return "launch_first_line"
-        return "launch_ready" if self.binding is not None else None
+        return pre_call_launch_stage(
+            error, saw_line=self._saw_line, ready=self._ready, bound=self.binding is not None)
 
     def failed(self, error: Exception, status: ExitStatus) -> Iterator[AgentEvent]:
         yield from self._totals()

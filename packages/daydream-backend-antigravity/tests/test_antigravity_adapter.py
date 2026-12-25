@@ -32,7 +32,7 @@ from daydream.backends import (
     UsageEvent,
     create_backend,
 )
-from daydream.backends.driver import LifecycleCollector
+from daydream.backends.driver import CliProcess, LifecycleCollector, StreamStalledError
 from daydream.host_tools import HostToolBinding, HostToolFatal, UnsubmittedTurn
 
 if TYPE_CHECKING:
@@ -283,6 +283,7 @@ async def test_a_result_without_stream_close_is_not_retried(monkeypatch: pytest.
     Regression: the shared stall error is retryable, so a mutating turn that finished its edits but
     whose output pipe stayed open would be run a second time.
     """
+    orig_readline = CliProcess._readline  # noqa: SLF001 - restored before post-ready stall replay
     replay = install_agy(
         monkeypatch, [_INIT.replace("daydream-review", "daydream-edit"), _result(status="SUCCESS")], hang=True)
     stall_when_blocked(monkeypatch)
@@ -291,6 +292,69 @@ async def test_a_result_without_stream_close_is_not_retried(monkeypatch: pytest.
     assert (raised.value.category, raised.value.retryable) == ("TIMEOUT", False)
     assert replay.spawner.procs[1].reaped
     assert not replay.run_dirs[0].exists()
+    await _assert_agy_launch_stalls(monkeypatch, tmp_path, orig_readline)
+
+
+async def _drain_agy(backend: AntigravityBackend, tmp_path: Path, request: AgentRequest) -> None:
+    async for _ in backend.execute(tmp_path, request):
+        pass
+
+
+async def _assert_agy_post_ready_stall(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, binding: HostToolBinding, orig_readline: Any,  # noqa: ANN401
+) -> tuple[StreamStalledError, Any]:
+    monkeypatch.setattr(CliProcess, "_readline", orig_readline)
+    replay = install_agy(monkeypatch, [], hang=True)
+    request = AgentRequest("Review", output=HostToolOutput(_SCHEMA, binding), read_only=True,
+                           instructions="HOST POLICY")
+    turn = asyncio.create_task(_drain_agy(_backend(), tmp_path, request))
+    await replay.spawner.wait_for_read(1)
+    server = json.loads(replay.run_files[0][".agents/mcp_config.json"])["mcpServers"]["daydream"]
+    async with (
+        httpx2.AsyncClient(headers=server["headers"], timeout=30.0) as http_client,
+        streamable_http_client(server["url"], http_client=http_client) as (read, write),
+        ClientSession(read, write) as session,
+    ):
+        await session.initialize()
+        assert [tool.name for tool in (await session.list_tools()).tools] == ["structured_output"]
+    stall_when_blocked(monkeypatch)
+    replay.spawner.procs[1].stdout.feed_data((_INIT + "\n").encode())
+    with pytest.raises(StreamStalledError) as raised:
+        await turn
+    return raised.value, replay
+
+
+async def _assert_agy_launch_stalls(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, orig_readline: Any,  # noqa: ANN401
+) -> None:
+    for lines, bound_flag, list_tools, expected_stage, expected_pre_call in (
+        ([], False, False, "launch_first_line", True),
+        ([_INIT], True, False, "launch_ready", True),
+        ([], True, True, "preterminal_stream", False),
+    ):
+        with monkeypatch.context() as ctx:
+            lc = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+            token = lc.bind()
+            binding = (HostToolBinding(deadline=clock.monotonic() + 30, accept=lambda value: value)
+                       if bound_flag else None)
+            try:
+                if list_tools and binding is not None:
+                    err, _ = await _assert_agy_post_ready_stall(ctx, tmp_path, binding, orig_readline)
+                else:
+                    install_agy(ctx, lines, hang=True)
+                    stall_when_blocked(ctx)
+                    opts = ({"output": HostToolOutput(_SCHEMA, binding), "instructions": "HOST POLICY"}
+                            if binding is not None else {})
+                    with pytest.raises(StreamStalledError) as raised:
+                        await _events(_backend(), tmp_path, "Review", read_only=True, **opts)
+                    err = raised.value
+            finally:
+                LifecycleCollector.reset(token)
+            snap = lc.finalize()
+            assert snap is not None
+            assert snap.expired == expected_stage
+            assert (err.stage, err.pre_call) == (
+                expected_stage if expected_pre_call else None, expected_pre_call)
 
 
 async def test_shapes_outside_the_recorded_contract_are_reported_not_interpreted(

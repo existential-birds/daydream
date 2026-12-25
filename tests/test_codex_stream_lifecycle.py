@@ -28,7 +28,7 @@ from daydream.backends import (
     UsageEvent,
 )
 from daydream.backends.codex import CodexBackend, CodexError
-from daydream.backends.driver import LifecycleCollector
+from daydream.backends.driver import LifecycleCollector, StreamStalledError
 from daydream.host_tools import HostToolBinding, HostToolFatal, UnsubmittedTurn
 from daydream.process_teardown import ProcessCleanupTimeout
 from daydream.review_budget import BudgetLedger
@@ -275,3 +275,43 @@ async def test_bound_invocation_stops_report_what_happened(
         [event async for event in _codex().execute(tmp_path, request)]
     assert (getattr(stopped.value, "code", None), bound.fatal_error) == (code, stopped.value if code else None)
     assert (bound.closed, bound.cleanup_complete, bound.possibly_accepted) == (code is not None, True, False)
+    if code == "native_readiness":
+        await _assert_codex_launch_stalls(tmp_path, monkeypatch)
+
+
+async def _assert_codex_launch_stalls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cases: tuple[tuple[list[str], bool, bool, str, bool], ...] = (
+        ([], True, False, "launch_first_line", True),
+        ([json.dumps({"type": "thread.started", "thread_id": "t"})], True, False, "launch_ready", True),
+        ([json.dumps({"type": "thread.started", "thread_id": "t"})], False, False, "preterminal_stream", False),
+        ([json.dumps({"type": "thread.started", "thread_id": "t"})], True, True, "fatal", False),
+    )
+    for rows, bound_flag, inject_fatal, expected_stage, expected_pre_call in cases:
+        with monkeypatch.context() as ctx:
+            bound = _binding(2) if bound_flag else None
+            if inject_fatal and bound is not None:
+                bound.fail(HostToolFatal("host revoked", code="authority_closed"))
+            install_fake_cli_process(ctx, "codex", lines=rows, hang=True)
+            patch_stall_when_blocked(ctx)
+            lc = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+            token = lc.bind()
+            request = make_request("stall", output_schema={"type": "object"} if bound else None,
+                                   read_only=bound is not None,
+                                   review_instructions="policy" if bound else None, host_tools=bound)
+            try:
+                if inject_fatal:
+                    with pytest.raises(HostToolFatal, match="host revoked"):
+                        [event async for event in _codex().execute(tmp_path, request)]
+                    snap = lc.finalize()
+                    assert snap is not None
+                    assert snap.expired is None
+                else:
+                    with pytest.raises(StreamStalledError) as raised:
+                        [event async for event in _codex().execute(tmp_path, request)]
+                    snap = lc.finalize()
+                    assert snap is not None
+                    assert snap.expired == expected_stage
+                    assert (raised.value.stage, raised.value.pre_call) == (
+                        expected_stage if expected_pre_call else None, expected_pre_call)
+            finally:
+                LifecycleCollector.reset(token)

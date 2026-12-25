@@ -43,7 +43,7 @@ from daydream.backends.pi_hosted import UnsupportedHostedPolicy, check_hosted_re
 from daydream.committed_review_prompts import DispatchPromptOptions, build_dispatch_instructions
 from daydream.evidence.models import DaydreamPhase
 from daydream.host_tool_state import PI_VERSION, HostTool
-from daydream.host_tools import HostToolBinding, UnsubmittedTurn
+from daydream.host_tools import HostToolBinding, HostToolFatal, UnsubmittedTurn
 from daydream.json_utils import canonical_json
 from daydream.prompts.grounding import READ_ONLY_PI_SEARCH_GUIDANCE
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
@@ -577,6 +577,34 @@ async def _assert_zero_and_cancelled_spawn(monkeypatch: pytest.MonkeyPatch) -> N
     assert cancel_snap is not None
     assert cancel_snap.process_started_s is not None
     assert (cancel_proc.terminate_calls, cancel_proc.reaped) == (1, True)
+    await _assert_fatal_beats_launch_stall(monkeypatch)
+
+
+async def _assert_fatal_beats_launch_stall(monkeypatch: pytest.MonkeyPatch) -> None:
+    binding = HostToolBinding(deadline=clock.monotonic() + 60, accept=lambda value: value)
+    _host_peer(monkeypatch, "stall-first-line")
+    orig = CliProcess._readline  # noqa: SLF001 - inject fatal error right as the invocation read stalls
+    with monkeypatch.context() as ctx:
+        async def _stall_after_fatal(self: CliProcess, stdout: asyncio.StreamReader,
+                                     timeout_s: float | None) -> bytes:
+            if timeout_s is None:
+                return await orig(self, stdout, timeout_s)
+            binding.fail(HostToolFatal("host revoked", code="authority_closed"))
+            raise StreamStalledError("pi", 62.0)
+
+        ctx.setattr(CliProcess, "_readline", _stall_after_fatal)
+        lc = LifecycleCollector(attempt=4, started_at=clock.monotonic())
+        token = lc.bind()
+        try:
+            request = AgentRequest("Review", HostToolOutput(_SCHEMA, binding), read_only=True, persist_session=False)
+            with pytest.raises(PiError, match="host revoked") as raised:
+                await collect(PiBackend(model="m").execute(Path("/tmp"), request), [])
+        finally:
+            LifecycleCollector.reset(token)
+    assert (raised.value.category, raised.value.retryable) == ("HOST_TOOLS", False)
+    snap = lc.finalize()
+    assert snap is not None
+    assert snap.expired is None
 
 
 def _patch_spawn_timeout(monkeypatch: pytest.MonkeyPatch, case: str) -> list[float | None]:

@@ -190,6 +190,16 @@ class StreamStalledError(Exception):
         self.cli, self.timeout_s, self.stage, self.pre_call = cli, timeout_s, stage, pre_call
 
 
+def pre_call_launch_stage(error: StreamStalledError, *, saw_line: bool, ready: bool,
+                          bound: bool) -> LifecycleStage | None:
+    """Classify a stall before model/host readiness as one of the three pre-call launch stages."""
+    if error.stage == "launch_process_start":
+        return "launch_process_start"
+    if not saw_line:
+        return "launch_first_line"
+    return "launch_ready" if bound and not ready else None
+
+
 @dataclass
 class SpawnSpec:
     """One child's argv, complete environment and input; ``merge_stderr`` reads stderr as stdout."""
