@@ -103,7 +103,7 @@ class PiStream:
             True, False, False, False, False
         )
         self._turns = self._active = 0
-        self._settled = self._ready = self._native_fatal = False
+        self._settled = self._ready = self._provider_started = self._native_fatal = False
         self._finish: str | None = None
         self._submission: dict[str, JsonValue] | None = None
         self._started: float | None = None
@@ -163,6 +163,7 @@ class PiStream:
 
     def _on_message_start(self, event: Event) -> Iterable[AgentEvent]:
         if event.message.role == "assistant":
+            self._provider_started = True
             self._started, self._started_ns, self._first_ns = clock.monotonic(), time.monotonic_ns(), None
             self._stream, self._generation = {}, None
         return ()
@@ -176,6 +177,7 @@ class PiStream:
         return ()
 
     def _on_turn_start(self, _event: Event) -> Iterable[AgentEvent]:
+        self._provider_started = True
         self._turns, self._finish, self._hints = self._turns + 1, None, None
         return ()
 
@@ -190,6 +192,7 @@ class PiStream:
                         controls=controls, timestamp=clock.now_iso())]
 
     def _on_request(self, event: Event) -> Iterable[AgentEvent]:
+        self._provider_started = True
         self._stream, self._response, self._hints = {}, None, None
         self._sampling = event.sampling.model_dump(exclude_none=True) if event.sampling else None
         return self._on_system_prompt(event)
@@ -200,6 +203,7 @@ class PiStream:
 
     def _on_response(self, event: Event) -> Iterable[AgentEvent]:
         """Independently admitted status and case-insensitive allowlisted, redacted, bounded headers."""
+        self._provider_started = True
         if event.status is None:
             return ()
         headers = {name.lower(): redact_structured_text(value) for name, value in (event.headers or {}).items()
@@ -421,27 +425,31 @@ class PiStream:
         if self._unsettled() or (self._turns and self._finish is None):
             raise PiError("Native stream did not settle", category="STREAM_TRUNCATION", retryable=True)
 
-    def _launch_stall_stage(self, error: StreamStalledError) -> tuple[LifecycleCollector | None, LifecycleStage]:
-        lifecycle = current_lifecycle()
-        if error.stage == "launch_process_start":
-            return lifecycle, "launch_process_start"
-        return lifecycle, "launch_ready" if self._saw_line else "launch_first_line"
+    def _pre_call_launch_stage(self, error: Exception) -> tuple[LifecycleCollector | None, LifecycleStage] | None:
+        if (not isinstance(error, StreamStalledError) or self.deadline_bound or self.binding is None
+                or self._ready or self._provider_started or self._turn_error is not None):
+            return None
+        stage: LifecycleStage = (
+            "launch_process_start" if error.stage == "launch_process_start"
+            else ("launch_ready" if self._saw_line else "launch_first_line")
+        )
+        return current_lifecycle(), stage
 
     def failed(self, error: Exception, status: ExitStatus) -> Iterator[AgentEvent]:
+        fatal = self.binding.fatal_error if self.binding is not None else None
+        launch = None if fatal is not None else self._pre_call_launch_stage(error)
+        if launch is not None and launch[0] is not None:
+            launch[0].expiry(launch[1])
         yield from self._totals()
         yield DiagnosticEvent("pi_process_failure", "Pi process failure context", {
             "process_returncode": status.returncode, "diagnostic_tail": list(self._tail)})
-        fatal = self.binding.fatal_error if self.binding is not None else None
         if fatal is not None:
             yield DiagnosticEvent("pi_host_tool_fatal", redact_structured_text(str(fatal))[:1024],
                                   {"outcome": fatal.outcome, "code": fatal.code, "retryable": False})
             raise PiError(str(fatal), category="HOST_TOOLS", retryable=False) from fatal
         if self.deadline_bound and isinstance(error, StreamStalledError):
             raise BudgetExhausted("Budget ledger deadline reached") from error
-        if isinstance(error, StreamStalledError) and self.binding is not None and not self._ready:
-            lifecycle, stage = self._launch_stall_stage(error)
-            if lifecycle is not None:
-                lifecycle.expiry(stage)
-            raise StreamStalledError(error.cli, error.timeout_s, stage=stage, pre_call=True) from error
         if (unruled := self._unruled()) is not None:
             raise unruled from error
+        if launch is not None and isinstance(error, StreamStalledError):
+            raise StreamStalledError(error.cli, error.timeout_s, stage=launch[1], pre_call=True) from error

@@ -12,7 +12,7 @@ import hashlib
 import json
 import logging
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Annotated, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Literal, Self, get_args
 
 from pydantic import Field, JsonValue, TypeAdapter, ValidationError, model_validator
 
@@ -21,7 +21,7 @@ from daydream.git.models import RepoId
 from daydream.json_utils import atomic_write_bytes
 from daydream.repo_config import StrictModel
 from daydream.repository_rules import RuleId
-from daydream.review_budget import ReasonCode, StopRecord
+from daydream.review_budget import LifecycleStage, ReasonCode, StopRecord
 from daydream.review_output import ReviewContext
 from daydream.review_publish.models import (
     FindingPlacement,
@@ -295,7 +295,7 @@ def _worst_case_terminal_result(run_id: str, subject: AnalyzedSubject) -> JsonOb
         "error": {"type": "E" * 128, "failure_class": "NOT_RETRYABLE", "category": "C" * 64,
                   "status": 599, "retryable": False},
         "progress": {"idle_s": 1.2345678901234567e+100, "active_tools": 999_999_999_999},
-        "expired_stage": "preterminal_stream", "returncode": -2147483648, "stdout_eof": False,
+        "expired_stage": max(get_args(LifecycleStage), key=len), "returncode": -2147483648, "stdout_eof": False,
         "lines": 999_999_999_999, "elapsed_s": 1.2345678901234567e+100, "retry_suppressed": "possibly_accepted",
     })
     return TerminalResult(

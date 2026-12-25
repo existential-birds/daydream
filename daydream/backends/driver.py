@@ -179,10 +179,15 @@ class StreamStalledError(Exception):
 
     def __init__(self, cli: str, timeout_s: float, *, stage: LifecycleStage | None = None,
                  pre_call: bool = False) -> None:
-        phase = f" during {stage}" if stage else ""
-        super().__init__(f"{cli} CLI produced no output for {timeout_s:g}s{phase}; the stream is stalled. The "
-                         f"subprocess was terminated. Set {STREAM_IDLE_TIMEOUT_ENV} to widen the window (0 disables "
-                         "idle detection entirely).")
+        if stage is not None and stage.startswith("launch_"):
+            message = (f"{cli} CLI did not finish launching within {timeout_s:g}s during {stage}; "
+                       "the subprocess was terminated.")
+        else:
+            phase = f" during {stage}" if stage else ""
+            message = (f"{cli} CLI produced no output for {timeout_s:g}s{phase}; the stream is stalled. The "
+                       f"subprocess was terminated. Set {STREAM_IDLE_TIMEOUT_ENV} to widen the window (0 disables "
+                       "idle detection entirely).")
+        super().__init__(message)
         self.cli, self.timeout_s, self.stage, self.pre_call = cli, timeout_s, stage, pre_call
 
 
@@ -276,9 +281,13 @@ class CliProcess:
         async with asyncio.timeout(timeout_s):
             return await asyncio.shield(spawn)
 
+    def _spawn_stalled(self, timeout_s: float) -> StreamStalledError:
+        self.lifecycle.expiry("launch_process_start")
+        return StreamStalledError(self.cli, timeout_s, stage="launch_process_start")
+
     async def start(self, timeout_s: float | None = None) -> None:
         if timeout_s is not None and timeout_s <= 0:
-            raise StreamStalledError(self.cli, 0, stage="launch_process_start")
+            raise self._spawn_stalled(0)
         spec = self._spec
         spawn = asyncio.create_task(asyncio.create_subprocess_exec(
             *spec.argv, stdin=asyncio.subprocess.PIPE if spec.stdin is not None else asyncio.subprocess.DEVNULL,
@@ -291,11 +300,12 @@ class CliProcess:
         except TimeoutError as exc:
             spawn.add_done_callback(self._reap_late_spawn)
             spawn.cancel()
-            raise StreamStalledError(self.cli, timeout_s or 0, stage="launch_process_start") from exc
+            raise self._spawn_stalled(timeout_s or 0) from exc
         except asyncio.CancelledError:
             # A spawn that completes after cancellation is still this invocation's child to reap.
             with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
                 self.proc = await spawn
+                self.lifecycle.process_started()
             raise
         self.lifecycle.process_started()
         if spec.stdin is not None and self.proc.stdin is not None:

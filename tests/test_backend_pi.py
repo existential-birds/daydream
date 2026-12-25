@@ -423,8 +423,10 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProces
     async def converse(env: dict[str, str], proc: FakeCliProcess) -> None:
         if case in {"stall-process-start", "stall-first-line"}:
             return
-        if case in {"stall-ready", "stall-ready-unbound"}:
-            await proc.deliver(["booting..." if case == "stall-ready-unbound" else "{}"])
+        if case in {"stall-ready", "stall-ready-unbound", "stall-after-provider"}:
+            lines = (["{}", _row("daydream_provider_response", status=200)] if case == "stall-after-provider"
+                     else ["booting..." if case == "stall-ready-unbound" else "{}"])
+            await proc.deliver(lines)
             return
         packet = json.loads(Path(env["DAYDREAM_PI_PACKET"]).read_text())
         host = packet["host"]
@@ -498,6 +500,11 @@ def _assert_launch_timestamps(snap: AttemptLifecycle | None, monkeypatch: pytest
 
 def _assert_launch_stall(case: str, stall: StreamStalledError, snap: AttemptLifecycle | None,
                          spawn_timeouts: list[float | None]) -> None:
+    if case == "stall-after-provider":
+        assert (stall.stage, stall.pre_call) == (None, False)
+        assert snap is not None
+        assert snap.expired is None
+        return
     stage = {
         "stall-process-start": "launch_process_start",
         "stall-first-line": "launch_first_line",
@@ -505,6 +512,7 @@ def _assert_launch_stall(case: str, stall: StreamStalledError, snap: AttemptLife
         "stall-ready-unbound": "launch_ready",
     }[case]
     assert (stall.stage, stall.pre_call, stage in str(stall)) == (stage, True, True)
+    assert "DAYDREAM_STREAM_IDLE_TIMEOUT_S" not in str(stall)
     if case == "stall-ready-unbound":
         assert snap is None
         return
@@ -557,7 +565,7 @@ def _assert_accepted_host_result(
 @pytest.mark.parametrize(
     "case",
     ["accepted", "resent", "unsubmitted", "old-version", "refused", "fatal",
-     "stall-process-start", "stall-first-line", "stall-ready", "stall-ready-unbound"],
+     "stall-process-start", "stall-first-line", "stall-ready", "stall-ready-unbound", "stall-after-provider"],
 )
 async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
     monkeypatch: pytest.MonkeyPatch, case: str, tmp_path: Path,
@@ -574,6 +582,7 @@ async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
         "unsubmitted": UnsubmittedTurn, "old-version": PiError, "refused": PiError, "fatal": PiError,
         "stall-process-start": StreamStalledError, "stall-first-line": StreamStalledError,
         "stall-ready": StreamStalledError, "stall-ready-unbound": StreamStalledError,
+        "stall-after-provider": StreamStalledError,
     }.get(case)
     collector = None if case == "stall-ready-unbound" else LifecycleCollector(attempt=1, started_at=clock.monotonic())
     token = None if collector is None else collector.bind()
