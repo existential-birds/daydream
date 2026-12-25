@@ -1292,6 +1292,8 @@ async def _assert_narrow_cap_has_zero_floor(
                 # Shared backend stays blocked until bl_rel frees a slot; distinct wide chal_bk is not poisoned.
                 if disc_bk is None:
                     assert ch_done[0] == 0
+                else:
+                    await ch_in.wait()
                 rels[1].set()
                 bl_rel.set()
             await ch_in.wait()
@@ -1387,6 +1389,30 @@ async def test_stream_floor_concurrency_cross_precedence_and_narrow_cap(
     for concurrent_promote in (False, True):
         await _assert_promotable_waiter_external_cancel(
             pump_repo, tmp_path, monkeypatch, concurrent_promote=concurrent_promote)
+    await _assert_lease_cancel_wakes_queued()
+
+
+async def _assert_lease_cancel_wakes_queued() -> None:
+    gate, bk = cap.PriorityLimiter(1), create_backend("claude", model="fake")
+    held, release, cancelled = gate.slot(bk), anyio.Event(), [False]
+    async with held:
+        queued = gate.slot(bk)
+
+        async def _wait() -> None:
+            try:
+                async with queued:
+                    pass
+            except anyio.get_cancelled_exc_class():
+                cancelled[0] = True
+
+        with anyio.fail_after(2.0):
+            async with anyio.create_task_group() as group:
+                group.start_soon(_wait)
+                while cap.SlotPriority.BACKGROUND not in _waiting_counts(gate):
+                    await anyio.lowlevel.checkpoint()
+                queued.cancel()
+        release.set()
+    assert (cancelled[0], gate.active_count, _waiting_counts(gate)) == (True, 0, {})
 
 
 async def _assert_promotable_waiter_external_cancel(

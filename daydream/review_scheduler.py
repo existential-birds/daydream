@@ -49,9 +49,7 @@ class Schedule(AttemptDispatch):
         settings["assignment_policy"] = {
             "name": "broad", "decomposed": self._budgets.decompose, "planned_assignments": self.planned_assignments,
             "cross_assignment": "required" if self._budgets.decompose else "not_applicable"}
-        ceiling = min(FANOUT_CEILING, max((b.capabilities.fanout_concurrency for b in backends.values()),
-                                          default=FANOUT_CEILING))
-        self._gate, self._discovery_entered = cap.PriorityLimiter(max(1, ceiling)), anyio.Event()
+        self._gate, self._discovery_entered = cap.PriorityLimiter(FANOUT_CEILING), anyio.Event()
         self._followed, self._unsupplied = set[str](), set[str]()
         self._queued, self._round_tokens, self._escalated_to = dict[str, int](), dict[str, str](), dict[str, str]()
         self._cached_blocks: dict[

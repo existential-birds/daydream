@@ -386,22 +386,25 @@ class PriorityLimiter:
             waiter.armed = True
             if not waiter.enqueued:
                 self._push(waiter)
-            while waiter not in self._runnable():
+            while not waiter.done and waiter not in self._runnable():
                 waiter.event = anyio.Event()
                 self._dispatch()
                 await waiter.event.wait()
                 await anyio.lowlevel.checkpoint_if_cancelled()
-            waiter.done = True
-            self._active.append(waiter.backend)
-            self._dispatch()
         except BaseException:
             waiter.done = True
             self._dispatch()
             raise
+        if waiter.done:
+            raise anyio.get_cancelled_exc_class()()
+        waiter.done = True
+        self._active.append(waiter.backend)
+        self._dispatch()
 
     def _cancel_waiter(self, waiter: _Waiter) -> None:
         if not waiter.done:
             waiter.done = True
+            waiter.event.set()
             self._dispatch()
 
     def _promote_waiter(self, waiter: _Waiter, priority: int) -> None:
