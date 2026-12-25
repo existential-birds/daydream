@@ -28,7 +28,7 @@ from daydream.backends import BackendExecutionInput, ResultEvent, create_backend
 from daydream.backends.openai_compat import OneShotConfig
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review import run_committed_review
-from daydream.host_tool_state import Failed, Open
+from daydream.host_tool_state import Closed, Failed, Open
 from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal, UnsubmittedTurn
 from daydream.retry import RetryPolicy
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
@@ -494,22 +494,26 @@ def _open_review(repo: Path, state_dir: Path) -> Iterator[tuple[Review, Path]]:
 
 
 async def _assert_enrichment_default_lane(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeClock(100.0).install(monkeypatch)
     with _open_review(repo, tmp_path / "enr_state") as (rev, diff):
         sched = _make_schedule(rev, diff, [("f0.py",)])
-        sched.plan = replace(sched.plan, requested=frozenset({"change_summary"}))
-        sched._gate = (gate := cap.PriorityLimiter(1))  # noqa: SLF001
-        sched.backends["change_summary"] = (sum_bk := create_backend("claude", model="fake-sum"))
+        sched._budgets, sched.plan, sched._gate, sched.backends["change_summary"] = (  # noqa: SLF001
+            cap.ScheduleBudgets.carve(started=100.0, deadline=500.0, tool_calls=40, batch_count=1),
+            replace(sched.plan, requested=frozenset({"change_summary"})),
+            (gate := cap.PriorityLimiter(1)),
+            (sum_bk := create_backend("claude", model="fake-sum")))
         disc_bk = sched.backends["discovery"]
         held, release_hold, enr_waiting, stream_started = (anyio.Event() for _ in range(4))
-        order = list[str]()
+        order, seen_enr = list[str](), list[tuple[float | None, object]]()
         gated, _ = _install_gate_recorders(
             monkeypatch, gate, on_slot=lambda bk: enr_waiting.set() if bk is sum_bk else None)
 
         async def _noop(*_a: object, **_kw: object) -> None:
             return None
 
-        async def _fake_run_agent(*_a: object, **_kw: object) -> NoReturn:
+        async def _fake_run_agent(*_a: object, **kw: object) -> NoReturn:
             order.append("ENRICHMENT")
+            seen_enr.append((cast("BudgetLedger", kw["budget"]).deadline, kw["host_tools"]))
             raise RuntimeError("stop-enrichment")
 
         async def _holder() -> None:
@@ -535,9 +539,38 @@ async def _assert_enrichment_default_lane(repo: Path, tmp_path: Path, monkeypatc
                 group.start_soon(_stream_waiter)
                 await stream_started.wait()
                 await anyio.lowlevel.checkpoint()
+                fake.advance(25.0)
                 release_hold.set()
-        assert (enr_lanes, order, [bk for bk, _ in gated]) == (
-            {cap.SlotPriority.BACKGROUND: 1}, ["STREAM_CHALLENGE", "ENRICHMENT"], [disc_bk, sum_bk, disc_bk])
+        assert (enr_lanes, order, [bk for bk, _ in gated],
+                [(d, cast("HostToolBinding", b).state) for d, b in seen_enr]) == (
+            {cap.SlotPriority.BACKGROUND: 1}, ["STREAM_CHALLENGE", "ENRICHMENT"], [disc_bk, sum_bk, disc_bk],
+            [(245.0, Closed(final=True))])
+        _assert_schedule_ceiling(rev, diff)
+
+
+def _assert_schedule_ceiling(rev: Review, diff: Path) -> None:
+    cfg: dict[str, Any] = {"pipeline": {"reviewer_investigation_budget_s": 120, "reviewer_tool_call_budget": 40},
+                           "strategies": {"discovery": "Find.", "challenge": "Judge."}}
+    win = Window(started=0.0, deadline=120.0, tool_calls=40, batches=[("f0.py",)])
+    claude_inp = BackendExecutionInput.from_environment({}, backend="claude")
+    codex_inp = BackendExecutionInput.from_environment({}, backend="codex")
+    bks_default = {"discovery": create_backend("claude", model="fake", execution_input=claude_inp),
+                   "challenge": create_backend("codex", model="fake", execution_input=codex_inp)}
+    default_sched = Schedule(rev, bks_default, dict(cfg), ReviewPlan(
+        run_id=rev.run_id, subject=rev.subject, change=ReviewChange(diff, list(rev.files)), started=0.0),
+        System1Hooks(None, {}), win)
+    pi_inp = BackendExecutionInput.from_environment({}, backend="pi")
+    disc_two = BackendExecutionInput.from_environment({"DAYDREAM_FANOUT_CONCURRENCY": "2"}, backend="pi")
+    bks_mixed = {"discovery": create_backend("pi", model="fake", execution_input=disc_two),
+                 "change_summary": create_backend("pi", model="fake", execution_input=pi_inp)}
+    capped_sched = Schedule(rev, bks_mixed, dict(cfg), ReviewPlan(
+        run_id=rev.run_id, subject=rev.subject, change=ReviewChange(diff, list(rev.files)), started=0.0,
+        fanout_ceiling=2), System1Hooks(None, {}), win)
+    env_sched = Schedule(rev, bks_mixed, dict(cfg), ReviewPlan(
+        run_id=rev.run_id, subject=rev.subject, change=ReviewChange(diff, list(rev.files)), started=0.0,
+        system1_env={"DAYDREAM_FANOUT_CONCURRENCY": "2"}), System1Hooks(None, {}), win)
+    assert (default_sched._gate._ceiling, capped_sched._gate._ceiling, env_sched._gate._ceiling) == (  # noqa: SLF001
+        sched_mod.FANOUT_CEILING, 2, 2)
 
 
 async def _assert_discovery_and_single_lanes(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

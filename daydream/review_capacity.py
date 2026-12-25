@@ -72,6 +72,7 @@ class ReviewPlan:
     system1_env: Mapping[str, str] | None = None
     requested: frozenset[str] = frozenset()
     guidance: ReviewGuidance = field(default_factory=ReviewGuidance)
+    fanout_ceiling: int | None = None
 
 
 @dataclass(frozen=True)

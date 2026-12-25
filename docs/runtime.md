@@ -578,7 +578,7 @@ production batch starts at `t=0`. Otherwise one discovery attempt holds every ta
 only host-decided targets plans no attempt. No setting selects another rule; a profile
 that still sets `[pipeline] assignment_policy` is refused before any review work. Split
 attempts, streaming micro-challenges, and optional background enrichments share one review-wide `PriorityLimiter` bounded by
-the review-wide ceiling (ten, `FANOUT_CEILING`) and independent per-backend
+the review-wide ceiling (`FANOUT_CEILING`, ten, by default, bounded by `min(FANOUT_CEILING, override)` when an explicit `DAYDREAM_FANOUT_CONCURRENCY` override is set on the run's environment/inputs) and independent per-backend
 `effective_fanout_concurrency(10, backend)` caps so priority work always precedes background work without one low-cap
 backend throttling another higher-cap backend
 (by default ten at a time on Pi, eight on Claude and Codex and two on Antigravity;
@@ -1307,7 +1307,9 @@ that completes with nothing accepted and no host failure (`UnsubmittedTurn`, cla
 is retried under this rule with zero backoff (no `retry_backoff` wait) only as the invocation's
 first retry unless `HostToolBinding(..., retry_unsubmitted=False)` disables that retry; an
 invocation that still ends unsubmitted keeps `missing_output` unless a budget or deadline limit
-stops it first.
+stops it first. Pre-call launch stalls (`StreamStalledError` with `pre_call=True` for
+`launch_process_start`, `launch_first_line`, or `launch_ready`) also retry immediately with zero
+backoff (`0.0s`, no `retry_backoff` wait) without spending provider backoff.
 Apart from that rejected submission, paths that do not retry are never refunded,
 including a committed challenge re-dispatch. Committed
 batches admitted before a provider failure stay installed while that attempt's starts
@@ -1327,14 +1329,16 @@ exception-to-code mapping, build one. Its facts are content-free and observed:
   inherits its parent's deadline or remaining calls names that parent. `limit` and `spent`
   are that ledger's allowance and use, in seconds or tool calls.
 - `attempts`: attempts dispatched.
-- `error`: the last backend failure's exception type, `FailureClass`, backend category,
-  HTTP status and retry decision, kept when a deadline then ended the call. A category or
-  status outside its bounded form is not recorded.
+- `error`: across retries, the first failed attempt's exception type, `FailureClass`, backend
+  category, HTTP status and retry decision (unless a later attempt hits a permanent non-budget
+  error); within a single attempt, the last failed turn's error, kept when a deadline then ended
+  the call. A category or status outside its bounded form is not recorded.
 - `progress`: the last attempt's seconds since native progress, active tool count and
   whether a generation was open, where the backend observes them (Pi).
 - Optional lifecycle facts from the stopped attempt's finalized observation after abort
   cleanup, each omitted from serialized JSON when unset: `expired_stage` (the first expired
-  `AttemptLifecycle` stage: `preterminal_stream`, `terminal_drain`, `process_reap` or
+  `AttemptLifecycle` stage: `launch_process_start`, `launch_first_line`, `launch_ready`,
+  `preterminal_stream`, `terminal_drain`, `process_reap` or
   `cleanup`), `returncode`, `stdout_eof`, `lines` and `elapsed_s`. They are populated only from a real attempt
   lifecycle snapshot and never carry raw monotonic timestamps.
 - Optional `retry_suppressed`, omitted when unset: the bounded cause that prevented an

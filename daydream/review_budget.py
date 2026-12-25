@@ -60,7 +60,10 @@ _Name = Annotated[str, WithJsonSchema({"type": "string", "pattern": f"^{_NAME.pa
 _Count = Annotated[int, Field(ge=0)]
 _Seconds = Annotated[float, Field(ge=0)]
 _ReturnCode = Annotated[int, Field(ge=-2_147_483_648, le=4_294_967_295)]
-LifecycleStage = Literal["preterminal_stream", "terminal_drain", "process_reap", "cleanup"]
+LifecycleStage = Literal[
+    "launch_process_start", "launch_first_line", "launch_ready",
+    "preterminal_stream", "terminal_drain", "process_reap", "cleanup",
+]
 _is_none = partial(is_, None)
 
 
@@ -95,6 +98,10 @@ class AttemptLifecycle:
     stdout_eof: bool = False
     returncode: int | None = None
     expired: LifecycleStage | None = None
+    process_started_s: float | None = None
+    first_line_s: float | None = None
+    ready_s: float | None = None
+    max_stdout_gap_s: float | None = None
 
     def progress_facts(self) -> ProgressFacts:
         idle = None if self.last_progress_s is None else round(max(0.0, self.elapsed_s - self.last_progress_s), 3)
@@ -119,8 +126,9 @@ class StopRecord(StrictModel):
     """One content-free stop, carried unchanged from where it is observed to the sealed result.
 
     ``owner`` is the work that stopped; ``bound`` the ledger whose ``limit`` applied, with its ``spent``.
-    ``error`` keeps the last backend failure even when a deadline ended the call; optional lifecycle
-    facts and ``retry_suppressed`` stay unset and omitted when unobserved.
+    ``error`` keeps the first failed attempt's error across retries (or a single attempt's last failed turn)
+    even when a deadline ended the call, unless a later attempt raises a permanent non-budget error; optional
+    lifecycle facts and ``retry_suppressed`` stay unset and omitted when unobserved.
     """
 
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
