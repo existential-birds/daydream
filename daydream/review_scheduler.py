@@ -171,10 +171,15 @@ class Schedule(AttemptDispatch):
         (aid,) = self.review.plan("discovery", [ordered])
         await self._slot_dispatch(self._gate.slot(discovery, priority=cap.SlotPriority.DISCOVERY),
                                   aid, DispatchSpec(b.local, b.local_reserves), on_enter=self._discovery_entered.set)
-        if (cap.capacity_stopped(self.review, self.review.resolve_attempt(aid))
+        resolved = self.review.attempts[self.review.resolve_attempt(aid)]
+        fatal = resolved.binding.fatal_error if resolved.binding is not None else None
+        if (fatal is not None and fatal.code == "native_capacity"
                 and (left := [t for t in ordered if t not in self.review.decisions])):
+            progressed = bool(
+                self.review.chain_progress(resolved.attempt_id) or resolved.admitted_claims or len(left) < len(ordered))
+            retry_aid = self.review.plan("follow_up" if progressed else "discovery", [left])[0]
             await self._slot_dispatch(self._gate.slot(discovery, priority=cap.SlotPriority.DISCOVERY),
-                self.review.plan("discovery", [left])[0], DispatchSpec(b.local, b.local_reserves, supply=False))
+                                      retry_aid, DispatchSpec(b.local, b.local_reserves, supply=False))
 
     def _new_challenge_pool(
         self, recorder: EvidenceRecorder | None, ledger: BudgetLedger, *,
@@ -202,11 +207,9 @@ class Schedule(AttemptDispatch):
         await self.system1.dedup_confirmed_claims(self.review, b.ledger)
 
     async def _investigate_and_challenge(self, recorder: EvidenceRecorder | None) -> None:
-        if self._budgets.decompose or sum(len(batch) for batch in self.batches) > 16:
+        if self.batches:
             await self._investigate_streaming(recorder)
         else:
-            if self.batches:
-                await self._investigate_single()
             await self._challenge(recorder)
         if self.system1.routes:
             self.settings["system1_routing"] = dict(self.system1.routes)

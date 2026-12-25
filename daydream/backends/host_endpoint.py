@@ -125,8 +125,8 @@ class McpHostEndpoint(HostToolEndpoint):
         if tool is None:
             return "Submit the final result. Call this tool alone as your final action."
         if tool.mutating:
-            return ("Charged host admission of one bounded batch without ending the assignment; "
-                    "see the system instructions.")
+            return ("Admit verified claims, verdicts, or completed batches without ending the assignment; "
+                    "see the system instructions for the schema.")
         return "Charged read-only host lookup; see the system instructions for its arguments and paging."
 
     @staticmethod

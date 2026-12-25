@@ -36,6 +36,7 @@ from daydream.backends.pi import PiBackend
 from daydream.backends.pi_hosted import (
     HOSTED_PI_SINGLE_BATCH_TOOLS,
     HOSTED_PI_SUBMISSION_TOOLS,
+    HOSTED_PI_TOOLS,
     UnsupportedHostedPolicy,
 )
 from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
@@ -739,16 +740,18 @@ async def test_committed_review_completes_through_native_codex_host_tools(
             "mcp_servers.daydream.required": True,
             "mcp_servers.daydream.default_tools_approval_mode": "approve",
             "shell_environment_policy.set.DAYDREAM_HOST_TOOLS_TOKEN": ""}
+        system, prompt = host["instructions"], host["prompt"]
+        is_disc = assignment_of(prompt)["kind"] == "discovery"
+        expected_tools = (["review_admit", "review_source", "structured_output"] if is_disc
+                          else ["review_source", "structured_output"])
         assert (host["token_exposed"], host["refused"], host["no_proxy"], sorted(host["tools"])) == (
-            False, [403, 403, 405], ["proxied.invalid,127.0.0.1"] * 2, ["review_source", "structured_output"])
+            False, [403, 403, 405], ["proxied.invalid,127.0.0.1"] * 2, expected_tools)
         # Operator guidance and search guidance reach system instructions once (not duplicated into prompt),
         # with the host token on the final line and no wall-clock countdown in instructions.
-        system, prompt = host["instructions"], host["prompt"]
         assert (sum(line.startswith(OPERATOR_GUIDANCE_LINE) for line in system.split("\n")), SENTINEL in prompt,
                 system.count(REPOSITORY_SEARCH_GUIDANCE), prompt.count(REPOSITORY_SEARCH_GUIDANCE),
                 "hard wall allowance" in system + prompt, "review_admit" in system + prompt,
-                prompt.count(SUPPLIED)) == (1, False, 1, 0, False, False,
-                                            2 * (assignment_of(prompt)["kind"] == "discovery"))
+                prompt.count(SUPPLIED)) == (1, False, 1, 0, False, is_disc, 2 * is_disc)
         assert system.rstrip("\n").splitlines()[-1].startswith("This dispatch's host token: ")
         assert assignment_of(prompt)["captured_root"] == "."
         framing_token = prompt.split(" ", 1)[0]
@@ -1080,7 +1083,7 @@ def _fail_findings_install(monkeypatch: pytest.MonkeyPatch, findings: Path) -> N
 
 def _assert_inert_discovery(reviewer: Reviewer, value: dict[str, Any], repo: Path, policy: HostedReviewPolicy) -> None:
     discovery = reviewer.calls[0]
-    assert (Path(discovery["cwd"]) != repo, discovery["binding"].allowed_tools) == (True, HOSTED_PI_SINGLE_BATCH_TOOLS)
+    assert (Path(discovery["cwd"]) != repo, discovery["binding"].allowed_tools) == (True, HOSTED_PI_TOOLS)
     assert "diff --git a/api.py b/api.py\n" in discovery["prompt"]
     assert "-VALUE = 1\n+VALUE = 0\n" in discovery["prompt"]
     assert not any(text in discovery["prompt"] for text in ("TEXTCONV-OUTPUT", "EXTERNAL-OUTPUT", "\x1b["))
@@ -1296,7 +1299,12 @@ def _bundle_reviewer(mode: str, source: Path, running: list[asyncio.Future[objec
                         hooks={"challenge": _interrupting(running)} if mode == "interrupted" else {},
                         after={"challenge": change_source} if mode == "caller-change" else {})
     if mode == "complete":
+        def _follow_up_hook(binding: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
+            assert "review_admit" in binding.host_tools
+            return val
+
         reviewer.hooks.update({"discovery": _defer_two_discovery_targets,
+                               "follow_up": _follow_up_hook,
                                "challenge": _revise_first_challenge_round(reviewer)})
     return reviewer
 
@@ -1309,7 +1317,8 @@ def _assert_decomposed_prompt_hygiene(reviewer: Reviewer, source: Path, *, compl
     profile = discoveries[0]["work"]["profile"]
     assert {"strategies", "native_contexts", "hosted_policy"}.isdisjoint(profile)
     assert {"navigation", "limits", "assignment_policy", "historical_context", "operator_instructions"} <= set(profile)
-    cross_token = _assert_shared_round([call for call in reviewer.calls if call["kind"] == "cross_assignment"])
+    cross_calls = [call for call in reviewer.calls if call["kind"] == "cross_assignment"]
+    cross_token = _assert_shared_round(cross_calls)
     assert cross_token != discovery_token
     if not complete:
         return
@@ -1317,6 +1326,8 @@ def _assert_decomposed_prompt_hygiene(reviewer: Reviewer, source: Path, *, compl
     follow_up_tokens = [call["prompt"].split(" ", 1)[0] for call in follow_ups]
     assert (len(follow_ups) >= 2, len(set(follow_up_tokens))) == (True, len(follow_ups))
     challenges = [call for call in reviewer.calls if call["kind"] == "challenge"]
+    assert all("Do not wait until all targets are checked" in c["prompt"] for c in (*follow_ups, *cross_calls))
+    assert all("Do not wait until all targets are checked" not in c["prompt"] for c in challenges)
     round_1 = [call for call in challenges if {c["revision"] for c in call["work"]["claims"]} == {1}]
     round_2 = [call for call in challenges if {c["revision"] for c in call["work"]["claims"]} == {2}]
     assert len(round_1) + len(round_2) == len(challenges)
@@ -1378,8 +1389,10 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     assert ({Path(call["cwd"]) for call in reviewer.calls}, list(operator_policy.private_base.rglob("*.py")),
             value["settings"]["assignment_policy"]["decomposed"]) == ({source}, [], True)
     _assert_decomposed_prompt_hygiene(reviewer, source, complete=mode == "complete")
-    assert all(call["binding"].allowed_tools == (HOSTED_PI_SUBMISSION_TOOLS if call["work"] is None
-                                                 else HOSTED_PI_SINGLE_BATCH_TOOLS) for call in reviewer.calls)
+    assert all(call["binding"].allowed_tools == (
+        HOSTED_PI_SUBMISSION_TOOLS if call["work"] is None
+        else HOSTED_PI_SINGLE_BATCH_TOOLS if call["work"]["kind"] == "challenge"
+        else HOSTED_PI_TOOLS) for call in reviewer.calls)
     assert not any(b"HOSTED-SENTINEL" in path.read_bytes() for path in output.rglob("*") if path.is_file())
     if mode == "caller-change":
         assert (value["terminal_result"]["analysis_state"], [stop["kind"] for stop in value["host_stops"]],
@@ -2140,6 +2153,7 @@ async def test_cross_assignment_batched_lookups_spanning_defect_and_clean_twin(
 
     # Clean twin with a sequential single-call-at-a-time backend produces zero findings and zero challenges.
     def sequential_clean_cross(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
+        assert "review_admit" in binding.host_tools
         for idx, tid in enumerate(("a_callee.py", "z_caller.py")):
             q = _lookup_query(target_id=tid)
             binding.admit(f"seq-{idx}", "review_source", q)

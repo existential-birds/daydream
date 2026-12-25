@@ -159,9 +159,10 @@ def retryable_claims(review: Review, prev: Sequence[str],
     prog, stopped = set[tuple[str, int]](), set[tuple[str, int]]()
     for aid in prev:
         att = review.attempts[resolved := review.resolve_attempt(aid)]
-        if not (att.progress or review.stopped(resolved) is not None):
+        progressed = review.chain_progress(resolved)
+        if not (progressed or review.stopped(resolved) is not None):
             continue
-        target = prog if att.progress else stopped
+        target = prog if progressed else stopped
         target.update((uid, rev) for uid, rev in att.claims.items() if _unverdicted_pending(review, uid, rev))
     return prog, stopped - prog - set(retried_stops)
 
@@ -227,7 +228,7 @@ def _attempt_follow_ups(review: Review, system1: System1Hooks, attempt_id: str,
             return [(left[:len(left) // 2], True), (left[len(left) // 2:], True)]
         # Retry a solo capacity-stopped target once with supply=False; stop if already retried unsupplied.
         return [(left, False)] if left[0] not in retried_unsupplied else []
-    return [(system1.order(left, review), True)] if attempt.progress else []
+    return [(system1.order(left, review), True)] if review.chain_progress(attempt_id) else []
 
 
 def follow_up_groups(review: Review, system1: System1Hooks, retried_unsupplied: set[str],

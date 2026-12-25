@@ -234,6 +234,8 @@ class Review(ReviewTables):
         if self.sealed or len(set(items)) != len(items) or not self._valid_items(items, held, owner=attempt_id):
             raise ValueError("continuation takes only undecided targets and pending revisions held by the attempt")
         continuation_id = self._register_attempt(self.attempts[attempt_id].kind, items, held)
+        self.attempts[continuation_id].admitted_claims.extend(self.attempts[attempt_id].admitted_claims)
+        self.attempts[continuation_id].judged.update(self.attempts[attempt_id].judged - set(held))
         self.attempts[attempt_id].superseded_by = continuation_id
         self.close(attempt_id)
         return continuation_id
@@ -243,6 +245,16 @@ class Review(ReviewTables):
         while (nxt := self.attempts[attempt_id].superseded_by) is not None:
             attempt_id = nxt
         return attempt_id
+
+    def chain_progress(self, attempt_id: str) -> int:
+        """Total progress admitted by *attempt_id* and any predecessors that superseded into it."""
+        preds = {a.superseded_by: a.attempt_id for a in self.attempts.values() if a.superseded_by is not None}
+        total, cur = 0, attempt_id
+        while True:
+            total += self.attempts[cur].progress
+            if (prev := preds.get(cur)) is None:
+                return total
+            cur = prev
 
     def host_reject_claim(self, uid: str, fast: FastPath) -> bool:
         """Opt-in asymmetric System 1 fast rejection of an unowned pending claim: the host never confirms."""
@@ -427,12 +439,16 @@ class Review(ReviewTables):
         attempt = self.attempts[attempt_id]
         context: JsonObject = {"attempt_id": attempt_id, "kind": attempt.kind,
                                "targets": {"total": len(attempt.targets), "ids": list(attempt.targets[:256])}}
-        if attempt.kind == "cross_assignment":
+        if attempt.kind == "cross_assignment" or (attempt.kind == "follow_up" and self.claims):
             summaries = self.summaries(self.claims.values())
             context["retained_conclusions"] = {"claims": summaries, "claims_omitted": len(self.claims) - len(summaries)}
         elif attempt.kind == "challenge":
             others = [c for c in self.pending() if attempt.claims.get(c.uid) != c.revision]
             context["other_pending"] = {"claims": (s := self.summaries(others)), "omitted": len(others) - len(s)}
+        elif attempt.admitted_claims:
+            prior = [self.claims[u] for u in dict.fromkeys(attempt.admitted_claims)]
+            summaries = self.summaries(prior)
+            context["retained_conclusions"] = {"claims": summaries, "claims_omitted": len(prior) - len(summaries)}
         return context
 
     def admitted(self, attempt_id: str) -> JsonObject:

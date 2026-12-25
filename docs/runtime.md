@@ -173,14 +173,16 @@ dispatch is one native conversation:
   query. Unknown targets, absent fields and unchanged paths return `status: unavailable`
   data, not errors. It never reads live checkout bytes or mutates review state, and is
   refused once assignment authority closes.
-- Submission: `structured_output` submits the final batch and ends the assignment. When an
-  assignment holds more than 16 targets or 16 claims, or is a `supply=False`
-  native-capacity fallback, `review_admit` is also exposed and admits one batch now through
-  the same path, answering with a compact receipt; otherwise it is pruned from the tool
-  schemas, the instructions and the assignment profile (`navigation.admission_tool: null`;
-  `HOSTED_PI_SINGLE_BATCH_TOOLS` on hosted Pi). A batch holds at most 128 targets or
-  verdicts and 128 claims within 128 KiB of canonical arguments. Both tools report current
-  host capacity after charging the call, labelled as distinct from dispatch-time snapshots.
+- Submission: `structured_output` submits the final batch and ends the assignment. Multi-turn
+  investigations (`discovery`, `follow_up`, `cross_assignment`) expose `review_admit` so verified
+  claims can be admitted mid-investigation (`targets=[]`) for immediate parallel challenge without
+  locking target decisions early; `challenge` exposes `review_admit` only when holding more than
+  16 claims or running a `supply=False` native-capacity fallback. Otherwise `review_admit` is
+  pruned from the tool schemas, the instructions and the assignment profile
+  (`navigation.admission_tool: null`; `HOSTED_PI_SINGLE_BATCH_TOOLS` on hosted Pi). One-shot
+  eligibility remains gated on `supply=True` and at most 16 items. A batch holds at most 128
+  targets or verdicts and 128 claims within 128 KiB of canonical arguments. Both tools report
+  current host capacity after charging the call, labelled as distinct from dispatch-time snapshots.
 
 A batch is validated item by item and installed atomically or not at all: a rejected
 batch changes nothing, and admitted decisions, verdicts and claims are final and survive
@@ -589,9 +591,10 @@ fit within one inline batch's file-count and byte bounds (`StageInputs.fits_inli
 supplies each of its targets, in order, as a
 `review_source` call returns its first page: the target as JSON, then its captured diff
 bytes. References to them use `basis: "supplied_diff"`, and Pi's capacity preflight counts
-them. If an unsplit discovery attempt stops on `native_capacity` before admitting anything,
-the host re-plans it once with nothing supplied and `review_admit` exposed, so it navigates
-with `review_source`; both attempt records are kept. Each supplied target is followed by
+them. If an unsplit discovery attempt stops on `native_capacity` with undecided targets remaining,
+the host re-plans the remaining targets once with nothing supplied and `review_admit` exposed
+(as a `follow_up` with retained conclusions when earlier progress was admitted, else
+`discovery`), so it navigates with `review_source`; both attempt records are kept. Each supplied target is followed by
 bounded context the host reads from the captured revision, with no model or network
 call, when its file has a tree-sitter language (`LANGUAGE_BY_SUFFIX` in
 [`tree_sitter_index.py`](../daydream/tree_sitter_index.py)): the
@@ -727,7 +730,7 @@ inline revisions (`rev >= 2`) and inline retries (`progressed`, or once after a 
 strict `uid@rev` ownership locking (`Review.owners`). When discovery and `cross_assignment` settle,
 the pool promotes new carving to the full review ledger (`carve_pool(minimum=1, limit=None)`) and
 `SlotPriority.CHALLENGE` without draining active workers or mutating any child ledger's parent
-(small unsplit reviews `not decompose and targets <= 16` enter directly in final mode). System 1
+(only challenge-only reviews with no investigation batches enter directly in final mode). System 1
 pre-challenge triage runs incrementally before each dispatch; workers stop dispatching at
 `budget.expired()` and never declare exhaustion or exit while active workers remain—emitting one
 `challenge` `HostStop` only at zero active workers when exhausted with eligible claims
@@ -956,7 +959,7 @@ environment cannot supply hosted authority.
 | Backend | Native Pi |
 | Provider / model / thinking | Operator-selected nonblank strings supported by the isolated native configuration; optional default `thinking` (defaulting to `PI_THINKING` or `"high"`) and per-phase `phases` overrides (`HostedPhaseOverride(provider=..., model=..., thinking=...)`) for `discovery`, `discovery_fast`, `cross_assignment`, `challenge`, `challenge_fast`, `change_summary`, and `diagram` |
 | Native baseline | Official Pi 1.10.0 / Node 24.18.1 |
-| Model tools | Three exact read-only grants (policy `pi-read-only-v2`): incremental-batch review work uses `HOSTED_PI_TOOLS` (stock `read`, `find`, `ls`, `grep`; charged host `review_source` lookup and `review_admit` batches; bounded `structured_output` admission); single-batch review work uses `HOSTED_PI_SINGLE_BATCH_TOOLS` (without `review_admit`); and host-tool-less submissions such as opt-in [change summaries](#change-summary) and [diagrams](#sequence-diagram) use `HOSTED_PI_SUBMISSION_TOOLS` (without `review_source` or `review_admit`). Hosted Pi enforces an exact match for each mode. |
+| Model tools | Three exact read-only grants (policy `pi-read-only-v2`): investigation dispatches and multi-batch or unsupplied challenges use `HOSTED_PI_TOOLS` (stock `read`, `find`, `ls`, `grep`; charged host `review_source` lookup and `review_admit` batches; bounded `structured_output` admission); single-batch challenges (`<= 16` claims, `supply=True`) use `HOSTED_PI_SINGLE_BATCH_TOOLS` (without `review_admit`); and host-tool-less submissions such as opt-in [change summaries](#change-summary) and [diagrams](#sequence-diagram) use `HOSTED_PI_SUBMISSION_TOOLS` (without `review_source` or `review_admit`). Hosted Pi enforces an exact match for each mode. |
 | Source preparation | Explicit `trusted_prepared_source=True` operator attestation |
 
 Prepare `agent_dir` separately from target and ambient user configuration. Only

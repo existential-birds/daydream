@@ -28,7 +28,7 @@ from daydream.backends import BackendExecutionInput, ResultEvent, create_backend
 from daydream.backends.openai_compat import OneShotConfig
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review import run_committed_review
-from daydream.host_tool_state import Closed, Failed
+from daydream.host_tool_state import Closed, Failed, Open
 from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal, UnsubmittedTurn
 from daydream.retry import RetryPolicy
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
@@ -593,6 +593,7 @@ async def _assert_discovery_and_single_lanes(repo: Path, tmp_path: Path, monkeyp
         sched = _make_schedule(rev, diff, [("f0.py",)])
         disc_bk = sched.backends["discovery"]
         gated, batched = _install_gate_recorders(monkeypatch, sched._gate)  # noqa: SLF001
+        retries: list[tuple[str, bool]] = []
 
         async def _cap_then_ok(slot: AbstractAsyncContextManager[None], aid: str, dispatch: DispatchSpec,
                                **_kw: object) -> None:
@@ -601,13 +602,83 @@ async def _assert_discovery_and_single_lanes(repo: Path, tmp_path: Path, monkeyp
                     rev.open(aid, budget=dispatch.parent, reserves={}, incremental=False)[0].fail(
                         HostToolFatal("cap", code="native_capacity", preacceptance=True))
                 else:
+                    retries.append((rev.attempts[aid].kind, dispatch.supply))
                     _decide(rev, "f0.py", aid)
                 rev.close(aid)
 
         monkeypatch.setattr(sched, "_slot_dispatch", _cap_then_ok)
         await sched._investigate_single()  # noqa: SLF001
-        assert (gated, batched) == ([(disc_bk, cap.SlotPriority.DISCOVERY)] * 2, [])
+        assert (gated, batched, retries) == (
+            [(disc_bk, cap.SlotPriority.DISCOVERY)] * 2, [], [("discovery", False)])
+    await _assert_single_capacity_retry_with_early_claim(repo, tmp_path, monkeypatch)
     await _assert_enrichment_default_lane(repo, tmp_path, monkeypatch)
+
+
+async def _assert_single_capacity_retry_with_early_claim(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for label, via_cont in (("direct", False), ("cont", True)):
+        with _open_review(repo, tmp_path / f"single_early_{label}") as (rev, diff):
+            sched = _make_schedule(rev, diff, [("f0.py",)])
+            seen: list[tuple[str, bool, list[str]]] = []
+
+            async def _claim_then_cap(slot: AbstractAsyncContextManager[None], aid: str, dispatch: DispatchSpec,
+                                      *, _rev: Review = rev, _seen: list[tuple[str, bool, list[str]]] = seen,
+                                      _cont: bool = via_cont, **_kw: object) -> None:
+                async with slot:
+                    if dispatch.supply:
+                        b, _ = _rev.open(aid, budget=dispatch.parent, reserves={}, incremental=True)
+                        b.state = Open()
+                        b.admit("ad1", "review_admit", None)
+                        b.call("ad1", "review_admit", {
+                            "targets": [], "claims": [_claim("EarlyCap", "f0.py", _ref(_rev, "f0.py"))]})
+                        if _cont:
+                            cid = _rev.continue_attempt(aid, targets=["f0.py"])
+                            _rev.open(cid, budget=dispatch.parent, reserves={}, incremental=False)[0].fail(
+                                HostToolFatal("cap", code="native_capacity", preacceptance=False))
+                            _rev.close(cid)
+                            return
+                        b.fail(HostToolFatal("cap", code="native_capacity", preacceptance=False))
+                    else:
+                        retained = cast("dict[str, Any]", _rev.context(aid)["retained_conclusions"])
+                        _seen.append((_rev.attempts[aid].kind, dispatch.supply,
+                                      [c["title"] for c in retained["claims"]]))
+                        _decide(_rev, "f0.py", aid)
+                    _rev.close(aid)
+
+            monkeypatch.setattr(sched, "_slot_dispatch", _claim_then_cap)
+            await sched._investigate_single()  # noqa: SLF001
+            assert seen == [("follow_up", False, ["EarlyCap"])]
+    await _assert_single_capacity_retry_decided(repo, tmp_path, monkeypatch)
+
+
+async def _assert_single_capacity_retry_decided(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _open_review(repo, tmp_path / "single_decided") as (rev, diff):
+        sched = _make_schedule(rev, diff, [("f0.py", "f1.py")])
+        seen: list[tuple[str, bool, tuple[str, ...], bool]] = []
+
+        async def _decide_then_cap(slot: AbstractAsyncContextManager[None], aid: str, dispatch: DispatchSpec,
+                                   **_kw: object) -> None:
+            async with slot:
+                if dispatch.supply:
+                    b, _ = rev.open(aid, budget=dispatch.parent, reserves={}, incremental=True)
+                    b.state = Open()
+                    b.admit("ad1", "review_admit", None)
+                    b.call("ad1", "review_admit", {"targets": [
+                        {"target_id": "f0.py", "status": "reviewed", "reason": "", "evidence_refs": []}],
+                        "claims": []})
+                    b.fail(HostToolFatal("cap", code="native_capacity", preacceptance=False))
+                else:
+                    att = rev.attempts[aid]
+                    seen.append((att.kind, dispatch.supply, att.targets, "retained_conclusions" in rev.context(aid)))
+                    _decide(rev, "f1.py", aid)
+                rev.close(aid)
+
+        monkeypatch.setattr(sched, "_slot_dispatch", _decide_then_cap)
+        await sched._investigate_single()  # noqa: SLF001
+        assert seen == [("follow_up", False, ("f1.py",), False)]
 
 
 async def _assert_one_slot_discovery_keeps_cross_serial(
@@ -739,15 +810,16 @@ async def test_unsupported_cancel_and_solo_capacity_retry(tmp_path: Path, monkey
 
     def _cap_once(b: HostToolBinding, w: dict[str, Any], _: int) -> dict[str, Any]:
         if tuple(t["target_id"] for t in w["targets"]) == ("z.py",):
-            calls.append(inc := "review_admit" in b.host_tools)
-            if not inc:
+            calls.append(supplied := "Supplied target," in reviewer.calls[-1]["prompt"])
+            if supplied:
                 raise b.fail(HostToolFatal("overflow", code="native_capacity", preacceptance=True))
         return w
 
-    install(monkeypatch, Reviewer(hooks={"discovery": _cap_once, "follow_up": _cap_once}))
+    reviewer = Reviewer(hooks={"discovery": _cap_once, "follow_up": _cap_once})
+    install(monkeypatch, reviewer)
     s_ok = sealed_of(await run_committed_review(request_for(repo, profile=_profile(60))))
     assert (cancelled, s_ok["terminal_result"]["analysis_state"], calls) == (
-        {"inv": True, "loc": True}, "complete", [False, True])
+        {"inv": True, "loc": True}, "complete", [True, False])
 
 
 async def test_open_attempts_and_pump_min_work_calls(
@@ -1764,3 +1836,126 @@ async def test_fast_route_breaker_disables_sibling_routes_and_primary_seals_miss
             {"route": "discovery_fast", "backend_type": "ScriptedBackend", "model": "fast-m",
              "threshold": FAST_MISSING_OUTPUT_THRESHOLD},
             "discovery", 2, False, ReasonCode.MISSING_OUTPUT, True)
+
+
+async def test_single_batch_incremental_claim_overlaps_challenge_and_keeps_one_shot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-batch discovery admits claims mid-flight to overlap challenge while keeping one-shot eligible."""
+    seed_feature_branch(
+        repo := tmp_path / "single_batch_stream",
+        base={"a.py": "def f(x: int) -> int:\n    return x + 1\n",
+              "b.py": "def g(x: int) -> int:\n    return x + 2\n"},
+        feature={"a.py": "def f(x: int) -> int:\n    return x / 0\n",
+                 "b.py": "def g(x: int) -> int:\n    return x + 3\n"},
+    )
+    chal_entered, seen = anyio.Event(), dict[str, bool]()
+
+    async def disc_hook(b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
+        seen["disc_admit"] = "review_admit" in b.host_tools
+        b.admit("admit-1", "review_admit", None)
+        b.call("admit-1", "review_admit", {"targets": [], "claims": val["claims"]})
+        with anyio.fail_after(5.0):
+            await chal_entered.wait()
+        return {"targets": val["targets"], "claims": []}
+
+    def chal_hook(b: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
+        seen["chal_admit"] = "review_admit" in b.host_tools
+        chal_entered.set()
+        return val
+
+    reviewer = Reviewer(claimed=lambda p: p == "a.py", hooks={"discovery": disc_hook, "challenge": chal_hook})
+    install(monkeypatch, reviewer)
+    sealed = sealed_of(await run_committed_review(request_for(repo, profile=_profile(60))))
+    dispatches = [e["metadata"] for e in root_trajectory(repo)["extra"]["phase_events"]
+                  if e["event"] == "work_dispatch"]
+    assert (seen, sealed["settings"]["assignment_policy"]["decomposed"],
+            sealed["terminal_result"]["analysis_state"], len(sealed["findings"]),
+            [(d["kind"], d["incremental_admission"]) for d in dispatches]) == (
+        {"disc_admit": True, "chal_admit": False}, False, "complete", 1,
+        [("discovery", True), ("challenge", False)])
+    prompts = {c["kind"]: c["prompt"] for c in reviewer.calls}
+    assert "Do not wait until all targets are checked" in prompts["discovery"]
+    assert "Do not wait until all targets are checked" not in prompts["challenge"]
+
+    seed_feature_branch(
+        os_repo := tmp_path / "single_batch_oneshot",
+        base={"a.py": "def f(x: int) -> int:\n    return x + 1\n"},
+        feature={"a.py": "def f(x: int) -> int:\n    return x + 2\n"},
+    )
+    os_cfg = OneShotConfig(
+        endpoint_url="https://x/v1", model="os-m", provider="deepseek", api_key="k",
+        transport=httpx.MockTransport(lambda _r: _oneshot_http_response(
+            {"targets": [{"target_id": "a.py", "status": "reviewed", "reason": "", "evidence_refs": []}],
+             "claims": []})))
+    os_sealed = sealed_of(await run_committed_review(request_for(os_repo, profile=_profile(60), one_shot=os_cfg)))
+    os_dispatches = [e["metadata"] for e in root_trajectory(os_repo)["extra"]["phase_events"]
+                     if e["event"] == "work_dispatch"]
+    assert (os_sealed["terminal_result"]["analysis_state"],
+            [(d["route"], d["incremental_admission"]) for d in os_dispatches]) == (
+        "complete", [("one_shot", False)])
+
+    _assert_retained_claim_continuations(tmp_path)
+
+
+def _assert_retained_claim_continuations(tmp_path: Path) -> None:
+    with _temp_review(tmp_path / "cont_claim", "cont_claim", ["a.py", "b.py"]) as (rev, _):
+        (aid,) = rev.plan("discovery", [["a.py", "b.py"]])
+        b, _ = rev.open(aid, budget=BudgetLedger("d", limit=10, deadline=clock.monotonic() + 30.0),
+                        reserves=None, incremental=True)
+        b.state = Open()
+        b.admit("ad1", "review_admit", None)
+        b.call("ad1", "review_admit", {"targets": [], "claims": [_claim("Early", "a.py", _ref(rev, "a.py"))]})
+        cont_id = rev.continue_attempt(aid, targets=["a.py", "b.py"])
+        retained = cast("dict[str, Any]", rev.context(cont_id)["retained_conclusions"])
+        assert ([c["title"] for c in retained["claims"]],
+                len(cast("list[dict[str, Any]]", rev.admitted(cont_id)["claims"]))) == (["Early"], 1)
+        rev.open(cont_id, budget=BudgetLedger("d2", limit=10, deadline=clock.monotonic() + 30.0),
+                 reserves=None, incremental=False)[0].fail(
+            HostToolFatal("cap", code="native_capacity", preacceptance=True))
+        rev.close(cont_id)
+        assert (rev.attempts[cont_id].progress, rev.chain_progress(cont_id),
+                cap.capacity_stopped(rev, cont_id)) == (0, 1, True)
+        assert cap.follow_up_groups(
+            rev, System1Hooks(None, {}), set(), attempt_ids=[cont_id]) == [(["a.py"], True), (["b.py"], True)]
+        _assert_followup_and_challenge_continuations(rev)
+
+
+def _assert_followup_and_challenge_continuations(rev: Review) -> None:
+    (fu_id,) = rev.plan("follow_up", [["b.py"]])
+    fb, _ = rev.open(fu_id, budget=BudgetLedger("f", limit=10, deadline=clock.monotonic() + 30.0),
+                     reserves=None, incremental=True)
+    fb.state = Open()
+    fb.admit("ad2", "review_admit", None)
+    fb.call("ad2", "review_admit", {"targets": [], "claims": [
+        _claim("Follow", "b.py", _ref(rev, "b.py")),
+        _claim("Third", "b.py", _ref(rev, "b.py"), desc=("Alt.", "Run.", "Crash."))]})
+    fu_cont = rev.continue_attempt(fu_id, targets=["b.py"])
+    fu_retained = cast("dict[str, Any]", rev.context(fu_cont)["retained_conclusions"])
+    assert ([c["title"] for c in fu_retained["claims"]],
+            [c["title"] for c in cast("list[dict[str, Any]]", rev.admitted(fu_cont)["claims"])]) == (
+        ["Early", "Follow", "Third"], ["Follow", "Third"])
+    rev.close(fu_cont)
+    assert cap.capacity_stopped(rev, fu_cont) is False
+    assert cap.follow_up_groups(rev, System1Hooks(None, {}), set(), attempt_ids=[fu_cont]) == [(["b.py"], True)]
+    pending_uid = next(uid for uid, c in rev.claims.items() if c.title == "Early")
+    follow_uid = next(uid for uid, c in rev.claims.items() if c.title == "Follow")
+    third_uid = next(uid for uid, c in rev.claims.items() if c.title == "Third")
+    (ch_id,) = rev.plan("challenge", claims=[{pending_uid: 1, follow_uid: 1, third_uid: 1}])
+    cb, _ = rev.open(ch_id, budget=BudgetLedger("c", limit=10, deadline=clock.monotonic() + 30.0),
+                     reserves=None, incremental=True)
+    cb.state = Open()
+    cb.admit("ad3", "review_admit", None)
+    cb.call("ad3", "review_admit", {"verdicts": [
+        {"uid": pending_uid, "revision": 1, "verdict": "unresolved", "grounds": "Need more.",
+         "duplicate_of": None, "evidence_refs": [_ref(rev, "a.py")]},
+        {"uid": follow_uid, "revision": 1, "verdict": "confirmed", "grounds": "Real bug.",
+         "duplicate_of": None, "evidence_refs": [_ref(rev, "b.py")]}], "claims": []})
+    ch_cont = rev.continue_attempt(ch_id, claims={pending_uid: 1, third_uid: 1})
+    rev.close(ch_cont)
+    assert rev.admitted(ch_cont)["verdicts"] == [follow_uid]
+    assert (rev.attempts[ch_cont].progress, rev.chain_progress(ch_cont)) == (0, 1)
+    assert cap.retryable_claims(rev, [ch_id]) == ({(third_uid, 1)}, set())
+    lead = review_dispatch_prompt._dispatch_lead("challenge", incremental=True, one_shot=False)  # noqa: SLF001
+    assert ", admit batches with review_admit" in lead
+    assert "Do not wait until all targets are checked" not in lead
