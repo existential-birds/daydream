@@ -393,6 +393,21 @@ async def _assert_export_fit_exactness(
         non_imm_claim = _mk_claim(1, file="a.py", line=8, rule_id="rule-1" if include_rules else None)
         item_bound = committed_finding_bytes(non_imm_claim, include_rule_id=include_rules)
         assert bound + item_bound >= non_imm_bytes
+    _assert_worst_case_envelope_fits_reserve(captured, head, base_sha, incomplete_tr)
+
+
+def _assert_worst_case_envelope_fits_reserve(
+    captured: Any, head: str, base_sha: str, incomplete_tr: TerminalResult,  # noqa: ANN401
+) -> None:
+    max_tr = incomplete_tr.model_copy(update={"run_id": "r" * 256})
+    worst = build_findings_artifact(
+        captured.git,
+        PRInfo(999_999_999, head, base_sha, "", "", "o" * 127, "r" * 128, ""),
+        [],
+        Handoff(max_tr.model_dump(mode="json"), captured.diff, run_info="r" * 2048,
+                review_warnings=("w" * 256,) * 4, include_rule_id=True),
+    )
+    assert _size(worst) <= committed_export_reserve_bytes(None)
 
 
 async def _assert_over_512kib_review_export(
