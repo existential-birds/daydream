@@ -28,7 +28,7 @@ from daydream.backends import BackendExecutionInput, ResultEvent, create_backend
 from daydream.backends.openai_compat import OneShotConfig
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review import run_committed_review
-from daydream.host_tool_state import Failed
+from daydream.host_tool_state import Failed, Open
 from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal, UnsubmittedTurn
 from daydream.retry import RetryPolicy
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
@@ -1722,3 +1722,15 @@ async def test_single_batch_incremental_claim_overlaps_challenge_and_keeps_one_s
     assert (os_sealed["terminal_result"]["analysis_state"],
             [(d["route"], d["incremental_admission"]) for d in os_dispatches]) == (
         "complete", [("one_shot", False)])
+
+    with _temp_review(tmp_path / "cont_claim", "cont_claim", ["a.py", "b.py"]) as (rev, _):
+        (aid,) = rev.plan("discovery", [["a.py", "b.py"]])
+        b, _ = rev.open(aid, budget=BudgetLedger("d", limit=10, deadline=clock.monotonic() + 30.0),
+                        reserves=None, incremental=True)
+        b.state = Open()
+        b.admit("ad1", "review_admit", None)
+        b.call("ad1", "review_admit", {"targets": [], "claims": [_claim("Early", "a.py", _ref(rev, "a.py"))]})
+        cont_id = rev.continue_attempt(aid, targets=["a.py", "b.py"])
+        retained = cast("dict[str, Any]", rev.context(cont_id)["retained_conclusions"])
+        assert ([c["title"] for c in retained["claims"]],
+                len(cast("list[dict[str, Any]]", rev.admitted(cont_id)["claims"]))) == (["Early"], 1)

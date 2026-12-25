@@ -234,6 +234,7 @@ class Review(ReviewTables):
         if self.sealed or len(set(items)) != len(items) or not self._valid_items(items, held, owner=attempt_id):
             raise ValueError("continuation takes only undecided targets and pending revisions held by the attempt")
         continuation_id = self._register_attempt(self.attempts[attempt_id].kind, items, held)
+        self.attempts[continuation_id].admitted_claims.extend(self.attempts[attempt_id].admitted_claims)
         self.close(attempt_id)
         return continuation_id
 
@@ -426,6 +427,10 @@ class Review(ReviewTables):
         elif attempt.kind == "challenge":
             others = [c for c in self.pending() if attempt.claims.get(c.uid) != c.revision]
             context["other_pending"] = {"claims": (s := self.summaries(others)), "omitted": len(others) - len(s)}
+        elif attempt.admitted_claims:
+            prior = [self.claims[u] for u in dict.fromkeys(attempt.admitted_claims)]
+            summaries = self.summaries(prior)
+            context["retained_conclusions"] = {"claims": summaries, "claims_omitted": len(prior) - len(summaries)}
         return context
 
     def admitted(self, attempt_id: str) -> JsonObject:

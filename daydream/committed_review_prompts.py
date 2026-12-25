@@ -171,8 +171,11 @@ _EARLY_CLAIM_WORKFLOW = (
     "review_admit(targets=[], claims=[...]) IMMEDIATELY in that turn (alongside your read/grep calls for the\n"
     "next target). Every review_admit immediately launches an independent challenge worker in parallel with\n"
     "your remaining investigation. Only admit claims already verified from source (admitted claims are final\n"
-    "and cannot be withdrawn or revised here), and keep targets=[] on mid-investigation admissions so no\n"
-    "target is locked early; finish with structured_output for all target decisions and any final claim.\n"
+    "and cannot be withdrawn or revised here). Skip mid-investigation review_admit only when remaining\n"
+    "tool-call capacity is tight (fewer than 8 calls left). Keep targets=[] on mid-investigation claim\n"
+    "admissions so no target is locked early; for large assignments (over 128 targets or 32 KiB of\n"
+    "decisions), admit finished target batches via review_admit so structured_output stays within the\n"
+    "128-item and 128 KiB limits.\n"
 )
 
 _SUBMISSION_INCREMENTAL_CHALLENGE = (
