@@ -74,14 +74,7 @@ class AttemptDispatch:
         settings: Settings
         plan: ReviewPlan
         system1: System1Hooks
-        _followed: set[str]
-        _queued: dict[str, int]
-        _round_tokens: dict[str, str]
-        _escalated_to: dict[str, str]
-        _cached_blocks: dict[
-            str, tuple[list[tuple[JsonObject, str]] | None, list[tuple[JsonObject, str]] | None]]
         _cross_pairs: tuple[CoupledBatchPair, ...]
-        _cross_scopes: dict[str, tuple[str, ...]]
         _one_shot: oneshot.OneShotPool
 
         @property
@@ -113,13 +106,13 @@ class AttemptDispatch:
         if ((cfg := self.plan.prepared.one_shot) is None or not self._one_shot.allow_attempt(kind := attempt.kind)
                 or self._is_incremental(attempt, supply=dispatch.supply)):
             return False
-        token = self._round_tokens.get(aid := attempt.attempt_id) or secrets.token_hex(16)
+        token = attempt.dispatch.framing_token or secrets.token_hex(16)
         if ((msg := await prepare_one_shot_attempt(cfg, self.review, attempt, self.diff_by_file,
-                supply=dispatch.supply, cached_blocks=self._cached_blocks, budget_preview=dispatch.preview_calls(),
+                supply=dispatch.supply, budget_preview=dispatch.preview_calls(),
                 compose=lambda p, s: self._first_message(attempt, token, supply=dispatch.supply,
                     incremental=False, preinlined=p, supplied=s))) is None or not self._one_shot.allow_attempt(kind)):
             return False
-        self._round_tokens.pop(aid, None)
+        aid = attempt.attempt_id
         budget = dispatch.budget or dispatch.parent.carve(f"committed:{kind}", limit=dispatch.allocation)
         self._announce(attempt, "one_shot", budget, supply=dispatch.supply, assignment_id=dispatch.assignment_id)
         outcome = await oneshot.run_one_shot_attempt(cfg, self.review, attempt, instructions=msg[0], prompt=msg[1],
@@ -138,8 +131,7 @@ class AttemptDispatch:
     async def _continue_multi(self, attempt: Attempt, fallback_id: str, token: str, dispatch: DispatchSpec, *,
                               allow_fast: bool = True) -> None:
         assert dispatch.budget is not None
-        self._escalated_to[attempt.attempt_id], self._round_tokens[fallback_id] = fallback_id, token
-        self._followed.add(attempt.attempt_id)
+        self.review.attempts[fallback_id].dispatch.framing_token = token
         cont_budget = dispatch.budget.transfer(f"committed:{attempt.kind}")
         try:
             await self._dispatch_multi(fallback_id, replace(dispatch, allocation=None, budget=cont_budget),
@@ -150,7 +142,8 @@ class AttemptDispatch:
     async def _invoke_multi(self, attempt: Attempt, dispatch: DispatchSpec, route: str,
                             token: str) -> tuple[StopRecord | None, bool]:
         review, backend, binding = self.review, self.backends[route], attempt.bound()
-        preinlined, supplied = self._cached_blocks.pop(attempt.attempt_id, (None, None))
+        preinlined, supplied = attempt.dispatch.cached_blocks or (None, None)
+        attempt.dispatch.cached_blocks = None
         incremental = self._is_incremental(attempt, supply=dispatch.supply)
         await anyio.to_thread.run_sync(review.check)
         instructions, prompt = await self._first_message(
@@ -197,7 +190,7 @@ class AttemptDispatch:
         if self._refuse_if_expired(attempt_id, dispatch):
             return
         review, attempt = self.review, self.review.attempts[attempt_id]
-        token = self._round_tokens.pop(attempt_id, None) or secrets.token_hex(16)
+        token = attempt.dispatch.framing_token or secrets.token_hex(16)
         route, backend = (self.system1.route(attempt, self.backends) if allow_fast
                           else self.system1.route(attempt, self.backends, allow_fast=False))
         budget = dispatch.budget or dispatch.parent.carve(f"committed:{attempt.kind}", limit=dispatch.allocation)
@@ -232,7 +225,7 @@ class AttemptDispatch:
             "attempt_id": attempt.attempt_id, "kind": attempt.kind, "route": route,
             "trajectory_id": None if recorder is None else recorder.trajectory_id, "allocation": budget.limit,
             "wall_remaining_s": cap.round_seconds(budget.remaining_s()),
-            "queue_wait_ns": self._queued.pop(attempt.attempt_id, 0), "incremental_admission": incremental,
+            "queue_wait_ns": attempt.dispatch.queue_wait_ns, "incremental_admission": incremental,
             **({} if assignment_id is None else {"assignment_id": assignment_id})})
         return incremental
 
@@ -253,4 +246,4 @@ class AttemptDispatch:
             self.diff_by_file, supply=supply, incremental=incremental, one_shot=backend is None,
             precompiled=self.plan.prepared.precompiled, operator=self.plan.guidance.operator,
             preinlined=preinlined, supplied=supplied, captured_root=captured_root,
-            cross_pairs=self._cross_pairs, cross_scope=self._cross_scopes.get(attempt.attempt_id, ()))
+            cross_pairs=self._cross_pairs, cross_scope=attempt.dispatch.cross_scope)

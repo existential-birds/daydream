@@ -234,8 +234,15 @@ class Review(ReviewTables):
         if self.sealed or len(set(items)) != len(items) or not self._valid_items(items, held, owner=attempt_id):
             raise ValueError("continuation takes only undecided targets and pending revisions held by the attempt")
         continuation_id = self._register_attempt(self.attempts[attempt_id].kind, items, held)
+        self.attempts[attempt_id].superseded_by = continuation_id
         self.close(attempt_id)
         return continuation_id
+
+    def resolve_attempt(self, attempt_id: str) -> str:
+        """Follow inline escalation/continuation links to the latest attempt id."""
+        while (nxt := self.attempts[attempt_id].superseded_by) is not None:
+            attempt_id = nxt
+        return attempt_id
 
     def host_reject_claim(self, uid: str, fast: FastPath) -> bool:
         """Opt-in asymmetric System 1 fast rejection of an unowned pending claim: the host never confirms."""
