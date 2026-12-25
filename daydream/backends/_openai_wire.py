@@ -168,17 +168,12 @@ def validate_reasoning_effort(value: object) -> str | None:
 
 
 @dataclass(frozen=True, kw_only=True)
-class _OneShotTransport:
-    """Optional HTTP transport override, extra headers, reasoning effort, and prompt cap."""
+class OneShotConfig:
+    """Operator configuration for opt-in stateless 1-2 turn discovery, challenge, and diagram attempts."""
     transport: httpx.AsyncBaseTransport | None = field(default=None, repr=False, compare=False)
     headers: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
     reasoning_effort: str | None = None
     max_prompt_bytes: int | None = 36 * 1024
-
-
-@dataclass(frozen=True, kw_only=True)
-class OneShotConfig(_OneShotTransport):
-    """Operator configuration for opt-in stateless 1-2 turn discovery, challenge, and diagram attempts."""
     endpoint_url: str
     model: str
     provider: str = "openai-compatible"

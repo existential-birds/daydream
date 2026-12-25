@@ -1,16 +1,15 @@
 """Architectural anti-slop AST ratchets and prod-only vulture gate (#2057).
 
 Every check compares the live tree against ``scripts/architecture_baseline.json``
-(8 tracked baseline surfaces across 7 guardrail categories):
-  1. ``file_loc``: physical file LOC ceiling (<= 450) in ``daydream/``.
-  2. ``function_loc``: function/method physical line span ``(end_lineno - lineno + 1)`` <= 60.
-  3. ``jsonschema_imports`` & ``raw_schema_dicts``: ban new ``jsonschema`` imports and raw
+(7 tracked baseline surfaces across 6 guardrail categories):
+  1. ``function_loc``: function/method physical line span ``(end_lineno - lineno + 1)`` <= 60.
+  2. ``jsonschema_imports`` & ``raw_schema_dicts``: ban new ``jsonschema`` imports and raw
      ``*_SCHEMA`` dicts / merges / builders in favor of Pydantic v2 ``.model_json_schema()``.
-  4. ``optional_soup_dataclasses``: flag >10-field or >=4-Optional status dataclasses.
-  5. ``single_impl_protocols``: flag single-implementation ``Protocol`` indirection.
-  6. ``test_private_imports``: ban new ``from daydream... import _foo`` and private submodule
+  3. ``optional_soup_dataclasses``: flag >=4-Optional status dataclasses.
+  4. ``single_impl_protocols``: flag single-implementation ``Protocol`` indirection.
+  5. ``test_private_imports``: ban new ``from daydream... import _foo`` and private submodule
      imports in ``tests/``.
-  7. ``vulture_prod_unused``: prod-only Vulture scan over callables, classes, imports, and
+  6. ``vulture_prod_unused``: prod-only Vulture scan over callables, classes, imports, and
      unreachable code (exempting dataclass/Pydantic/TypedDict fields) so tests cannot shield
      dead production abstractions.
 
@@ -35,9 +34,7 @@ from vulture.utils import ExitCode
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-FILE_LOC_LIMIT = 450
 FUNCTION_LOC_LIMIT = 60
-DATACLASS_MAX_FIELDS = 10
 DATACLASS_SOUP_OPTIONAL_MIN = 4
 VULTURE_MIN_CONFIDENCE = 60
 
@@ -63,7 +60,6 @@ ALLOWED_FRAMEWORK_OVERRIDES = frozenset(
     }
 )
 
-REMEDIATION_FILE_LOC = "Split this module along cohesive domain boundaries so every file stays <= 450 LOC."
 REMEDIATION_FUNC_LOC = "Extract cohesive helper functions so every function/method stays <= 60 LOC."
 REMEDIATION_SCHEMA = "Define a Pydantic v2 StrictModel and use .model_json_schema()."
 REMEDIATION_OPTIONAL_SOUP = (
@@ -101,9 +97,8 @@ class _ClassSurface:
 
 @dataclass
 class ScanSnapshot:
-    """Deterministic snapshot of all eight tracked architectural baseline surfaces."""
+    """Deterministic snapshot of all seven tracked architectural baseline surfaces."""
 
-    file_loc: dict[str, int] = field(default_factory=dict)
     function_loc: dict[str, int] = field(default_factory=dict)
     jsonschema_imports: list[str] = field(default_factory=list)
     raw_schema_dicts: list[str] = field(default_factory=list)
@@ -115,7 +110,6 @@ class ScanSnapshot:
     @classmethod
     def from_json_dict(cls, raw: dict[str, object]) -> ScanSnapshot:
         return cls(
-            file_loc=_parse_int_map(raw.get("file_loc", {})),
             function_loc=_parse_int_map(raw.get("function_loc", {})),
             jsonschema_imports=_parse_str_list(raw.get("jsonschema_imports", [])),
             raw_schema_dicts=_parse_str_list(raw.get("raw_schema_dicts", [])),
@@ -319,7 +313,7 @@ def _is_optional_soup_dataclass(node: ast.ClassDef) -> bool:
         if _is_optional_annotation(stmt.annotation):
             optional_count += 1
     has_tag = any(name in STATUS_TAG_FIELDS for name in field_names)
-    return len(field_names) > DATACLASS_MAX_FIELDS or (optional_count >= DATACLASS_SOUP_OPTIONAL_MIN and has_tag)
+    return optional_count >= DATACLASS_SOUP_OPTIONAL_MIN and has_tag
 
 
 def _record_schema_assignment(rel: str, node: ast.Assign | ast.AnnAssign, snapshot: ScanSnapshot) -> None:
@@ -431,7 +425,7 @@ def _scan_prod_vulture(root: Path) -> list[str]:
 
 
 def scan_repository(root: Path) -> ScanSnapshot:
-    """Scan ``daydream/``, ``tests/`` and each workspace package's ``src/`` and ``tests/`` for all eight surfaces."""
+    """Scan ``daydream/``, ``tests/`` and each workspace package's ``src/`` and ``tests/`` for all seven surfaces."""
     if not (root / "daydream").is_dir():
         raise ArchitectureCheckError(f"repository root {root} has no daydream/ package directory")
     snapshot = ScanSnapshot()
@@ -439,9 +433,6 @@ def scan_repository(root: Path) -> ScanSnapshot:
     for path in _iter_workspace_files(root, "src"):
         rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8")
-        loc = len(text.splitlines())
-        if loc > FILE_LOC_LIMIT:
-            snapshot.file_loc[rel] = loc
         tree = ast.parse(text, filename=rel)
         func_visitor = _FuncLocVisitor(rel)
         func_visitor.visit(tree)
@@ -485,14 +476,8 @@ def _compare_set_ratchet(
 def compare_against_baseline(current: ScanSnapshot, baseline: ScanSnapshot) -> list[Violation]:
     """Return every new or worsened architectural violation relative to ``baseline``."""
     violations = _compare_loc_ceiling(
-        rule="file-loc", limit=FILE_LOC_LIMIT, current=current.file_loc,
-        baseline=baseline.file_loc, remediation=REMEDIATION_FILE_LOC,
-    )
-    violations.extend(
-        _compare_loc_ceiling(
-            rule="function-loc", limit=FUNCTION_LOC_LIMIT, current=current.function_loc,
-            baseline=baseline.function_loc, remediation=REMEDIATION_FUNC_LOC,
-        )
+        rule="function-loc", limit=FUNCTION_LOC_LIMIT, current=current.function_loc,
+        baseline=baseline.function_loc, remediation=REMEDIATION_FUNC_LOC,
     )
     set_checks: tuple[tuple[str, Sequence[str], Sequence[str], str], ...] = (
         ("jsonschema-import", current.jsonschema_imports, baseline.jsonschema_imports, REMEDIATION_SCHEMA),

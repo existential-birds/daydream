@@ -57,17 +57,11 @@ class ReviewChange:
 
 
 @dataclass(frozen=True, kw_only=True)
-class _ReviewPlanAcceleration:
-    """Optional precompiled context, prior decisions, and one-shot fast path."""
+class ReviewPlan:
+    """What one review covers, with which authority, beyond the profile, workspace and backends."""
 
     acceleration: ReviewAcceleration = field(default_factory=ReviewAcceleration)
     prepared: PreparedAcceleration = field(default_factory=PreparedAcceleration)
-
-
-@dataclass(frozen=True, kw_only=True)
-class ReviewPlan(_ReviewPlanAcceleration):
-    """What one review covers, with which authority, beyond the profile, workspace and backends."""
-
     run_id: str
     subject: AnalyzedSubject
     change: ReviewChange
