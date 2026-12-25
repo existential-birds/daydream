@@ -19,6 +19,7 @@ from daydream.evidence.journal import read_journal
 from daydream.evidence.lifecycle import TRACE_EVENT
 from daydream.evidence.models import (
     PHASE_RECORD,
+    Compaction,
     CompactionMetadata,
     DaydreamPhase,
     DaydreamRunFlow,
@@ -181,6 +182,9 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
                 "phase": "end", "reason": "Bearer sk-secret-canary", "aborted": "no", "willRetry": "0"}))
             acc.observe(DiagnosticEvent("pi_compaction", "compaction", {
                 "phase": "start", "reason": True, "aborted": "no", "willRetry": "0"}))
+        recorder.emit_phase_event(Compaction(
+            phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
+            metadata=CompactionMetadata(phase="start", invocation_id="Bearer sk-secret-canary")))
         for metadata in (
             {"purpose": "prefetch", "outcome": "decided", "latency_s": 0.2},
             {"purpose": "prefetch", "outcome": "fallback", "reason": "http_error", "latency_s": 0.1},
@@ -213,12 +217,21 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
     assert all("sk-secret-canary" not in json.dumps(row) for row in phase_rows)
     assert all(all(v is not None for v in meta.values())
                for row in phase_rows if isinstance(meta := row.get("metadata"), dict))
+    _assert_compaction_rows(phase_rows)
+
+
+def _assert_compaction_rows(phase_rows: list[dict[str, Any]]) -> None:
     assert CompactionMetadata(aborted=False, willRetry=False).model_dump() == {"aborted": False, "willRetry": False}
     compaction_start = next(
         row["metadata"] for row in phase_rows
-        if row.get("event") == "compaction" and row.get("metadata", {}).get("phase") == "start")
+        if row.get("event") == "compaction" and row.get("metadata", {}).get("phase") == "start"
+        and row.get("metadata", {}).get("reason") is True)
     assert compaction_start == {"invocation_id": compaction_start["invocation_id"], "phase": "start",
                                 "reason": True, "aborted": False, "willRetry": False}
+    compaction_inv_redacted = next(
+        row["metadata"] for row in phase_rows
+        if row.get("event") == "compaction" and row.get("metadata", {}).get("reason") is None)
+    assert compaction_inv_redacted["invocation_id"] == "Bearer [REDACTED_API_KEY]"
     compaction_end = next(
         row["metadata"] for row in phase_rows
         if row.get("event") == "compaction" and row.get("metadata", {}).get("phase") == "end")
@@ -264,8 +277,10 @@ def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(
             PHASE_RECORD.validate_python(bad_event, strict=False)
     assert parse_phase_record({"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": "1.5"}}) is None
     assert parse_phase_record({"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": True}}) is None
-    assert parse_phase_record({"phase": "review", "event": "retry_backoff",
-                               "metadata": {"delay_s": 1.5, "extra_v1": 1}}) is not None
+    parsed_extra = parse_phase_record({"phase": "review", "event": "retry_backoff",
+                                       "metadata": {"delay_s": 1.5, "extra_v1": 1}})
+    assert parsed_extra is not None
+    assert parsed_extra.model_dump(mode="json")["metadata"]["extra_v1"] == 1
     no_ts_line = (json.dumps({"kind": "phase_event", "seq": 0, "phase": "review", "event": "compaction",
                               "metadata": {"reason": True}}) + "\n").encode()
     assert read_journal(no_ts_line).problem == "malformed record"
@@ -281,6 +296,9 @@ def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(
         {"phase": "review", "event": "legacy_ev", "timestamp": "2026-01-01T00:00:00Z", "metadata": {"k": 1}}]}}
     with pytest.raises(ValidationError):
         write_evidence(tmp_path / "strict.jsonl", legacy_doc)
+    with pytest.raises(ValueError, match="timestamp"):
+        write_evidence(tmp_path / "no_ts.jsonl", {"session_id": "s", "trajectory_id": "t", "extra": {
+            "phase_events": [{"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": 1.0}}]}})
     write_evidence(tmp_path / "legacy.jsonl", legacy_doc, allow_legacy_phase_events=True)
     decoded = read_journal((tmp_path / "legacy.jsonl").read_bytes())
     assert decoded.problem is None

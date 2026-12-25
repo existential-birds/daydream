@@ -67,6 +67,19 @@ def read_trajectory(path: Path | TrajectoryDocumentReference) -> dict[str, Any]:
     return read_document_view(path.read_bytes())
 
 
+def _append_phase_event(writer: JournalWriter, event: object, *, allow_legacy: bool) -> None:
+    cleaned = {k: v for k, v in event.items() if k != "trajectory_id"} if isinstance(event, dict) else event
+    if isinstance(cleaned, dict) and (not isinstance(cleaned.get("timestamp"), str) or not cleaned["timestamp"]):
+        raise ValueError("phase_event requires a non-empty timestamp string")
+    if not allow_legacy:
+        writer.append(PHASE_RECORD.validate_python(cleaned, strict=False))
+        return
+    try:
+        writer.append(PHASE_RECORD.validate_python(cleaned, strict=False))
+    except ValidationError:
+        writer.append(cast("Any", LegacyPhaseEvent.model_validate(cleaned)))
+
+
 def write_evidence(path: Path, payload: Mapping[str, Any], *, parent: str | None = None,
                    sealed: bool = True, allow_legacy_phase_events: bool = False) -> TrajectoryDocumentReference:
     """Write a document view as real evidence records; ``extra.snapshot_at`` leaves it unsealed behind a
@@ -87,14 +100,7 @@ def write_evidence(path: Path, payload: Mapping[str, Any], *, parent: str | None
     for index, step in enumerate(payload.get("steps") or [], start=1):
         writer.append(StepRecord(step={"step_id": index, **step}))
     for event in phase_events:
-        cleaned = {k: v for k, v in event.items() if k != "trajectory_id"} if isinstance(event, dict) else event
-        if not allow_legacy_phase_events:
-            writer.append(PHASE_RECORD.validate_python(cleaned, strict=False))
-            continue
-        try:
-            writer.append(PHASE_RECORD.validate_python(cleaned, strict=False))
-        except ValidationError:
-            writer.append(cast("Any", LegacyPhaseEvent.model_validate(cleaned)))
+        _append_phase_event(writer, event, allow_legacy=allow_legacy_phase_events)
     for summary in subtrajectories:
         writer.append(SummaryRecord(summary=summary))
     if snapshot_at is not None:

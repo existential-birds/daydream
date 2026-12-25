@@ -161,7 +161,7 @@ def _is_none(value: object) -> bool:
 
 
 class _PhaseMeta(BaseModel):
-    model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
+    model_config = ConfigDict(extra="allow", frozen=True, strict=True)
 
 
 class RetryBackoffMetadata(_PhaseMeta):
@@ -261,7 +261,7 @@ PHASE_RECORD = TypeAdapter[PhaseRecord](PhaseRecord)
 
 
 def parse_phase_record(raw: object) -> PhaseRecord | None:
-    """Validate a persisted phase event dict (ignoring ``trajectory_id``) into a typed ``PhaseRecord``."""
+    """Validate an in-run fork summary phase-event dict (ignoring ``trajectory_id``) into a typed ``PhaseRecord``."""
     if isinstance(raw, _PHASE_RECORD_TYPES):
         return raw
     if not isinstance(raw, dict):
