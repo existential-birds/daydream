@@ -268,6 +268,7 @@ class CliProcess:
 
     async def _reclaim_after_cancel(self, spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
         # A spawn that completes after cancellation is still this invocation's child to reap.
+        spawn.cancel()
         with anyio.CancelScope(shield=True), contextlib.suppress(Exception, asyncio.CancelledError):
             self.proc = await spawn
         if self.proc is not None:
@@ -287,7 +288,6 @@ class CliProcess:
             async with asyncio.timeout(timeout_s):
                 self.proc = await asyncio.shield(spawn)
         except TimeoutError as exc:
-            spawn.cancel()
             await self._reclaim_after_cancel(spawn)
             raise StreamStalledError(self.cli, timeout_s or 0, stage="launch_process_start", pre_call=True) from exc
         except asyncio.CancelledError:

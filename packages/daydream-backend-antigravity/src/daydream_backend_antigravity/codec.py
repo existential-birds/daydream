@@ -224,9 +224,8 @@ class AgyCodec:
             self.seen.coverage["malformed_step"] += 1
             return
         step_id = f"step-{index}"
-        if step_type in ("agent_response", "tool") and self.host is not None and not self.host.ready:
-            raise self.host.fatal("Antigravity did not list the host tools before model work",
-                                  code="native_readiness")
+        if step_type in ("agent_response", "tool") and self.host is not None:
+            self._require_host_ready()
         if step_type == "agent_response":
             yield from self._response(body, index, step_id)
         elif step_type == "tool":
@@ -348,6 +347,15 @@ class AgyCodec:
         return ResultEvent(structured_output=structured, continuation=continuation,
                            model_name=self.seen.native_model or self.model, session_id=self.seen.conversation_id,
                            duration_ms=_milliseconds(terminal.get("duration_seconds")))
+
+    def _require_host_ready(self) -> None:
+        if self.host is None:
+            return
+        if not self.host.ready:
+            raise self.host.fatal("Antigravity did not list the host tools before model work",
+                                  code="native_readiness")
+        if (lifecycle := current_lifecycle()) is not None:
+            lifecycle.ready()
 
     def failed(self, error: Exception, status: ExitStatus) -> Iterator[AgentEvent]:
         del status  # a stall or reap expiry is classified from protocol state alone

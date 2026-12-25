@@ -418,8 +418,8 @@ async def test_host_tool_turn_settles_on_the_accepted_submission(
     assert (binding.calls, binding.rejections, binding.budget.charged) == (2, 1, 5)
     snapshot = lifecycle.finalize()
     assert snapshot is not None
-    assert (snapshot.backend, snapshot.returncode, snapshot.stdout_eof) == ("antigravity", 0, True)
-    assert snapshot.terminal_s is not None
+    assert (snapshot.backend, snapshot.returncode, snapshot.stdout_eof,
+            snapshot.ready_s is not None, snapshot.terminal_s is not None) == ("antigravity", 0, True, True, True)
 
     (argv,) = replay.invocations
     assert argv == ("agy", *_FORMAT, "--add-dir", str(replay.run_dirs[0]), "--agent", "daydream-review",

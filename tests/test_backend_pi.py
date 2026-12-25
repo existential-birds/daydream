@@ -531,6 +531,52 @@ async def _assert_late_spawn_reaped(monkeypatch: pytest.MonkeyPatch) -> None:
     assert snap is not None
     assert snap.process_started_s is not None
     assert (late_proc.terminate_calls, late_proc.reaped) == (1, True)
+    await _assert_zero_and_cancelled_spawn(monkeypatch)
+
+
+async def _assert_zero_and_cancelled_spawn(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Non-positive spawn timeout rejects before spawning.
+    spawned = False
+
+    async def _never_exec(*_args: object, **_kwargs: object) -> FakeCliProcess:
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("unreachable")
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(_SPAWN, _never_exec)
+        zero_lc = LifecycleCollector(attempt=2, started_at=clock.monotonic())
+        zero_lc.activate("pi")
+        with pytest.raises(StreamStalledError) as zero_err:
+            await CliProcess("pi", SpawnSpec(["pi"], {}), zero_lc).start(0)
+        assert (zero_err.value.stage, zero_err.value.pre_call, spawned) == ("launch_process_start", True, False)
+    # Outer cancellation while spawn is pending still reclaims, timestamps, and reaps the child.
+    cancel_proc = FakeCliProcess([], hang=True)
+    started = asyncio.Event()
+
+    async def _cancel_exec(*_args: object, **_kwargs: object) -> FakeCliProcess:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return cancel_proc
+        raise AssertionError("unreachable")
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(_SPAWN, _cancel_exec)
+        cancel_lc = LifecycleCollector(attempt=3, started_at=clock.monotonic())
+        cancel_lc.activate("pi")
+        cancel_wrapper = CliProcess("pi", SpawnSpec(["pi"], {}), cancel_lc)
+        start_task = asyncio.create_task(cancel_wrapper.start(62.0))
+        await started.wait()
+        start_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start_task
+        assert await cancel_wrapper.close(2.0) is False
+        cancel_snap = cancel_lc.finalize()
+    assert cancel_snap is not None
+    assert cancel_snap.process_started_s is not None
+    assert (cancel_proc.terminate_calls, cancel_proc.reaped) == (1, True)
 
 
 def _patch_spawn_timeout(monkeypatch: pytest.MonkeyPatch, case: str) -> list[float | None]:
