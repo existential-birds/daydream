@@ -166,6 +166,24 @@ class RetryBackoffMetadata(_PhaseMeta):
     failure_class: str | None = Field(default=None, exclude_if=_is_none)
 
 
+_TRUE_COMPACTION_TOKENS = frozenset({"true", "1", "yes", "on", "t"})
+_FALSE_COMPACTION_TOKENS = frozenset({"false", "0", "no", "off", "f"})
+
+
+def parse_compaction_flag(value: object) -> bool | str | None:
+    """Normalize canonical compaction flag strings to booleans, retaining unknown non-empty strings."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in _TRUE_COMPACTION_TOKENS:
+            return True
+        if lowered in _FALSE_COMPACTION_TOKENS:
+            return False
+        return value if lowered else None
+    return None
+
+
 class CompactionMetadata(_PhaseMeta):
     invocation_id: str | None = Field(default=None, exclude_if=_is_none)
     phase: Literal["start", "end"] | None = Field(default=None, exclude_if=_is_none)

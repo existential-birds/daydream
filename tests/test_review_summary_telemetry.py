@@ -116,7 +116,7 @@ def _assert_v2_telemetry(summary: ReviewSummary) -> None:
     assert (telemetry.timing.phases.review, telemetry.timing.phases.arbiter) == (2.5, 4.0)
     assert telemetry.timing.retry_backoff_seconds == 1.75
     assert telemetry.timing.ttft_ns.model_dump() == {"median": 250.0, "max": 500.0}
-    assert telemetry.timing.compactions == 1
+    assert telemetry.timing.compactions == 2
     assert telemetry.one_shot.model_dump() == {
         "attempts": 3, "settled": 1, "escalations": 2, "by_reason": {"http_429": 1, "need_more_context": 1}}
     assert telemetry.system1.model_dump() == {
@@ -189,6 +189,9 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
         recorder.emit_phase_event(Compaction(
             phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
             metadata=CompactionMetadata(phase="start", invocation_id="Bearer sk-secret-canary")))
+        recorder.emit_phase_event(Compaction(
+            phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
+            metadata=CompactionMetadata(phase="end", aborted="false", willRetry="0")))
         for metadata in (
             {"purpose": "prefetch", "outcome": "decided", "latency_s": 0.2},
             {"purpose": "prefetch", "outcome": "fallback", "reason": "http_error", "latency_s": 0.1},

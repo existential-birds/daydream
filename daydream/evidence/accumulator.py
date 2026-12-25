@@ -37,6 +37,7 @@ from daydream.evidence.models import (
     RequestContextRecord,
     TraceSink,
     UsageLedger,
+    parse_compaction_flag,
 )
 from daydream.evidence.steps import (
     InFlight,
@@ -75,23 +76,6 @@ _USAGE = (("prompt", "input_tokens"), ("completion", "output_tokens"), ("cached"
           ("reasoning", "reasoning_tokens"), ("cache_creation", "cache_creation_tokens"))
 
 
-_TRUE_TOKENS = frozenset({"true", "1", "yes", "on", "t"})
-_FALSE_TOKENS = frozenset({"false", "0", "no", "off", "f"})
-
-
-def _compaction_flag(value: object) -> bool | str | None:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        lowered = value.strip().lower()
-        if lowered in _TRUE_TOKENS:
-            return True
-        if lowered in _FALSE_TOKENS:
-            return False
-        return value if lowered else None
-    return None
-
-
 _KNOWN_COMPACTION_KEYS = frozenset({
     "invocation_id", "phase", "reason", "aborted", "willRetry", "tokensBefore", "estimatedTokensAfter",
 })
@@ -109,8 +93,8 @@ def _compaction_metadata(raw: object, invocation_id: str) -> CompactionMetadata:
         "invocation_id": invocation_id,
         "phase": phase_label,
         "reason": reason,
-        "aborted": _compaction_flag(data.get("aborted")),
-        "willRetry": _compaction_flag(data.get("willRetry")),
+        "aborted": parse_compaction_flag(data.get("aborted")),
+        "willRetry": parse_compaction_flag(data.get("willRetry")),
         "tokensBefore": nonneg_int(data.get("tokensBefore")),
         "estimatedTokensAfter": nonneg_int(data.get("estimatedTokensAfter")),
     })
