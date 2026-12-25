@@ -70,7 +70,7 @@ def read_trajectory(path: Path | TrajectoryDocumentReference) -> dict[str, Any]:
 def _append_phase_event(writer: JournalWriter, event: object, *, allow_legacy: bool) -> None:
     cleaned = {k: v for k, v in event.items() if k != "trajectory_id"} if isinstance(event, dict) else event
     try:
-        record: Any = PHASE_RECORD.validate_python(cleaned, strict=allow_legacy)
+        record: Any = PHASE_RECORD.validate_python(cleaned)
     except ValidationError:
         if not allow_legacy:
             raise

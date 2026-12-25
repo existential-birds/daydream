@@ -116,7 +116,7 @@ def _assert_v2_telemetry(summary: ReviewSummary) -> None:
     assert (telemetry.timing.phases.review, telemetry.timing.phases.arbiter) == (2.5, 4.0)
     assert telemetry.timing.retry_backoff_seconds == 1.75
     assert telemetry.timing.ttft_ns.model_dump() == {"median": 250.0, "max": 500.0}
-    assert telemetry.timing.compactions == 2
+    assert telemetry.timing.compactions == 3
     assert telemetry.one_shot.model_dump() == {
         "attempts": 3, "settled": 1, "escalations": 2, "by_reason": {"http_429": 1, "need_more_context": 1}}
     assert telemetry.system1.model_dump() == {
@@ -185,6 +185,9 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
             acc.observe(DiagnosticEvent("pi_compaction", "compaction", {
                 "phase": "end", "aborted": "unknown", "willRetry": "Bearer sk-secret-canary"}))
             acc.observe(DiagnosticEvent("pi_compaction", "compaction", {
+                "phase": "weird", "reason": 123, "aborted": "   ", "willRetry": 9,
+                "tokensBefore": -1, "estimatedTokensAfter": 2**63}))
+            acc.observe(DiagnosticEvent("pi_compaction", "compaction", {
                 "phase": "start", "reason": True, "aborted": "no", "willRetry": "0"}))
         recorder.emit_phase_event(Compaction(
             phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
@@ -250,6 +253,9 @@ def _assert_compaction_rows(phase_rows: list[dict[str, Any]], compaction_inv_id:
         row["metadata"] for row in phase_rows
         if row.get("event") == "compaction" and row.get("metadata", {}).get("aborted") == "unknown")
     assert compaction_unknown["willRetry"] == "Bearer [REDACTED_API_KEY]"
+    assert any(
+        row.get("event") == "compaction" and set(row.get("metadata", {})) == {"invocation_id"}
+        for row in phase_rows)
 
 
 def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(tmp_path: Path) -> None:
