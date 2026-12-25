@@ -362,10 +362,12 @@ class FileAstIndex:
 
 
 def _top_level_import_statement(node: Node) -> Node | None:
-    stmt: Node | None = node.parent if node.parent is not None and node.parent.type == "export_statement" else node
+    stmt: Node | None = node
     while stmt is not None and stmt.type not in _IMPORT_STATEMENT_NODES and stmt.type != "export_statement":
         if stmt.type in _IMPORT_SCOPE_BARRIERS:
             return None
+        stmt = stmt.parent
+    if stmt is not None and stmt.parent is not None and stmt.parent.type == "export_statement":
         stmt = stmt.parent
     return stmt if stmt is not None and stmt.parent is not None and stmt.parent.parent is None else None
 

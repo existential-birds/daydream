@@ -72,7 +72,7 @@ def python_import_groups(file: str, source: bytes) -> list[list[str]] | None:
     """Grouped candidate repository paths per Python import in *source*, or ``None`` on syntax/encoding error."""
     try:
         tree = ast.parse(source)
-    except (SyntaxError, UnicodeDecodeError, ValueError):
+    except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError):
         return None
     base = tuple(part for part in PurePosixPath(file).parent.parts if part != ".")
     groups: list[list[str]] = []

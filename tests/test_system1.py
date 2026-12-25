@@ -918,11 +918,12 @@ def _assert_import_resolution_edge_cases(tmp_path: Path) -> None:
     assert direct_import_paths_for_source("mod.py", b"from . import x\n") == ["x.py", "x/__init__.py"]
     assert direct_import_paths_for_source("pkg/mod.py", b"from ...util import h\n") == []
     assert direct_import_paths_for_source("bad.py", b"def f(:\n") is None
+    assert direct_import_paths_for_source("deep.py", b"(" * 2000 + b"1" + b")" * 2000) is None
     py_idx = file_index("python", b"import os.path as p\n")
     ts_idx = file_index(
         "typescript",
         b"export * from './w';\nexport { a } from './a';\n"
-        b"const k = await import('./dyn');\nimport z = require('./req');\n",
+        b"export const k = await import('./dyn');\nimport z = require('./req');\n",
     )
     assert py_idx is not None
     assert py_idx.imports == ("os.path",)
