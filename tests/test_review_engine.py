@@ -1320,6 +1320,13 @@ class _CapBackend:
         self.capabilities = BackendCapabilities(fanout_concurrency=fanout_concurrency)
 
 
+class _EqCapBackend(_CapBackend):  # noqa: PLW1641 - deliberately unhashable
+    """Unhashable backend stub that compares equal to every sibling instance."""
+
+    def __eq__(self, _other: object) -> bool:
+        return True
+
+
 async def _advance_fanout_barriers(
     order: int, total: int, wave_cap: int, hold: int,
     barriers: tuple[anyio.Event, anyio.Event, anyio.Event],
@@ -1735,6 +1742,43 @@ async def _assert_mixed_lanes_no_deadlock() -> None:
     assert order == ["CROSS", "STREAM_FLOOR", "DISCOVERY", "CHALLENGE", "STREAM_CHALLENGE", "BACKGROUND", "SPARE"]
 
 
+async def _assert_identity_and_resume_preemption() -> None:
+    """Unhashable equal-comparing backends stay distinct; a CROSS arrival beats a woken BACKGROUND waiter."""
+    gate = PriorityLimiter(10)
+    first, second = cast("Backend", _EqCapBackend(1)), cast("Backend", _EqCapBackend(1))
+    rel, first_in, second_in, dup_st, dup_en = (anyio.Event() for _ in range(5))
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as group:
+            group.start_soon(_hold_slot, gate, first, SlotPriority.DISCOVERY, rel, first_in.set)
+            group.start_soon(_hold_slot, gate, second, SlotPriority.DISCOVERY, rel, second_in.set)
+            await first_in.wait()
+            await second_in.wait()
+            assert gate.active_count == 2
+            group.start_soon(_wait_slot, gate, first, SlotPriority.DISCOVERY, dup_st, dup_en)
+            await dup_st.wait()
+            await anyio.lowlevel.checkpoint()
+            assert not dup_en.is_set()
+            rel.set()
+    assert dup_en.is_set()
+    assert gate.active_count == 0
+
+    gate1, bk = PriorityLimiter(1), cast("Backend", _CapBackend(1))
+    held, rel1, bg_st, cross_st, order = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event(), list[str]()
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as group:
+            group.start_soon(_hold_slot, gate1, bk, SlotPriority.BACKGROUND, rel1, held.set)
+            await held.wait()
+            group.start_soon(_wait_slot, gate1, bk, SlotPriority.BACKGROUND, bg_st, anyio.Event(),
+                             (order, "BACKGROUND"))
+            await bg_st.wait()
+            await anyio.lowlevel.checkpoint()
+            # Release wakes BACKGROUND's event, then CROSS queues before BACKGROUND resumes.
+            rel1.set()
+            group.start_soon(_wait_slot, gate1, bk, SlotPriority.CROSS, cross_st, anyio.Event(), (order, "CROSS"))
+            await cross_st.wait()
+    assert order == ["CROSS", "BACKGROUND"]
+
+
 async def test_capacity_gate_enforces_aggregate_cap_priority_and_cancellation() -> None:
     """Distinct backends share review-wide ceiling and priority without cross-backend poisoning or count leaks."""
     assert await _run_distinct_gate_fanout(2, 2, 2, 5) == (2, 2, 5, 4)
@@ -1746,6 +1790,7 @@ async def test_capacity_gate_enforces_aggregate_cap_priority_and_cancellation() 
     assert PriorityLimiter(10).can_share(cast("Backend", _CapBackend(10)), cast("Backend", _CapBackend(1))) is False
     assert PriorityLimiter(1).can_share(cast("Backend", _CapBackend(4))) is False
     await _assert_no_cross_backend_poisoning()
+    await _assert_identity_and_resume_preemption()
     await _assert_gate_challenge_overlap(2, 2)
     await _assert_gate_challenge_overlap(10, 3)
     await _assert_gate_cancellation()

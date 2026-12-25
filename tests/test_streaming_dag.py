@@ -426,7 +426,7 @@ async def test_cross_boundaries_cover_hunk_splits_and_cap_pairs(tmp_path: Path) 
 def _waiting_counts(gate: cap.PriorityLimiter) -> dict[int, int]:
     counts: dict[int, int] = {}
     for priority, _seq, waiter in gate._heap:  # noqa: SLF001
-        if not (waiter.cancelled or waiter.granted or priority != waiter.priority):
+        if not (waiter.done or priority != waiter.priority):
             counts[priority] = counts.get(priority, 0) + 1
     return counts
 
@@ -1347,7 +1347,7 @@ async def _drive_wide_floor_wave(
         rels[3].set()
         rels[4].set()
         await evs["two_prom_in"].wait()
-        assert (fl_active[0], bl_count[0] <= 3) == (2, True)
+        assert (fl_active[0], bl_count[0]) == (2, 1)
         for ev in (evs["prom_rel"], evs["bl_rel"], *rels[5:]):
             ev.set()
 

@@ -275,12 +275,15 @@ class _Waiter:
     event: anyio.Event = field(default_factory=anyio.Event)
     armed: bool = True
     enqueued: bool = False
-    granted: bool = False
-    cancelled: bool = False
+    done: bool = False
 
 
 def _stale(priority: int, waiter: _Waiter) -> bool:
-    return waiter.cancelled or waiter.granted or priority != waiter.priority
+    return waiter.done or priority != waiter.priority
+
+
+def _count_is(backends: Sequence[Backend], target: Backend) -> int:
+    return sum(1 for item in backends if item is target)
 
 
 class SlotLease:
@@ -312,8 +315,8 @@ class PriorityLimiter:
     """Heap-backed review-wide limiter enforcing a global ceiling and independent per-backend caps."""
 
     def __init__(self, ceiling: int) -> None:
-        self._ceiling, self._active_total, self._seq = ceiling, 0, 0
-        self._active: dict[Backend, int] = {}
+        self._ceiling, self._seq = ceiling, 0
+        self._active: list[Backend] = []
         self._heap: list[tuple[int, int, _Waiter]] = []
 
     def limit(self, backend: Backend) -> int:
@@ -327,21 +330,20 @@ class PriorityLimiter:
     @property
     def active_count(self) -> int:
         """Total number of currently held slots across all backends."""
-        return self._active_total
+        return len(self._active)
 
-    def _can_acquire(self, backend: Backend) -> bool:
-        return self._active_total < self._ceiling and self._active.get(backend, 0) < self.limit(backend)
+    def _active_for(self, backend: Backend) -> int:
+        return _count_is(self._active, backend)
 
-    def _take(self, backend: Backend) -> None:
-        self._active[backend] = self._active.get(backend, 0) + 1
-        self._active_total += 1
+    def _fits(self, backend: Backend, promised: Sequence[Backend]) -> bool:
+        return (len(self._active) + len(promised) < self._ceiling
+                and self._active_for(backend) + _count_is(promised, backend) < self.limit(backend))
 
     def _release(self, backend: Backend) -> None:
-        if (count := self._active[backend]) == 1:
-            del self._active[backend]
-        else:
-            self._active[backend] = count - 1
-        self._active_total -= 1
+        for index, active in enumerate(self._active):
+            if active is backend:
+                del self._active[index]
+                break
         self._dispatch()
 
     def _push(self, waiter: _Waiter) -> None:
@@ -352,32 +354,31 @@ class PriorityLimiter:
         self._seq += 1
         return _Waiter(priority=priority, seq=self._seq, backend=backend, armed=armed)
 
-    def _can_grant(self, waiter: _Waiter) -> bool:
-        return waiter.armed and self._can_acquire(waiter.backend)
-
-    def _blocked_out(self, priority: int, blocked: int | None) -> bool:
-        return self._active_total >= self._ceiling or (blocked is not None and priority > blocked)
-
-    def _dispatch(self) -> None:
+    def _runnable(self) -> list[_Waiter]:
         deferred: list[tuple[int, int, _Waiter]] = []
-        blocked: int | None = None
+        ready: list[_Waiter] = []
+        promised: list[Backend] = []
+        top_priority: int | None = None
         while self._heap:
             priority, seq, waiter = heapq.heappop(self._heap)
             if _stale(priority, waiter):
                 continue
-            if self._blocked_out(priority, blocked):
+            if top_priority is None:
+                top_priority = priority
+            if priority > top_priority:
                 deferred.append((priority, seq, waiter))
                 break
-            if self._can_grant(waiter):
-                self._take(waiter.backend)
-                waiter.granted = True
-                waiter.event.set()
-            else:
-                deferred.append((priority, seq, waiter))
-                if blocked is None:
-                    blocked = priority
+            deferred.append((priority, seq, waiter))
+            if waiter.armed and self._fits(waiter.backend, promised):
+                promised.append(waiter.backend)
+                ready.append(waiter)
         for item in deferred:
             heapq.heappush(self._heap, item)
+        return ready
+
+    def _dispatch(self) -> None:
+        for waiter in self._runnable():
+            waiter.event.set()
 
     async def _acquire_waiter(self, waiter: _Waiter) -> None:
         try:
@@ -385,25 +386,26 @@ class PriorityLimiter:
             waiter.armed = True
             if not waiter.enqueued:
                 self._push(waiter)
-            self._dispatch()
-            if not waiter.granted:
+            while waiter not in self._runnable():
+                waiter.event = anyio.Event()
+                self._dispatch()
                 await waiter.event.wait()
                 await anyio.lowlevel.checkpoint_if_cancelled()
+            waiter.done = True
+            self._active.append(waiter.backend)
+            self._dispatch()
         except BaseException:
-            waiter.cancelled = True
-            if waiter.granted:
-                self._release(waiter.backend)
-            else:
-                self._dispatch()
+            waiter.done = True
+            self._dispatch()
             raise
 
     def _cancel_waiter(self, waiter: _Waiter) -> None:
-        if not waiter.cancelled and not waiter.granted:
-            waiter.cancelled = True
+        if not waiter.done:
+            waiter.done = True
             self._dispatch()
 
     def _promote_waiter(self, waiter: _Waiter, priority: int) -> None:
-        if waiter.cancelled or waiter.granted or priority >= waiter.priority:
+        if waiter.done or priority >= waiter.priority:
             return
         waiter.priority = priority
         if waiter.enqueued:

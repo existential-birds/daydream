@@ -276,7 +276,11 @@ class StreamingChallengePump:
         try:
             async with lease:
                 self._queued_stream.pop(attempt_id, None)
-                yield
+                try:
+                    yield
+                finally:
+                    self._floor.discard(attempt_id)
+                    self._promote_queued()
         finally:
             self._queued_stream.pop(attempt_id, None)
 
