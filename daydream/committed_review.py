@@ -63,6 +63,8 @@ __all__ = ["CommittedReviewRequest", "HostedPhase", "HostedPhaseOverride", "Host
 @dataclass(frozen=True, kw_only=True)
 class HostedReviewPolicy:
     """Trusted operator Pi authority: isolated ``agent_dir`` config and the complete child ``environment``."""
+    thinking: str | None = None
+    phases: Mapping[HostedPhase, HostedPhaseOverride] = field(default_factory=dict)
     agent_dir: Path
     environment: Mapping[str, str] = field(repr=False, compare=False)
     output_dir: Path
@@ -72,8 +74,6 @@ class HostedReviewPolicy:
     backend: str = "pi"
     provider: str = "nous"
     model: str = "deepseek/deepseek-v4.1-flash-1214"
-    thinking: str | None = None
-    phases: Mapping[HostedPhase, HostedPhaseOverride] = field(default_factory=dict)
     telemetry: RunTelemetryIdentity | None = None
 
     def __post_init__(self) -> None:
@@ -98,6 +98,9 @@ class HostedReviewPolicy:
 @dataclass(frozen=True)
 class CommittedReviewRequest(RequestedOutputs):
     """Select pinned committed or final working source; no edit or external posting authority."""
+    precompiled_context: Sequence[PrecompiledContextBlock] = field(default=(), kw_only=True)
+    prior_decisions: PriorReviewDecisions | None = field(default=None, kw_only=True)
+    one_shot: OneShotConfig | None = field(default=None, kw_only=True)
     source: Path
     base: str
     spec: RunSpec = field(default_factory=lambda: RunSpec(models=ModelChoice(backend="pi")))
@@ -107,9 +110,6 @@ class CommittedReviewRequest(RequestedOutputs):
     local: bool = False
     operator_instructions: str | None = field(default=None, repr=False)
     repository_rules: Sequence[RepositoryRuleInput] | None = field(default=None, repr=False)
-    precompiled_context: Sequence[PrecompiledContextBlock] = field(default=(), kw_only=True)
-    prior_decisions: PriorReviewDecisions | None = field(default=None, kw_only=True)
-    one_shot: OneShotConfig | None = field(default=None, kw_only=True)
     prepared_source: snapshot.IsolatedRepo | None = field(default=None, kw_only=True)
 
 

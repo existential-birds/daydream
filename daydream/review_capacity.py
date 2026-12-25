@@ -60,6 +60,8 @@ class ReviewChange:
 class ReviewPlan:
     """What one review covers, with which authority, beyond the profile, workspace and backends."""
 
+    acceleration: ReviewAcceleration = field(default_factory=ReviewAcceleration)
+    prepared: PreparedAcceleration = field(default_factory=PreparedAcceleration)
     run_id: str
     subject: AnalyzedSubject
     change: ReviewChange
@@ -70,8 +72,6 @@ class ReviewPlan:
     system1_env: Mapping[str, str] | None = None
     requested: frozenset[str] = frozenset()
     guidance: ReviewGuidance = field(default_factory=ReviewGuidance)
-    acceleration: ReviewAcceleration = field(default_factory=ReviewAcceleration)
-    prepared: PreparedAcceleration = field(default_factory=PreparedAcceleration)
 
 
 @dataclass(frozen=True)

@@ -170,6 +170,10 @@ def validate_reasoning_effort(value: object) -> str | None:
 @dataclass(frozen=True, kw_only=True)
 class OneShotConfig:
     """Operator configuration for opt-in stateless 1-2 turn discovery, challenge, and diagram attempts."""
+    transport: httpx.AsyncBaseTransport | None = field(default=None, repr=False, compare=False)
+    headers: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
+    reasoning_effort: str | None = None
+    max_prompt_bytes: int | None = 36 * 1024
     endpoint_url: str
     model: str
     provider: str = "openai-compatible"
@@ -180,10 +184,6 @@ class OneShotConfig:
     max_discovery_targets: int = 8
     max_discovery_bytes: int = 32 * 1024
     timeout_s: float = 60.0
-    transport: httpx.AsyncBaseTransport | None = field(default=None, repr=False, compare=False)
-    headers: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
-    reasoning_effort: str | None = None
-    max_prompt_bytes: int | None = 36 * 1024
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "headers", validate_headers(self.headers))
