@@ -435,13 +435,10 @@ class PiStream:
         return None if stage is None else (current_lifecycle(), stage)
 
     def failed(self, error: Exception, status: ExitStatus) -> Iterator[AgentEvent]:
-        fatal = self.binding.fatal_error if self.binding is not None else None
-        launch = None if fatal is not None else self._pre_call_launch_stage(error)
-        if launch is not None and launch[0] is not None:
-            launch[0].expiry(launch[1])
         yield from self._totals()
         yield DiagnosticEvent("pi_process_failure", "Pi process failure context", {
             "process_returncode": status.returncode, "diagnostic_tail": list(self._tail)})
+        fatal = self.binding.fatal_error if self.binding is not None else None
         if fatal is not None:
             yield DiagnosticEvent("pi_host_tool_fatal", redact_structured_text(str(fatal))[:1024],
                                   {"outcome": fatal.outcome, "code": fatal.code, "retryable": False})
@@ -450,5 +447,8 @@ class PiStream:
             raise BudgetExhausted("Budget ledger deadline reached") from error
         if (unruled := self._unruled()) is not None:
             raise unruled from error
+        launch = self._pre_call_launch_stage(error)
         if launch is not None and isinstance(error, StreamStalledError):
+            if launch[0] is not None:
+                launch[0].expiry(launch[1])
             raise StreamStalledError(error.cli, error.timeout_s, stage=launch[1], pre_call=True) from error

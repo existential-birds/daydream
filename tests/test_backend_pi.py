@@ -521,7 +521,8 @@ def _assert_launch_timestamps(snap: AttemptLifecycle | None, monkeypatch: pytest
     assert snap.process_started_s is not None
     assert snap.first_line_s is not None
     assert snap.ready_s is not None
-    assert 0.0 <= snap.process_started_s <= snap.first_line_s <= snap.ready_s <= snap.elapsed_s
+    assert 0.0 <= snap.process_started_s <= snap.first_line_s <= snap.elapsed_s
+    assert 0.0 <= snap.process_started_s <= snap.ready_s <= snap.elapsed_s
     _assert_lifecycle_idempotency(monkeypatch)
 
 
@@ -584,7 +585,54 @@ async def _assert_post_cleanup_late_spawn_reaped(monkeypatch: pytest.MonkeyPatch
         await asyncio.gather(*list(wrapper._late_reaps))  # noqa: SLF001 - join armed late reaper deterministically
         snap = lifecycle.finalize()
     assert snap is not None
-    assert snap.process_started_s is not None
+    assert (snap.process_started_s is not None, snap.returncode is not None) == (True, True)
+    assert (late_proc.terminate_calls, late_proc.reaped) == (1, True)
+    await _assert_driver_owns_late_spawn(monkeypatch)
+
+
+async def _assert_driver_owns_late_spawn(monkeypatch: pytest.MonkeyPatch) -> None:
+    release = asyncio.Event()
+    late_proc = FakeCliProcess([], hang=True)
+
+    async def _delayed_exec(*_args: object, **_kwargs: object) -> FakeCliProcess:
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+        return late_proc
+
+    codec = SimpleNamespace(
+        spec=SpawnSpec(["codex"], {}),
+        reap_timeout_s=None,
+        cleanup_timeout_s=None,
+        line_timeout=lambda: 62.0,
+        decode=lambda _line: (),
+        closing=lambda: None,
+        finalize=lambda _status: (),
+        failed=lambda _error, _status: (),
+    )
+    driver = SubprocessJsonlDriver("codex")
+    with monkeypatch.context() as ctx:
+        ctx.setattr(_SPAWN, _delayed_exec)
+        orig = asyncio.timeout
+        ctx.setattr("daydream.backends.driver.asyncio.timeout",
+                    lambda delay: orig(0.0) if delay == 62.0 else orig(delay))
+        lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+        lifecycle.activate("codex")
+        token = lifecycle.bind()
+        try:
+            with pytest.raises(StreamStalledError):
+                async for _ in driver.run(codec):
+                    pass
+            assert len(driver._live) == 1  # noqa: SLF001 - verify pending late spawn stays owned by driver
+            release.set()
+            await driver.cancel()
+        finally:
+            LifecycleCollector.reset(token)
+        snap = lifecycle.finalize()
+    assert not driver._live  # noqa: SLF001 - discarded once late spawn settles
+    assert snap is not None
+    assert (snap.process_started_s is not None, snap.returncode is not None) == (True, True)
     assert (late_proc.terminate_calls, late_proc.reaped) == (1, True)
 
 
@@ -667,16 +715,18 @@ async def _assert_codex_ready_stall() -> None:
         lc.activate("codex")
         tok = lc.bind()
         try:
+            host = (SimpleNamespace(ready=False, binding=SimpleNamespace(fatal_error=None))
+                    if bound else None)
             codec = CodexCodec(
                 spec, CodexSettings(), idle_s=60.0,
-                host=cast("Any", SimpleNamespace(ready=True, binding=SimpleNamespace(fatal_error=None)))
-                if bound else None,
+                host=cast("Any", host),
                 resumable=False)
             list(codec.decode('{"type":"thread.started","thread_id":"t1"}'))
-            if bound:
+            if bound and host is not None:
                 with pytest.raises(StreamStalledError) as err:
                     list(codec.failed(StreamStalledError("codex", 60.0), ExitStatus(-15, cleanup_expired=False)))
                 assert (err.value.stage, err.value.pre_call) == ("launch_ready", True)
+                host.ready = True
                 list(codec.decode('{"type":"turn.started"}'))
             else:
                 list(codec.failed(StreamStalledError("codex", 60.0), ExitStatus(-15, cleanup_expired=False)))

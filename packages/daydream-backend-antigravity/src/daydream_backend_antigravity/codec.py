@@ -367,8 +367,8 @@ class AgyCodec:
         if done:
             _expire("terminal_drain")
             return
-        # agy emits no pre-model stdout readiness signal, so post-init stalls stay preterminal_stream.
-        stage = pre_call_launch_stage(error, saw_line=self.seen.saw_line, ready=True, bound=False)
+        stage = pre_call_launch_stage(
+            error, saw_line=self.seen.saw_line, ready=bool(self.host and self.host.ready), bound=self.host is not None)
         if stage is None:
             _expire("preterminal_stream")
             return

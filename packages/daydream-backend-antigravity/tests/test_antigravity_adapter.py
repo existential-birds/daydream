@@ -281,18 +281,21 @@ async def test_unsuccessful_turns_are_classified_and_cleaned_up(
 
 def _assert_agy_launch_stages() -> None:
     cases = (
-        (False, False, StreamStalledError("agy", 60.0, stage="launch_process_start", pre_call=True),
+        (False, None, False, StreamStalledError("agy", 60.0, stage="launch_process_start", pre_call=True),
          "launch_process_start", False),
-        (False, False, StreamStalledError("agy", 60.0), "launch_first_line", True),
-        (True, True, StreamStalledError("agy", 60.0), "preterminal_stream", False),
+        (False, None, False, StreamStalledError("agy", 60.0), "launch_first_line", True),
+        (True, False, True, StreamStalledError("agy", 60.0), "launch_ready", True),
+        (True, True, True, StreamStalledError("agy", 60.0), "preterminal_stream", False),
     )
-    for bound, send_init, err, expected_stage, raises_wrapped in cases:
+    for bound, ready, send_init, err, expected_stage, raises_wrapped in cases:
         lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
         lifecycle.activate("antigravity")
         token = lifecycle.bind()
         try:
+            host = (None if not bound else
+                    SimpleNamespace(ready=ready, binding=SimpleNamespace(fatal_error=None)))
             codec = AgyCodec(SpawnSpec(["agy"], {}), "daydream-review",
-                             host=None if not bound else SimpleNamespace(binding=SimpleNamespace(fatal_error=None)),  # type: ignore[arg-type]
+                             host=host,  # type: ignore[arg-type]
                              model=None, native_schema=False, persist_session=False, idle_timeout_s=60.0)
             if send_init:
                 list(codec.decode(_INIT))
@@ -452,7 +455,7 @@ async def test_host_tool_turn_settles_on_the_accepted_submission(
     snapshot = lifecycle.finalize()
     assert snapshot is not None
     assert (snapshot.backend, snapshot.returncode, snapshot.stdout_eof,
-            snapshot.ready_s, snapshot.terminal_s is not None) == ("antigravity", 0, True, None, True)
+            snapshot.ready_s is not None, snapshot.terminal_s is not None) == ("antigravity", 0, True, True, True)
 
     (argv,) = replay.invocations
     assert argv == ("agy", *_FORMAT, "--add-dir", str(replay.run_dirs[0]), "--agent", "daydream-review",

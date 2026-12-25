@@ -265,7 +265,25 @@ class CliProcess:
         self._in_key = self._in_backtrace = False
         self._closed: asyncio.Future[bool] | None = None
         self._spawn: asyncio.Task[asyncio.subprocess.Process] | None = None
+        self._late_spawn: asyncio.Task[asyncio.subprocess.Process] | None = None
+        self._late_cleanup_timeout_s: float | None = None
+        self._on_late_settled: Callable[[], None] | None = None
         self._late_reaps: set[asyncio.Task[None]] = set()
+
+    @property
+    def has_pending_late_spawn(self) -> bool:
+        return (self._late_spawn is not None and not self._late_spawn.done()) or bool(self._late_reaps)
+
+    def on_late_settled(self, callback: Callable[[], None]) -> None:
+        if not self.has_pending_late_spawn:
+            callback()
+        else:
+            self._on_late_settled = callback
+
+    def _notify_late_settled(self) -> None:
+        if not self.has_pending_late_spawn and self._on_late_settled is not None:
+            callback, self._on_late_settled = self._on_late_settled, None
+            callback()
 
     @property
     def returncode(self) -> int | None:
@@ -381,33 +399,65 @@ class CliProcess:
         if self._spawn.done():
             self._spawn = None
 
-    def _arm_late_spawn_cleanup(self, cleanup_timeout_s: float | None) -> None:
-        spawn = self._spawn
-        if self.proc is not None or spawn is None:
-            return
-        self._spawn = None
-
-        def _reap_late(task: asyncio.Task[asyncio.subprocess.Process]) -> None:
-            if task.cancelled() or task.exception() is not None:
-                return
-            proc = task.result()
-            self.proc = proc
-            self.lifecycle.process_started()
-            reaper = asyncio.get_running_loop().create_task(
-                terminate_process(proc, cleanup_timeout_s=cleanup_timeout_s))
-            self._late_reaps.add(reaper)
-
-            def _reap_done(done: asyncio.Task[None]) -> None:
-                self._late_reaps.discard(done)
-                if not done.cancelled() and (exc := done.exception()) is not None:
-                    _logger.warning("late spawn cleanup failed for %s: %s", self.cli, exc)
-
-            reaper.add_done_callback(_reap_done)
-
-        if spawn.done():
-            _reap_late(spawn)
+    async def _reclaim_before_close(self, cleanup_timeout_s: float | None) -> None:
+        if self._spawn is not None and cleanup_timeout_s is None:
+            async with asyncio.timeout(0.0):
+                await self._reclaim_spawn()
         else:
-            spawn.add_done_callback(_reap_late)
+            await self._reclaim_spawn()
+
+    async def _terminate_late(self, proc: asyncio.subprocess.Process) -> None:
+        try:
+            await terminate_process(proc, cleanup_timeout_s=self._late_cleanup_timeout_s)
+        finally:
+            if proc.returncode is not None:
+                self.lifecycle.exited(proc.returncode)
+
+    def _reap_done(self, done: asyncio.Task[None]) -> None:
+        if done not in self._late_reaps:
+            return
+        self._late_reaps.discard(done)
+        if not done.cancelled() and (exc := done.exception()) is not None:
+            _logger.warning("late spawn cleanup failed for %s: %s", self.cli, exc)
+        self._notify_late_settled()
+
+    def _on_late_spawn_done(self, task: asyncio.Task[asyncio.subprocess.Process]) -> None:
+        if self._late_spawn is not task:
+            return
+        self._late_spawn = None
+        if task.cancelled() or task.exception() is not None:
+            self._notify_late_settled()
+            return
+        proc = task.result()
+        self.proc = proc
+        self.lifecycle.process_started()
+        reaper = asyncio.get_running_loop().create_task(self._terminate_late(proc))
+        self._late_reaps.add(reaper)
+        reaper.add_done_callback(self._reap_done)
+
+    def _arm_late_spawn_cleanup(self, cleanup_timeout_s: float | None) -> None:
+        if self.proc is not None or self._spawn is None:
+            return
+        spawn, self._spawn = self._spawn, None
+        self._late_spawn = spawn
+        self._late_cleanup_timeout_s = cleanup_timeout_s
+        if spawn.done():
+            self._on_late_spawn_done(spawn)
+        else:
+            spawn.add_done_callback(self._on_late_spawn_done)
+
+    async def await_late_cleanup(self) -> None:
+        """Await any pending late spawn (cancelling if not yet cancelled) and its termination/reap task."""
+        if (spawn := self._late_spawn) is not None:
+            if not spawn.cancelling():
+                spawn.cancel()
+            await asyncio.gather(spawn, return_exceptions=True)
+            self._on_late_spawn_done(spawn)
+        if self._late_reaps:
+            reaps = list(self._late_reaps)
+            await asyncio.gather(*reaps, return_exceptions=True)
+            for reaper in reaps:
+                self._reap_done(reaper)
 
     async def close(self, cleanup_timeout_s: float | None) -> bool:
         """Terminate, reap and join the stderr drain once; True when cleanup outlived its allowance."""
@@ -418,7 +468,7 @@ class CliProcess:
         with anyio.CancelScope(shield=True):
             try:
                 async with asyncio.timeout(cleanup_timeout_s):
-                    await self._reclaim_spawn()
+                    await self._reclaim_before_close(cleanup_timeout_s)
                     if self.proc is not None:
                         await terminate_process(self.proc, cleanup_timeout_s=cleanup_timeout_s)
                     if self._drain is not None:
@@ -463,7 +513,7 @@ class SubprocessJsonlDriver:
             codec.closing()
             if await process.close(codec.cleanup_timeout_s):
                 process.lifecycle.expiry("cleanup")
-            self._live.discard(process)
+            process.on_late_settled(lambda: self._live.discard(process))
 
     async def probe(self, argv: list[str], env: dict[str, str], *, cwd: Path | None,
                     timeout_s: float) -> tuple[int | None, list[str]]:
@@ -485,8 +535,12 @@ class SubprocessJsonlDriver:
     async def cancel(self) -> None:
         """Terminate and reap every live process of this adapter."""
         # A still-spawning process is left to its own invocation: closing it now would cache an empty close.
-        live = [process for process in list(self._live) if process.proc is not None]
+        all_live = list(self._live)
+        live = [process for process in all_live if process.proc is not None]
         await cancel_processes([process.proc for process in live if process.proc is not None])
         with anyio.CancelScope(shield=True):
             for process in live:
                 await process.close(None)
+            for process in all_live:
+                if process.has_pending_late_spawn:
+                    await process.await_late_cleanup()

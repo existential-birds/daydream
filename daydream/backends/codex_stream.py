@@ -427,12 +427,16 @@ class CodexCodec:
         if self._host is not None and not self._host.binding.closed:
             raise UnsubmittedTurn("Codex completed its turn without an accepted structured_output submission")
 
+    def _host_ready(self) -> bool:
+        return self._ready or (self._host is not None and self._host.ready)
+
     def failed(self, error: Exception, status: ExitStatus) -> Iterable[core.AgentEvent]:
         if isinstance(error, StreamStalledError):
             if self._terminal is not None:
                 raise self._expired("terminal_drain", self._drain_s, status, stdout_eof=False) from error
-            if (stage := pre_call_launch_stage(error, saw_line=self._saw_line, ready=self._ready,
-                                               bound=self._host is not None)) is not None:
+            if (stage := pre_call_launch_stage(
+                    error, saw_line=self._saw_line, ready=self._host_ready(),
+                    bound=self._host is not None)) is not None:
                 self._lifecycle.expiry(stage)
                 if stage != "launch_process_start":
                     raise StreamStalledError(error.cli, error.timeout_s, stage=stage, pre_call=True) from error

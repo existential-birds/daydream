@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable, MutableMapping
 from contextlib import nullcontext, suppress
 from typing import TYPE_CHECKING
 
+from daydream.backends.driver import current_lifecycle
 from daydream.host_tools import (
     MAX_FRAME_BYTES,
     NATIVE_SUBMIT,
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
     from pydantic import JsonValue
 
+    from daydream.backends.driver import LifecycleCollector
     from daydream.host_tool_state import JsonObject
 
 HOST_SERVER = "daydream"
@@ -90,6 +92,12 @@ class McpHostEndpoint(HostToolEndpoint):
         self._calls = 0
         self._stop = asyncio.Event()
         self._serving: asyncio.Task[None] | None = None
+        self._lifecycle: LifecycleCollector | None = current_lifecycle()
+
+    def _mark_ready(self) -> None:
+        self.ready = True
+        if (lifecycle := self._lifecycle or current_lifecycle()) is not None:
+            lifecycle.ready()
 
     @property
     def mcp_url(self) -> str:
@@ -148,7 +156,7 @@ class McpHostEndpoint(HostToolEndpoint):
                                             "_meta": self._tool_meta}) for name, schema in self.schemas().items()]
 
         async def list_tools(_ctx: object, _params: object) -> types.ListToolsResult:
-            self.ready = True
+            self._mark_ready()
             return types.ListToolsResult(tools=tools)
 
         async def call_tool(_ctx: object, params: types.CallToolRequestParams) -> types.CallToolResult:
@@ -171,7 +179,7 @@ class McpHostEndpoint(HostToolEndpoint):
                              code="native_readiness")
         # Refuse a model that cannot hold this invocation before any provider work.
         self.binding.check_native_limits(value.get("native_limits"))
-        self.ready = True
+        self._mark_ready()
         return {"ready": True}
 
     async def _json(self, path: object, value: object) -> JsonObject:
@@ -225,6 +233,7 @@ class McpHostEndpoint(HostToolEndpoint):
 
     async def start(self) -> None:
         import uvicorn  # noqa: PLC0415 - loaded only by an invocation that carries host tools
+        self._lifecycle = current_lifecycle()
         manager = self._mcp_manager()
 
         async def app(scope: Message, receive: Receive, send: Send) -> None:
