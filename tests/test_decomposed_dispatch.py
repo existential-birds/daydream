@@ -12,6 +12,7 @@ from daydream import review_stage_inputs
 from daydream.committed_review import run_committed_review
 from daydream.committed_review_model import HunkTarget
 from daydream.diff_parser import HUNK_HEADER
+from daydream.review_admission import Attempt
 from daydream.review_budget import ReasonCode
 from daydream.review_capacity import MIN_WORK_CALLS, ScheduleBudgets, follow_up_groups
 from daydream.review_stage_inputs import BATCH_MAX_BYTES, TARGET_MAX_BYTES, StageInputs, plan_targets
@@ -136,23 +137,22 @@ def test_order_batches_prioritizes_hard_denied_then_production_before_tests() ->
 
 
 def test_follow_up_groups_retries_solo_capacity_stopped_target_unsupplied_once() -> None:
-    attempt = SimpleNamespace(
-        attempt_id="a1", kind="discovery", targets=("t1",), progress=False,
-        binding=SimpleNamespace(fatal_error=SimpleNamespace(code="native_capacity")),
-    )
+    cap_binding = SimpleNamespace(fatal_error=SimpleNamespace(code="native_capacity"))
+    attempt = Attempt(attempt_id="a1", kind="discovery", targets=("t1",), claims={}, binding=cap_binding)  # type: ignore[arg-type]
+    superseded = Attempt(attempt_id="a0", kind="discovery", targets=("t1",), claims={}, superseded_by="a1",
+                         binding=cap_binding)  # type: ignore[arg-type]
     fake_review = SimpleNamespace(
-        attempts={"a1": attempt}, closed_attempts={"a1", "a2"}, decisions={}, owners={}, targets={"t1": object()},
+        attempts={"a0": superseded, "a1": attempt}, closed_attempts={"a0", "a1", "a2"},
+        decisions={}, owners={}, targets={"t1": object()},
     )
-    followed, unsupplied = set[str](), set[str]()
-    first = follow_up_groups(fake_review, System1Hooks(None, {}), followed, unsupplied)  # type: ignore[arg-type]
+    unsupplied = set[str]()
+    first = follow_up_groups(fake_review, System1Hooks(None, {}), unsupplied)  # type: ignore[arg-type]
     assert first == [(["t1"], False)]
+    assert (superseded.dispatch.followed, attempt.dispatch.followed) == (False, True)
     unsupplied.add("t1")
-    attempt2 = SimpleNamespace(
-        attempt_id="a2", kind="follow_up", targets=("t1",), progress=False,
-        binding=SimpleNamespace(fatal_error=SimpleNamespace(code="native_capacity")),
-    )
+    attempt2 = Attempt(attempt_id="a2", kind="follow_up", targets=("t1",), claims={}, binding=cap_binding)  # type: ignore[arg-type]
     fake_review.attempts["a2"] = attempt2
-    second = follow_up_groups(fake_review, System1Hooks(None, {}), followed, unsupplied)  # type: ignore[arg-type]
+    second = follow_up_groups(fake_review, System1Hooks(None, {}), unsupplied)  # type: ignore[arg-type]
     assert second == []
 
 

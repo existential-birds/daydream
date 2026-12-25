@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 import time
 from dataclasses import replace
 from functools import cached_property, partial
@@ -28,7 +29,6 @@ if TYPE_CHECKING:
     from daydream.committed_review_model import Settings
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.review_engine import Review
-    from daydream.review_result import JsonObject
     from daydream.review_system1_hooks import System1Hooks
     from daydream.system1_triage import CoupledBatchPair
 
@@ -50,17 +50,9 @@ class Schedule(AttemptDispatch):
             "name": "broad", "decomposed": self._budgets.decompose, "planned_assignments": self.planned_assignments,
             "cross_assignment": "required" if self._budgets.decompose else "not_applicable"}
         self._gate, self._discovery_entered = cap.CapacityGate(FANOUT_CEILING), anyio.Event()
-        self._followed, self._unsupplied = set[str](), set[str]()
-        self._queued, self._round_tokens, self._escalated_to = dict[str, int](), dict[str, str](), dict[str, str]()
-        self._cached_blocks: dict[
-            str, tuple[list[tuple[JsonObject, str]] | None, list[tuple[JsonObject, str]] | None]] = {}
+        self._unsupplied: set[str] = set()
         self._cross_pairs: tuple[CoupledBatchPair, ...] = ()
-        self._cross_scopes: dict[str, tuple[str, ...]] = {}  # each concurrent attempt's share of the changed files
         self._one_shot = oneshot.OneShotPool(self.plan.prepared.one_shot, self.review, self.plan.system1_env)
-    def _resolved(self, attempt_id: str) -> str:
-        while attempt_id in self._escalated_to:
-            attempt_id = self._escalated_to[attempt_id]
-        return attempt_id
     @property
     def finish(self) -> float:
         """When finalization must end: its allowance after the review ledger's deadline, which credited waits move."""
@@ -101,12 +93,10 @@ class Schedule(AttemptDispatch):
     async def _dispatch_challenge(self, slot: AbstractAsyncContextManager[None], attempt_id: str,
                                   dispatch: DispatchSpec, token: str, recorder: EvidenceRecorder | None) -> None:
         queued = time.monotonic_ns()
-        self._round_tokens[attempt_id] = token
-        try:
-            await self._slot_dispatch(slot, attempt_id, dispatch, recorder=recorder, on_enter=lambda:
-                self._queued.__setitem__(attempt_id, time.monotonic_ns() - queued))
-        finally:
-            self._round_tokens.pop(attempt_id, None)
+        state = self.review.attempts[attempt_id].dispatch
+        state.framing_token = token
+        await self._slot_dispatch(slot, attempt_id, dispatch, recorder=recorder,
+                                  on_enter=lambda: setattr(state, "queue_wait_ns", time.monotonic_ns() - queued))
 
     async def _dispatch_cross(self, ordered_batches: Sequence[Sequence[str]]) -> None:
         """Dispatch one ``cross_assignment`` that inherits the undecided targets, after local work."""
@@ -120,9 +110,10 @@ class Schedule(AttemptDispatch):
         size = -(-len(self.batches) // min(limit, -(-len(self.batches) // REVIEWER_BATCHES_PER_ALLOWANCE)))
         shares = [self.batches[start:start + size] for start in range(0, len(self.batches), size)]
         attempt_ids = self.review.plan("cross_assignment", [()] * len(shares))
-        self._cross_scopes = {
-            attempt_id: tuple(dict.fromkeys(self.review.targets[target].file for batch in share for target in batch))
-            for attempt_id, share in zip(attempt_ids, shares, strict=True) if len(shares) > 1}
+        if len(shares) > 1:
+            for attempt_id, share in zip(attempt_ids, shares, strict=True):
+                self.review.attempts[attempt_id].dispatch.cross_scope = tuple(
+                    dict.fromkeys(self.review.targets[target].file for batch in share for target in batch))
         return attempt_ids
 
     async def _investigate_decomposed(self, ordered_batches: list[list[str]],
@@ -167,7 +158,7 @@ class Schedule(AttemptDispatch):
             self._unsupplied.update(t for targets, supply in wave if not supply for t in targets)
             ids = r.plan("follow_up", [targets for targets, _ in wave])
             await self._round(ids, recorder, inv, b.cross_reserves, supplies=[supply for _, supply in wave])
-            nxt = cap.follow_up_groups(r, self.system1, self._followed, self._unsupplied, attempt_ids=ids)
+            nxt = cap.follow_up_groups(r, self.system1, self._unsupplied, attempt_ids=ids)
             groups = [*nxt, *((rem, s) for t, s in deferred if (rem := [x for x in t if x not in r.decisions]))]
 
     async def _investigate_single(self) -> None:
@@ -176,7 +167,7 @@ class Schedule(AttemptDispatch):
         (aid,) = self.review.plan("discovery", [ordered])
         await self._slot_dispatch(self._gate.priority_slot(discovery, priority=cap.SlotPriority.DISCOVERY),
                                   aid, DispatchSpec(b.local, b.local_reserves), on_enter=self._discovery_entered.set)
-        if (cap.capacity_stopped(self.review, self._resolved(aid))
+        if (cap.capacity_stopped(self.review, self.review.resolve_attempt(aid))
                 and (left := [t for t in ordered if t not in self.review.decisions])):
             await self._slot_dispatch(self._gate.priority_slot(discovery, priority=cap.SlotPriority.DISCOVERY),
                 self.review.plan("discovery", [left])[0], DispatchSpec(b.local, b.local_reserves, supply=False))
@@ -188,8 +179,7 @@ class Schedule(AttemptDispatch):
         ctx = streaming.PumpContext(
             self.review, batches or self.batches, self.system1, self.settings, self._gate,
             self.backends["challenge"], ledger, self.diff_by_file,
-            lambda: self.system1.fast_available("challenge_fast", self.backends),
-            resolve=self._resolved)
+            lambda: self.system1.fast_available("challenge_fast", self.backends))
         return streaming.StreamingChallengePump(
             ctx, recorder, lambda slot, aid, spec, tok: self._dispatch_challenge(slot, aid, spec, tok, recorder),
             final_mode=final_mode, discovery_backend=self.backends["discovery"])
@@ -256,7 +246,7 @@ class Schedule(AttemptDispatch):
         """Local discovery, then follow-ups of closed local work that progressed, on the local ledger."""
         local, reserves = self._budgets.local, self._budgets.local_reserves
         await self._round(attempt_ids, recorder, local, reserves)
-        while groups := cap.follow_up_groups(self.review, self.system1, self._followed, self._unsupplied):
+        while groups := cap.follow_up_groups(self.review, self.system1, self._unsupplied):
             if self._refuse_if_spent("follow_up", local, min_calls=MIN_WORK_CALLS * len(groups)):
                 return
             self._unsupplied.update(t for targets, supply in groups if not supply for t in targets)
@@ -272,14 +262,18 @@ class Schedule(AttemptDispatch):
         unsupported: list[UnsupportedHostedPolicy] = []
         async def slot(batch: cap.PriorityBatch, attempt_id: str, dispatch: DispatchSpec) -> None:
             queued = time.monotonic_ns()
+            state = self.review.attempts[attempt_id].dispatch
             try:
                 await self._slot_dispatch(batch.slot(), attempt_id, dispatch, recorder=recorder, on_enter=lambda:
-                    self._queued.__setitem__(attempt_id, time.monotonic_ns() - queued), on_skip=batch.skip)
+                    setattr(state, "queue_wait_ns", time.monotonic_ns() - queued), on_skip=batch.skip)
             except UnsupportedHostedPolicy as exc:
                 unsupported.append(exc)
-        with (self._gate.priority_batch(backend, len(attempt_ids),
-                                         priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY)) as batch,
-              cap.shared_round_tokens(self._round_tokens, kind, attempt_ids)):
+        if kind != "follow_up":
+            token = secrets.token_hex(16)
+            for attempt_id in attempt_ids:
+                self.review.attempts[attempt_id].dispatch.framing_token = token
+        with self._gate.priority_batch(backend, len(attempt_ids),
+                                       priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY)) as batch:
             if kind == "discovery":
                 self._discovery_entered.set()
             async with anyio.create_task_group() as group:

@@ -364,14 +364,17 @@ def plan_one_shot_fallback(review: Review, attempt: Attempt, outcome: OneShotOut
         return None
     if attempt.kind == "discovery" and outcome.remaining_targets:
         held = any(review.owners.get(t) == attempt.attempt_id for t in outcome.remaining_targets)
-        return (review.continue_attempt(attempt.attempt_id, targets=outcome.remaining_targets)
-                if held else review.plan("discovery", [outcome.remaining_targets])[0])
-    if attempt.kind == "challenge" and outcome.remaining_claims:
+        fallback_id = (review.continue_attempt(attempt.attempt_id, targets=outcome.remaining_targets)
+                       if held else review.plan("discovery", [outcome.remaining_targets])[0])
+    elif attempt.kind == "challenge" and outcome.remaining_claims:
         held = any(
             review.owners.get(f"{uid}@{rev}") == attempt.attempt_id for uid, rev in outcome.remaining_claims.items())
-        return (review.continue_attempt(attempt.attempt_id, claims=outcome.remaining_claims)
-                if held else review.plan("challenge", claims=[outcome.remaining_claims])[0])
-    return None
+        fallback_id = (review.continue_attempt(attempt.attempt_id, claims=outcome.remaining_claims)
+                       if held else review.plan("challenge", claims=[outcome.remaining_claims])[0])
+    else:
+        return None
+    attempt.superseded_by = fallback_id
+    return fallback_id
 
 
 def _counter(mapping: JsonObject, key: str) -> int:

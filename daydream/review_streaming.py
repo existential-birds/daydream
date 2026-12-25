@@ -198,7 +198,6 @@ class PumpContext:
     budget: BudgetLedger
     diff_by_file: Mapping[str, str]
     has_fast: bool | Callable[[], bool]
-    resolve: Callable[[str], str] = str
 
 
 class StreamingChallengePump:
@@ -238,7 +237,7 @@ class StreamingChallengePump:
         if not attempt_ids:
             return
         new_prog, new_retry = cap.retryable_claims(
-            self._ctx.review, attempt_ids, self._ctx.resolve, retried_stops=self._retried_stops)
+            self._ctx.review, attempt_ids, retried_stops=self._retried_stops)
         self._prog |= new_prog
         self._retry = (self._retry | new_retry) - self._prog - self._retried_stops
 
