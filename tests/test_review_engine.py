@@ -34,7 +34,7 @@ from daydream.non_behavioral import detect_non_behavioral_targets, is_ast_equiva
 from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.repo_config import RepoConfig
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord, reason_for_exception
-from daydream.review_capacity import CapacityGate, SlotPriority
+from daydream.review_capacity import PriorityLimiter, SlotLease, SlotPriority
 from daydream.review_engine import Review, unrecovered_challenge_attempt, unrecovered_discovery_attempt
 from daydream.review_enrichment_models import BuiltChangeSummary, Scorer, SummaryFile
 from daydream.review_enrichments import Enrichments, scored_confidence
@@ -67,7 +67,6 @@ from tests.harness.trajectory import make_recorder, observe_text_and_result, rea
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
-    from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
     from daydream.committed_review_model import AttemptKind, Claim, Settings, Side
@@ -1315,10 +1314,17 @@ async def test_all_host_non_behavioral_review_seals_complete_v3_and_renders(
 
 
 class _CapBackend:
-    """Minimal backend stub with configurable fanout concurrency for ``CapacityGate`` tests."""
+    """Minimal backend stub with configurable fanout concurrency for ``PriorityLimiter`` tests."""
 
     def __init__(self, fanout_concurrency: int) -> None:
         self.capabilities = BackendCapabilities(fanout_concurrency=fanout_concurrency)
+
+
+class _EqCapBackend(_CapBackend):  # noqa: PLW1641 - deliberately unhashable
+    """Unhashable backend stub that compares equal to every sibling instance."""
+
+    def __eq__(self, _other: object) -> bool:
+        return True
 
 
 async def _advance_fanout_barriers(
@@ -1342,16 +1348,16 @@ async def _advance_fanout_barriers(
 async def _run_distinct_gate_fanout(
     ceiling: int, discovery_fanout: int, summary_fanout: int, discovery_count: int,
 ) -> tuple[int, int, int, int]:
-    gate = CapacityGate(ceiling)
+    gate = PriorityLimiter(ceiling)
     discovery, summary = cast("Backend", _CapBackend(discovery_fanout)), cast("Backend", _CapBackend(summary_fanout))
     wave_cap, hold = gate.limit(discovery), min(gate.limit(discovery), gate.limit(summary)) - 1
     ready, first_wave, last_wave, summary_entered = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event()
     barriers = (first_wave, last_wave, summary_entered)
     active = peak = started = finished = summary_started_at = summary_finished_at = active_with_summary = 0
 
-    async def run_discovery(batch_slot: Callable[[], AbstractAsyncContextManager[None]]) -> None:
+    async def run_discovery(lease: SlotLease) -> None:
         nonlocal active, peak, started, finished
-        async with batch_slot():
+        async with lease:
             active += 1
             peak = max(peak, active)
             started += 1
@@ -1374,60 +1380,97 @@ async def _run_distinct_gate_fanout(
     with anyio.fail_after(2):
         async with anyio.create_task_group() as outer:
             outer.start_soon(run_summary)
-            with gate.priority_batch(discovery, discovery_count) as batch:
+            with gate.reserve(discovery, discovery_count) as leases:
                 ready.set()
                 async with anyio.create_task_group() as group:
-                    for _ in range(discovery_count):
-                        group.start_soon(run_discovery, batch.slot)
+                    for lease in leases:
+                        group.start_soon(run_discovery, lease)
     return peak, active_with_summary, summary_started_at, summary_finished_at
 
 
-async def _assert_gate_challenge_overlap() -> None:
-    gate = CapacityGate(10)
+async def _assert_no_cross_backend_poisoning() -> None:
+    """Holding a low-cap backend slot never throttles a distinct high-cap backend below its own cap or ceiling."""
+    gate = PriorityLimiter(10)
+    narrow, wide = cast("Backend", _CapBackend(1)), cast("Backend", _CapBackend(4))
+    narrow_in, wide_full, rel = anyio.Event(), anyio.Event(), anyio.Event()
+    narrow2_en, wide5_en, wide_active = anyio.Event(), anyio.Event(), 0
+
+    async def hold_wide() -> None:
+        nonlocal wide_active
+        async with gate.slot(wide, priority=SlotPriority.DISCOVERY):
+            wide_active += 1
+            if wide_active == 4:
+                wide_full.set()
+            await rel.wait()
+
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as group:
+            group.start_soon(_hold_slot, gate, narrow, SlotPriority.DISCOVERY, rel, narrow_in.set)
+            await narrow_in.wait()
+            for _ in range(4):
+                group.start_soon(hold_wide)
+            await wide_full.wait()
+            assert gate.active_count == 5
+            n2_st, w5_st = anyio.Event(), anyio.Event()
+            group.start_soon(_wait_slot, gate, narrow, SlotPriority.DISCOVERY, n2_st, narrow2_en)
+            group.start_soon(_wait_slot, gate, wide, SlotPriority.DISCOVERY, w5_st, wide5_en)
+            await n2_st.wait()
+            await w5_st.wait()
+            await anyio.lowlevel.checkpoint()
+            assert not narrow2_en.is_set()
+            assert not wide5_en.is_set()
+            rel.set()
+    assert narrow2_en.is_set()
+    assert wide5_en.is_set()
+    assert gate.active_count == 0
+
+
+async def _assert_gate_challenge_overlap(ceiling: int, expected_peak: int) -> None:
+    gate = PriorityLimiter(ceiling)
     summary, challenge = cast("Backend", _CapBackend(2)), cast("Backend", _CapBackend(2))
     ready = anyio.Event()
     ready.set()
 
-    # A distinct challenge backend starting while summary holds a spare slot stays within aggregate cap 2.
+    # Ceiling=2 caps distinct cap-2 backends at peak 2; ceiling=10 allows both backends' own caps (1 + 2 = 3).
     await gate.acquire_spare(summary, ready)
     active = peak = 1
-    first_entered, release_summary = anyio.Event(), anyio.Event()
+    entered, release_summary = anyio.Event(), anyio.Event()
 
-    async def run_challenge(batch_slot: Callable[[], AbstractAsyncContextManager[None]]) -> None:
+    async def run_challenge(lease: SlotLease) -> None:
         nonlocal active, peak
-        async with batch_slot():
+        async with lease:
             active += 1
             peak = max(peak, active)
-            if not first_entered.is_set():
-                first_entered.set()
-                await release_summary.wait()
+            if active == expected_peak:
+                entered.set()
+            await release_summary.wait()
             active -= 1
 
-    async def release_after_first() -> None:
+    async def release_when_reached() -> None:
         nonlocal active
-        await first_entered.wait()
+        await entered.wait()
         await anyio.lowlevel.checkpoint()
         active -= 1
         gate.release_spare(summary)
         release_summary.set()
 
-    with anyio.fail_after(2), gate.priority_batch(challenge, 2) as batch:
+    with anyio.fail_after(2), gate.reserve(challenge, 2) as leases:
         async with anyio.create_task_group() as group:
-            group.start_soon(run_challenge, batch.slot)
-            group.start_soon(run_challenge, batch.slot)
-            group.start_soon(release_after_first)
-    assert peak == 2
+            for lease in leases:
+                group.start_soon(run_challenge, lease)
+            group.start_soon(release_when_reached)
+    assert peak == expected_peak
 
 
 async def _assert_gate_saturated_waiter_cancellation(
-    gate: CapacityGate, primary: Backend, challenge: Backend, summary: Backend, ready: anyio.Event,
+    gate: PriorityLimiter, primary: Backend, challenge: Backend, summary: Backend, ready: anyio.Event,
 ) -> None:
     held = 0
     both_held, release_hold, waiter_started = anyio.Event(), anyio.Event(), anyio.Event()
 
     async def hold_slot() -> None:
         nonlocal held
-        async with gate.priority_slot(primary):
+        async with gate.slot(primary):
             held += 1
             if held == 2:
                 both_held.set()
@@ -1436,7 +1479,7 @@ async def _assert_gate_saturated_waiter_cancellation(
     async def waiting_priority(scope: anyio.CancelScope) -> None:
         with scope:
             waiter_started.set()
-            async with gate.priority_slot(challenge):
+            async with gate.slot(challenge):
                 raise AssertionError("cancelled waiter must not acquire")
 
     async def waiting_spare(scope: anyio.CancelScope) -> None:
@@ -1463,22 +1506,23 @@ async def _assert_gate_saturated_waiter_cancellation(
 
 
 async def _assert_gate_cancellation() -> None:
-    gate = CapacityGate(10)
+    gate = PriorityLimiter(2)
     primary, summary, challenge = (cast("Backend", _CapBackend(2)) for _ in range(3))
     ready, spare_entered = anyio.Event(), anyio.Event()
     ready.set()
 
     with anyio.CancelScope() as cancelled:
         cancelled.cancel()
-        async with gate.priority_slot(primary):
-            raise AssertionError("pre-cancelled priority_slot must not enter")
+        async with gate.slot(primary):
+            raise AssertionError("pre-cancelled slot must not enter")
     with anyio.CancelScope() as cancelled:
         cancelled.cancel()
         await gate.acquire_spare(summary, ready)
         raise AssertionError("pre-cancelled acquire_spare must not acquire")
-    with gate.priority_batch(primary, 3):
+    with gate.reserve(primary, 3):
         pass
     await _assert_gate_saturated_waiter_cancellation(gate, primary, challenge, summary, ready)
+    assert (gate.active_count, gate._heap) == (0, [])  # noqa: SLF001
 
     # Zero leaked active or waiting counts: 1 priority + 1 spare immediately overlap at cap 2.
     async def verify_spare() -> None:
@@ -1487,30 +1531,30 @@ async def _assert_gate_cancellation() -> None:
         gate.release_spare(summary)
 
     with anyio.fail_after(2):
-        async with anyio.create_task_group() as group, gate.priority_slot(primary):
+        async with anyio.create_task_group() as group, gate.slot(primary):
             group.start_soon(verify_spare)
             await spare_entered.wait()
 
 
-async def _wait_slot(gate: CapacityGate, backend: Backend, lane: SlotPriority | None, started: anyio.Event,
+async def _wait_slot(gate: PriorityLimiter, backend: Backend, lane: SlotPriority | None, started: anyio.Event,
                      done: anyio.Event, label: tuple[list[str], str] | None = None) -> None:
     started.set()
-    async with (gate.priority_slot(backend) if lane is None else gate.priority_slot(backend, priority=lane)):
+    async with (gate.slot(backend) if lane is None else gate.slot(backend, priority=lane)):
         if label is not None:
             label[0].append(label[1])
         done.set()
 
 
-async def _hold_slot(gate: CapacityGate, backend: Backend, prio: SlotPriority,
+async def _hold_slot(gate: PriorityLimiter, backend: Backend, prio: SlotPriority,
                      rel: anyio.Event, on_enter: Callable[[], None]) -> None:
-    async with gate.priority_slot(backend, priority=prio):
+    async with gate.slot(backend, priority=prio):
         on_enter()
         await rel.wait()
 
 
 async def _assert_lane_order_and_default() -> None:
-    """Waiters enter strictly CROSS..BACKGROUND; default priority_slot is BACKGROUND."""
-    gate, backend = CapacityGate(1), cast("Backend", _CapBackend(1))
+    """Waiters enter strictly CROSS..BACKGROUND; default slot is BACKGROUND."""
+    gate, backend = PriorityLimiter(1), cast("Backend", _CapBackend(1))
     held, release_hold, order = anyio.Event(), anyio.Event(), list[str]()
     lanes: tuple[tuple[str, SlotPriority | None], ...] = (
         ("DEFAULT", None), ("BACKGROUND", SlotPriority.BACKGROUND),
@@ -1531,7 +1575,7 @@ async def _assert_lane_order_and_default() -> None:
         ["CROSS", "STREAM_FLOOR", "DISCOVERY", "CHALLENGE", "STREAM_CHALLENGE"], {"DEFAULT", "BACKGROUND"})
 
 
-async def _enter_lanes(group: anyio.abc.TaskGroup, gate: CapacityGate, backend: Backend,
+async def _enter_lanes(group: anyio.abc.TaskGroup, gate: PriorityLimiter, backend: Backend,
                        *lanes: SlotPriority) -> None:
     for lane in lanes:
         done = anyio.Event()
@@ -1539,7 +1583,7 @@ async def _enter_lanes(group: anyio.abc.TaskGroup, gate: CapacityGate, backend: 
         await done.wait()
 
 
-async def _start_blocked(group: anyio.abc.TaskGroup, gate: CapacityGate, backend: Backend,
+async def _start_blocked(group: anyio.abc.TaskGroup, gate: PriorityLimiter, backend: Backend,
                          lane: SlotPriority) -> anyio.Event:
     st, en = anyio.Event(), anyio.Event()
     group.start_soon(_wait_slot, gate, backend, lane, st, en)
@@ -1548,8 +1592,8 @@ async def _start_blocked(group: anyio.abc.TaskGroup, gate: CapacityGate, backend
 
 
 async def _assert_batch_lanes_and_close() -> None:
-    """PriorityBatch enforces lane blocking, partial/exhausted slots, idempotent close, and default BACKGROUND."""
-    gate, wide = CapacityGate(10), cast("Backend", _CapBackend(4))
+    """reserve() enforces lane blocking, partial/cancelled leases, idempotent cancel, and default BACKGROUND."""
+    gate, wide = PriorityLimiter(10), cast("Backend", _CapBackend(4))
     ready, spare_st, spare_en = anyio.Event(), anyio.Event(), anyio.Event()
     ready.set()
 
@@ -1561,29 +1605,28 @@ async def _assert_batch_lanes_and_close() -> None:
 
     with anyio.fail_after(2):
         async with anyio.create_task_group() as group:
-            with gate.priority_batch(wide, 2, priority=SlotPriority.DISCOVERY) as batch:
+            with gate.reserve(wide, 2, priority=SlotPriority.DISCOVERY) as leases:
                 await _enter_lanes(group, gate, wide, SlotPriority.CROSS, SlotPriority.DISCOVERY)
                 lower_en = [await _start_blocked(group, gate, wide, lane)
                             for lane in (SlotPriority.STREAM_CHALLENGE, SlotPriority.BACKGROUND)]
                 await anyio.lowlevel.checkpoint()
                 assert not any(ev.is_set() for ev in lower_en)
-                async with batch.slot():
+                async with leases[0]:
                     assert not lower_en[0].is_set()
                 await anyio.lowlevel.checkpoint()
                 assert not lower_en[0].is_set()
-                async with batch.slot():
+                async with leases[1]:
                     pass
                 for ev in lower_en:
                     await ev.wait()
-                async with batch.slot():  # _unentered == 0 falls back cleanly without leaking counts
-                    pass
-            with gate.priority_batch(wide, 2, priority=SlotPriority.DISCOVERY) as unentered:
+            with gate.reserve(wide, 2, priority=SlotPriority.DISCOVERY) as unentered:
                 b2_en = await _start_blocked(group, gate, wide, SlotPriority.BACKGROUND)
                 await anyio.lowlevel.checkpoint()
                 assert not b2_en.is_set()
             await b2_en.wait()
-            unentered.close()  # idempotent double close
-            with gate.priority_batch(wide, 1):
+            for lease in unentered:
+                lease.cancel()  # idempotent double cancel
+            with gate.reserve(wide, 1):
                 await _enter_lanes(group, gate, wide, SlotPriority.STREAM_CHALLENGE, SlotPriority.BACKGROUND)
                 group.start_soon(spare_task)
                 await spare_st.wait()
@@ -1594,19 +1637,19 @@ async def _assert_batch_lanes_and_close() -> None:
 
 async def _assert_cancel_wakes_next_lane() -> None:
     """Cancelling the sole waiter in a higher lane wakes lower lanes without releasing an active slot."""
-    gate, narrow, wide = CapacityGate(2), cast("Backend", _CapBackend(1)), cast("Backend", _CapBackend(2))
+    gate, narrow, wide = PriorityLimiter(2), cast("Backend", _CapBackend(1)), cast("Backend", _CapBackend(2))
     held, rel_hold, cross_st = anyio.Event(), anyio.Event(), anyio.Event()
     cross_scope = anyio.CancelScope()
 
     async def cancelled_cross() -> None:
         with cross_scope:
             cross_st.set()
-            async with gate.priority_slot(narrow, priority=SlotPriority.CROSS):
+            async with gate.slot(narrow, priority=SlotPriority.CROSS):
                 raise AssertionError("cancelled CROSS waiter must not enter")
 
     with anyio.fail_after(2):
         async with anyio.create_task_group() as group:
-            group.start_soon(_hold_slot, gate, wide, SlotPriority.DISCOVERY, rel_hold, held.set)
+            group.start_soon(_hold_slot, gate, narrow, SlotPriority.DISCOVERY, rel_hold, held.set)
             await held.wait()
             group.start_soon(cancelled_cross)
             await cross_st.wait()
@@ -1620,9 +1663,9 @@ async def _assert_cancel_wakes_next_lane() -> None:
 
 
 async def _assert_no_barging_or_narrow_starvation() -> None:
-    """Wider-cap lower lanes never barge ahead of or starve a narrower-cap CROSS waiter."""
-    gate, narrow, wide = CapacityGate(10), cast("Backend", _CapBackend(2)), cast("Backend", _CapBackend(4))
-    two_wide, rel_w1, rel_w2, narrow_st, cross_en, cross_rel, barge_st = (anyio.Event() for _ in range(7))
+    """Wider-cap lower lanes never barge ahead of a queued narrower-cap CROSS waiter."""
+    gate, narrow, wide = PriorityLimiter(2), cast("Backend", _CapBackend(1)), cast("Backend", _CapBackend(4))
+    two_wide, rel_w1, rel_w2, barge_st, narrow_st, cross_en, cross_rel = (anyio.Event() for _ in range(7))
     entered, active_w = list[str](), 0
 
     def _on_wide() -> None:
@@ -1633,7 +1676,7 @@ async def _assert_no_barging_or_narrow_starvation() -> None:
 
     async def waiting_cross() -> None:
         narrow_st.set()
-        async with gate.priority_slot(narrow, priority=SlotPriority.CROSS):
+        async with gate.slot(narrow, priority=SlotPriority.CROSS):
             entered.append("CROSS")
             cross_en.set()
             await cross_rel.wait()
@@ -1643,12 +1686,12 @@ async def _assert_no_barging_or_narrow_starvation() -> None:
             for rel in (rel_w1, rel_w2):
                 group.start_soon(_hold_slot, gate, wide, SlotPriority.BACKGROUND, rel, _on_wide)
             await two_wide.wait()
-            group.start_soon(waiting_cross)
-            await narrow_st.wait()
-            await anyio.lowlevel.checkpoint()
             group.start_soon(_wait_slot, gate, wide, SlotPriority.BACKGROUND, barge_st, anyio.Event(),
                              (entered, "BACKGROUND"))
             await barge_st.wait()
+            await anyio.lowlevel.checkpoint()
+            group.start_soon(waiting_cross)
+            await narrow_st.wait()
             await anyio.lowlevel.checkpoint()
             assert entered == []
             rel_w1.set()
@@ -1660,8 +1703,8 @@ async def _assert_no_barging_or_narrow_starvation() -> None:
 
 
 async def _assert_mixed_lanes_no_deadlock() -> None:
-    """Mixed queued lanes across narrow/wide backends, batch skips, and spare waiters drain without deadlock."""
-    gate, narrow, wide = CapacityGate(4), cast("Backend", _CapBackend(2)), cast("Backend", _CapBackend(4))
+    """Mixed queued lanes across narrow/wide backends, cancelled leases, and spare waiters drain without deadlock."""
+    gate, narrow, wide = PriorityLimiter(4), cast("Backend", _CapBackend(2)), cast("Backend", _CapBackend(4))
     rels, entered, order = [anyio.Event() for _ in range(4)], [0], list[str]()
     all_held, ready, spare_done = (anyio.Event() for _ in range(3))
     ready.set()
@@ -1685,29 +1728,71 @@ async def _assert_mixed_lanes_no_deadlock() -> None:
             for rel in rels:
                 group.start_soon(_hold_slot, gate, wide, SlotPriority.BACKGROUND, rel, _on_hold)
             await all_held.wait()
-            with gate.priority_batch(wide, 2, priority=SlotPriority.DISCOVERY) as batch:
+            with gate.reserve(wide, 2, priority=SlotPriority.DISCOVERY) as leases:
                 for bk, lane, name in queued:
                     group.start_soon(_wait_slot, gate, bk, lane, st := anyio.Event(), anyio.Event(), (order, name))
                     await st.wait()
                 group.start_soon(_spare)
                 await anyio.lowlevel.checkpoint()
-                batch.skip(2)
+                for lease in leases:
+                    lease.cancel()
                 for rel in rels:
                     rel.set()
             await spare_done.wait()
     assert order == ["CROSS", "STREAM_FLOOR", "DISCOVERY", "CHALLENGE", "STREAM_CHALLENGE", "BACKGROUND", "SPARE"]
 
 
+async def _assert_identity_and_resume_preemption() -> None:
+    """Unhashable equal-comparing backends stay distinct; a CROSS arrival beats a woken BACKGROUND waiter."""
+    gate = PriorityLimiter(10)
+    first, second = cast("Backend", _EqCapBackend(1)), cast("Backend", _EqCapBackend(1))
+    rel, first_in, second_in, dup_st, dup_en = (anyio.Event() for _ in range(5))
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as group:
+            group.start_soon(_hold_slot, gate, first, SlotPriority.DISCOVERY, rel, first_in.set)
+            group.start_soon(_hold_slot, gate, second, SlotPriority.DISCOVERY, rel, second_in.set)
+            await first_in.wait()
+            await second_in.wait()
+            assert gate.active_count == 2
+            group.start_soon(_wait_slot, gate, first, SlotPriority.DISCOVERY, dup_st, dup_en)
+            await dup_st.wait()
+            await anyio.lowlevel.checkpoint()
+            assert not dup_en.is_set()
+            rel.set()
+    assert dup_en.is_set()
+    assert gate.active_count == 0
+
+    gate1, bk = PriorityLimiter(1), cast("Backend", _CapBackend(1))
+    held, rel1, bg_st, cross_st, order = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event(), list[str]()
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as group:
+            group.start_soon(_hold_slot, gate1, bk, SlotPriority.BACKGROUND, rel1, held.set)
+            await held.wait()
+            group.start_soon(_wait_slot, gate1, bk, SlotPriority.BACKGROUND, bg_st, anyio.Event(),
+                             (order, "BACKGROUND"))
+            await bg_st.wait()
+            await anyio.lowlevel.checkpoint()
+            # Release wakes BACKGROUND's event, then CROSS queues before BACKGROUND resumes.
+            rel1.set()
+            group.start_soon(_wait_slot, gate1, bk, SlotPriority.CROSS, cross_st, anyio.Event(), (order, "CROSS"))
+            await cross_st.wait()
+    assert order == ["CROSS", "BACKGROUND"]
+
+
 async def test_capacity_gate_enforces_aggregate_cap_priority_and_cancellation() -> None:
-    """Distinct backends share review-wide cap and priority without leaking counts on cancellation."""
-    assert await _run_distinct_gate_fanout(10, 2, 2, 5) == (2, 2, 5, 4)
+    """Distinct backends share review-wide ceiling and priority without cross-backend poisoning or count leaks."""
+    assert await _run_distinct_gate_fanout(2, 2, 2, 5) == (2, 2, 5, 4)
+    assert await _run_distinct_gate_fanout(10, 2, 2, 5) == (3, 3, 5, 3)
     assert await _run_distinct_gate_fanout(10, 10, 10, 16) == (10, 10, 16, 7)
-    assert await _run_distinct_gate_fanout(10, 2, 10, 5) == (2, 2, 5, 4)
+    assert await _run_distinct_gate_fanout(10, 2, 10, 5) == (3, 3, 5, 3)
     assert await _run_distinct_gate_fanout(10, 10, 2, 12) == (10, 2, 12, 11)
-    assert CapacityGate(10).can_share(cast("Backend", _CapBackend(2)), cast("Backend", _CapBackend(2))) is True
-    assert CapacityGate(10).can_share(cast("Backend", _CapBackend(10)), cast("Backend", _CapBackend(1))) is False
-    assert CapacityGate(1).can_share(cast("Backend", _CapBackend(4))) is False
-    await _assert_gate_challenge_overlap()
+    assert PriorityLimiter(10).can_share(cast("Backend", _CapBackend(2)), cast("Backend", _CapBackend(2))) is True
+    assert PriorityLimiter(10).can_share(cast("Backend", _CapBackend(10)), cast("Backend", _CapBackend(1))) is False
+    assert PriorityLimiter(1).can_share(cast("Backend", _CapBackend(4))) is False
+    await _assert_no_cross_backend_poisoning()
+    await _assert_identity_and_resume_preemption()
+    await _assert_gate_challenge_overlap(2, 2)
+    await _assert_gate_challenge_overlap(10, 3)
     await _assert_gate_cancellation()
     await _assert_lane_order_and_default()
     await _assert_batch_lanes_and_close()

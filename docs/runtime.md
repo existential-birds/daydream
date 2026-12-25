@@ -575,9 +575,10 @@ by diff bytes, prioritizing hard-denied paths first when System 1 is off) so the
 production batch starts at `t=0`. Otherwise one discovery attempt holds every target. A change of
 only host-decided targets plans no attempt. No setting selects another rule; a profile
 that still sets `[pipeline] assignment_policy` is refused before any review work. Split
-attempts, streaming micro-challenges, and optional background enrichments share one review-wide `CapacityGate` bounded by
-`effective_fanout_concurrency(10, backend)` across active backends so priority work always
-precedes background work and aggregate concurrency stays within the active fan-out envelope
+attempts, streaming micro-challenges, and optional background enrichments share one review-wide `PriorityLimiter` bounded by
+the review-wide ceiling (ten, `FANOUT_CEILING`) and independent per-backend
+`effective_fanout_concurrency(10, backend)` caps so priority work always precedes background work without one low-cap
+backend throttling another higher-cap backend
 (by default ten at a time on Pi, eight on Claude and Codex and two on Antigravity;
 `DAYDREAM_FANOUT_CONCURRENCY` sets a hint up to ten), each in a forked trajectory.
 `settings.assignment_policy` records `name` (`broad`), `decomposed`,
@@ -711,9 +712,9 @@ counting the rest; no tool returns more, and beside discovery the page starts em
 assignment the `cross_assignment` phase is a recorded host no-op.
 
 Continuous challenge execution ([`review_streaming.py`](../daydream/review_streaming.py)) runs
-concurrently with investigation in one `TaskGroup` on the shared `CapacityGate` (bounding active
+concurrently with investigation in one `TaskGroup` on the shared `PriorityLimiter` (bounding active
 workers to `gate.limit(backend)` so `Review.owners` and budgets are never pinned ahead of gate
-capacity, queuing up to that limit into `priority_slot` without waiting for free gate slots):
+capacity, queuing up to that limit into `slot` without waiting for free gate slots):
 during investigation, the pool carves workers from the isolated challenge reserve (`T' - I`) via
 `BudgetLedger.carve_pool(minimum=2, limit=12)`—giving the first
 `min(2, min(gate.limit(challenge), gate.limit(discovery)) // 4)` active streaming workers
@@ -1266,7 +1267,7 @@ any inline continuation finish, fail or are cancelled (including queued cancella
 one-shot continuations transfer ownership, net charges, reservation and deadline atomically
 before releasing the old attempt. Both dispatch snapshots and `capacity()` report the live
 spendable balance at observation time. `start_floor` refuses a dispatch whose remaining calls cannot fit its minimum work.
-Scheduled dispatches whose ledger is already wall-expired before slot entry, immediately after slot acquisition (before trajectory forking or prompt/one-shot setup), or before an escalated multi-turn continuation are refused directly as an attempt-owned `AttemptRecord` (`owner="committed:<kind>"`, `settled=False`, `host_wall_budget_exhaustion`) without mutating a shared parent's `stopped`, and pre-skipped `PriorityBatch` reservations are released via `PriorityBatch.skip()` so lower-priority lanes do not stall.
+Scheduled dispatches whose ledger is already wall-expired before slot entry, immediately after slot acquisition (before trajectory forking or prompt/one-shot setup), or before an escalated multi-turn continuation are refused directly as an attempt-owned `AttemptRecord` (`owner="committed:<kind>"`, `settled=False`, `host_wall_budget_exhaustion`) without mutating a shared parent's `stopped`, and pre-skipped `SlotLease` reservations from `PriorityLimiter.reserve()` are cancelled via `SlotLease.cancel()` so lower-priority lanes do not stall.
 Without host tools,
 `run_agent` charges each observed tool start; a `HostToolBinding` atomically checks and charges the same
 ledger when it admits a native start (Pi's `/admit`, Claude's PreToolUse hook) before

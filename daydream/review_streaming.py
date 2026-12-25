@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
@@ -38,30 +38,6 @@ if TYPE_CHECKING:
 MICRO_CHALLENGE_MAX_CLAIMS, STREAM_CHALLENGE_CALL_CAP = 3, 12
 
 type SlotDispatch = Callable[[AbstractAsyncContextManager[None], str, DispatchSpec, str], Awaitable[None]]
-
-
-class Signal:
-    """Lossless event-loop wake primitive for zero-polling streaming coordination."""
-
-    def __init__(self) -> None:
-        self._event = anyio.Event()
-        self.closed = False
-
-    def notify(self) -> None:
-        prev, self._event = self._event, anyio.Event()
-        prev.set()
-
-    def close(self) -> None:
-        self.closed = True
-        self._event.set()
-
-    async def wait_unless(self, ready: Callable[[], bool]) -> bool:
-        """Wait until ``ready()`` holds or the signal closes; returns ``False`` once closed."""
-        while not self.closed:
-            if ready():
-                return True
-            await self._event.wait()
-        return False
 
 
 async def _run_guarded(
@@ -193,7 +169,7 @@ class PumpContext:
     batches: Sequence[Sequence[str]]
     system1: System1Hooks
     settings: Settings
-    gate: cap.CapacityGate
+    gate: cap.PriorityLimiter
     backend: Backend
     budget: BudgetLedger
     diff_by_file: Mapping[str, str]
@@ -210,28 +186,33 @@ class StreamingChallengePump:
         self._ctx, self._recorder, self._dispatch = ctx, recorder, dispatch
         self._parent, self._final_mode, self._aborted = ctx.budget, final_mode, False
         self._discovery_backend = discovery_backend
-        self._signal, self._rev_tokens = Signal(), dict[int, str]()
+        self._wake, self._rev_tokens = anyio.Event(), dict[int, str]()
         self.attempted, self.dispatched = set[tuple[str, int]](), list[str]()
         self._prog, self._retry, self._retried_stops = (set[tuple[str, int]]() for _ in range(3))
         self._aborts: list[UnsupportedHostedPolicy | asyncio.CancelledError] = []
-        self._active: dict[int, BudgetLedger] = {}
-        self._floor: set[int] = set()
-        self._queued_stream: dict[int, anyio.CancelScope] = {}
+        self._in_flight: int = 0
+        self._floor: set[str] = set()
+        self._queued_stream: dict[str, cap.SlotLease] = {}
         self._workers: anyio.abc.TaskGroup | None = None
 
+    @property
+    def in_flight(self) -> int:
+        """Number of challenge workers currently scheduled or running."""
+        return self._in_flight
+
     def notify(self) -> None:
-        self._signal.notify()
+        self._wake.set()
 
     def promote_to_final(self, ledger: BudgetLedger | None = None) -> None:
         """Switch new worker carving to *ledger* and final priority without draining active workers."""
         if ledger is not None:
             self._parent = ledger
         self._final_mode = True
-        self._signal.notify()
+        self._wake.set()
 
     def stop(self) -> None:
         self._aborted = True
-        self._signal.close()
+        self._wake.set()
 
     def fold_retries(self, attempt_ids: Sequence[str]) -> None:
         if not attempt_ids:
@@ -258,15 +239,7 @@ class StreamingChallengePump:
 
     def _budget_open(self) -> bool:
         ctx = self._ctx
-        return not self._aborted and len(self._active) < ctx.gate.limit(ctx.backend) and self._refusal_code() is None
-
-    def _should_wake(self) -> bool:
-        if self._aborted:
-            return True
-        ready = self._ready_pairs()
-        if ready and self._budget_open():
-            return True
-        return self._final_mode and not self._active and (not ready or self._refusal_code() is not None)
+        return not self._aborted and self._in_flight < ctx.gate.limit(ctx.backend) and self._refusal_code() is None
 
     def _stream_floor_limit(self) -> int:
         ctx = self._ctx
@@ -275,12 +248,12 @@ class StreamingChallengePump:
             limit = min(limit, ctx.gate.limit(self._discovery_backend))
         return min(2, limit // 4)
 
-    def _worker_priority(self, key: int) -> cap.SlotPriority:
+    def _worker_priority(self, attempt_id: str) -> cap.SlotPriority:
         if self._final_mode:
-            self._floor.discard(key)
+            self._floor.discard(attempt_id)
             return cap.SlotPriority.CHALLENGE
-        if key in self._floor or len(self._floor) < self._stream_floor_limit():
-            self._floor.add(key)
+        if attempt_id in self._floor or len(self._floor) < self._stream_floor_limit():
+            self._floor.add(attempt_id)
             return cap.SlotPriority.STREAM_FLOOR
         return cap.SlotPriority.STREAM_CHALLENGE
 
@@ -288,48 +261,40 @@ class StreamingChallengePump:
         if self._final_mode or self._aborted or self._aborts:
             return
         while self._queued_stream and len(self._floor) < self._stream_floor_limit():
-            q_key = next(iter(self._queued_stream))
-            self._queued_stream.pop(q_key).cancel()
-            self._floor.add(q_key)
-
-    async def _enter_cancellable_slot(
-        self, key: int, cm: AbstractAsyncContextManager[None], stack: AsyncExitStack,
-    ) -> bool:
-        with anyio.CancelScope() as scope:
-            self._queued_stream[key] = scope
-            try:
-                await stack.enter_async_context(cm)
-            finally:
-                self._queued_stream.pop(key, None)
-        await anyio.lowlevel.checkpoint_if_cancelled()
-        return not scope.cancelled_caught
+            attempt_id = next(iter(self._queued_stream))
+            lease = self._queued_stream.pop(attempt_id)
+            lease.promote(cap.SlotPriority.STREAM_FLOOR)
+            self._floor.add(attempt_id)
 
     @asynccontextmanager
-    async def _worker_slot(self, key: int) -> AsyncIterator[None]:
-        async with AsyncExitStack() as stack:
-            while True:
-                prio = self._worker_priority(key)
-                cm = self._ctx.gate.priority_slot(self._ctx.backend, priority=prio)
-                if prio != cap.SlotPriority.STREAM_CHALLENGE or not self._stream_floor_limit():
-                    await stack.enter_async_context(cm)
-                    break
-                if await self._enter_cancellable_slot(key, cm, stack):
-                    break
-            yield
+    async def _worker_slot(self, attempt_id: str) -> AsyncIterator[None]:
+        prio = self._worker_priority(attempt_id)
+        lease = self._ctx.gate.slot(self._ctx.backend, priority=prio)
+        if prio == cap.SlotPriority.STREAM_CHALLENGE and self._stream_floor_limit():
+            self._queued_stream[attempt_id] = lease
+        try:
+            async with lease:
+                self._queued_stream.pop(attempt_id, None)
+                try:
+                    yield
+                finally:
+                    self._floor.discard(attempt_id)
+                    self._promote_queued()
+        finally:
+            self._queued_stream.pop(attempt_id, None)
 
     async def _run_worker(self, attempt_id: str, revision: int, worker_budget: BudgetLedger) -> None:
-        key = id(worker_budget)
         spec = DispatchSpec(self._parent, {"finalization_s": FINALIZATION_S}, budget=worker_budget)
         token = self._rev_tokens.setdefault(revision, secrets.token_hex(16))
         try:
             await _run_guarded(
-                lambda: self._dispatch(self._worker_slot(key), attempt_id, spec, token),
+                lambda: self._dispatch(self._worker_slot(attempt_id), attempt_id, spec, token),
                 self._aborts, scope=None if self._workers is None else self._workers.cancel_scope)
         finally:
             self.fold_retries([attempt_id])
-            self._queued_stream.pop(key, None)
-            self._floor.discard(key)
-            self._active.pop(key, None)
+            self._queued_stream.pop(attempt_id, None)
+            self._floor.discard(attempt_id)
+            self._in_flight -= 1
             worker_budget.release()
             if self._aborts:
                 self.stop()
@@ -337,25 +302,25 @@ class StreamingChallengePump:
                     self._workers.cancel_scope.cancel()
             else:
                 self._promote_queued()
-                self._signal.notify()
+                self._wake.set()
 
-    async def _dispatch_ready(self, workers: anyio.abc.TaskGroup) -> None:
+    async def _dispatch_ready(self, workers: anyio.abc.TaskGroup) -> bool:
         ctx = self._ctx
         await ctx.system1.challenge_triage(ctx.review, ctx.diff_by_file, self._parent, ctx.settings)
         if not self._budget_open() or not (ready := self._ready_pairs()):
-            return
+            return False
         has_fast = ctx.has_fast() if callable(ctx.has_fast) else ctx.has_fast
         chunks = chunk_challenge_claims(
             ctx.review, ctx.batches, ctx.system1, has_fast=has_fast, allowed_pairs=ready)
         avail = self._parent.remaining_tool_calls
-        free = max(0, ctx.gate.limit(ctx.backend) - len(self._active))
+        free = max(0, ctx.gate.limit(ctx.backend) - self._in_flight)
         limit = None if self._final_mode else STREAM_CHALLENGE_CALL_CAP
         capped = chunks[:free if avail is None else min(free, avail // self._minimum)]
         if not capped:
-            return
+            return False
         pool = self._parent.carve_pool("committed:challenge", len(capped), minimum=self._minimum, limit=limit)
         if not pool:
-            return
+            return False
         attempt_ids = ctx.review.plan("challenge", claims=capped)
         sent = {pair for chunk in capped for pair in chunk.items()}
         self._prog, self._retried_stops, self._retry, self.attempted = (
@@ -367,13 +332,13 @@ class StreamingChallengePump:
             "shared_calls": avail, "minimum_per_assignment": self._minimum,
         })
         for attempt_id, chunk, worker_budget in zip(attempt_ids, capped, pool, strict=True):
-            key = id(worker_budget)
-            self._active[key] = worker_budget
-            self._worker_priority(key)
+            self._in_flight += 1
+            self._worker_priority(attempt_id)
             workers.start_soon(self._run_worker, attempt_id, next(iter(chunk.values())), worker_budget)
+        return True
 
     def _finish_if_idle(self) -> bool:
-        if not self._final_mode or self._active:
+        if not self._final_mode or self._in_flight:
             return False
         if self._ready_pairs() and (code := self._refusal_code()) is not None:
             stop = self._parent.stop(code)
@@ -381,16 +346,24 @@ class StreamingChallengePump:
             self._ctx.review.host_stop("challenge", stop)
         return True
 
+    async def _step(self, workers: anyio.abc.TaskGroup) -> bool:
+        if self._ready_pairs() and self._budget_open():
+            if await self._dispatch_ready(workers):
+                return False
+            if self._aborted:
+                return True
+        if self._finish_if_idle():
+            return True
+        await self._wake.wait()
+        return False
+
     async def run(self) -> None:
         """Continuously dispatch and drain challenge workers across streaming and final modes."""
         async with anyio.create_task_group() as workers:
             self._workers = workers
-            while await self._signal.wait_unless(self._should_wake):
-                if self._aborted:
-                    break
-                if self._ready_pairs() and self._budget_open():
-                    await self._dispatch_ready(workers)
-                elif self._finish_if_idle():
+            while not self._aborted:
+                self._wake = anyio.Event()
+                if await self._step(workers):
                     break
         self._workers = None
         if self._aborts:
