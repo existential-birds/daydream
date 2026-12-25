@@ -13,7 +13,8 @@ if TYPE_CHECKING:
 # Candidate tails by importer suffix, then by what a specifier names: an extension, "/" for a directory, else "".
 _TS, _TSX = (".ts", ".tsx", ".d.ts", ".js", ".jsx"), (".tsx", ".ts", ".d.ts", ".jsx", ".js")
 _MTS, _CTS = (".mts", ".d.mts", ".mjs"), (".cts", ".d.cts", ".cjs")
-_INDEX = tuple(f"/index{ext}" for ext in (*_TS, ".mjs", ".cjs"))
+_ALL_TS = (*_TS, *_MTS, *_CTS)
+_INDEX = tuple(f"/index{ext}" for ext in _ALL_TS)
 _TS_TAILS: Mapping[str, tuple[str, ...]] = {
     **{ext: (ext,) for ext in (".ts", ".tsx", ".mts", ".cts")},
     ".js": _TS,
@@ -21,7 +22,7 @@ _TS_TAILS: Mapping[str, tuple[str, ...]] = {
     ".mjs": _MTS,
     ".cjs": _CTS,
     "/": _INDEX,
-    "": (*_TS, *_INDEX),
+    "": (*_ALL_TS, *_INDEX),
 }
 CANDIDATE_TAILS: Mapping[str, Mapping[str, tuple[str, ...]]] = {
     ".go": {"": (".go",)},

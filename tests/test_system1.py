@@ -962,14 +962,16 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
               "r.ts": 'import z = require("./req");\n', "esc.ts": 'import "../b";\n',
               "ui/d.tsx": 'import "./kit"\nimport "../m.mjs"\nimport "."\n',
               "ui/kit/index.js": 'import "./leaf.js";\n', "ui/kit/leaf.js": "export const l = 1;\n",
-              "m.mts": 'import "./b.mjs";\n', "m.cts": 'import "./b.cjs";\n', "b.cjs": "module.exports = {};\n",
-              "b.mjs": "export const bm = 1;\n", "ui/index.ts": "export {};\n",
+              "m.mts": 'import "./b.mjs";\n', "m.cts": 'import "./b.cjs";\n',
+              "b.cjs": 'const leaf = require("./ui/kit/leaf.js");\nmodule.exports = leaf;\n',
+              "b.mjs": 'import "./b.cjs";\nexport const bm = 1;\n', "ui/index.ts": "export {};\n",
               "a.rs": "use b::c;\n", "b.rs": "pub fn c() {}\n"}
     _write(tmp_path, bodies)
     edges = {"a.py": {"b.py"}, "pkg/mod.py": {"pkg/util.py", "pkg/sub.py"},
              "a.ts": {"b.ts"}, "ui/kit/c.tsx": {"a.ts", "b.ts", "dyn.ts"}, "r.ts": {"req.ts"},
              "ui/d.tsx": {"ui/kit/index.js", "m.mts", "ui/index.ts"},
              "ui/kit/index.js": {"ui/kit/leaf.js"}, "m.mts": {"b.mjs"}, "m.cts": {"b.cjs"},
+             "b.mjs": {"b.cjs"}, "b.cjs": {"ui/kit/leaf.js"},
              "a.go": {"b.go"}, "a.rs": {"b.rs"}}
     unparsed = {"notes.txt"}
     assert build_import_graph_with_status(list(bodies), tmp_path) == (
@@ -985,8 +987,9 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
         assert direct_import_paths_for_source("ui/c.tsx", source) == [f"a{tail}" for tail in tails], named
     assert direct_import_paths_for_source("a.mts", b'import "./b.mjs"\n') == ["b.mts", "b.d.mts", "b.mjs"]
     assert direct_import_paths_for_source("a.js", b'import "./b.js"\n') == [f"b{tail}" for tail in ts]
-    index = [f"/index{ext}" for ext in (*ts, ".mjs", ".cjs")]
-    assert direct_import_paths_for_source("c.ts", b'import "./d"\n') == [f"d{tail}" for tail in (*ts, *index)]
+    all_ts = (*ts, *mts, *cts)
+    index = [f"/index{ext}" for ext in all_ts]
+    assert direct_import_paths_for_source("c.ts", b'import "./d"\n') == [f"d{tail}" for tail in (*all_ts, *index)]
     for directory, stem in (("..", "ui"), ("../..", ""), ("./", "ui/kit"), ("../../..", None)):
         expected = [] if stem is None else [f"{stem}{tail}".lstrip("/") for tail in index]
         assert direct_import_paths_for_source("ui/kit/c.ts", f'import "{directory}"\n'.encode()) == expected, directory
