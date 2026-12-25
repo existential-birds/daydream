@@ -351,7 +351,11 @@ def writable_copy(source: Path, destination: Path, *, include_untracked: bool) -
         paths = user.ls_files() + (user.untracked() if include_untracked else [])
         if user.is_unborn_head():
             destination.mkdir(parents=True)
-            copy.run("init", "--quiet", f"--initial-branch={user.symbolic_head(strict=True)}", check="init failed")
+            fmt = user.read("rev-parse", "--show-object-format", check="cannot determine object format")
+            copy.run(
+                "init", "--quiet", "--template=", f"--object-format={fmt}",
+                f"--initial-branch={user.symbolic_head(strict=True)}", check="init failed",
+            )
         else:
             paths += _clone_commit(user, copy)
         if copy.read("config", "--get-all", "remote.origin.url") or (destination / ".git/objects/info/alternates"
