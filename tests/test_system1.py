@@ -38,7 +38,9 @@ from daydream.repository_paths import path_is_hard_denied
 from daydream.review_admission import Attempt
 from daydream.run_spec import FrozenAuthorDescription, ModelChoice, ModelPolicy, ReviewOptions, RunSpec
 from daydream.tree_sitter_index import (
+    LANGUAGE_BY_SUFFIX,
     build_import_graph_with_status,
+    call_sites,
     direct_import_paths_for_source,
     file_index,
     index_for_path,
@@ -908,7 +910,67 @@ async def test_challenge_triage_rules_clustering_and_grouping(tmp_path: Path) ->
         True, False, True, False)
 
 
+def _assert_modern_syntax_parsing() -> None:
+    ts_src = b"const q = sql<{ id: string }> /* c */ `select 1`;\nconst m = await import('./dep.js');\n"
+    for lang in ("typescript", "tsx"):
+        ts_idx = file_index(lang, ts_src)
+        assert ts_idx is not None
+        assert ts_idx.has_error is False
+        assert any(site.symbol == "sql" for site in call_sites(ts_idx.tree.root_node))
+    for valid_grouped in (
+        b"const q = (a?.b).tag<{ id: string }>`select 1`;\n",
+        b"const q = (a?.b as T).tag<{ id: string }>`select 1`;\n",
+        b"const q = (a?.b satisfies T).tag<{ id: string }>`select 1`;\n",
+        b"const q = (<T>a?.b).tag<{ id: string }>`select 1`;\n",
+    ):
+        grouped_idx = file_index("typescript", valid_grouped)
+        assert grouped_idx is not None
+        assert grouped_idx.has_error is False
+    js_invalid = b"const q = sql<{ id: string; name: string }>`select 1`;\n"
+    js_idx = file_index("javascript", js_invalid)
+    assert js_idx is not None
+    assert js_idx.has_error is True
+    assert LANGUAGE_BY_SUFFIX[".jsx"] == "jsx"
+    jsx_ok = file_index("jsx", b"export const App = () => <div/>;\n")
+    jsx_bad = file_index("jsx", js_invalid)
+    assert jsx_ok is not None
+    assert jsx_ok.has_error is False
+    assert jsx_bad is not None
+    assert jsx_bad.has_error is True
+    assert direct_import_paths_for_source("q.js", js_invalid) is None
+    assert direct_import_paths_for_source("q.ts", ts_src) == ["dep.ts", "dep.tsx", "dep.d.ts", "dep.js", "dep.jsx"]
+    empty_py = file_index("python", b"")
+    assert empty_py is not None
+    assert empty_py.has_error is False
+    py_src = b"import dep\nclass X[T = int]:\n    pass\n"
+    py_idx = file_index("python", py_src)
+    assert py_idx is not None
+    assert py_idx.has_error is False
+    assert direct_import_paths_for_source("x.py", py_src) == ["dep.py", "dep/__init__.py"]
+    assert direct_import_paths_for_source("pkg/mod.py", b"from . import *\nfrom pkg import *\n") == [
+        "pkg/__init__.py", "pkg.py"]
+    for bad_ts in (
+        b"const q = sql<{ id: string }>`select ${`;\n",
+        b"const q = sql<{ id: string }>`select 1`; const y = (\n",
+        b"const q = sql<{ id: string }>`select 1`; const z = foo(;\n",
+        b"const q = sql<{ id: }>`select 1`;\n",
+        b"const q = obj?.tag<{ id: string }>`select 1`;\n",
+        b"const q = a?.b.tag<{ id: string }>`select 1`;\n",
+        b"const q = a?.b!.tag<{ id: string }>`select 1`;\n",
+    ):
+        bad_idx = file_index("typescript", bad_ts)
+        assert bad_idx is not None
+        assert bad_idx.has_error is True
+        assert direct_import_paths_for_source("bad.ts", bad_ts) is None
+    bad_py = b"class X[T = ]:\n    pass\n"
+    bad_py_idx = file_index("python", bad_py)
+    assert bad_py_idx is not None
+    assert bad_py_idx.has_error is True
+    assert direct_import_paths_for_source("bad.py", bad_py) is None
+
+
 def _assert_import_resolution_edge_cases(tmp_path: Path) -> None:
+    _assert_modern_syntax_parsing()
     assert direct_import_paths_for_source("pkg/sub/m.py", b"from ..util import h\nfrom ....b import x\n") == [
         "pkg/util.py", "pkg/util/__init__.py", "pkg/util/h.py", "pkg/util/h/__init__.py"]
     assert direct_import_paths_for_source("pkg/m.py", b"from . import x\nimport os.path as p\n") == [

@@ -7,9 +7,10 @@ an unknown name invalidates the whole query. JS uses the TS grammar and JSX uses
 
 from __future__ import annotations
 
+import ast
 import importlib
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cache, cached_property, lru_cache
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, NamedTuple
@@ -55,6 +56,7 @@ _TYPESCRIPT = LanguageSpec(
         "(variable_declarator name: (identifier) value: [(arrow_function) (function_expression)]) @def"
     ),
 )
+_TSX = replace(_TYPESCRIPT, grammar=_grammar("tree_sitter_typescript", "language_tsx"))
 LANGUAGE_SPECS: Mapping[str, LanguageSpec] = {
     "python": LanguageSpec(
         grammar=_grammar("tree_sitter_python", "language"),
@@ -67,8 +69,9 @@ LANGUAGE_SPECS: Mapping[str, LanguageSpec] = {
         definition_query="(function_definition) @def (class_definition) @def",
     ),
     "typescript": _TYPESCRIPT,
-    "tsx": replace(_TYPESCRIPT, grammar=_grammar("tree_sitter_typescript", "language_tsx")),
+    "tsx": _TSX,
     "javascript": _TYPESCRIPT,
+    "jsx": _TSX,
     "go": LanguageSpec(
         grammar=_grammar("tree_sitter_go", "language"),
         import_query="(import_spec path: (interpreted_string_literal) @import)",
@@ -95,7 +98,7 @@ _IMPORT_SCOPE_BARRIERS = frozenset({"arrow_function", "function_expression", "fu
 # Exact, case-sensitive file suffix -> language id.
 LANGUAGE_BY_SUFFIX: Mapping[str, str] = {
     ".py": "python", ".ts": "typescript", ".tsx": "tsx", ".mts": "typescript", ".cts": "typescript",
-    ".js": "javascript", ".jsx": "tsx", ".mjs": "javascript", ".cjs": "javascript",
+    ".js": "javascript", ".jsx": "jsx", ".mjs": "javascript", ".cjs": "javascript",
     ".go": "go", ".rs": "rust",
 }
 IMPORT_PARSE_WALL_BUDGET_S = 5.0
@@ -130,9 +133,66 @@ class CallSite(NamedTuple):
     symbol: str
 
 
+def _in_optional_chain(node: Node) -> bool:
+    cur: Node | None = node
+    while cur is not None:
+        if any(child.type == "optional_chain" for child in cur.children):
+            return True
+        if cur.type in {"non_null_expression", "instantiation_expression"}:
+            non_comment = [child for child in cur.named_children if child.type != "comment"]
+            cur = non_comment[0] if non_comment else None
+        else:
+            cur = cur.child_by_field_name("object") or cur.child_by_field_name("function")
+    return False
+
+
+def _is_ts_generic_tagged_template_missing_bang(node: Node) -> bool:
+    if not (node.is_missing and node.type == "!"):
+        return False
+    parent = node.parent
+    if parent is None or parent.type != "non_null_expression":
+        return False
+    grandparent = parent.parent
+    if grandparent is None or grandparent.type != "call_expression":
+        return False
+    fn = grandparent.child_by_field_name("function")
+    args = grandparent.child_by_field_name("arguments")
+    non_comment = [child for child in parent.named_children if child.type != "comment"]
+    if (fn != parent or args is None or args.type != "template_string"
+            or len(non_comment) != 1 or non_comment[0].type != "instantiation_expression"):
+        return False
+    target = non_comment[0].named_children[0] if non_comment[0].named_children else None
+    return target is not None and not _in_optional_chain(target)
+
+
+def _has_real_python_error(source: bytes | None) -> bool:
+    if source is None:
+        return True
+    try:
+        ast.parse(source)
+    except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError):
+        return True
+    return False
+
+
+def _has_real_ts_error(root: Node) -> bool:
+    if not root.has_error:
+        return False
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.is_error or (node.is_missing and not _is_ts_generic_tagged_template_missing_bang(node)):
+            return True
+        if node.has_error:
+            stack.extend(node.children)
+    return False
+
+
 def _unwrap_callee(target: Node) -> Node | None:
-    while target.type == "generic_function":
-        if (nxt := target.child_by_field_name("function")) is None:
+    while target.type in {"generic_function", "non_null_expression", "instantiation_expression"}:
+        nxt = (target.child_by_field_name("function") if target.type == "generic_function"
+               else (target.named_children[0] if target.named_children else None))
+        if nxt is None:
             return None
         target = nxt
     if target.type in _MEMBER_FIELDS:
@@ -297,6 +357,17 @@ class FileAstIndex:
     language: Language
     spec: LanguageSpec
     tree: Tree
+    source: bytes | None = field(default=None, repr=False)
+    language_id: str = ""
+
+    @cached_property
+    def has_error(self) -> bool:
+        """Whether tree-sitter reported a syntax error that is not a known grammar gap."""
+        if not self.tree.root_node.has_error:
+            return False
+        if self.language_id == "python" or (not self.language_id and self.spec is LANGUAGE_SPECS["python"]):
+            return _has_real_python_error(self.source)
+        return _has_real_ts_error(self.tree.root_node) if self.language_id in {"typescript", "tsx"} else True
 
     def _captures(self, query: str, name: str) -> list[Node]:
         try:
@@ -383,7 +454,8 @@ def file_index(language_id: str | None, source: bytes) -> FileAstIndex | None:
     if parser is None or parser.language is None:
         return None
     try:
-        return FileAstIndex(parser.language, LANGUAGE_SPECS[str(language_id)], parser.parse(source))
+        return FileAstIndex(parser.language, LANGUAGE_SPECS[str(language_id)], parser.parse(source), source,
+                            str(language_id))
     except Exception:  # noqa: BLE001 - a failed parse means "no index"
         return None
 
@@ -400,7 +472,7 @@ def _source_import_groups(file: str, source: bytes) -> list[list[str]] | None:
     if suffix not in CANDIDATE_TAILS:
         return None
     index = file_index(LANGUAGE_BY_SUFFIX[suffix], source)
-    if index is None or index.tree.root_node.has_error:
+    if index is None or index.has_error:
         return None
     return [resolve_import(imp, file) for imp in index.imports]
 

@@ -171,6 +171,28 @@ def test_unavailable_package_evidence_cannot_borrow_a_valid_siblings_framework(
     }
     assert tmp_path / "unreadable/package.json" in opened
     assert not {escaped, metadata_link, outside_source, outside_metadata}.intersection(opened)
+    _assert_ts_module_suffix_detection(tmp_path)
+
+
+def _assert_ts_module_suffix_detection(tmp_path: Path) -> None:
+    ts_body = (
+        'import React from "react";\nexport const s = <string>x;\n'
+        'export const q = sql<{ id: string }>`select 1`;\n'
+    )
+    js_body = 'import React from "react";\nexport const q = sql<{ id: string; name: string }>`select 1`;\n'
+    jsx_body = 'import React from "react";\nexport const App = () => <div/>;\n'
+    for name, body in (
+        ("react_tpl.mts", ts_body), ("react_tpl.cts", ts_body),
+        ("react_jsx.js", jsx_body), ("bad_ts_in_js.js", js_body), ("bad_ts_in_jsx.jsx", js_body),
+    ):
+        (tmp_path / name).write_text(body)
+    # Check each suffix independently so ambiguous-file fallback cannot inherit "react" from another file.
+    for filename, expected_stack in (
+        ("react_tpl.mts", "react"), ("react_tpl.cts", "react"), ("react_jsx.js", "react"),
+        ("bad_ts_in_js.js", "generic"), ("bad_ts_in_jsx.jsx", "generic"),
+    ):
+        result = detect_stacks([filename], target_dir=tmp_path)
+        assert {stack.stack_name: stack.files for stack in result} == {expected_stack: [filename]}
 
 
 def test_workspace_inventory_keeps_each_unowned_child_generic(tmp_path: Path) -> None:
