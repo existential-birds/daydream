@@ -79,13 +79,15 @@ def _env_float(environment: Mapping[str, str], name: str, default: float) -> flo
     return value
 
 
-def _fanout(environment: Mapping[str, str], default: int) -> int:
-    """The positive endpoint concurrency hint; a malformed value warns and uses *default*."""
+def fanout_concurrency_override(environment: Mapping[str, str]) -> int | None:
+    """Parse an explicit positive ``DAYDREAM_FANOUT_CONCURRENCY`` override, or None when unset/invalid."""
     raw = environment.get("DAYDREAM_FANOUT_CONCURRENCY", "").strip()
-    if raw and (not raw.isdigit() or int(raw) == 0):
-        _logger.warning("DAYDREAM_FANOUT_CONCURRENCY must be positive; using default %d", default)
-        return default
-    return int(raw) if raw else default
+    if not raw:
+        return None
+    if not raw.isdigit() or int(raw) == 0:
+        _logger.warning("DAYDREAM_FANOUT_CONCURRENCY must be positive; ignoring %r", raw)
+        return None
+    return int(raw)
 
 
 @dataclass(frozen=True)
@@ -140,6 +142,7 @@ class BackendExecutionInput:
     fanout_concurrency: int
     stream_idle_timeout_s: float | None
     settings: BackendSettings = CommonSettings()
+    fanout_override: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_environment", MappingProxyType(dict(self._environment)))
@@ -153,8 +156,11 @@ class BackendExecutionInput:
         settings: BackendSettings = (CodexSettings() if backend == "codex" else _pi_settings(copied)
                                      if backend == "pi" else CommonSettings())
         # Subscription-quota adapters register their own lower hint through the same variable.
-        fanout = _fanout(copied, {"pi": 10, "antigravity": 2}.get(backend, 8))
-        return cls(copied, retry_policy_from_environment(copied, backend=backend), fanout, idle or None, settings)
+        override = fanout_concurrency_override(copied)
+        default_fanout = {"pi": 10, "antigravity": 2}.get(backend, 8)
+        fanout = default_fanout if override is None else override
+        return cls(copied, retry_policy_from_environment(copied, backend=backend), fanout, idle or None, settings,
+                   override)
 
     def child_environment(self) -> dict[str, str]:
         return dict(self._environment)

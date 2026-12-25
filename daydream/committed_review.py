@@ -334,7 +334,8 @@ class _Run:
                     run_id=run_id, subject=self._subject(original, captured), change=change, started=self.started,
                     historical_context=historical, immutable_input=imm, requested=request.requested(),
                     allowed_tools=None if hosted is None else HOSTED_PI_TOOLS, guidance=self.guidance,
-                    system1_env=None if hosted is None else hosted.environment, acceleration=self.acceleration))
+                    system1_env=None if hosted is None else hosted.environment, acceleration=self.acceleration,
+                    fanout_ceiling=self.inputs["discovery"].fanout_override))
                 staged = _Staged(program, session, _Outputs.register(session, hosted, immutable=imm is not None),
                                  capture, run_session, recorder, captured)
                 await review_planning.execute_committed_review(program, recorder)
