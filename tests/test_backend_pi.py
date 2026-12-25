@@ -548,6 +548,7 @@ async def _assert_late_spawn_reaped(monkeypatch: pytest.MonkeyPatch) -> None:
         assert await wrapper.close(2.0) is False
         snap = lifecycle.finalize()
         assert snap is not None
+        assert snap.process_started_s is not None
         assert (late_proc.terminate_calls, late_proc.reaped) == (1, True)
     await _assert_codex_and_unbound_launch_stage(monkeypatch, raised.value)
 

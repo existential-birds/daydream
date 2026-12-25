@@ -358,6 +358,7 @@ class CliProcess:
             return
         try:
             self.proc = await asyncio.shield(self._spawn)
+            self.lifecycle.process_started()
         except asyncio.CancelledError:
             if not self._spawn.cancelled():
                 raise

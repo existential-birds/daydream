@@ -11,6 +11,7 @@ import httpx2
 import pytest
 from agy_replay import AgyReplay, fixture_lines, install_agy, stall_when_blocked
 from daydream_backend_antigravity import AntigravityBackend, AntigravityError
+from daydream_backend_antigravity.codec import AgyCodec
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
@@ -32,7 +33,7 @@ from daydream.backends import (
     UsageEvent,
     create_backend,
 )
-from daydream.backends.driver import LifecycleCollector
+from daydream.backends.driver import ExitStatus, LifecycleCollector, SpawnSpec, StreamStalledError
 from daydream.host_tools import HostToolBinding, HostToolFatal, UnsubmittedTurn
 
 if TYPE_CHECKING:
@@ -291,6 +292,19 @@ async def test_a_result_without_stream_close_is_not_retried(monkeypatch: pytest.
     assert (raised.value.category, raised.value.retryable) == ("TIMEOUT", False)
     assert replay.spawner.procs[1].reaped
     assert not replay.run_dirs[0].exists()
+    lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+    lifecycle.activate("antigravity")
+    token = lifecycle.bind()
+    try:
+        codec = AgyCodec(SpawnSpec(["agy"], {}), "daydream-edit", None, None,
+                         native_schema=False, persist_session=False, idle_timeout_s=60.0)
+        list(codec.failed(StreamStalledError("agy", 60.0, stage="launch_process_start", pre_call=True),
+                          ExitStatus(-15, cleanup_expired=False)))
+    finally:
+        LifecycleCollector.reset(token)
+    snap = lifecycle.finalize()
+    assert snap is not None
+    assert snap.expired == "launch_process_start"
 
 
 async def test_shapes_outside_the_recorded_contract_are_reported_not_interpreted(
