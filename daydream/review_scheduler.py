@@ -49,7 +49,9 @@ class Schedule(AttemptDispatch):
         settings["assignment_policy"] = {
             "name": "broad", "decomposed": self._budgets.decompose, "planned_assignments": self.planned_assignments,
             "cross_assignment": "required" if self._budgets.decompose else "not_applicable"}
-        self._gate, self._discovery_entered = cap.CapacityGate(FANOUT_CEILING), anyio.Event()
+        ceiling = min(FANOUT_CEILING, max((b.capabilities.fanout_concurrency for b in backends.values()),
+                                          default=FANOUT_CEILING))
+        self._gate, self._discovery_entered = cap.PriorityLimiter(max(1, ceiling)), anyio.Event()
         self._followed, self._unsupplied = set[str](), set[str]()
         self._queued, self._round_tokens, self._escalated_to = dict[str, int](), dict[str, str](), dict[str, str]()
         self._cached_blocks: dict[
@@ -75,10 +77,9 @@ class Schedule(AttemptDispatch):
         return by_file
 
     async def _slot_dispatch(self, slot: AbstractAsyncContextManager[None], attempt_id: str, dispatch: DispatchSpec, *,
-        recorder: EvidenceRecorder | None = None, on_enter: Callable[[], None] | None = None,
-        on_skip: Callable[[], None] | None = None) -> bool:
+        recorder: EvidenceRecorder | None = None, on_enter: Callable[[], None] | None = None) -> bool:
         try:
-            if self._refuse_if_expired(attempt_id, dispatch, on_skip=on_skip):
+            if self._refuse_if_expired(attempt_id, dispatch):
                 return False
             async with slot:
                 if on_enter is not None:
@@ -174,11 +175,11 @@ class Schedule(AttemptDispatch):
         b, discovery = self._budgets, self.backends["discovery"]
         ordered = self.system1.order([t for batch in self.batches for t in batch], self.review)
         (aid,) = self.review.plan("discovery", [ordered])
-        await self._slot_dispatch(self._gate.priority_slot(discovery, priority=cap.SlotPriority.DISCOVERY),
+        await self._slot_dispatch(self._gate.slot(discovery, priority=cap.SlotPriority.DISCOVERY),
                                   aid, DispatchSpec(b.local, b.local_reserves), on_enter=self._discovery_entered.set)
         if (cap.capacity_stopped(self.review, self._resolved(aid))
                 and (left := [t for t in ordered if t not in self.review.decisions])):
-            await self._slot_dispatch(self._gate.priority_slot(discovery, priority=cap.SlotPriority.DISCOVERY),
+            await self._slot_dispatch(self._gate.slot(discovery, priority=cap.SlotPriority.DISCOVERY),
                 self.review.plan("discovery", [left])[0], DispatchSpec(b.local, b.local_reserves, supply=False))
 
     def _new_challenge_pool(
@@ -224,7 +225,7 @@ class Schedule(AttemptDispatch):
             await self.system1.prefetch(self.review, self.batches, decompose=b.decompose, ledger=b.local)
             enrichments = Enrichments(self.review, self.backends, self.settings, b.ledger, self.plan.system1_env,
                                       self.plan.requested, self.diff_by_file, self.system1.import_graph,
-                                      slot=self._gate.priority_slot, one_shot_backend=self._one_shot.get())
+                                      slot=self._gate.slot, one_shot_backend=self._one_shot.get())
             concurrent = ("change_summary" in self.plan.requested and bool(self.batches)
                           and self._gate.can_share(discovery, enrichments.summary_backend))
             async with cap.concurrent_summary(self._gate, enrichments.summary_backend, self._discovery_entered,
@@ -270,21 +271,22 @@ class Schedule(AttemptDispatch):
     async def _run_batch(self, attempt_ids: list[str], dispatches: list[DispatchSpec], kind: str, backend: Backend,
                          recorder: EvidenceRecorder | None) -> None:
         unsupported: list[UnsupportedHostedPolicy] = []
-        async def slot(batch: cap.PriorityBatch, attempt_id: str, dispatch: DispatchSpec) -> None:
+        async def slot(lease: cap.SlotLease, attempt_id: str, dispatch: DispatchSpec) -> None:
             queued = time.monotonic_ns()
             try:
-                await self._slot_dispatch(batch.slot(), attempt_id, dispatch, recorder=recorder, on_enter=lambda:
-                    self._queued.__setitem__(attempt_id, time.monotonic_ns() - queued), on_skip=batch.skip)
+                if not await self._slot_dispatch(lease, attempt_id, dispatch, recorder=recorder, on_enter=lambda:
+                        self._queued.__setitem__(attempt_id, time.monotonic_ns() - queued)):
+                    lease.cancel()
             except UnsupportedHostedPolicy as exc:
                 unsupported.append(exc)
-        with (self._gate.priority_batch(backend, len(attempt_ids),
-                                         priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY)) as batch,
+        with (self._gate.reserve(backend, len(attempt_ids),
+                                 priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY)) as leases,
               cap.shared_round_tokens(self._round_tokens, kind, attempt_ids)):
             if kind == "discovery":
                 self._discovery_entered.set()
             async with anyio.create_task_group() as group:
-                for attempt_id, dispatch in zip(attempt_ids, dispatches, strict=True):
-                    group.start_soon(slot, batch, attempt_id, dispatch)
+                for lease, attempt_id, dispatch in zip(leases, attempt_ids, dispatches, strict=True):
+                    group.start_soon(slot, lease, attempt_id, dispatch)
         if unsupported:
             raise unsupported[0]
 
@@ -295,7 +297,7 @@ class Schedule(AttemptDispatch):
                    if kind == "cross_assignment" else self.backends["discovery"])
         flags = list(supplies) if supplies is not None else [True] * len(attempt_ids)
         if len(attempt_ids) == 1 and ready is None:  # alone, it needs no evidence fork or carved share
-            slot = self._gate.priority_slot(backend, priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY))
+            slot = self._gate.slot(backend, priority=_LANES.get(kind, cap.SlotPriority.DISCOVERY))
             await self._slot_dispatch(slot, attempt_ids[0], DispatchSpec(parent, reserves, supply=flags[0]))
             return
         dispatches = [replace(spec, supply=flag, ready=ready) for spec, flag in zip(cap.plan_round(

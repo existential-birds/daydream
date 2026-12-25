@@ -23,7 +23,7 @@ from daydream.review_dispatch_prompt import VIRTUAL_WORKSPACE_ROOT, compose_firs
 from daydream.review_system1_hooks import FAST_MISSING_OUTPUT_THRESHOLD
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
 
     from daydream.backends import Backend
     from daydream.committed_review_model import Settings
@@ -100,13 +100,10 @@ class AttemptDispatch:
         if dispatch.budget is None:
             owned.release()
 
-    def _refuse_if_expired(self, attempt_id: str, dispatch: DispatchSpec,
-                           on_skip: Callable[[], None] | None = None) -> bool:
+    def _refuse_if_expired(self, attempt_id: str, dispatch: DispatchSpec) -> bool:
         if (code := (dispatch.budget or dispatch.parent).refusal_code()) is None:
             return False
         self._abort_attempt(attempt_id, dispatch, code)
-        if on_skip is not None:
-            on_skip()
         return True
 
     async def _try_one_shot(self, attempt: Attempt, dispatch: DispatchSpec) -> bool:

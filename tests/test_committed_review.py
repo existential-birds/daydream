@@ -657,7 +657,7 @@ async def test_a_failed_diagram_never_changes_the_review(
         True, ["discovery", "challenge", "confidence"], {"risk", "diagram"}, 1, "rated",
         {"kind": "unavailable", "reason": "generation_failed"})
     if failure == "unanswered":
-        # DAYDREAM_FANOUT_CONCURRENCY=1 serializes concurrent post-confidence enrichments through CapacityGate.
+        # DAYDREAM_FANOUT_CONCURRENCY=1 serializes concurrent post-confidence enrichments through PriorityLimiter.
         monkeypatch.setenv("DAYDREAM_FANOUT_CONCURRENCY", "1")
         active = peak = 0
 
