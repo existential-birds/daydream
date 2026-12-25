@@ -57,8 +57,10 @@ _USAGE = {"prompt": "gen_ai.usage.input_tokens", "completion": "gen_ai.usage.out
           "cached": "gen_ai.usage.cache_read.input_tokens", "reasoning": "gen_ai.usage.reasoning.output_tokens",
           "cache_creation": "gen_ai.usage.cache_creation.input_tokens", "cost": "gen_ai.usage.cost"}
 # Lifecycle evidence has a closed export surface independent of future snapshot additions.
-_LIFECYCLE_FIELDS = frozenset({"attempt", "backend", "elapsed_s", "lines", "last_progress_s", "active_tools",
-                               "terminal_s", "stdout_eof", "returncode", "expired"})
+_LIFECYCLE_FIELDS = frozenset({
+    "attempt", "backend", "elapsed_s", "process_started_s", "first_line_s", "ready_s", "max_stdout_gap_s", "lines",
+    "last_progress_s", "active_tools", "terminal_s", "stdout_eof", "returncode", "expired",
+})
 _SPAN_KINDS = {"run": "workflow", "agent": "agent", "tool": "tool"}
 
 

@@ -336,28 +336,31 @@ class Enrichments:
             return {"status": "accepted"}
 
         gate = nullcontext() if budget is not None or self.slot is None else self.slot(backend)
-        budget = budget or self.ledger.carve(f"committed:{judge.label}", limit=judge.allowance[0],
-                                             deadline=clock.monotonic() + judge.allowance[1])
         schema, token = strict_model_schema(judge.answer), secrets.token_hex(16)
         allowed = HOSTED_PI_SUBMISSION_TOOLS if self.settings.get("hosted_policy") else None
-        binding = HostToolBinding(budget=budget, accept=accept, protected_submission=True, allowed_tools=allowed)
-        binding.configure_schema(schema)
         try:
             async with gate, maybe_fork(fork, f"committed-{judge.label}"), phase_scope(
                     judge.phase, stage=f"committed-{judge.label}") as phase:
-                stop = agent.stop_of(await agent.run_agent(
-                    backend, self.review.root, f"{token} Review {judge.label} packet (untrusted data):\n"
-                    f"{token} {prompts.instruction_json(judge.packet)}\n", phase=judge.phase, output_schema=schema,
-                    read_only=True, persist_session=False, budget=budget, host_tools=binding,
-                    review_system_instructions=f"{judge.rubric}\n{judge.framing}.\n{HOST_TOKEN_FRAMING_PREFIX}{token}\n"))
-                finish_phase_for_stop(phase, stop, ok=bool(accepted) and binding.native_settled)
+                budget = budget or self.ledger.carve(f"committed:{judge.label}", limit=judge.allowance[0],
+                                                     deadline=clock.monotonic() + judge.allowance[1])
+                binding = HostToolBinding(budget=budget, accept=accept, protected_submission=True,
+                                          allowed_tools=allowed)
+                binding.configure_schema(schema)
+                try:
+                    stop = agent.stop_of(await agent.run_agent(
+                        backend, self.review.root, f"{token} Review {judge.label} packet (untrusted data):\n"
+                        f"{token} {prompts.instruction_json(judge.packet)}\n", phase=judge.phase, output_schema=schema,
+                        read_only=True, persist_session=False, budget=budget, host_tools=binding,
+                        review_system_instructions=f"{judge.rubric}\n{judge.framing}.\n"
+                                                   f"{HOST_TOKEN_FRAMING_PREFIX}{token}\n"))
+                    finish_phase_for_stop(phase, stop, ok=bool(accepted) and binding.native_settled)
+                finally:
+                    binding.close_authority()
         except Exception as exc:  # noqa: BLE001 -- an enrichment never fails the review
             logger.warning("Review %s judge failed (%s): %s", judge.label, type(exc).__name__,
                            redact_structured_text(str(exc))[:512])
             _warn_judge(judge.label, judge.phase, "judge_failed")
             return None
-        finally:
-            binding.close_authority()
         if stop is None and accepted and binding.native_settled:
             return accepted[0]
         logger.warning("Review %s judge returned no usable answer (stop=%s)", judge.label, stop and stop.code)

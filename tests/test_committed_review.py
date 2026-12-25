@@ -29,6 +29,7 @@ from daydream import (
     host_tools,
     review_diagram,
     review_enrichments,
+    review_planning,
 )
 from daydream.backends import Backend, BackendCapabilities, BackendExecutionInput, PiSettings
 from daydream.backends.pi import PiBackend
@@ -292,7 +293,7 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     _assert_canonical_captured_root(reviewer.calls, discovery["cwd"])
     # The challenge sees only the claim it judges, in its own dispatch, pooled on the remaining review ledger.
     challenge = next(call for call in reviewer.calls if call["kind"] == "challenge")
-    assert (challenge["budget"].limit, challenge["budget"].reserve.minimum,
+    assert (challenge["budget"].limit, challenge["budget"].minimum,
             [c["uid"] for c in challenge["work"]["claims"]], challenge["prompt"].count(SUPPLIED)) == (
         None, 1, [finding["uid"]], 0)
 
@@ -657,7 +658,7 @@ async def test_a_failed_diagram_never_changes_the_review(
         True, ["discovery", "challenge", "confidence"], {"risk", "diagram"}, 1, "rated",
         {"kind": "unavailable", "reason": "generation_failed"})
     if failure == "unanswered":
-        # DAYDREAM_FANOUT_CONCURRENCY=1 serializes concurrent post-confidence enrichments through CapacityGate.
+        # DAYDREAM_FANOUT_CONCURRENCY=1 serializes concurrent post-confidence enrichments through PriorityLimiter.
         monkeypatch.setenv("DAYDREAM_FANOUT_CONCURRENCY", "1")
         active = peak = 0
 
@@ -694,7 +695,7 @@ async def test_requests_without_review_authority_are_refused_before_source_prepa
             await run_committed_review(CommittedReviewRequest(repo, base, **fields))
     with pytest.raises(ValueError, match="exceeds its encoded UTF-8 bound"):
         await run_committed_review(request_for(repo, author="é" * HISTORICAL_CONTEXT_MAX_BYTES))
-    monkeypatch.setattr(committed_review, "resolve_backend",
+    monkeypatch.setattr(review_planning, "resolve_backend",
                         lambda *_a, **_k: SimpleNamespace(capabilities=BackendCapabilities()))
     with pytest.raises(ValueError, match=r"requires a backend with native host tools .* 'custom' does not serve"):
         await run_committed_review(CommittedReviewRequest(repo, base, spec=RunSpec(models=ModelChoice(
@@ -1570,9 +1571,17 @@ async def test_hosted_phase_overrides_dispatch_and_summarize_each_stage(
 
     monkeypatch.setattr(PiBackend, "validate_hosted_policy", record_ready)
     monkeypatch.setattr(committed_review, "create_backend", record_create)
+    seen_ceilings, real_plan = list[int | None](), review_planning.plan_review
+
+    async def record_plan(*args: object) -> object:
+        seen_ceilings.append(cast("SimpleNamespace", args[4]).fanout_ceiling)
+        return await real_plan(*cast("tuple[Any, Any, Any, Any, Any]", args))
+
+    monkeypatch.setattr(review_planning, "plan_review", record_plan)
     result = await run_committed_review(CommittedReviewRequest(
         source, git(source, "rev-parse", "main"), hosted_policy=policy, change_summary=True, diagram=True))
     value = sealed_of(result)
+    assert seen_ceilings == [2]
     dispatched = {(call["kind"], providers[call["backend"]], call["backend"].model, call["backend"].reasoning_effort)
                   for call in reviewer.calls}
     assert dispatched == {
@@ -1597,6 +1606,45 @@ async def test_hosted_phase_overrides_dispatch_and_summarize_each_stage(
             summary["phases"]["review"]["reasoning_effort"], summary["phases"]["arbiter"]["provider"],
             summary["phases"]["arbiter"]["model"], summary["phases"]["arbiter"]["reasoning_effort"]) == (
         expected_phases, "nous", "disc-m", "high", "openrouter", "chal-m", "medium")
+    await _assert_deep_fanout_ceiling_propagation(tmp_path, monkeypatch)
+
+
+async def _assert_deep_fanout_ceiling_propagation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from daydream.deep import review_terminal  # noqa: PLC0415
+    from daydream.run_session import BackendInputs  # noqa: PLC0415
+
+    seen, bound_fast = list[int | None](), [False]
+    monkeypatch.setattr(review_terminal, "_author_description", lambda _ctx: None)
+    monkeypatch.setattr(review_planning, "review_settings", lambda _p: {})
+
+    async def fake_bind(*_a: object, **_kw: object) -> tuple[dict[str, object], dict[str, object]]:
+        return ({"discovery": object(), "discovery_fast": object()} if bound_fast[0] else {"discovery": object()}), {}
+
+    async def fake_plan(_p: object, _w: object, _b: object, _s: object, plan: object) -> object:
+        seen.append(cast("SimpleNamespace", plan).fanout_ceiling)
+        return object()
+
+    monkeypatch.setattr(review_planning, "bind_standard_backends", fake_bind)
+    monkeypatch.setattr(review_planning, "plan_review", fake_plan)
+    monkeypatch.setenv("DAYDREAM_FANOUT_CONCURRENCY", "2")
+    for inputs, fast in (
+        (None, False),
+        (BackendInputs(BackendExecutionInput.from_environment(
+            {"DAYDREAM_FANOUT_CONCURRENCY": "3"}, backend="pi")), False),
+        (BackendInputs(BackendExecutionInput.from_environment({}, backend="pi")), True),
+    ):
+        bound_fast[0] = fast
+        session = SimpleNamespace(
+            profile=object(), models=SimpleNamespace(backend=lambda _phase: "pi"),
+            work=SimpleNamespace(source=tmp_path, repo=tmp_path, reviewed_worktree=None),
+            backends=SimpleNamespace(inputs=inputs, fresh=lambda: None),
+            audit_workspace=None, change_summary=False, risk=False)
+        ctx = SimpleNamespace(
+            session=session, input=SimpleNamespace(diff_path=tmp_path / "d.patch", changed_files=[], graph=None),
+            review=SimpleNamespace(program=None))
+        await review_terminal.plan_committed_review(cast("Any", ctx), run_id="r", subject=cast("Any", object()),
+                                                    started=0.0)
+    assert seen == [2, 3, 2]
 
 
 def _oneshot_http_response(payload: dict[str, Any]) -> httpx.Response:
@@ -1938,7 +1986,7 @@ async def _assert_pooled_followup_and_queued_cancel(split: Path, monkeypatch: py
     cancelled = json.loads((split / ".daydream/committed-review.json").read_text())
     disc_attempts = [a for a in cancelled["attempts"] if a["kind"] == "discovery"]
     assert (len(disc_attempts) >= 2, all(a["allocation"] is None for a in disc_attempts),
-            observed_locals[0].reserve.subtree) == (True, True, 0)
+            observed_locals[0].pool.reserved_under(observed_locals[0].bucket_id)) == (True, True, 0)
 
 
 async def _assert_insufficient_capacity_and_followup_refusal(split: Path, monkeypatch: pytest.MonkeyPatch) -> None:

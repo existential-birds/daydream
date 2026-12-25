@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import heapq
 import logging
-import secrets
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -19,7 +19,7 @@ from daydream.review_budget import BudgetLedger
 from daydream.review_oneshot import PreparedAcceleration, ReviewAcceleration
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from daydream.backends import Backend
@@ -72,6 +72,7 @@ class ReviewPlan:
     system1_env: Mapping[str, str] | None = None
     requested: frozenset[str] = frozenset()
     guidance: ReviewGuidance = field(default_factory=ReviewGuidance)
+    fanout_ceiling: int | None = None
 
 
 @dataclass(frozen=True)
@@ -152,12 +153,12 @@ def _unverdicted_pending(review: Review, uid: str, rev: int) -> bool:
             and not any(v.revision == rev for v in claim.verdicts))
 
 
-def retryable_claims(review: Review, prev: Sequence[str], resolve: Callable[[str], str],
+def retryable_claims(review: Review, prev: Sequence[str],
     *, retried_stops: Collection[tuple[str, int]] = ()) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
     """Return ``(progressed, stopped)`` unverdicted pending claim revisions from *prev* attempts."""
     prog, stopped = set[tuple[str, int]](), set[tuple[str, int]]()
     for aid in prev:
-        att = review.attempts[resolved := resolve(aid)]
+        att = review.attempts[resolved := review.resolve_attempt(aid)]
         if not (att.progress or review.stopped(resolved) is not None):
             continue
         target = prog if att.progress else stopped
@@ -231,155 +232,214 @@ def _attempt_follow_ups(review: Review, system1: System1Hooks, attempt_id: str,
     return [(system1.order(left, review), True)] if attempt.progress else []
 
 
-def follow_up_groups(review: Review, system1: System1Hooks, followed: set[str], retried_unsupplied: set[str],
+def follow_up_groups(review: Review, system1: System1Hooks, retried_unsupplied: set[str],
                      *, attempt_ids: Collection[str] | None = None) -> list[tuple[list[str], bool]]:
     """Collect ``(targets, supply)`` follow-up groups from closed attempts that progressed or hit capacity."""
     groups: list[tuple[list[str], bool]] = []
     for attempt in list(review.attempts.values()):
         aid = attempt.attempt_id
         match = aid in attempt_ids if attempt_ids is not None else attempt.kind in {"discovery", "follow_up"}
-        if aid not in review.closed_attempts or not match or aid in followed:
+        if (aid not in review.closed_attempts or not match
+                or attempt.dispatch.followed or attempt.superseded_by is not None):
             continue
-        followed.add(aid)
+        attempt.dispatch.followed = True
         groups.extend(_attempt_follow_ups(review, system1, aid, retried_unsupplied))
     return groups
 
 
-@contextmanager
-def shared_round_tokens(round_tokens: dict[str, str], kind: str, attempt_ids: Sequence[str]) -> Iterator[None]:
-    """Bind one shared framing token across the sibling attempts of a round; follow-ups keep their own."""
-    if kind != "follow_up":
-        round_tokens.update(dict.fromkeys(attempt_ids, secrets.token_hex(16)))
-    try:
-        yield
-    finally:
-        for attempt_id in attempt_ids:
-            round_tokens.pop(attempt_id, None)
-
-
 class SlotPriority(IntEnum):
-    """Strict total order of CapacityGate priority lanes (lowest integer enters first)."""
+    """Strict total order of PriorityLimiter priority lanes (lowest integer enters first)."""
 
     CROSS, STREAM_FLOOR, DISCOVERY, CHALLENGE, STREAM_CHALLENGE, BACKGROUND = range(6)
 
 
-class CapacityGate:
-    """Review-wide capacity gate with strict total-order priority lanes over optional background work."""
+_SPARE_PRIORITY = int(SlotPriority.BACKGROUND) + 1
+
+
+@dataclass(eq=False)
+class _Waiter:
+    """One queued or pre-reserved slot request ordered by ``(priority, seq)``."""
+
+    priority: int
+    seq: int
+    backend: Backend
+    event: anyio.Event = field(default_factory=anyio.Event)
+    armed: bool = True
+    enqueued: bool = False
+    done: bool = False
+
+
+def _stale(priority: int, waiter: _Waiter) -> bool:
+    return waiter.done or priority != waiter.priority
+
+
+def _count_is(backends: Sequence[Backend], target: Backend) -> int:
+    return sum(1 for item in backends if item is target)
+
+
+class SlotLease:
+    """Cancellable, promotable handle for one slot on a ``PriorityLimiter``."""
+
+    def __init__(
+        self,
+        enter: Callable[[], Awaitable[None]],
+        leave: Callable[[], None],
+        promote: Callable[[int], None],
+        cancel: Callable[[], None],
+    ) -> None:
+        self._enter, self._leave, self._promote, self._cancel = enter, leave, promote, cancel
+
+    async def __aenter__(self) -> None:
+        await self._enter()
+
+    async def __aexit__(self, *_exc: object) -> None:
+        self._leave()
+
+    def promote(self, priority: int) -> None:
+        self._promote(priority)
+
+    def cancel(self) -> None:
+        self._cancel()
+
+
+class PriorityLimiter:
+    """Heap-backed review-wide limiter enforcing a global ceiling and independent per-backend caps."""
 
     def __init__(self, ceiling: int) -> None:
-        self._ceiling, self._active_total, self._changed = ceiling, 0, anyio.Event()
-        self._active: dict[int, tuple[int, int]] = {}
-        self._waiting: dict[int, int] = {}
+        self._ceiling, self._seq = ceiling, 0
+        self._active: list[Backend] = []
+        self._heap: list[tuple[int, int, _Waiter]] = []
 
     def limit(self, backend: Backend) -> int:
-        """Effective concurrency limit for *backend* within this gate's ceiling."""
+        """Effective concurrency limit for *backend* within this limiter's ceiling."""
         return effective_fanout_concurrency(self._ceiling, backend)
 
     def can_share(self, *backends: Backend) -> bool:
-        """Whether every backend allows at least two concurrent invocations within this gate's ceiling."""
+        """Whether every backend allows at least two concurrent invocations within this limiter's ceiling."""
         return all(self.limit(backend) >= 2 for backend in backends)
 
-    def _notify(self) -> None:
-        self._changed.set()
-        self._changed = anyio.Event()
+    @property
+    def active_count(self) -> int:
+        """Total number of currently held slots across all backends."""
+        return len(self._active)
 
-    def _higher_waiting(self, priority: int) -> bool:
-        return any(lane < priority for lane in self._waiting)
+    def _active_for(self, backend: Backend) -> int:
+        return _count_is(self._active, backend)
 
-    def _can_acquire(self, cap: int) -> bool:
-        effective = min((self._ceiling, cap, *(active_cap for _, active_cap in self._active.values())))
-        return self._active_total < effective
-
-    def _acquire(self, backend: Backend, cap: int) -> None:
-        key = id(backend)
-        count, _ = self._active.get(key, (0, cap))
-        self._active[key] = (count + 1, cap)
-        self._active_total += 1
+    def _fits(self, backend: Backend, promised: Sequence[Backend]) -> bool:
+        return (len(self._active) + len(promised) < self._ceiling
+                and self._active_for(backend) + _count_is(promised, backend) < self.limit(backend))
 
     def _release(self, backend: Backend) -> None:
-        key = id(backend)
-        count, cap = self._active[key]
-        if count == 1:
-            del self._active[key]
-        else:
-            self._active[key] = (count - 1, cap)
-        self._active_total -= 1
-        self._notify()
+        for index, active in enumerate(self._active):
+            if active is backend:
+                del self._active[index]
+                break
+        self._dispatch()
 
-    def _reserve_waiting(self, priority: int, count: int) -> None:
-        if count > 0:
-            self._waiting[priority] = self._waiting.get(priority, 0) + count
+    def _push(self, waiter: _Waiter) -> None:
+        waiter.enqueued = True
+        heapq.heappush(self._heap, (waiter.priority, waiter.seq, waiter))
 
-    def _release_waiting(self, priority: int, count: int) -> None:
-        if (rem := self._waiting.get(priority, 0) - count) > 0:
-            self._waiting[priority] = rem
-        else:
-            self._waiting.pop(priority, None)
-            self._notify()
+    def _next_waiter(self, backend: Backend, priority: int, *, armed: bool) -> _Waiter:
+        self._seq += 1
+        return _Waiter(priority=priority, seq=self._seq, backend=backend, armed=armed)
 
-    @asynccontextmanager
-    async def priority_slot(self, backend: Backend, *, priority: int = SlotPriority.BACKGROUND,
-                            pre_reserved: bool = False) -> AsyncIterator[None]:
-        if not pre_reserved:
-            self._reserve_waiting(priority, 1)
+    def _runnable(self) -> list[_Waiter]:
+        deferred: list[tuple[int, int, _Waiter]] = []
+        ready: list[_Waiter] = []
+        promised: list[Backend] = []
+        top_priority: int | None = None
+        while self._heap:
+            priority, seq, waiter = heapq.heappop(self._heap)
+            if _stale(priority, waiter):
+                continue
+            if top_priority is None:
+                top_priority = priority
+            if priority > top_priority:
+                deferred.append((priority, seq, waiter))
+                break
+            deferred.append((priority, seq, waiter))
+            if waiter.armed and self._fits(waiter.backend, promised):
+                promised.append(waiter.backend)
+                ready.append(waiter)
+        for item in deferred:
+            heapq.heappush(self._heap, item)
+        return ready
+
+    def _dispatch(self) -> None:
+        for waiter in self._runnable():
+            waiter.event.set()
+
+    async def _acquire_waiter(self, waiter: _Waiter) -> None:
         try:
-            cap = self.limit(backend)
-            while self._higher_waiting(priority) or not self._can_acquire(cap):
-                await self._changed.wait()
             await anyio.lowlevel.checkpoint_if_cancelled()
-            self._acquire(backend, cap)
-        finally:
-            self._release_waiting(priority, 1)
-        try:
-            yield
-        finally:
-            self._release(backend)
+            waiter.armed = True
+            if not waiter.enqueued:
+                self._push(waiter)
+            while not waiter.done and waiter not in self._runnable():
+                waiter.event = anyio.Event()
+                self._dispatch()
+                await waiter.event.wait()
+                await anyio.lowlevel.checkpoint_if_cancelled()
+        except BaseException:
+            waiter.done = True
+            self._dispatch()
+            raise
+        if waiter.done:
+            raise anyio.get_cancelled_exc_class()()
+        waiter.done = True
+        self._active.append(waiter.backend)
+        self._dispatch()
+
+    def _cancel_waiter(self, waiter: _Waiter) -> None:
+        if not waiter.done:
+            waiter.done = True
+            waiter.event.set()
+            self._dispatch()
+
+    def _promote_waiter(self, waiter: _Waiter, priority: int) -> None:
+        if waiter.done or priority >= waiter.priority:
+            return
+        waiter.priority = priority
+        if waiter.enqueued:
+            self._push(waiter)
+            self._dispatch()
+
+    def _lease(self, backend: Backend, priority: int, *, pre_queued: bool) -> SlotLease:
+        waiter = self._next_waiter(backend, priority, armed=False)
+        if pre_queued:
+            self._push(waiter)
+        return SlotLease(
+            lambda: self._acquire_waiter(waiter),
+            lambda: self._release(waiter.backend),
+            lambda prio: self._promote_waiter(waiter, prio),
+            lambda: self._cancel_waiter(waiter),
+        )
+
+    def slot(self, backend: Backend, *, priority: int = SlotPriority.BACKGROUND) -> SlotLease:
+        """Return a lease for one slot on *backend* in *priority* lane."""
+        return self._lease(backend, priority, pre_queued=False)
 
     @contextmanager
-    def priority_batch(self, backend: Backend, count: int,
-                       *, priority: int = SlotPriority.BACKGROUND) -> Iterator[PriorityBatch]:
-        """Pre-reserve waiting slots for one fan-out round so cancellation never leaks counts."""
-        batch = PriorityBatch(self, backend, count, priority=priority)
+    def reserve(
+        self, backend: Backend, count: int, *, priority: int = SlotPriority.BACKGROUND,
+    ) -> Iterator[list[SlotLease]]:
+        """Pre-reserve waiting slots for one fan-out round so cancellation or skip never leaks counts."""
+        leases = [self._lease(backend, priority, pre_queued=True) for _ in range(max(0, count))]
         try:
-            yield batch
+            yield leases
         finally:
-            batch.close()
+            for lease in leases:
+                lease.cancel()
 
     async def acquire_spare(self, backend: Backend, ready: anyio.Event) -> None:
         """Acquire a slot on *backend* once *ready* is set, no priority work is waiting, and capacity is free."""
-        cap = self.limit(backend)
         await ready.wait()
-        while self._waiting or not self._can_acquire(cap):
-            await self._changed.wait()
-        await anyio.lowlevel.checkpoint_if_cancelled()
-        self._acquire(backend, cap)
+        await self._acquire_waiter(self._next_waiter(backend, _SPARE_PRIORITY, armed=True))
 
     def release_spare(self, backend: Backend) -> None:
         self._release(backend)
-
-
-class PriorityBatch:
-    """One fan-out round's pre-reserved priority slots on a ``CapacityGate``."""
-
-    def __init__(self, gate: CapacityGate, backend: Backend, count: int,
-                 *, priority: int = SlotPriority.BACKGROUND) -> None:
-        self._gate, self._backend, self._unentered, self._priority = gate, backend, max(0, count), priority
-        gate._reserve_waiting(priority, self._unentered)  # noqa: SLF001 -- owned friend helper of CapacityGate
-
-    @asynccontextmanager
-    async def slot(self) -> AsyncIterator[None]:
-        if pre_reserved := self._unentered > 0:
-            self._unentered -= 1
-        async with self._gate.priority_slot(self._backend, priority=self._priority, pre_reserved=pre_reserved):
-            yield
-
-    def skip(self, count: int = 1) -> None:
-        if (release := min(self._unentered, max(0, count))) > 0:
-            self._unentered -= release
-            self._gate._release_waiting(self._priority, release)  # noqa: SLF001 -- owned friend helper
-
-    def close(self) -> None:
-        self.skip(self._unentered)
 
 
 @dataclass
@@ -396,8 +456,9 @@ class _PendingSummary:
         return self.outcome
 
 
-async def _run_background_summary(gate: CapacityGate, backend: Backend, ready: anyio.Event, enrichments: Enrichments,
-                                  recorder: EvidenceRecorder | None, pending: _PendingSummary) -> None:
+async def _run_background_summary(gate: PriorityLimiter, backend: Backend, ready: anyio.Event,
+                                  enrichments: Enrichments, recorder: EvidenceRecorder | None,
+                                  pending: _PendingSummary) -> None:
     try:
         with pending.wait_scope:
             await gate.acquire_spare(backend, ready)
@@ -415,7 +476,7 @@ async def _run_background_summary(gate: CapacityGate, backend: Backend, ready: a
 
 
 @asynccontextmanager
-async def concurrent_summary(gate: CapacityGate, backend: Backend, ready: anyio.Event, enrichments: Enrichments,
+async def concurrent_summary(gate: PriorityLimiter, backend: Backend, ready: anyio.Event, enrichments: Enrichments,
                              recorder: EvidenceRecorder | None, *, enabled: bool) -> AsyncIterator[SummaryTask | None]:
     """Run one background change summary in a task group that joins or cancels cleanly before exit."""
     if not enabled:

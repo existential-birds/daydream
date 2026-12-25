@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Annotated, Literal, NotRequired, TypedDict
@@ -14,6 +15,7 @@ from daydream import review_planning
 from daydream.agent import console
 from daydream.artifacts.session import review_output_path_for
 from daydream.artifacts.storage import ArtifactSourceUnavailableError
+from daydream.backends import fanout_concurrency_override
 from daydream.committed_review_prompts import bounded_author_description, fit_author_context
 from daydream.deep.report import (
     REPORT_CONTEXT,
@@ -23,7 +25,7 @@ from daydream.deep.report import (
     replace_section,
     retain_author_context,
 )
-from daydream.deep.review_state import DeepArtifact, DeepRun, TerminalReview
+from daydream.deep.review_state import UNPROJECTED, DeepArtifact, DeepRun, TerminalReview
 from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import get_current_recorder, root_usage
@@ -32,6 +34,7 @@ from daydream.findings import (
     Handoff,
     build_findings_artifact,
     committed_finding_item,
+    findings_from_items,
     write_findings_artifact,
 )
 from daydream.git.github import GitHubClient, pull_request
@@ -47,13 +50,11 @@ from daydream.review_budget import ReasonCode, StopRecord
 from daydream.review_output import (
     ReviewContext,
     allowance_sentence,
-    build_review_summary,
     confidence_sentence,
     render_change_summary_section,
     render_github_review_context,
     render_review_run_id,
     risk_sentence,
-    write_committed_review_output,
 )
 from daydream.review_publish import publish
 from daydream.review_publish.models import (
@@ -71,12 +72,14 @@ from daydream.run_session import Stop
 from daydream.ui import print_error, print_info, print_success, print_warning
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping
     from pathlib import Path
 
+    from daydream.backends import Backend
     from daydream.committed_review_model import SealedReview
     from daydream.review_planning import ReviewProgram
     from daydream.review_result import AnalyzedSubject
+    from daydream.run_session import RunSession
     from daydream.workspace import WorkContext
 
 
@@ -117,9 +120,11 @@ class _Items(TypedDict):
 _ITEMS = TypeAdapter(_Items)
 
 
-def _load_canonical_items(repo: Path, path: Path) -> list[dict[str, JsonValue]]:
-    """Read merged items; raise on any malformed or unconfined record, never normalizing it away."""
-    payload = json.loads(path.read_text(encoding="utf-8"))
+def _validate_canonical_items(repo: Path, raw_items: object) -> list[dict[str, JsonValue]]:
+    """Validate projected items in memory; raise on any malformed, non-JSON, or unconfined record."""
+    if raw_items is UNPROJECTED:
+        raise ValueError("canonical items were not projected")
+    payload = json.loads(json.dumps({"items": raw_items}, allow_nan=False))
     _ITEMS.validate_python(payload)
     items: list[dict[str, JsonValue]] = payload["items"]
     if not all(git_observed_path_is_confined(repo, str(item["file"]), allow_leaf_symlink=True) for item in items):
@@ -197,26 +202,36 @@ def _author_description(ctx: DeepRun) -> str | None:
     return description if description and description.strip() else None
 
 
+def _fanout_ceiling(session: RunSession, backends: Mapping[str, Backend]) -> int | None:
+    inputs = session.backends.inputs
+    if inputs is None:
+        return fanout_concurrency_override(os.environ)
+    selected = [inputs.for_backend(session.models.backend(phase)) for _kind, phase in review_planning.REVIEW_PHASES]
+    overrides = [inp.fanout_override for inp in selected if inp is not None and inp.fanout_override is not None]
+    fast_bound = any(kind in backends for kind in ("discovery_fast", "challenge_fast"))
+    if (any(inp is None for inp in selected) or fast_bound) and (
+            env_override := fanout_concurrency_override(os.environ)) is not None:
+        overrides.append(env_override)
+    return min(overrides) if overrides else None
+
+
 async def plan_committed_review(ctx: DeepRun, *, run_id: str, subject: AnalyzedSubject, started: float) -> None:
     """Plan the run's only reviewer on the flow's own workspace, session and backends, before any model work."""
     session = ctx.session
     settings = review_planning.review_settings(session.profile)
     description = _author_description(ctx)
-    backends = {}
     # A bound review context stays on its adapter instance, so the reviewer never shares one with a later phase.
-    reviewers = replace(session, backends=session.backends.fresh())
-    for kind, phase in review_planning.REVIEW_PHASES:
-        backends[kind] = reviewers.backend_for(phase)
-        review_planning.bind_native_context(
-            settings, kind, phase, session.models.backend(phase), backends[kind], session.work.source)
-    await review_planning.bind_optional_fast_backends(session.models, settings, backends, session.work.source)
+    backends, _ = await review_planning.bind_standard_backends(
+        session.models, settings, session.work.source,
+        pool=session.backends.fresh(), work_repo=session.work.repo, audit=session.audit_workspace)
     requested = frozenset(name for name, on in (("change_summary", session.change_summary), ("risk", session.risk))
                           if on)
     change = ReviewChange(ctx.input.diff_path, list(ctx.input.changed_files), ctx.input.graph,
                           session.work.reviewed_worktree)  # fmt: skip
     # Captured untrusted author context: never authoritative over a claim.
     plan = ReviewPlan(run_id=run_id, subject=subject, started=started, requested=requested, change=change,
-                      historical_context=None if description is None else {"context": description})  # fmt: skip
+                      historical_context=None if description is None else {"context": description},
+                      fanout_ceiling=_fanout_ceiling(session, backends))  # fmt: skip
     ctx.review.program = await review_planning.plan_review(session.profile, session.work, backends, settings, plan)
 
 
@@ -226,20 +241,14 @@ async def step_committed_review(ctx: DeepRun) -> None:
     assert program is not None, "the review is planned before its step runs"
     filter_findings = resolve_run_context().hooks.filter_findings
 
-    def publish_items() -> None:
+    def project_items() -> None:
         items = [committed_finding_item(finding) for finding in program.review.findings()]
-        atomic_write_json(ctx.input.items_file, {"items": items if filter_findings is None else filter_findings(items)})
+        ctx.review.projected_items = items if filter_findings is None else filter_findings(items)
 
-    try:
-        await program.dispatch(get_current_recorder())
-    except BaseException:
-        await program.quiesce()
-        publish_items()
-        raise
-    await program.quiesce()
+    await review_planning.execute_committed_review(program, get_current_recorder(), on_interrupted=project_items)
     # The host projection is this flow's merge: it alone produces the canonical items.
     async with phase_scope(DaydreamPhase.MERGE, stage="committed-findings"):
-        publish_items()
+        project_items()
 
 
 def _print_outcome(sealed: SealedReview, delivered: int) -> None:
@@ -267,15 +276,25 @@ def _seal(ctx: DeepRun, program: ReviewProgram, pipeline_state: str,
     projection_valid = not program.review.targets
     if not projection_valid:
         try:
-            items = _load_canonical_items(ctx.session.work.repo, ctx.input.items_file)
+            items = _validate_canonical_items(ctx.session.work.repo, ctx.review.projected_items)
             projection_valid = True
-        # Unreadable, undecodable, too deeply nested, unconfined or schema-invalid items.
-        except (OSError, ValueError, RecursionError) as exc:
+        # Undecodable, too deeply nested, unconfined or schema-invalid items.
+        except (ValueError, TypeError, RecursionError) as exc:
             print_warning(console, f"Cannot validate terminal findings: {type(exc).__name__}")
     sealed = program.seal(projection_valid=projection_valid)
     if program.integrity_failed:
         print_warning(console, "Captured source integrity failed; rerun the review.")
     return sealed, items
+
+
+def _write_derived_items(dd: Path, items: list[dict[str, JsonValue]], *, write: bool) -> None:
+    """Write ``merged-items.json`` for run-record capture without letting a derived write fail sealing."""
+    if not write:
+        return
+    try:
+        atomic_write_json(DeepArtifact.MERGED_ITEMS.at(dd), {"items": items})
+    except OSError as exc:
+        print_warning(console, f"Merged items artifact unavailable: {type(exc).__name__}")
 
 
 def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | None = None) -> int:
@@ -288,15 +307,17 @@ def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | Non
     _print_outcome(sealed, len(items))
     # A cancelled run hands nothing over, to its embedder or to a poster: the published files hold the sealed result.
     handed_over = pipeline_state != "cancelled"
-    summary = build_review_summary(sealed, models=ctx.session.models, recorder=get_current_recorder(),
-                                   delivered=len(items) if handed_over else 0)  # fmt: skip
     # Under ``deep/``, a registered public directory: a top-level file would be an unknown public
     # name that refuses the next run, on this build and on an earlier one, once its private proof is gone.
-    write_committed_review_output(ctx.session.artifacts, sealed, report_path=DeepArtifact.MERGED_REPORT.at(dd),
-                                  result_path=dd / "committed-review.json", summary=summary,
-                                  summary_path=dd / "review-summary.json")  # fmt: skip
+    paths = review_planning.CommittedOutputPaths(
+        DeepArtifact.MERGED_REPORT.at(dd), dd / "committed-review.json", dd / "review-summary.json")
+    summary = review_planning.stage_committed_outputs(
+        ctx.session.artifacts, sealed, paths, models=ctx.session.models,
+        recorder=get_current_recorder(), delivered=len(items) if handed_over else 0)
     ctx.review.terminal = TerminalReview(result=result, items=items, confidence=sealed.confidence, risk=sealed.risk,
                                          change_summary=sealed.change_summary)  # fmt: skip
+    no_diff = result.get("phases", {}).get("no_diff", {}).get("status") == "complete"
+    _write_derived_items(dd, items, write=bool(result["projection_valid"] and not no_diff))
     # The run outcome records every sealed state; embedded evaluation consumes the same validated result as
     # publication, before optional rendering.
     context = current_run_context()
@@ -338,11 +359,6 @@ def review_git(work: WorkContext) -> GitRepo:
     """Git for the reviewed tree: the captured source's own storage when there is one."""
     captured = work.captured_source
     return captured.git if captured is not None and captured.root == work.repo else GitRepo(work.repo)
-
-
-def findings_from_items(items: Sequence[Mapping[str, object]]) -> list[ReviewFinding]:
-    """The postable findings of canonical items; an item without a file path has none."""
-    return [finding for item in items if (finding := ReviewFinding.from_item(item)) is not None]
 
 
 def write_findings_for(git: GitRepo, out_path: Path, findings: list[ReviewFinding], *, captured_pr: PRInfo,

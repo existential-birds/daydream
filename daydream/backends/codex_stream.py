@@ -14,7 +14,14 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from daydream import backends as core, clock
-from daydream.backends.driver import Soft, StreamStalledError, Wire, attempt_lifecycle, process_exit_message
+from daydream.backends.driver import (
+    Soft,
+    StreamStalledError,
+    Wire,
+    attempt_lifecycle,
+    pre_call_launch_stage,
+    process_exit_message,
+)
 from daydream.backends.host_endpoint import HOST_SERVER, McpHostEndpoint
 from daydream.backends.policy import unwrap_shell_command
 from daydream.host_tools import UnsubmittedTurn
@@ -220,7 +227,7 @@ class CodexCodec:
         self._root, self._model = Path(argv[argv.index("--cd") + 1]), argv[argv.index("--model") + 1]
         self._lifecycle, self._coverage = attempt_lifecycle(), _Coverage()
         self._terminal: float | None = None
-        self._completed = False
+        self._completed = self._saw_line = self._ready = False
         self._thread_id: str | None = None
         self._pending: core.ResultEvent | None = None
         self._fifo: dict[str, list[str]] = {}
@@ -231,6 +238,7 @@ class CodexCodec:
         return self._idle_s if self._terminal is None else max(0.0, self._terminal - clock.monotonic())
 
     def decode(self, line: str) -> Iterator[core.AgentEvent]:
+        self._saw_line = True
         # A diagnostic precedes the event whose decoding revealed the gap.
         for event in self._dispatch(parsed) if (parsed := self._parse(line)) is not None else ():
             yield from self._coverage.take(final=False)
@@ -257,10 +265,7 @@ class CodexCodec:
             case "thread.started":
                 self._thread_id = str(event.get("thread_id") or "") or None
             case "turn.started":
-                self._completed = False  # only an explicit public turn.started opens a new accounting boundary
-                if self._host is not None and not self._host.ready:
-                    raise self._host.fatal("Codex did not list the host tools before model work",
-                                           code="native_readiness")
+                self._start_turn()
             case "turn.failed":
                 yield from self._coverage.take(final=True)
                 error = event.get("error")
@@ -273,6 +278,17 @@ class CodexCodec:
                 yield from self._item(kind, event.get("item", {}))
             case _:
                 self._coverage.record_unknown("unknown_event_types", kind)
+
+    def _mark_ready(self) -> None:
+        self._ready = True
+        self._lifecycle.ready()
+
+    def _start_turn(self) -> None:
+        self._completed = False  # only an explicit public turn.started opens a new accounting boundary
+        if self._host is not None:
+            if not self._host.ready:
+                raise self._host.fatal("Codex did not list the host tools before model work", code="native_readiness")
+            self._mark_ready()
 
     def _turn_completed(self, usage: JsonValue) -> Iterator[core.AgentEvent]:
         if self._completed:
@@ -414,12 +430,26 @@ class CodexCodec:
         if self._host is not None and not self._host.binding.closed:
             raise UnsubmittedTurn("Codex completed its turn without an accepted structured_output submission")
 
-    def failed(self, error: Exception, status: ExitStatus) -> Iterable[core.AgentEvent]:
-        stalled = isinstance(error, StreamStalledError)
-        if stalled and self._terminal is not None:
+    def _stall_failed(self, error: StreamStalledError, status: ExitStatus) -> None:
+        if self._host is not None and self._host.ready:
+            self._mark_ready()
+        if self._terminal is not None:
             raise self._expired("terminal_drain", self._drain_s, status, stdout_eof=False) from error
-        if stalled:
+        stage = pre_call_launch_stage(
+            error, saw_line=self._saw_line, ready=self._ready, bound=self._host is not None)
+        if stage is None:
             self._lifecycle.expiry("preterminal_stream")
+            return
+        self._lifecycle.expiry(stage)
+        if stage != "launch_process_start":
+            raise StreamStalledError(error.cli, error.timeout_s, stage=stage, pre_call=True) from error
+
+    def failed(self, error: Exception, status: ExitStatus) -> Iterable[core.AgentEvent]:
+        if (self._host is not None and self._host.binding.fatal_error is not None
+                and error is not self._host.binding.fatal_error):
+            raise self._host.binding.fatal_error from error
+        if isinstance(error, StreamStalledError):
+            self._stall_failed(error, status)
         if type(error) is TimeoutError:  # the reap outlived its allowance
             raise self._expired("process_reap", self.reap_timeout_s, status, stdout_eof=True) from error
         if isinstance(error, OSError) and error.errno == errno.E2BIG and self._host is not None:

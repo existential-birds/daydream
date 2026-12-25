@@ -534,6 +534,8 @@ async def _assert_escalation_fallback(
 
     # Default keep_ownership=False released ownership; fallback replans and fails closed if already held.
     fallback_id = _assert_assigned(plan_one_shot_fallback(review, attempt, outcome), attempt_id)
+    assert attempt.superseded_by == fallback_id
+    assert review.resolve_attempt(attempt_id) == fallback_id
     with pytest.raises(ValueError, match="attempts take only"):
         plan_one_shot_fallback(review, attempt, outcome)
     review.close(fallback_id)
@@ -550,6 +552,8 @@ async def _assert_escalation_fallback(
     with pytest.raises(ValueError, match="attempts take only"):
         _plan_same()
     held_fb = _assert_assigned(plan_one_shot_fallback(review, review.attempts[held_id], held_out), held_id)
+    assert review.attempts[held_id].superseded_by == held_fb
+    assert review.resolve_attempt(held_id) == held_fb
     with pytest.raises(ValueError, match="attempts take only"):
         plan_one_shot_fallback(review, review.attempts[held_id], held_out)
     review.close(held_fb)
