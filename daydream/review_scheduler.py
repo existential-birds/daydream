@@ -166,7 +166,9 @@ class Schedule(AttemptDispatch):
         (aid,) = self.review.plan("discovery", [ordered])
         await self._slot_dispatch(self._gate.slot(discovery, priority=cap.SlotPriority.DISCOVERY),
                                   aid, DispatchSpec(b.local, b.local_reserves), on_enter=self._discovery_entered.set)
-        if (cap.capacity_stopped(self.review, self.review.resolve_attempt(aid))
+        resolved = self.review.attempts[self.review.resolve_attempt(aid)]
+        fatal = resolved.binding.fatal_error if resolved.binding is not None else None
+        if (fatal is not None and fatal.code == "native_capacity"
                 and (left := [t for t in ordered if t not in self.review.decisions])):
             await self._slot_dispatch(self._gate.slot(discovery, priority=cap.SlotPriority.DISCOVERY),
                 self.review.plan("discovery", [left])[0], DispatchSpec(b.local, b.local_reserves, supply=False))

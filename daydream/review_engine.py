@@ -434,8 +434,9 @@ class Review(ReviewTables):
         elif attempt.kind == "challenge":
             others = [c for c in self.pending() if attempt.claims.get(c.uid) != c.revision]
             context["other_pending"] = {"claims": (s := self.summaries(others)), "omitted": len(others) - len(s)}
-        elif attempt.admitted_claims:
-            prior = [self.claims[u] for u in dict.fromkeys(attempt.admitted_claims)]
+        elif attempt.admitted_claims or (attempt.kind == "follow_up" and self.claims):
+            prior = ([self.claims[u] for u in dict.fromkeys(attempt.admitted_claims)]
+                     if attempt.admitted_claims else list(self.claims.values()))
             summaries = self.summaries(prior)
             context["retained_conclusions"] = {"claims": summaries, "claims_omitted": len(prior) - len(summaries)}
         return context
