@@ -156,7 +156,7 @@ class Review(ReviewTables):
         self._inflight: tuple[threading.Event, list[BaseException]] | None = None
         self._sources = FrozenSourceCache(self.subject, self.root, self.inputs.captured,
                                           max_entries=_SOURCE_CACHE_MAX_ENTRIES)
-        self._export = ClaimExportTracker(run_id, subject, immutable_input=immutable_input,
+        self._export = ClaimExportTracker(immutable_input=immutable_input,
                                           include_rule_id=repository_rules is not None)
 
     def check(self) -> None:
