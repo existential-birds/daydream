@@ -1,34 +1,41 @@
 """Agent retry/backoff behavior, retry hints and settings validation."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from daydream import clock, retry
 from daydream.agent import run_agent
+from daydream.agent_stream import stop_of
 from daydream.backends import AgentEvent, Backend, BackendExecutionInput, ResultEvent, TextEvent
 from daydream.backends.driver import StreamStalledError
 from daydream.backends.pi import PiBackend, PiError
 from daydream.evidence.lifecycle import TRACE_EVENT
 from daydream.evidence.models import DaydreamPhase
+from daydream.host_tools import HostToolCallBudgetExceeded, UnsubmittedTurn
 from daydream.observability.config import ObservabilityConfig
 from daydream.observability.spans import trace_run
 from daydream.retry import RetryPolicy
-from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
+from daydream.review_budget import BudgetExhausted, BudgetLedger, ReasonCode, StopRecord
 from tests.harness.backend import ScriptedBackend
-from tests.harness.fake_cli_process import make_mock_process
+from tests.harness.fake_cli_process import (
+    PI_FIXTURES,
+    ImmediateStdout,
+    make_mock_process,
+    make_mock_process_from_fixture,
+)
 from tests.harness.fake_clock import FakeClock, patch_retry_sleep
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 if TYPE_CHECKING:
     from pathlib import Path
-    from unittest.mock import MagicMock
 
 
 # The sanitized provider 429, replayed through the real Pi transport by the hint proof below.
@@ -265,3 +272,95 @@ async def test_retry_backoff_recording_failure_never_interrupts_recovery(
     else:
         assert len([event for event in recorder.phase_event_summaries()
                     if event.get("event") == "retry_backoff"]) == 1
+
+
+class _TimedHangStdout:
+    def __init__(self, fake_clock: FakeClock) -> None:
+        self._fake_clock, self.reads = fake_clock, 0
+
+    async def readline(self) -> bytes:
+        self.reads += 1
+        if self.reads == 1:
+            return b'{"type":"session","sessionId":"pi_stall_1"}\n'
+        if self.reads == 2:
+            self._fake_clock.advance(5.0)
+            return b'{"type":"agent_start"}\n'
+        await asyncio.Event().wait()
+        return b""
+
+
+async def _assert_first_error_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock) -> None:
+    patch_retry_sleep(monkeypatch, fake_clock)
+    cases: list[tuple[list[BaseException], ReasonCode, str, int | None]] = [
+        ([PiError("503", category="SERVER_ERROR", status=503, retryable=True),
+          StreamStalledError("pi", 7.0)], ReasonCode.BACKEND_FAILURE, "PiError", 503),
+        ([StreamStalledError("pi", 180.0),
+          BudgetExhausted("deadline")], ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "StreamStalledError", None),
+        ([PiError("503", category="SERVER_ERROR", status=503, retryable=True),
+          PiError("403", category="AUTH_CONFIG", status=403, retryable=False)],
+         ReasonCode.AUTHENTICATION_FAILURE, "PiError", 403),
+        ([PiError("503", category="SERVER_ERROR", status=503, retryable=True),
+          UnsubmittedTurn("prose")], ReasonCode.MISSING_OUTPUT, "PiError", 503),
+        ([PiError("503", category="SERVER_ERROR", status=503, retryable=True),
+          HostToolCallBudgetExceeded("spent", preacceptance=False)],
+         ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "PiError", 503),
+    ]
+    for errors, expected_code, expected_type, expected_status in cases:
+        script: list[list[AgentEvent | BaseException]] = [[err] for err in errors]
+        backend = ScriptedBackend(script=script, model="mock-model", retry_policy=RetryPolicy(1, 0.0, 0.0))
+        ledger = BudgetLedger("review", wall_s=400.0)
+        if isinstance(errors[-1], BudgetExhausted):
+            outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.REVIEW, budget=ledger)
+            assert stop_of(outcome) is not None
+        else:
+            with pytest.raises(type(errors[-1])):
+                await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.REVIEW, budget=ledger)
+        stop = ledger.stopped
+        assert stop is not None
+        assert stop.error is not None
+        assert (stop.code, stop.error["type"], stop.error["status"]) == (
+            expected_code, expected_type, expected_status)
+
+
+async def test_stalled_pi_stream_retries_within_idle_window_and_reports_first_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Pi retries a hung stream inside the 180s idle window, records max_stdout_gap_s, and keeps the first error."""
+    fake_clock = FakeClock(monotonic_value=1_000.0).install(monkeypatch)
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "settings"))
+    env = {k: v for k, v in os.environ.items() if k != "DAYDREAM_STREAM_IDLE_TIMEOUT_S"}
+    backend = PiBackend(model="glm-5.2", execution_input=replace(
+        BackendExecutionInput.from_environment(env, backend="pi"), retry_policy=RetryPolicy(2, 0.0, 0.0)))
+    seen_timeouts: list[float] = []
+    orig_timeout = asyncio.timeout
+    hanging = _TimedHangStdout(fake_clock)
+    spawns = 0
+
+    def _timeout(delay: float | None) -> asyncio.Timeout:
+        if delay is not None and delay >= 180.0 and spawns == 1 and hanging.reads == 2:
+            seen_timeouts.append(delay)
+            fake_clock.advance(delay)
+            return orig_timeout(0.0)
+        return orig_timeout(delay)
+
+    async def _spawn(*_args: object, **_kwargs: object) -> MagicMock:
+        nonlocal spawns
+        spawns += 1
+        if spawns == 1:
+            proc = MagicMock(stdout=hanging, stderr=ImmediateStdout([]), returncode=0)
+            proc.wait = AsyncMock(return_value=0)
+            return proc
+        return make_mock_process_from_fixture("simple_text.jsonl", PI_FIXTURES)
+
+    monkeypatch.setattr("daydream.backends.driver.asyncio.timeout", _timeout)
+    monkeypatch.setattr("daydream.backends.driver.asyncio.create_subprocess_exec", _spawn)
+    recorder = make_recorder(tmp_path)
+    async with recorder:
+        outcome = await run_agent(cast("Backend", backend), tmp_path, "go", phase=DaydreamPhase.REVIEW,
+                                  budget=BudgetLedger("review", wall_s=400.0))
+    lifecycle = recorder.invocation_summaries()[0]["backend_lifecycle"]
+    assert isinstance(lifecycle, dict)
+    assert seen_timeouts[-1] == pytest.approx(180.0, abs=0.5)
+    assert (stop_of(outcome), bool(outcome.output), spawns, lifecycle["max_stdout_gap_s"]) == (
+        None, True, 2, 180.0)
+    await _assert_first_error_cases(tmp_path, monkeypatch, fake_clock)

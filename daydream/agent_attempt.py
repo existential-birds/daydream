@@ -5,7 +5,8 @@ refunds that attempt's tool charges only once it dispatches, and its backoff wai
 credited back to the ledger tree; running time is never refunded. A deadline/tool/veto
 stop returns partial output with bounded cleanup; a pre-dispatch or pre-backoff stop
 discards failed partials. Every stop, returned or raised, is recorded once on the ledger
-with the last backend failure and the last attempt's progress.
+with the first failed attempt's error across retries (unless a later attempt hits a permanent
+non-budget error) and the last attempt's progress.
 """
 
 from __future__ import annotations
@@ -50,7 +51,13 @@ from daydream.evidence.recorder import get_current_recorder
 from daydream.observability.spans import attempt_scope
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.retry import FailureClass, RetryDecision, classify_failure, plan_retry_delay, retry_hint
-from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
+from daydream.review_budget import (
+    BUDGET_REASON_CODES,
+    BudgetLedger,
+    ReasonCode,
+    StopRecord,
+    reason_for_exception,
+)
 from daydream.run_context import resolve_run_context
 from daydream.ui.stream import AgentDisplay
 
@@ -157,6 +164,7 @@ class AttemptLadder:
         self.context = resolve_run_context()
         self.policy = call.backend.capabilities.retry
         self.pending_refund = self.refund_point = 0
+        self.first_error: BaseException | None = None
         self.last_error: BaseException | None = None
         self.lifecycle = LifecycleCollector(attempt=0, started_at=0.0)  # inactive until the first dispatch
         self.retry_class: str | None = None
@@ -168,8 +176,8 @@ class AttemptLadder:
         return AttemptOutput(self.call.committed, not isinstance(self.call.request.output, TextOutput))
 
     def _record_stop(self, code: ReasonCode) -> StopRecord:
-        return self.call.budget.stop(code, error=self.last_error, progress=self.lifecycle.snapshot(),
-                                     retry_suppressed=self.retry_suppressed)
+        return self.call.budget.stop(code, error=self.first_error or self.last_error,
+                                     progress=self.lifecycle.snapshot(), retry_suppressed=self.retry_suppressed)
 
     async def run(self) -> AgentOutcome:
         budget, code = self.call.budget, None
@@ -212,14 +220,21 @@ class AttemptLadder:
             self._finish(display)
         return False, code
 
+    def _record_exception_stop(self, primary: Exception) -> None:
+        observed = observed_failure(primary, self.call.host_tools)
+        code = reason_for_exception(observed)
+        keep_first = (self.first_error is not None
+                      and (code in BUDGET_REASON_CODES or classify_failure(observed).retries_allowed))
+        self.call.budget.stop(code, error=self.first_error if keep_first else observed,
+                              progress=self.lifecycle.snapshot(), retry_suppressed=self.retry_suppressed)
+
     def _finish(self, display: AgentDisplay) -> None:
         """Record a failure or cancellation that ends the ladder as its stop, unless one was recorded first."""
         primary, budget = sys.exception(), self.call.budget
         if isinstance(primary, asyncio.CancelledError) and budget.stopped is None:
             self._record_stop(ReasonCode.INTERRUPTION)
         elif isinstance(primary, Exception) and budget.stopped is None:
-            budget.fail(observed_failure(primary, self.call.host_tools), progress=self.lifecycle.snapshot(),
-                        retry_suppressed=self.retry_suppressed)
+            self._record_exception_stop(primary)
         try:
             display.finish()
         except Exception as exc:
@@ -353,7 +368,10 @@ class AttemptLadder:
                        display: AgentDisplay) -> Literal["retry", "stop", "raise"]:
         """Retry, stop on the spent deadline, or raise; a permanent class wins over a transient message."""
         await display.flush()
-        self.last_error = observed_failure(exc, self.call.host_tools)
+        observed = observed_failure(exc, self.call.host_tools)
+        self.last_error = observed
+        if self.first_error is None:
+            self.first_error = observed
         decision = classify_failure(exc)
         cap = self._effective_cap(exc, decision, attempt)
         if decision.retries_allowed and cap > 0 and self.call.budget.expired():

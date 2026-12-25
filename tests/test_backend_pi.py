@@ -337,8 +337,8 @@ async def test_observations_scrub_native_credentials_and_resume_the_session(
 
 
 @pytest.mark.parametrize(("active_tool", "deadline_s", "expected", "unruled"), [
-    (False, None, 600.0, False), (True, None, 2700.0, False), (False, 5.0, 5.0, False),
-    (False, None, 600.0, True), (False, 5.0, 5.0, True)])
+    (False, None, 180.0, False), (True, None, 2700.0, False), (False, 5.0, 5.0, False),
+    (False, None, 180.0, True), (False, 5.0, 5.0, True)])
 async def test_idle_window_follows_active_tools_and_the_deadline_is_a_budget_stop(
     monkeypatch: pytest.MonkeyPatch, active_tool: bool, deadline_s: float | None, expected: float,  # noqa: FBT001
     unruled: bool,  # noqa: FBT001
@@ -506,10 +506,12 @@ def _assert_lifecycle_idempotency(monkeypatch: pytest.MonkeyPatch) -> None:
     lc.process_started()
     lc.line()
     lc.ready()
+    fake.advance(2.0)
+    lc.line()
     snap = lc.finalize()
     assert snap is not None
-    assert (snap.process_started_s, snap.first_line_s, snap.ready_s, snap.last_progress_s, snap.lines) == (
-        1.0, 2.0, 3.0, 10.0, 2)
+    assert (snap.process_started_s, snap.first_line_s, snap.ready_s, snap.last_progress_s, snap.lines,
+            snap.max_stdout_gap_s) == (1.0, 2.0, 3.0, 12.0, 3, 8.0)
     ep_lc = LifecycleCollector(attempt=3, started_at=fake.monotonic_value)
     ep_lc.activate("pi")
     token = ep_lc.bind()
@@ -524,6 +526,32 @@ def _assert_lifecycle_idempotency(monkeypatch: pytest.MonkeyPatch) -> None:
     ep_snap = ep_lc.finalize()
     assert ep_snap is not None
     assert (ep_snap.ready_s, ep_snap.elapsed_s) == (2.5, 52.5)
+    _assert_stdout_gap_bounds(fake)
+
+
+def _assert_stdout_gap_bounds(fake: FakeClock) -> None:
+    eof_lc = LifecycleCollector(attempt=4, started_at=fake.monotonic_value)
+    eof_lc.activate("pi")
+    eof_lc.process_started()
+    fake.advance(9.0)
+    eof_lc.line()
+    fake.advance(6.0)
+    eof_lc.eof()
+    fake.advance(50.0)
+    eof_snap = eof_lc.finalize()
+    open_lc = LifecycleCollector(attempt=5, started_at=fake.monotonic_value)
+    open_lc.activate("pi")
+    open_lc.process_started()
+    fake.advance(11.0)
+    open_lc.stop_stdout()
+    fake.advance(10.0)
+    open_lc.line()
+    fake.advance(5.0)
+    open_lc.eof()
+    open_snap = open_lc.finalize()
+    assert (eof_snap is not None and eof_snap.max_stdout_gap_s,
+            open_snap is not None and (open_snap.max_stdout_gap_s, open_snap.lines, open_snap.stdout_eof)) == (
+        9.0, (11.0, 0, True))
 
 
 async def _assert_late_spawn_reaped(monkeypatch: pytest.MonkeyPatch) -> None:
