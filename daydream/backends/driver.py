@@ -100,6 +100,7 @@ class LifecycleCollector:
     def __init__(self, *, attempt: int, started_at: float) -> None:
         self._started_at = started_at
         self._snapshot = AttemptLifecycle(attempt=attempt)
+        self._last_line_s: float | None = None
         self._active = self._finalized = False
 
     def bind(self) -> Token[LifecycleCollector | None]:
@@ -125,11 +126,22 @@ class LifecycleCollector:
         if self._snapshot.process_started_s is None:
             self._update(replace(self._snapshot, process_started_s=self._elapsed()))
 
+    def _max_gap(self, elapsed: float) -> float | None:
+        prev = self._snapshot.max_stdout_gap_s
+        if self._last_line_s is None:
+            return prev
+        gap = max(0.0, elapsed - self._last_line_s)
+        return gap if prev is None else max(prev, gap)
+
     def line(self) -> None:
+        if self._finalized:
+            return
         elapsed = self._elapsed()
         first = elapsed if self._snapshot.first_line_s is None else self._snapshot.first_line_s
+        max_gap = self._max_gap(elapsed)
+        self._last_line_s = elapsed
         self._update(replace(self._snapshot, lines=self._snapshot.lines + 1, first_line_s=first,
-                             last_progress_s=elapsed))
+                             last_progress_s=elapsed, max_stdout_gap_s=max_gap))
 
     def ready(self) -> None:
         if self._snapshot.ready_s is None:
@@ -143,7 +155,9 @@ class LifecycleCollector:
             self._update(replace(self._snapshot, terminal_s=self._elapsed()))
 
     def eof(self) -> None:
-        self._update(replace(self._snapshot, stdout_eof=True))
+        if self._finalized or self._snapshot.stdout_eof:
+            return
+        self._update(replace(self._snapshot, stdout_eof=True, max_stdout_gap_s=self._max_gap(self._elapsed())))
 
     def exited(self, returncode: int) -> None:
         if self._snapshot.returncode is None:
@@ -156,7 +170,11 @@ class LifecycleCollector:
         """Current facts without freezing the attempt; None when no adapter activated it."""
         if not self._active:
             return None
-        return self._snapshot if self._finalized else replace(self._snapshot, elapsed_s=self._elapsed())
+        if self._finalized:
+            return self._snapshot
+        elapsed = self._elapsed()
+        max_gap = self._snapshot.max_stdout_gap_s if self._snapshot.stdout_eof else self._max_gap(elapsed)
+        return replace(self._snapshot, elapsed_s=elapsed, max_stdout_gap_s=max_gap)
 
     def finalize(self) -> AttemptLifecycle | None:
         """Freeze without awaiting or yielding, including on cancellation/GeneratorExit."""

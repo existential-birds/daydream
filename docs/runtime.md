@@ -1326,9 +1326,10 @@ exception-to-code mapping, build one. Its facts are content-free and observed:
   inherits its parent's deadline or remaining calls names that parent. `limit` and `spent`
   are that ledger's allowance and use, in seconds or tool calls.
 - `attempts`: attempts dispatched.
-- `error`: the last backend failure's exception type, `FailureClass`, backend category,
-  HTTP status and retry decision, kept when a deadline then ended the call. A category or
-  status outside its bounded form is not recorded.
+- `error`: across retries, the first failed attempt's exception type, `FailureClass`, backend
+  category, HTTP status and retry decision (unless a later attempt hits a permanent non-budget
+  error); within a single attempt, the last failed turn's error, kept when a deadline then ended
+  the call. A category or status outside its bounded form is not recorded.
 - `progress`: the last attempt's seconds since native progress, active tool count and
   whether a generation was open, where the backend observes them (Pi).
 - Optional lifecycle facts from the stopped attempt's finalized observation after abort

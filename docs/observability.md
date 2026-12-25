@@ -333,7 +333,7 @@ Every attempt's lifecycle (`AttemptLifecycle` in
 [the lifecycle module](../daydream/backends/driver.py)) is a closed, content-free
 record: attempt number, backend, elapsed seconds, process start time
 (`process_started_s`), first stdout line time (`first_line_s`), readiness time
-(`ready_s`), stdout line count, last progress time, active tools, terminal time,
+(`ready_s`), longest stdout gap (`max_stdout_gap_s`), stdout line count, last progress time, active tools, terminal time,
 stdout EOF, child return code and the first expired stage
 (`launch_process_start`, `launch_first_line`, `launch_ready`,
 `preterminal_stream`, `terminal_drain`, `process_reap` or `cleanup`). Times are
