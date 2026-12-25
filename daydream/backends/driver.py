@@ -251,7 +251,7 @@ class CliProcess:
         self._drain: asyncio.Task[None] | None = None
         self._in_key = self._in_backtrace = False
         self._closed: asyncio.Future[bool] | None = None
-        self._late_reaps: set[asyncio.Task[None]] = set()
+        self._spawn: asyncio.Task[asyncio.subprocess.Process] | None = None
 
     @property
     def returncode(self) -> int | None:
@@ -268,14 +268,6 @@ class CliProcess:
         if not self._in_backtrace and not self._in_key and line:
             self.excerpt.append(redact_structured_text(line)[:_EXCERPT_CHARS])
 
-    def _reap_late_spawn(self, done: asyncio.Task[asyncio.subprocess.Process]) -> None:
-        if done.cancelled() or done.exception() is not None:
-            return
-        proc = done.result()
-        task = asyncio.create_task(terminate_process(proc, cleanup_timeout_s=None))
-        self._late_reaps.add(task)
-        task.add_done_callback(self._late_reaps.discard)
-
     async def _await_spawn(self, spawn: asyncio.Task[asyncio.subprocess.Process],
                            timeout_s: float | None) -> asyncio.subprocess.Process:
         async with asyncio.timeout(timeout_s):
@@ -283,7 +275,7 @@ class CliProcess:
 
     def _spawn_stalled(self, timeout_s: float) -> StreamStalledError:
         self.lifecycle.expiry("launch_process_start")
-        return StreamStalledError(self.cli, timeout_s, stage="launch_process_start")
+        return StreamStalledError(self.cli, timeout_s, stage="launch_process_start", pre_call=True)
 
     async def start(self, timeout_s: float | None = None) -> None:
         if timeout_s is not None and timeout_s <= 0:
@@ -295,10 +287,10 @@ class CliProcess:
             stderr=asyncio.subprocess.STDOUT if spec.merge_stderr else asyncio.subprocess.PIPE,
             start_new_session=True, limit=STDOUT_LIMIT_BYTES, env=spec.env,
             cwd=None if spec.cwd is None else str(spec.cwd)))
+        self._spawn = spawn
         try:
             self.proc = await self._await_spawn(spawn, timeout_s)
         except TimeoutError as exc:
-            spawn.add_done_callback(self._reap_late_spawn)
             spawn.cancel()
             raise self._spawn_stalled(timeout_s or 0) from exc
         except asyncio.CancelledError:
@@ -362,6 +354,17 @@ class CliProcess:
         self.lifecycle.exited(returncode)
         return returncode
 
+    async def _reclaim_spawn(self) -> None:
+        if self.proc is not None or self._spawn is None:
+            return
+        try:
+            self.proc = await asyncio.shield(self._spawn)
+        except asyncio.CancelledError:
+            if not self._spawn.cancelled():
+                raise
+        except Exception:  # noqa: BLE001 - a failed late spawn leaves no child to reap
+            pass
+
     async def close(self, cleanup_timeout_s: float | None) -> bool:
         """Terminate, reap and join the stderr drain once; True when cleanup outlived its allowance."""
         if self._closed is not None:
@@ -371,6 +374,7 @@ class CliProcess:
         with anyio.CancelScope(shield=True):
             try:
                 async with asyncio.timeout(cleanup_timeout_s):
+                    await self._reclaim_spawn()
                     if self.proc is not None:
                         await terminate_process(self.proc, cleanup_timeout_s=cleanup_timeout_s)
                     if self._drain is not None:

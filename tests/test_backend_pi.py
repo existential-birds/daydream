@@ -31,7 +31,13 @@ from daydream.backends import (
     TurnEndEvent,
     UsageEvent,
 )
-from daydream.backends.driver import LifecycleCollector, StreamStalledError, SubprocessJsonlDriver
+from daydream.backends.driver import (
+    CliProcess,
+    LifecycleCollector,
+    SpawnSpec,
+    StreamStalledError,
+    SubprocessJsonlDriver,
+)
 from daydream.backends.pi import PiBackend, PiError
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy, check_hosted_request
 from daydream.committed_review_prompts import DispatchPromptOptions, build_dispatch_instructions
@@ -498,8 +504,34 @@ def _assert_launch_timestamps(snap: AttemptLifecycle | None, monkeypatch: pytest
     _assert_lifecycle_idempotency(monkeypatch)
 
 
-def _assert_launch_stall(case: str, stall: StreamStalledError, snap: AttemptLifecycle | None,
-                         spawn_timeouts: list[float | None]) -> None:
+async def _assert_late_spawn_reaped(monkeypatch: pytest.MonkeyPatch) -> None:
+    late_proc = FakeCliProcess([], hang=True)
+
+    async def _late_exec(*_args: object, **_kwargs: object) -> FakeCliProcess:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return late_proc
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(_SPAWN, _late_exec)
+    orig = asyncio.timeout
+    monkeypatch.setattr("daydream.backends.driver.asyncio.timeout",
+                        lambda delay: orig(0.0) if delay == 62.0 else orig(delay))
+    lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+    lifecycle.activate("codex")
+    wrapper = CliProcess("codex", SpawnSpec(["codex"], {}), lifecycle)
+    with pytest.raises(StreamStalledError) as raised:
+        await wrapper.start(62.0)
+    assert (raised.value.stage, raised.value.pre_call) == ("launch_process_start", True)
+    assert await wrapper.close(2.0) is False
+    snap = lifecycle.finalize()
+    assert snap is not None
+    assert (late_proc.terminate_calls, late_proc.reaped, snap.expired) == (1, True, "launch_process_start")
+
+
+async def _assert_launch_stall(case: str, stall: StreamStalledError, snap: AttemptLifecycle | None,
+                               spawn_timeouts: list[float | None], monkeypatch: pytest.MonkeyPatch) -> None:
     if case == "stall-after-provider":
         assert (stall.stage, stall.pre_call) == (None, False)
         assert snap is not None
@@ -523,6 +555,7 @@ def _assert_launch_stall(case: str, stall: StreamStalledError, snap: AttemptLife
     assert snap.expired == stage
     if case == "stall-process-start":
         assert spawn_timeouts == [pytest.approx(62.0, abs=0.5)]
+        await _assert_late_spawn_reaped(monkeypatch)
 
 
 def _patch_spawn_timeout(monkeypatch: pytest.MonkeyPatch, case: str) -> list[float | None]:
@@ -594,7 +627,8 @@ async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
             assert (binding.accepted, binding.accepted_result, "fatal-canary" in repr(events)) == (False, None, False)
             if case.startswith("stall-"):
                 snap = None if collector is None else collector.finalize()
-                _assert_launch_stall(case, cast("StreamStalledError", raised.value), snap, spawn_timeouts)
+                await _assert_launch_stall(case, cast("StreamStalledError", raised.value), snap, spawn_timeouts,
+                                           monkeypatch)
             return
         recorder = make_recorder(tmp_path)
         backend = PiBackend(model="m")
