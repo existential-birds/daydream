@@ -7,12 +7,15 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
+from pydantic import ValidationError
+
 from daydream.backends import ResultEvent, TextEvent
 from daydream.evidence.journal import JournalWriter, TrajectoryDocumentReference, read_document_view
 from daydream.evidence.models import (
     PHASE_RECORD,
     RUN_DOCUMENT_NAME,
     DaydreamRunFlow,
+    LegacyPhaseEvent,
     OpenRecord,
     SealRecord,
     SnapshotRecord,
@@ -84,7 +87,12 @@ def write_evidence(path: Path, payload: Mapping[str, Any], *, parent: str | None
     for index, step in enumerate(payload.get("steps") or [], start=1):
         writer.append(StepRecord(step={"step_id": index, **step}))
     for event in phase_events:
-        writer.append(PHASE_RECORD.validate_python(event, strict=False))
+        cleaned = {k: v for k, v in event.items() if k != "trajectory_id"} if isinstance(event, dict) else event
+        try:
+            writer.append(PHASE_RECORD.validate_python(cleaned, strict=False))
+        except ValidationError:
+            legacy = LegacyPhaseEvent.model_validate(cleaned)
+            writer.append(legacy)  # type: ignore[arg-type]
     for summary in subtrajectories:
         writer.append(SummaryRecord(summary=summary))
     if snapshot_at is not None:

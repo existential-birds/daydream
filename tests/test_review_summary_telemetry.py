@@ -121,7 +121,7 @@ def _assert_v2_telemetry(summary: ReviewSummary) -> None:
         "calls": 5, "errors": {"http_error": 1, "timeout": 1}, "latency_s": {"median": 0.25, "max": 0.5},
         "triage_skips": 1, "prefetch": 2, "cross_gate": 1, "challenge_triage": 1}
     assert telemetry.warnings == {
-        "change_summary": {"judge_failed": 1}, "diagram": {"stage_error": 1}, "system1": {"system1_timeout": 1}}
+        "change_summary": {"judge_failed": 1}, "diagram": {"stage_error": 1}, "system1": {"system1_timeout": 2}}
     dumped = summary.model_dump(mode="json")
     assert set(dumped) == {
         "schema_version", "run_id", "result_schema_version", "daydream_version", "profile", "terminal", "counts",
@@ -177,7 +177,9 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
                                                metadata=RetryBackoffMetadata(delay_s=1.25)))
         async with accumulate(recorder, DaydreamPhase.REVIEW) as acc:
             acc.observe(DiagnosticEvent("pi_compaction", "compaction", {
-                "phase": "end", "reason": True, "aborted": "no", "willRetry": "0"}))
+                "phase": "end", "reason": "Bearer sk-secret-canary", "aborted": "no", "willRetry": "0"}))
+            acc.observe(DiagnosticEvent("pi_compaction", "compaction", {
+                "phase": "start", "reason": True, "aborted": "no", "willRetry": "0"}))
         for metadata in (
             {"purpose": "prefetch", "outcome": "decided", "latency_s": 0.2},
             {"purpose": "prefetch", "outcome": "fallback", "reason": "http_error", "latency_s": 0.1},
@@ -193,9 +195,14 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
         recorder.append_summary({"invocation_id": "inv-1", "phase": "review", "ttft_ns": [100, 300, 200]})
         recorder.append_summary({"trajectory_id": "fork-1", "phase_events": [
             {"phase": "challenge", "event": "diagnostic_warning",
-             "metadata": {"component": "sk-secret-canary", "code": "stage_error"}}],
+             "metadata": {"component": "sk-secret-canary", "code": "stage_error"}},
+            {"phase": "challenge", "event": "diagnostic_warning",
+             "metadata": {"component": "system1", "code": "system1_timeout"}}],
             "invocations": [{"invocation_id": "inv-2", "phase": "review", "ttft_ns": [500, True, -5, "bad"]}]})
         summary = build_review_summary(sealed, models=_MODELS, recorder=recorder, delivered=1)
+        fork_warnings = [e for e in recorder.typed_phase_events()
+                         if e.event == "diagnostic_warning" and e.metadata.component == "system1"]
+        assert len(fork_warnings) == 2
 
     _assert_v2_telemetry(summary)
     journal_text = recorder.path.read_text(encoding="utf-8")
@@ -206,11 +213,15 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
     assert all(all(v is not None for v in meta.values())
                for row in phase_rows if isinstance(meta := row.get("metadata"), dict))
     assert CompactionMetadata(aborted=False, willRetry=False).model_dump() == {"aborted": False, "willRetry": False}
-    compaction_meta = next(
+    compaction_start = next(
+        row["metadata"] for row in phase_rows
+        if row.get("event") == "compaction" and row.get("metadata", {}).get("phase") == "start")
+    assert compaction_start == {"invocation_id": compaction_start["invocation_id"], "phase": "start",
+                                "reason": "true", "aborted": False, "willRetry": False}
+    compaction_end = next(
         row["metadata"] for row in phase_rows
         if row.get("event") == "compaction" and row.get("metadata", {}).get("phase") == "end")
-    assert compaction_meta == {"invocation_id": compaction_meta["invocation_id"], "phase": "end",
-                               "reason": "true", "aborted": False, "willRetry": False}
+    assert compaction_end["reason"] == "Bearer [REDACTED_API_KEY]"
 
 
 def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads() -> None:
@@ -231,8 +242,13 @@ def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(
         with pytest.raises(ValidationError):
             ReviewSummary.model_validate({**dumped, "runtime_telemetry": invalid}, strict=False)
     for bad_event in (
+        {"phase": "review", "event": "retry_backoff", "metadata": {}},
         {"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": "not-a-number"}},
         {"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": 10**400}},
+        {"phase": "review", "event": "system1_call", "metadata": {"outcome": "decided"}},
+        {"phase": "review", "event": "system1_call", "metadata": {"purpose": "prefetch"}},
+        {"phase": "review", "event": "system1_call", "metadata": {"purpose": "bogus", "outcome": "decided"}},
+        {"phase": "review", "event": "system1_call", "metadata": {"purpose": "prefetch", "outcome": "bogus"}},
         {"phase": "review", "event": "system1_call",
          "metadata": {"purpose": "prefetch", "outcome": "decided", "latency_s": 10**400}},
         {"phase": "review", "event": "system1_call",
