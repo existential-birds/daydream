@@ -356,6 +356,21 @@ def _assert_empty_phase_timestamps(tmp_path: Path) -> None:
     decoded = read_journal((tmp_path / "fork_strip.jsonl").read_bytes())
     assert decoded.problem is None
     assert any(isinstance(r, RetryBackoff) for r in decoded.records)
+    from daydream.evidence.journal import read_document_view  # noqa: PLC0415
+    for bad_payload in (
+        {"kind": "phase_event", "seq": 0, "phase": "review", "event": "compaction",
+         "timestamp": 123, "metadata": {"reason": True}},
+        {"kind": "phase_event", "seq": 0, "phase": "review", "event": "compaction",
+         "timestamp": None, "metadata": {"reason": True}},
+        {"kind": "phase_event", "seq": 0, "phase": "review", "event": 123,
+         "timestamp": "2026-01-01T00:00:00Z", "metadata": {}},
+    ):
+        assert read_journal((json.dumps(bad_payload) + "\n").encode()).problem == "malformed record"
+    write_evidence(tmp_path / "legacy_view.jsonl", {"session_id": "s", "trajectory_id": "t", "extra": {
+        "phase_events": [{"phase": "review", "event": "legacy_ev", "timestamp": "2026-01-01T00:00:00Z",
+                          "metadata": {"k": 1}}]}}, allow_legacy_phase_events=True)
+    view = cast("dict[str, Any]", read_document_view((tmp_path / "legacy_view.jsonl").read_bytes()))
+    assert [e["event"] for e in view["extra"]["phase_events"]] == ["legacy_ev"]
 
 
 async def test_review_summary_reads_root_ledger_with_folded_fork_usage(
