@@ -19,6 +19,7 @@ from daydream.backends.driver import StreamStalledError
 from daydream.backends.pi import PiBackend, PiError
 from daydream.evidence.lifecycle import TRACE_EVENT
 from daydream.evidence.models import DaydreamPhase
+from daydream.host_tools import HostToolCallBudgetExceeded, UnsubmittedTurn
 from daydream.observability.config import ObservabilityConfig
 from daydream.observability.spans import trace_run
 from daydream.retry import RetryPolicy
@@ -298,10 +299,15 @@ async def _assert_first_error_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         ([PiError("503", category="SERVER_ERROR", status=503, retryable=True),
           PiError("403", category="AUTH_CONFIG", status=403, retryable=False)],
          ReasonCode.AUTHENTICATION_FAILURE, "PiError", 403),
+        ([PiError("503", category="SERVER_ERROR", status=503, retryable=True),
+          UnsubmittedTurn("prose")], ReasonCode.MISSING_OUTPUT, "PiError", 503),
+        ([PiError("503", category="SERVER_ERROR", status=503, retryable=True),
+          HostToolCallBudgetExceeded("spent", preacceptance=False)],
+         ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "PiError", 503),
     ]
     for errors, expected_code, expected_type, expected_status in cases:
         script: list[list[AgentEvent | BaseException]] = [[err] for err in errors]
-        backend = ScriptedBackend(script=script, model="mock-model", retry_policy=RetryPolicy(2, 0.0, 0.0))
+        backend = ScriptedBackend(script=script, model="mock-model", retry_policy=RetryPolicy(1, 0.0, 0.0))
         ledger = BudgetLedger("review", wall_s=400.0)
         if isinstance(errors[-1], BudgetExhausted):
             outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.REVIEW, budget=ledger)

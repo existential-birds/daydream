@@ -51,7 +51,13 @@ from daydream.evidence.recorder import get_current_recorder
 from daydream.observability.spans import attempt_scope
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.retry import FailureClass, RetryDecision, classify_failure, plan_retry_delay, retry_hint
-from daydream.review_budget import BudgetExhausted, BudgetLedger, ReasonCode, StopRecord, reason_for_exception
+from daydream.review_budget import (
+    BUDGET_REASON_CODES,
+    BudgetLedger,
+    ReasonCode,
+    StopRecord,
+    reason_for_exception,
+)
 from daydream.run_context import resolve_run_context
 from daydream.ui.stream import AgentDisplay
 
@@ -216,14 +222,11 @@ class AttemptLadder:
 
     def _record_exception_stop(self, primary: Exception) -> None:
         observed = observed_failure(primary, self.call.host_tools)
-        progress = self.lifecycle.snapshot()
-        if isinstance(observed, BudgetExhausted):
-            self.call.budget.stop(reason_for_exception(observed), error=self.first_error or observed,
-                                  progress=progress, retry_suppressed=self.retry_suppressed)
-            return
-        reported = (self.first_error if self.first_error is not None
-                    and classify_failure(observed).retries_allowed else observed)
-        self.call.budget.fail(reported, progress=progress, retry_suppressed=self.retry_suppressed)
+        code = reason_for_exception(observed)
+        keep_first = (self.first_error is not None
+                      and (code in BUDGET_REASON_CODES or classify_failure(observed).retries_allowed))
+        self.call.budget.stop(code, error=self.first_error if keep_first else observed,
+                              progress=self.lifecycle.snapshot(), retry_suppressed=self.retry_suppressed)
 
     def _finish(self, display: AgentDisplay) -> None:
         """Record a failure or cancellation that ends the ladder as its stop, unless one was recorded first."""
