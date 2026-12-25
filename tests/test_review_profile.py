@@ -44,6 +44,13 @@ def test_precedence_and_repo_confinement(tmp_path: Path, monkeypatch: pytest.Mon
     assert rp.resolve_profile().source_kind == "default"
     resolved = rp.resolve_profile(repo_path=repo, repo_root=tmp_path)
     assert (resolved.name, resolved.source_kind) == ("repo", "repo")
+    default = rp.build_default_profile().strategies
+    discovery, challenge = default["discovery.generic_fallback"].content, default["challenge"].content
+    for needle in ("Deliberate removals:", "local developer tooling", "group them into one design-level claim",
+                   "On re-review"):
+        assert needle in discovery
+    for needle in ("intentionally deleted behavior", "local developer tooling"):
+        assert needle in challenge
     # An escaping repository value would expose host profile text to the model.
     for escaping in ("../evil.toml", "/etc/host-marker.toml"):
         with pytest.raises(rp.ProfileError, match="escapes the repository root"):

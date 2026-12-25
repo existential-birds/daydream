@@ -24,11 +24,11 @@ from daydream.evidence.lifecycle import finish_phase_for_stop, phase_scope
 from daydream.evidence.models import DaydreamPhase, DaydreamRunFlow
 from daydream.evidence.recorder import get_current_recorder
 from daydream.findings import MAX_ARTIFACT_BYTES, committed_export_envelope_bytes, committed_finding_export_bytes
-from daydream.git.models import TextSource
+from daydream.git.models import GitError, PathAbsentError, TextSource
 from daydream.git.repo import GitRepo
 from daydream.git.snapshot import capture_source, inert_env
 from daydream.host_tool_state import MAX_REJECTION_BYTES
-from daydream.host_tools import NATIVE_SUBMIT, HostToolBinding, HostToolEndpoint, HostToolRejected
+from daydream.host_tools import NATIVE_SUBMIT, HostToolBinding, HostToolEndpoint, HostToolFatal, HostToolRejected
 from daydream.json_utils import canonical_json
 from daydream.non_behavioral import detect_non_behavioral_targets, is_ast_equivalent
 from daydream.prompt_budget import SanctionedInputUnavailable
@@ -1144,6 +1144,40 @@ def _seed_mixed_non_behavioral_repo(repo: Path) -> tuple[str, str]:
     return base_sha, commit(repo, "feature")
 
 
+def _assert_deleted_file_line_count(
+    tmp_path: Path, review: Review, captured: Any, monkeypatch: pytest.MonkeyPatch,  # noqa: ANN401
+) -> None:
+    resolver = review_stage_inputs.SourceResolver(review.subject, captured.root, {}, captured=captured)
+    with pytest.raises(HostToolRejected, match=r"absent from the new side.*side 'old'"):
+        resolver.line_count("new", "docs/deleted.md", "deleted")
+    with pytest.raises(HostToolRejected, match="no UTF-8 regular blob"):
+        resolver.line_count("new", "docs/never_existed.md", "missing")
+    bin_repo = tmp_path / "del_bin"
+    init_repo(bin_repo)
+    (bin_repo / "raw.bin").write_bytes(b"\xff\xfe")
+    git(bin_repo, "add", "raw.bin")
+    bin_base = commit(bin_repo, "bin base")
+    git(bin_repo, "rm", "raw.bin")
+    bin_head = commit(bin_repo, "bin del")
+    bin_cap = capture_source(bin_repo, tmp_path / "del_bin_cap", base_sha=bin_base, head_sha=bin_head,
+                             local=False, exclude=[])
+    bin_resolver = review_stage_inputs.SourceResolver(
+        analyzed_subject("committed", bin_head, bin_base, "0" * 64), bin_cap.root, {}, captured=bin_cap)
+    with pytest.raises(HostToolRejected, match="no UTF-8 regular blob"):
+        bin_resolver.line_count("new", "raw.bin", "deleted bin")
+    fail_resolver = review_stage_inputs.SourceResolver(review.subject, captured.root, {}, captured=captured)
+
+    def _boom(side: str, _path: str) -> bytes:
+        if side == "new":
+            raise PathAbsentError("missing new")
+        raise GitError("cat-file failed")
+
+    monkeypatch.setattr(fail_resolver, "_contents", _boom)
+    with pytest.raises(HostToolFatal) as fatal:
+        fail_resolver.line_count("new", "docs/deleted.md", "storage fail")
+    assert fatal.value.code == "input_unavailable"
+
+
 def _assert_doc_allowlist_and_source_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify doc allowlist, nested secret/ fail-closed, live-symlink isolation and source_text caching."""
     extra = tmp_path / "extra_fail_closed"
@@ -1226,6 +1260,7 @@ async def test_detect_non_behavioral_and_plan_review_fail_closed(
         "VALUE = 1\n", "# reformat\nVALUE =   1\n")
     assert (review.source_text("old", "docs/added.md"), review.source_text("new", "docs/deleted.md"),
             review.source_text("new", "../escape.py")) == (None, None, None)
+    _assert_deleted_file_line_count(tmp_path, review, captured, monkeypatch)
     # Uncaptured subjects: LocalSubject and unfrozen WorktreeSubject fail closed; Committed/frozen Worktree work.
     uncaptured = StageInputs.capture(diff_path, ["fmt.py", "real.py"], None)
     local_subj = analyzed_subject("local", head, base_sha, diff_key, source_id="a" * 64)

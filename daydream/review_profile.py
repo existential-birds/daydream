@@ -97,7 +97,13 @@ _DEFAULT_STRATEGIES: dict[str, tuple[str, str]] = {
         "on asynchronous paths.\n"
         "- Tests: each new behavior, branch or error path without a test is its own claim on the "
         "untested code; tests that cannot fail, check only the success path, or mock away what "
-        "they claim to check.\n"
+        "they claim to check. Weigh edge cases in local developer tooling or test-harness scripts "
+        "below product code (usually low unless they corrupt state, leak secrets, or silently pass "
+        "broken CI gates).\n"
+        "- Deliberate removals: when historical PR context or the diff deliberately deletes or "
+        "simplifies a file, subsystem, harness, or test suite, do not report removed old behaviors, "
+        "safeguards, or deleted harness tests as regressions unless live callers, active contracts, "
+        "or data invariants break; focus on concrete bugs in the replacement or remaining code.\n"
         "- Documentation: comments, docstrings, messages, guides and examples the change made "
         "untrue, including nearby text it did not edit.\n"
         "- Maintainability: logic duplicated within the change or reimplementing an existing "
@@ -106,8 +112,14 @@ _DEFAULT_STRATEGIES: dict[str, tuple[str, str]] = {
         "- Unexplained additions: dependency, build or CI changes, new network calls, relaxed "
         "checks, disabled tests or changed defaults the stated purpose does not need.\n"
         "Report every concrete problem you can support, not only the most serious. Low-severity "
-        "claims are wanted when a maintainer would act on them. The same defect at two places is "
-        "two claims, and two problems on the same lines are two claims. Leave out formatting and "
+        "claims are wanted when a maintainer would act on them. Keep genuinely independent defects "
+        "separate (the same defect at two places is two claims, and two problems on the same lines "
+        "are two claims), but when many edge-case symptoms stem from one flawed or over-engineered "
+        "mechanism in the change, group them into one design-level claim recommending simplifying "
+        "or removing that mechanism instead of filing N separate symptom claims. On re-review, read "
+        "prior review context or author replies in historical context before filing claims and "
+        "focus on newly changed code and unaddressed concrete defects rather than re-litigating "
+        "settled design choices. Leave out formatting and "
         "taste, praise, generic advice and problems that predate the change in code it does not "
         "touch. Keep investigating until every target's callers, tests, pre-change behavior and "
         "review areas are verified; submit as soon as no concrete question remains.",
@@ -123,7 +135,10 @@ _DEFAULT_STRATEGIES: dict[str, tuple[str, str]] = {
         "assigned claim or propose a new one; each is challenged again. Low severity is "
         "never grounds for rejection: a missing or weak test, a stale comment or document, "
         "duplicated code or a departure from a neighboring pattern is confirmed when the "
-        "source shows it. The same defect at two places is two claims, not duplicates.",
+        "source shows it. Reject claims that only cite intentionally deleted behavior or harness "
+        "tests as regressions when no live caller or active contract breaks. Weigh edge cases "
+        "confined to local developer tooling or test-harness scripts below equivalent product-code "
+        "issues. The same defect at two places is two claims, not duplicates.",
         "authored: #1845 committed review challenge",
     ),
     "verification": (
