@@ -1,4 +1,4 @@
-.PHONY: install lint typecheck test test-scripts actionlint check static lockcheck package-check hooks deadcode coverage-report check-naming complexity import-lint arch-lint
+.PHONY: install lint typecheck test test-scripts actionlint check static lockcheck package-check hooks deadcode coverage-report check-naming complexity import-lint arch-lint pi-extension-test
 
 # Use all logical CPUs, including hyperthreads.
 PYTEST_WORKERS ?= logical
@@ -66,7 +66,11 @@ check: lockcheck install static test coverage-report
 # Independent static checks run in parallel, so the gate pays for the slowest
 # one rather than their sum. Run `make check` itself without -j so pytest starts
 # only after them: a loaded host starves its real-Git timing windows.
-STATIC_CHECKS = lint deadcode typecheck complexity import-lint arch-lint package-check actionlint check-naming test-scripts
+# Proof of daydream/backends/pi_extension.ts against the pinned Node 24.18.1 / Pi runtime (#2233, #2232).
+pi-extension-test:
+	bash scripts/check-pi-extension.sh
+
+STATIC_CHECKS = lint deadcode typecheck complexity import-lint arch-lint package-check actionlint check-naming test-scripts pi-extension-test
 
 static:
 	$(MAKE) -j $(words $(STATIC_CHECKS)) $(STATIC_CHECKS)
