@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Annotated, Literal, NotRequired, TypedDict
@@ -14,6 +15,7 @@ from daydream import review_planning
 from daydream.agent import console
 from daydream.artifacts.session import review_output_path_for
 from daydream.artifacts.storage import ArtifactSourceUnavailableError
+from daydream.backends import fanout_concurrency_override
 from daydream.committed_review_prompts import bounded_author_description, fit_author_context
 from daydream.deep.report import (
     REPORT_CONTEXT,
@@ -70,11 +72,14 @@ from daydream.run_session import Stop
 from daydream.ui import print_error, print_info, print_success, print_warning
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
+    from daydream.backends import Backend
     from daydream.committed_review_model import SealedReview
     from daydream.review_planning import ReviewProgram
     from daydream.review_result import AnalyzedSubject
+    from daydream.run_session import RunSession
     from daydream.workspace import WorkContext
 
 
@@ -197,6 +202,19 @@ def _author_description(ctx: DeepRun) -> str | None:
     return description if description and description.strip() else None
 
 
+def _fanout_ceiling(session: RunSession, backends: Mapping[str, Backend]) -> int | None:
+    inputs = session.backends.inputs
+    if inputs is None:
+        return fanout_concurrency_override(os.environ)
+    selected = [inputs.for_backend(session.models.backend(phase)) for _kind, phase in review_planning.REVIEW_PHASES]
+    overrides = [inp.fanout_override for inp in selected if inp is not None and inp.fanout_override is not None]
+    fast_bound = any(kind in backends for kind in ("discovery_fast", "challenge_fast"))
+    if (any(inp is None for inp in selected) or fast_bound) and (
+            env_override := fanout_concurrency_override(os.environ)) is not None:
+        overrides.append(env_override)
+    return min(overrides) if overrides else None
+
+
 async def plan_committed_review(ctx: DeepRun, *, run_id: str, subject: AnalyzedSubject, started: float) -> None:
     """Plan the run's only reviewer on the flow's own workspace, session and backends, before any model work."""
     session = ctx.session
@@ -212,7 +230,8 @@ async def plan_committed_review(ctx: DeepRun, *, run_id: str, subject: AnalyzedS
                           session.work.reviewed_worktree)  # fmt: skip
     # Captured untrusted author context: never authoritative over a claim.
     plan = ReviewPlan(run_id=run_id, subject=subject, started=started, requested=requested, change=change,
-                      historical_context=None if description is None else {"context": description})  # fmt: skip
+                      historical_context=None if description is None else {"context": description},
+                      fanout_ceiling=_fanout_ceiling(session, backends))  # fmt: skip
     ctx.review.program = await review_planning.plan_review(session.profile, session.work, backends, settings, plan)
 
 
