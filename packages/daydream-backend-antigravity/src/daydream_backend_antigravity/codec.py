@@ -353,7 +353,7 @@ class AgyCodec:
         del status  # a stall or reap expiry is classified from protocol state alone
         done = self.seen.terminal is not None
         if isinstance(error, StreamStalledError):
-            _expire("terminal_drain" if done else "preterminal_stream")
+            _expire("terminal_drain" if done else (error.stage or "preterminal_stream"))
             if done:
                 # The turn may have completed its work: a fresh attempt could repeat a mutation.
                 raise AntigravityError("agy reported its result but did not close its output; the turn was not "

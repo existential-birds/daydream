@@ -114,8 +114,19 @@ class LifecycleCollector:
         self._active = True
         self._update(replace(self._snapshot, backend=backend))
 
+    def process_started(self) -> None:
+        if self._snapshot.process_started_s is None:
+            self._update(replace(self._snapshot, process_started_s=self._elapsed()))
+
     def line(self) -> None:
-        self._update(replace(self._snapshot, lines=self._snapshot.lines + 1, last_progress_s=self._elapsed()))
+        elapsed = self._elapsed()
+        first = elapsed if self._snapshot.first_line_s is None else self._snapshot.first_line_s
+        self._update(replace(self._snapshot, lines=self._snapshot.lines + 1, first_line_s=first,
+                             last_progress_s=elapsed))
+
+    def ready(self) -> None:
+        if self._snapshot.ready_s is None:
+            self._update(replace(self._snapshot, ready_s=self._elapsed()))
 
     def active_tools(self, count: int) -> None:
         self._update(replace(self._snapshot, active_tools=max(0, count), last_progress_s=self._elapsed()))
@@ -166,11 +177,17 @@ class StreamStalledError(Exception):
     retryable = True
     max_retries = 1
 
-    def __init__(self, cli: str, timeout_s: float) -> None:
-        super().__init__(f"{cli} CLI produced no output for {timeout_s:g}s; the stream is stalled. The subprocess "
-                         f"was terminated. Set {STREAM_IDLE_TIMEOUT_ENV} to widen the window (0 disables idle "
-                         "detection entirely).")
-        self.cli, self.timeout_s = cli, timeout_s
+    def __init__(self, cli: str, timeout_s: float, *, stage: LifecycleStage | None = None,
+                 pre_call: bool = False) -> None:
+        if pre_call and stage is not None:
+            message = (f"{cli} CLI did not finish launching within {timeout_s:g}s during {stage}; "
+                       "the subprocess was terminated.")
+        else:
+            message = (f"{cli} CLI produced no output for {timeout_s:g}s; the stream is stalled. The subprocess "
+                       f"was terminated. Set {STREAM_IDLE_TIMEOUT_ENV} to widen the window (0 disables idle "
+                       "detection entirely).")
+        super().__init__(message)
+        self.cli, self.timeout_s, self.stage, self.pre_call = cli, timeout_s, stage, pre_call
 
 
 @dataclass
@@ -249,7 +266,16 @@ class CliProcess:
         if not self._in_backtrace and not self._in_key and line:
             self.excerpt.append(redact_structured_text(line)[:_EXCERPT_CHARS])
 
-    async def start(self) -> None:
+    async def _reclaim_after_cancel(self, spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
+        # A spawn that completes after cancellation is still this invocation's child to reap.
+        with anyio.CancelScope(shield=True), contextlib.suppress(Exception, asyncio.CancelledError):
+            self.proc = await spawn
+        if self.proc is not None:
+            self.lifecycle.process_started()
+
+    async def start(self, timeout_s: float | None = None) -> None:
+        if timeout_s is not None and timeout_s <= 0:
+            raise StreamStalledError(self.cli, 0, stage="launch_process_start", pre_call=True)
         spec = self._spec
         spawn = asyncio.create_task(asyncio.create_subprocess_exec(
             *spec.argv, stdin=asyncio.subprocess.PIPE if spec.stdin is not None else asyncio.subprocess.DEVNULL,
@@ -258,12 +284,16 @@ class CliProcess:
             start_new_session=True, limit=STDOUT_LIMIT_BYTES, env=spec.env,
             cwd=None if spec.cwd is None else str(spec.cwd)))
         try:
-            self.proc = await asyncio.shield(spawn)
+            async with asyncio.timeout(timeout_s):
+                self.proc = await asyncio.shield(spawn)
+        except TimeoutError as exc:
+            spawn.cancel()
+            await self._reclaim_after_cancel(spawn)
+            raise StreamStalledError(self.cli, timeout_s or 0, stage="launch_process_start", pre_call=True) from exc
         except asyncio.CancelledError:
-            # A spawn that completes after cancellation is still this invocation's child to reap.
-            with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
-                self.proc = await spawn
+            await self._reclaim_after_cancel(spawn)
             raise
+        self.lifecycle.process_started()
         if spec.stdin is not None and self.proc.stdin is not None:
             self.proc.stdin.write(spec.stdin)
             self.proc.stdin.close()
@@ -351,7 +381,7 @@ class SubprocessJsonlDriver:
         process = CliProcess(self.cli, codec.spec, attempt_lifecycle())
         self._live.add(process)
         try:
-            await process.start()
+            await process.start(codec.line_timeout())
             async for line in process.lines(codec.line_timeout):
                 for event in codec.decode(line):
                     yield event

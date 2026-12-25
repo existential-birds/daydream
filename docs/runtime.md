@@ -1328,7 +1328,8 @@ exception-to-code mapping, build one. Its facts are content-free and observed:
   whether a generation was open, where the backend observes them (Pi).
 - Optional lifecycle facts from the stopped attempt's finalized observation after abort
   cleanup, each omitted from serialized JSON when unset: `expired_stage` (the first expired
-  `AttemptLifecycle` stage: `preterminal_stream`, `terminal_drain`, `process_reap` or
+  `AttemptLifecycle` stage: `launch_process_start`, `launch_first_line`, `launch_ready`,
+  `preterminal_stream`, `terminal_drain`, `process_reap` or
   `cleanup`), `returncode`, `stdout_eof`, `lines` and `elapsed_s`. They are populated only from a real attempt
   lifecycle snapshot and never carry raw monotonic timestamps.
 - Optional `retry_suppressed`, omitted when unset: the bounded cause that prevented an

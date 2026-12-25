@@ -257,10 +257,7 @@ class CodexCodec:
             case "thread.started":
                 self._thread_id = str(event.get("thread_id") or "") or None
             case "turn.started":
-                self._completed = False  # only an explicit public turn.started opens a new accounting boundary
-                if self._host is not None and not self._host.ready:
-                    raise self._host.fatal("Codex did not list the host tools before model work",
-                                           code="native_readiness")
+                self._start_turn()
             case "turn.failed":
                 yield from self._coverage.take(final=True)
                 error = event.get("error")
@@ -273,6 +270,13 @@ class CodexCodec:
                 yield from self._item(kind, event.get("item", {}))
             case _:
                 self._coverage.record_unknown("unknown_event_types", kind)
+
+    def _start_turn(self) -> None:
+        self._completed = False  # only an explicit public turn.started opens a new accounting boundary
+        if self._host is not None:
+            if not self._host.ready:
+                raise self._host.fatal("Codex did not list the host tools before model work", code="native_readiness")
+            self._lifecycle.ready()
 
     def _turn_completed(self, usage: JsonValue) -> Iterator[core.AgentEvent]:
         if self._completed:
@@ -415,11 +419,10 @@ class CodexCodec:
             raise UnsubmittedTurn("Codex completed its turn without an accepted structured_output submission")
 
     def failed(self, error: Exception, status: ExitStatus) -> Iterable[core.AgentEvent]:
-        stalled = isinstance(error, StreamStalledError)
-        if stalled and self._terminal is not None:
+        if isinstance(error, StreamStalledError) and self._terminal is not None:
             raise self._expired("terminal_drain", self._drain_s, status, stdout_eof=False) from error
-        if stalled:
-            self._lifecycle.expiry("preterminal_stream")
+        if isinstance(error, StreamStalledError):
+            self._lifecycle.expiry(error.stage or "preterminal_stream")
         if type(error) is TimeoutError:  # the reap outlived its allowance
             raise self._expired("process_reap", self.reap_timeout_s, status, stdout_eof=True) from error
         if isinstance(error, OSError) and error.errno == errno.E2BIG and self._host is not None:

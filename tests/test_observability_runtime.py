@@ -72,7 +72,8 @@ async def test_attempt_records_scrubbed_diagnostics_in_order_and_codex_lifecycle
     secret = "opaque-diagnostic-secret"
     monkeypatch.setenv("DAYDREAM_TEST_TOKEN", secret)
     exporter, registry = _memory()
-    lifecycle = AttemptLifecycle(attempt=1, backend="codex", elapsed_s=0.3, lines=4, terminal_s=0.0, returncode=-9,
+    lifecycle = AttemptLifecycle(attempt=1, backend="codex", elapsed_s=0.3, process_started_s=0.01,
+                                 first_line_s=0.05, ready_s=0.1, lines=4, terminal_s=0.0, returncode=-9,
                                  expired="terminal_drain")
     async with trace_run(ObservabilityConfig(destinations=("memory",), capture_content=True), registry, flow="review"):
         with agent_scope("review", backend="codex"):
@@ -104,6 +105,9 @@ async def test_attempt_records_scrubbed_diagnostics_in_order_and_codex_lifecycle
     assert all(other is span or (not other.events and not _prefixed(other.attributes, "daydream.backend_diagnostic"))
                for other in spans)
     assert attrs.items() >= {"daydream.backend_lifecycle.returncode": -9, "daydream.backend_lifecycle.terminal_s": 0.0,
+                             "daydream.backend_lifecycle.process_started_s": 0.01,
+                             "daydream.backend_lifecycle.first_line_s": 0.05,
+                             "daydream.backend_lifecycle.ready_s": 0.1,
                              "daydream.backend_lifecycle.expired": "terminal_drain",
                              "daydream.backend_lifecycle.lines": 4}.items()
     assert "daydream.backend_lifecycle.last_progress_s" not in attrs
