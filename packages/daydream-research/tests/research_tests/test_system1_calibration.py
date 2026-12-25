@@ -32,6 +32,7 @@ from tests.test_system1 import (
     _claim_record,
     _noul,
     _patch_s1,
+    _request,
     _s1_503,
     _s1_client,
     _s1_response,
@@ -120,11 +121,6 @@ def _seed_archive(tmp_path: Path) -> Path:
     _seed_archived_run(archive_root / "run-1", run_id="run-1", decomposed=True)
     _seed_archived_run(archive_root / "run-2", run_id="run-2", decomposed=False)
     return archive_root
-
-
-def _request(request: httpx.Request) -> tuple[set[str], dict[str, Any]]:
-    body = json.loads(request.content.decode("utf-8"))
-    return set(body["questions"]), body["state"]
 
 
 def _by_question(

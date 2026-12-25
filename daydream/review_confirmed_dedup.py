@@ -59,13 +59,9 @@ def _is_text_duplicate(keeper: Claim, candidate: Claim, paths: Collection[str]) 
             and _ranges_overlap(keeper, candidate, paths) and _norm_text(keeper) == _norm_text(candidate))
 
 
-def _confirmed_attempt(claim: Claim) -> str | None:
+def _confirmed_attempt(claim: Claim) -> str:
     return next((v.attempt_id for v in reversed(claim.verdicts)
-                 if v.revision == claim.revision and v.verdict == "confirmed"), None)
-
-
-def _attempt_tag(claim: Claim) -> str:
-    return _confirmed_attempt(claim) or ""
+                 if v.revision == claim.revision and v.verdict == "confirmed"), "")
 
 
 def _same_group_pairs(
@@ -163,7 +159,7 @@ async def dedup_confirmed_claims(review: Review, ledger: BudgetLedger, *, client
     file_paths, attempts = target_paths(review), dict[str, set[str]]()
     keepers: list[Claim] = []
     for candidate in confirmed:
-        cand_tag = _attempt_tag(candidate)
+        cand_tag = _confirmed_attempt(candidate)
         paths = file_paths.get(candidate.payload.file, frozenset({candidate.payload.file}))
         dup_of = next((k for k in keepers if cand_tag not in attempts[k.uid]
                        and _is_text_duplicate(k, candidate, paths)), None)
