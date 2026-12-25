@@ -952,6 +952,8 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
         "pkg/util.py", "pkg/util/__init__.py", "pkg/util/h.py", "pkg/util/h/__init__.py"]
     assert direct_import_paths_for_source("pkg/m.py", b"from . import x\nimport os.path as p\n") == [
         "pkg/x.py", "pkg/x/__init__.py", "pkg/__init__.py", "os/path.py", "os/path/__init__.py"]
+    assert direct_import_paths_for_source("pkg/__init__.py", b"from . import x\n") == [
+        "pkg/x.py", "pkg/x/__init__.py"]
     py_idx = file_index("python", b"import os.path as p\n")
     ts_idx = file_index(
         "typescript",

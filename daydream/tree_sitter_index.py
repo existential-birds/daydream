@@ -407,7 +407,7 @@ def _source_import_groups(file: str, source: bytes) -> list[list[str]] | None:
 def _file_import_groups(repo_root: Path, file: str) -> list[list[str]] | None:
     suffix = PurePosixPath(file).suffix.lower()
     try:
-        source = (repo_root / file).read_bytes() if suffix in CANDIDATE_TAILS else None
+        source = (repo_root / file).read_bytes() if suffix == ".py" or suffix in CANDIDATE_TAILS else None
     except OSError:
         return None
     return None if source is None else _source_import_groups(file, source)
@@ -431,8 +431,9 @@ def direct_import_paths(repo: Path, changed_file: str) -> list[str]:
 def build_import_graph_with_status(changed_files: list[str], repo_root: Path) -> tuple[dict[str, set[str]], bool]:
     """Return ``(graph, complete)``: the first changed candidate of each import, within a five-second wall budget.
 
-    ``complete`` is ``True`` only when every file had a supported grammar, an available parser and query,
-    readable bytes, no syntax errors, and finished within the wall budget.
+    ``complete`` is ``True`` only when every file had a supported language (Python via ``ast.parse``, or a
+    tree-sitter grammar with an available parser and query), readable bytes, no syntax errors, and finished
+    within the wall budget.
     """
     changed, graph, complete = set(changed_files), dict[str, set[str]](), True
     deadline = time.monotonic() + IMPORT_PARSE_WALL_BUDGET_S

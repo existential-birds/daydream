@@ -24,7 +24,6 @@ _TS_TAILS: Mapping[str, tuple[str, ...]] = {
     "": (*_TS, *_INDEX),
 }
 CANDIDATE_TAILS: Mapping[str, Mapping[str, tuple[str, ...]]] = {
-    ".py": {"": (".py", "/__init__.py")},
     ".go": {"": (".go",)},
     ".rs": {"": (".rs", "/mod.rs")},
     **dict.fromkeys((".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"), _TS_TAILS),
@@ -32,17 +31,15 @@ CANDIDATE_TAILS: Mapping[str, Mapping[str, tuple[str, ...]]] = {
 
 
 def resolve_import(import_str: str, file: str) -> list[str]:
-    """Candidate repository paths of one import; relative dots and ``..`` resolve from the importer's package.
+    """Candidate repository paths of one non-Python import; relative dots resolve from the importer's directory.
 
     TypeScript/JavaScript specifiers follow TS extension substitution plus bundler ``index.{mjs,cjs}``;
     named ``.ts``/``.tsx``/``.d.ts`` stay exact; Rust resolves its first non-prefix module.
     """
     suffix, text = PurePosixPath(file).suffix.lower(), import_str.strip()
-    if text.startswith("from ") and " import " in text:
-        text = text[len("from "):text.index(" import ")].strip()
     module = text.lstrip(".")
     dots = len(text) - len(module)
-    parts = [part for part in module.lstrip("/").replace("::", "/").split("." if suffix == ".py" else "/") if part]
+    parts = [part for part in module.lstrip("/").replace("::", "/").split("/") if part]
     if suffix == ".rs":
         parts = [part for part in parts if part not in {"crate", "self", "super"}][:1]
     base = [part for part in PurePosixPath(file).parent.parts if part != "."]
@@ -84,4 +81,5 @@ def python_import_paths(file: str, source: bytes) -> list[str] | None:
                 candidates.extend(_py_candidates(alias.name.split(".")))
         elif isinstance(node, ast.ImportFrom):
             candidates.extend(_import_from_candidates(node, base))
-    return list(dict.fromkeys(candidates))
+    self_path = posixpath.normpath(file)
+    return [candidate for candidate in dict.fromkeys(candidates) if candidate != self_path]
