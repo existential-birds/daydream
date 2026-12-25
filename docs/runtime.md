@@ -730,7 +730,7 @@ inline revisions (`rev >= 2`) and inline retries (`progressed`, or once after a 
 strict `uid@rev` ownership locking (`Review.owners`). When discovery and `cross_assignment` settle,
 the pool promotes new carving to the full review ledger (`carve_pool(minimum=1, limit=None)`) and
 `SlotPriority.CHALLENGE` without draining active workers or mutating any child ledger's parent
-(small unsplit reviews `not decompose and targets <= 16` enter directly in final mode). System 1
+(only challenge-only reviews with no investigation batches enter directly in final mode). System 1
 pre-challenge triage runs incrementally before each dispatch; workers stop dispatching at
 `budget.expired()` and never declare exhaustion or exit while active workers remain—emitting one
 `challenge` `HostStop` only at zero active workers when exhausted with eligible claims
