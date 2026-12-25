@@ -29,7 +29,9 @@ from daydream.evidence.models import (
     GENERIC_MODEL_LABELS,
     RECORD,
     EvidenceRecord,
+    JournalRecord,
     JsonObject,
+    LegacyPhaseEvent,
     ModelRecord,
     OpenRecord,
     PhaseRecordBase,
@@ -169,7 +171,7 @@ class JournalWriter:
 class JournalContents:
     """The decoded records of one document; ``problem`` is ``None`` only for a verified seal."""
 
-    records: tuple[EvidenceRecord, ...]
+    records: tuple[JournalRecord, ...]
     problem: str | None = None
 
     @property
@@ -182,10 +184,16 @@ class JournalContents:
         return last if isinstance(last, SealRecord) else None
 
 
-def _decode(line: bytes, records: list[EvidenceRecord], digest: str) -> EvidenceRecord:
+def _decode(line: bytes, records: list[JournalRecord], digest: str) -> JournalRecord:
     if not line.endswith(b"\n"):
         raise ValueError("journal ends with a truncated record")
-    record = RECORD.validate_python(json.loads(line))
+    payload: object = json.loads(line)
+    try:
+        record: JournalRecord = RECORD.validate_python(payload)
+    except ValidationError:
+        if not isinstance(payload, dict) or payload.get("kind") != "phase_event":
+            raise
+        record = LegacyPhaseEvent.model_validate(payload)
     if record.seq != len(records):
         raise ValueError("journal record sequence is broken")
     if records and isinstance(records[-1], SealRecord):
@@ -201,7 +209,7 @@ def read_journal(raw: bytes) -> JournalContents:
 
     A seal verifies only as the last record whose count and digest match the bytes before it;
     a mismatched seal is kept as the last record of unsealed contents."""
-    records: list[EvidenceRecord] = []
+    records: list[JournalRecord] = []
     digest = hashlib.sha256()
     for line in raw.splitlines(keepends=True):
         try:
@@ -244,7 +252,7 @@ class _View:
         self.snapshot: SnapshotRecord | None = None
         self.finished_after_snapshot: set[str] = set()
 
-    def reduce(self, record: EvidenceRecord) -> None:
+    def reduce(self, record: JournalRecord) -> None:
         match record:
             case StepRecord(step=step):
                 self.steps[step_id(step)] = step
@@ -262,7 +270,7 @@ class _View:
             case _:
                 self._reduce_state(record)
 
-    def _reduce_state(self, record: EvidenceRecord) -> None:
+    def _reduce_state(self, record: JournalRecord) -> None:
         match record:
             case RequestContextRecord():
                 context = record.model_dump(include={"context_sha256", "system_prompt_sha256", "tools_sha256",

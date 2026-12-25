@@ -239,6 +239,13 @@ class HostEvent(PhaseRecordBase):
     metadata: JsonObject | None = None
 
 
+class LegacyPhaseEvent(PhaseRecordBase):
+    """Historical ``daydream.evidence.v1`` phase event accepted on journal read without breaking its seal."""
+
+    event: str
+    metadata: JsonObject | None = None
+
+
 _PHASE_RECORD_TYPES = (
     PhaseBoundary, RetryBackoff, Compaction, System1Call, DiagnosticWarning, ScheduleEvent, HostEvent,
 )
@@ -318,6 +325,7 @@ class SealRecord(_Record):
 type EvidenceRecord = Annotated[
     OpenRecord | StepRecord | ModelRecord | PhaseRecord | SummaryRecord | RequestContextRecord | ProfileRecord
     | SnapshotRecord | SealRecord, Field(discriminator="kind")]
+type JournalRecord = EvidenceRecord | LegacyPhaseEvent
 RECORD = TypeAdapter[EvidenceRecord](EvidenceRecord)
 
 # Layout: <root>/runs/<session_id>/evidence.jsonl plus <root>/runs/<session_id>/forks/<name>.jsonl,

@@ -35,6 +35,7 @@ from daydream.evidence.models import (
     PhaseRecord,
     ProfileRecord,
     RequestContextRecord,
+    RetryBackoff,
     ScheduleEvent,
     SealRecord,
     SnapshotRecord,
@@ -289,24 +290,30 @@ class EvidenceRecorder:
         size, sha256 = self.journal.reference()
         return TrajectoryDocumentReference(self.trajectory_id, self.path, self.path, size, sha256)
 
-    def emit_phase_event(self, event: PhaseRecord) -> None:
-        """Append one typed phase event; free-form metadata is redacted and omitted when it cannot be kept safely.
-
-        An identified scope's events also carry the run's session identity."""
-        update: dict[str, object] = {
-            "timestamp": clock.now_iso(),
-            "session_id": None if event.scope_id is None else self.session_id,
-        }
+    @staticmethod
+    def _redact_event_metadata(event: PhaseRecord) -> object:
         if isinstance(event, (PhaseBoundary, ScheduleEvent, HostEvent)):
             try:
                 safe = plain_json(redact(dict(event.metadata or {})).value)
             except (TypeError, ValueError, RecursionError):
                 safe = None
-            update["metadata"] = (safe or None) if isinstance(safe, dict) else None
-        elif isinstance(event, Compaction) and event.metadata.reason is not None:
-            update["metadata"] = event.metadata.model_copy(
-                update={"reason": redact_structured_text(event.metadata.reason)})
-        record = event.model_copy(update=update)
+            return (safe or None) if isinstance(safe, dict) else None
+        if isinstance(event, Compaction) and event.metadata.reason is not None:
+            return event.metadata.model_copy(update={"reason": redact_structured_text(event.metadata.reason)})
+        if isinstance(event, RetryBackoff) and event.metadata.failure_class is not None:
+            return event.metadata.model_copy(
+                update={"failure_class": redact_structured_text(event.metadata.failure_class)})
+        return event.metadata
+
+    def emit_phase_event(self, event: PhaseRecord) -> None:
+        """Append one typed phase event; free-form metadata is redacted and omitted when it cannot be kept safely.
+
+        An identified scope's events also carry the run's session identity."""
+        record = event.model_copy(update={
+            "timestamp": clock.now_iso(),
+            "session_id": None if event.scope_id is None else self.session_id,
+            "metadata": self._redact_event_metadata(event),
+        })
         if record.scope_id is not None:
             self.phase_events.append(record)
         self.record(record)

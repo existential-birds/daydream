@@ -78,12 +78,16 @@ def _nonneg_int(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+_TRUE_TOKENS = frozenset({"true", "1", "yes", "on", "t"})
+_FALSE_TOKENS = frozenset({"false", "0", "no", "off", "f"})
+
+
 def _compaction_flag(value: object) -> bool | None:
     if isinstance(value, bool):
         return value
     if isinstance(value, str):
         lowered = value.strip().lower()
-        return False if lowered == "false" else bool(lowered)
+        return True if lowered in _TRUE_TOKENS else False if lowered in _FALSE_TOKENS else None
     return None
 
 
@@ -91,9 +95,11 @@ def _compaction_metadata(raw: object, invocation_id: str) -> CompactionMetadata:
     data = raw if isinstance(raw, dict) else {}
     phase = data.get("phase")
     phase_label: Literal["start", "end"] | None = "start" if phase == "start" else "end" if phase == "end" else None
+    raw_reason = data.get("reason")
+    reason = (str(raw_reason).lower() if isinstance(raw_reason, bool)
+              else raw_reason if isinstance(raw_reason, str) else None)
     return CompactionMetadata(
-        invocation_id=invocation_id, phase=phase_label,
-        reason=reason if isinstance(reason := data.get("reason"), str) else None,
+        invocation_id=invocation_id, phase=phase_label, reason=reason,
         aborted=_compaction_flag(data.get("aborted")),
         willRetry=_compaction_flag(data.get("willRetry")),
         tokensBefore=_nonneg_int(data.get("tokensBefore")),

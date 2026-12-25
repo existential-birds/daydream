@@ -14,13 +14,15 @@ from daydream import clock, review_enrichments, system1 as s1
 from daydream.backends import DiagnosticEvent, TextEvent, TokenUsage, TurnEndEvent, UsageEvent
 from daydream.backends.openai_compat import OneShotConfig
 from daydream.committed_review_model import SealedReview
+from daydream.evidence.accumulator import accumulate
+from daydream.evidence.journal import read_journal
 from daydream.evidence.lifecycle import TRACE_EVENT
 from daydream.evidence.models import (
     PHASE_RECORD,
-    Compaction,
     CompactionMetadata,
     DaydreamPhase,
     DaydreamRunFlow,
+    LegacyPhaseEvent,
     LifecycleStatus,
     PhaseBoundary,
     RetryBackoff,
@@ -168,12 +170,14 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
                 recorder.emit_phase_event(PhaseBoundary(phase=phase, event="phase_start", scope_id=scope))
                 recorder.emit_phase_event(PhaseBoundary(phase=phase, event="phase_end", scope_id=scope,
                                                         status=LifecycleStatus.SUCCEEDED))
-        recorder.emit_phase_event(RetryBackoff(phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
-                                               metadata=RetryBackoffMetadata(delay_s=0.5)))
+        recorder.emit_phase_event(RetryBackoff(
+            phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
+            metadata=RetryBackoffMetadata(delay_s=0.5, failure_class="Bearer sk-secret-canary")))
         recorder.emit_phase_event(RetryBackoff(phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
                                                metadata=RetryBackoffMetadata(delay_s=1.25)))
-        recorder.emit_phase_event(Compaction(phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
-                                             metadata=CompactionMetadata(invocation_id="inv-1")))
+        async with accumulate(recorder, DaydreamPhase.REVIEW) as acc:
+            acc.observe(DiagnosticEvent("pi_compaction", "compaction", {
+                "phase": "end", "reason": True, "aborted": "no", "willRetry": "0"}))
         for metadata in (
             {"purpose": "prefetch", "outcome": "decided", "latency_s": 0.2},
             {"purpose": "prefetch", "outcome": "fallback", "reason": "http_error", "latency_s": 0.1},
@@ -187,17 +191,26 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
             _event(recorder, DaydreamPhase.CHALLENGE, "diagnostic_warning",
                    {"component": component, "code": code})
         recorder.append_summary({"invocation_id": "inv-1", "phase": "review", "ttft_ns": [100, 300, 200]})
-        recorder.append_summary({"trajectory_id": "fork-1", "invocations": [
-            {"invocation_id": "inv-2", "phase": "review", "ttft_ns": [500, True, -5, "bad"]}]})
+        recorder.append_summary({"trajectory_id": "fork-1", "phase_events": [
+            {"phase": "challenge", "event": "diagnostic_warning",
+             "metadata": {"component": "sk-secret-canary", "code": "stage_error"}}],
+            "invocations": [{"invocation_id": "inv-2", "phase": "review", "ttft_ns": [500, True, -5, "bad"]}]})
         summary = build_review_summary(sealed, models=_MODELS, recorder=recorder, delivered=1)
 
     _assert_v2_telemetry(summary)
-    phase_rows = [row for line in recorder.path.read_text(encoding="utf-8").splitlines()
+    journal_text = recorder.path.read_text(encoding="utf-8")
+    phase_rows = [row for line in journal_text.splitlines()
                   if (row := json.loads(line)).get("kind") == "phase_event"]
     assert phase_rows
+    assert all("sk-secret-canary" not in json.dumps(row) for row in phase_rows)
     assert all(all(v is not None for v in meta.values())
                for row in phase_rows if isinstance(meta := row.get("metadata"), dict))
     assert CompactionMetadata(aborted=False, willRetry=False).model_dump() == {"aborted": False, "willRetry": False}
+    compaction_meta = next(
+        row["metadata"] for row in phase_rows
+        if row.get("event") == "compaction" and row.get("metadata", {}).get("phase") == "end")
+    assert compaction_meta == {"invocation_id": compaction_meta["invocation_id"], "phase": "end",
+                               "reason": "true", "aborted": False, "willRetry": False}
 
 
 def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads() -> None:
@@ -232,6 +245,12 @@ def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(
     ):
         with pytest.raises(ValidationError):
             PHASE_RECORD.validate_python(bad_event, strict=False)
+    legacy_line = (json.dumps({
+        "kind": "phase_event", "seq": 0, "phase": "review", "event": "compaction",
+        "metadata": {"aborted": "false", "willRetry": "true", "reason": True, "extra_v1": 1}}) + "\n").encode()
+    contents = read_journal(legacy_line)
+    assert isinstance(contents.records[0], LegacyPhaseEvent)
+    assert contents.problem == "journal is not sealed"
 
 
 async def test_review_summary_reads_root_ledger_with_folded_fork_usage(
@@ -361,6 +380,10 @@ async def test_runtime_telemetry_sanitizes_overflowing_evidence_numbers(tmp_path
         recorder.emit_phase_event(System1Call(
             phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
             metadata=System1CallMetadata(purpose="prefetch", outcome="decided")))
+        recorder.append_summary({"trajectory_id": "fork-huge", "phase_events": [
+            {"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": huge}},
+            {"phase": "review", "event": "system1_call",
+             "metadata": {"purpose": "prefetch", "outcome": "decided", "latency_s": huge}}]})
         recorder.append_summary({"invocation_id": "inv-huge", "phase": "review", "ttft_ns": [huge]})
         summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=recorder, delivered=0)
     telemetry = summary.runtime_telemetry
