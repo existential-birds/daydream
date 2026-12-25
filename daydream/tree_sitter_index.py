@@ -131,6 +131,15 @@ class CallSite(NamedTuple):
     symbol: str
 
 
+def _in_optional_chain(node: Node) -> bool:
+    cur: Node | None = node
+    while cur is not None:
+        if any(child.type == "optional_chain" for child in cur.children):
+            return True
+        cur = cur.child_by_field_name("object") or cur.child_by_field_name("function")
+    return False
+
+
 def _is_ts_generic_tagged_template_missing_bang(node: Node) -> bool:
     if not (node.is_missing and node.type == "!"):
         return False
@@ -142,14 +151,12 @@ def _is_ts_generic_tagged_template_missing_bang(node: Node) -> bool:
         return False
     fn = grandparent.child_by_field_name("function")
     args = grandparent.child_by_field_name("arguments")
-    named = parent.named_children
-    return (
-        fn == parent
-        and args is not None
-        and args.type == "template_string"
-        and len(named) == 1
-        and named[0].type == "instantiation_expression"
-    )
+    non_comment = [child for child in parent.named_children if child.type != "comment"]
+    if (fn != parent or args is None or args.type != "template_string"
+            or len(non_comment) != 1 or non_comment[0].type != "instantiation_expression"):
+        return False
+    target = non_comment[0].named_children[0] if non_comment[0].named_children else None
+    return target is not None and not _in_optional_chain(target)
 
 
 def _has_real_ts_error(root: Node) -> bool:
@@ -335,11 +342,12 @@ class FileAstIndex:
     spec: LanguageSpec
     tree: Tree
     source: bytes | None = field(default=None, repr=False)
+    language_id: str = ""
 
     @cached_property
     def has_error(self) -> bool:
         """Whether this file has a real syntax error, accounting for known grammar gaps."""
-        if self.spec is LANGUAGE_SPECS["python"]:
+        if self.language_id == "python" or (not self.language_id and self.spec is LANGUAGE_SPECS["python"]):
             if self.source is None:
                 return True
             try:
@@ -347,7 +355,7 @@ class FileAstIndex:
             except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError):
                 return True
             return False
-        if self.spec.definition_query == _TYPESCRIPT.definition_query:
+        if self.language_id in {"typescript", "tsx"}:
             return _has_real_ts_error(self.tree.root_node)
         return self.tree.root_node.has_error
 
@@ -436,7 +444,8 @@ def file_index(language_id: str | None, source: bytes) -> FileAstIndex | None:
     if parser is None or parser.language is None:
         return None
     try:
-        return FileAstIndex(parser.language, LANGUAGE_SPECS[str(language_id)], parser.parse(source), source)
+        return FileAstIndex(parser.language, LANGUAGE_SPECS[str(language_id)], parser.parse(source), source,
+                            str(language_id))
     except Exception:  # noqa: BLE001 - a failed parse means "no index"
         return None
 

@@ -164,7 +164,7 @@ def is_ast_equivalent(language_id: str, old_bytes: bytes, new_bytes: bytes) -> b
         return False
     old_root, new_root = old_index.tree.root_node, new_index.tree.root_node
     has_error = (old_index.has_error or new_index.has_error
-                 if language_id in {"typescript", "tsx", "javascript"}
+                 if language_id in {"typescript", "tsx"}
                  else old_root.has_error or new_root.has_error)
     if has_error:
         return False

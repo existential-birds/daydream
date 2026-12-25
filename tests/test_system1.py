@@ -910,12 +910,16 @@ async def test_challenge_triage_rules_clustering_and_grouping(tmp_path: Path) ->
 
 
 def _assert_modern_syntax_parsing() -> None:
-    ts_src = b"const q = sql<{ id: string }>`select 1`;\nconst m = await import('./dep.js');\n"
-    for lang in ("typescript", "tsx", "javascript"):
+    ts_src = b"const q = sql<{ id: string }> /* c */ `select 1`;\nconst m = await import('./dep.js');\n"
+    for lang in ("typescript", "tsx"):
         ts_idx = file_index(lang, ts_src)
         assert ts_idx is not None
         assert ts_idx.has_error is False
         assert any(site.symbol == "sql" for site in call_sites(ts_idx.tree.root_node))
+    js_idx = file_index("javascript", ts_src)
+    assert js_idx is not None
+    assert js_idx.has_error is True
+    assert direct_import_paths_for_source("q.js", ts_src) is None
     assert direct_import_paths_for_source("q.ts", ts_src) == ["dep.ts", "dep.tsx", "dep.d.ts", "dep.js", "dep.jsx"]
     empty_py = file_index("python", b"")
     assert empty_py is not None
@@ -932,6 +936,8 @@ def _assert_modern_syntax_parsing() -> None:
         b"const q = sql<{ id: string }>`select 1`; const y = (\n",
         b"const q = sql<{ id: string }>`select 1`; const z = foo(;\n",
         b"const q = sql<{ id: }>`select 1`;\n",
+        b"const q = obj?.tag<{ id: string }>`select 1`;\n",
+        b"const q = a?.b.tag<{ id: string }>`select 1`;\n",
     ):
         bad_idx = file_index("typescript", bad_ts)
         assert bad_idx is not None
