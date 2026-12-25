@@ -9,14 +9,24 @@ if [[ "${1:-}" == "--install" ]]; then
   INSTALL=1
 fi
 
-EXPECTED_NODE="$(python3 - <<'PY'
+PYTHON="python3"
+if ! command -v "$PYTHON" >/dev/null 2>&1; then
+  if [[ -x ".venv/bin/python" ]]; then
+    PYTHON=".venv/bin/python"
+  else
+    echo "check-pi-extension: python3 (or .venv/bin/python) is required" >&2
+    exit 1
+  fi
+fi
+
+EXPECTED_NODE="$("$PYTHON" - <<'PY'
 import json
 from pathlib import Path
 pkg = json.loads(Path("tests/pi_extension/package.json").read_text(encoding="utf-8"))
 print(pkg["engines"]["node"])
 PY
 )"
-EXPECTED_PI="$(python3 - <<'PY'
+EXPECTED_PI="$("$PYTHON" - <<'PY'
 import re
 from pathlib import Path
 text = Path("daydream/host_tool_state.py").read_text(encoding="utf-8")
@@ -26,7 +36,7 @@ print(match.group(1))
 PY
 )"
 
-python3 - "$EXPECTED_NODE" "$EXPECTED_PI" <<'PY'
+"$PYTHON" - "$EXPECTED_NODE" "$EXPECTED_PI" <<'PY'
 import json, re, sys
 from pathlib import Path
 exp_node, exp_pi = sys.argv[1], sys.argv[2]
@@ -38,6 +48,9 @@ ext = Path("daydream/backends/pi_extension.ts").read_text(encoding="utf-8")
 node_match = re.search(r'process\.versions\.node\s*!==\s*"([^"]+)"', ext)
 if not node_match or node_match.group(1) != exp_node:
     raise SystemExit(f"pi_extension.ts Node check does not match engines.node={exp_node}")
+pi_py = Path("daydream/backends/pi.py").read_text(encoding="utf-8")
+if f'("node", "v{exp_node}")' not in pi_py:
+    raise SystemExit(f"daydream/backends/pi.py Node check does not match engines.node={exp_node}")
 PY
 
 NODE_BIN=""
@@ -60,13 +73,13 @@ fi
 
 LOCK_FILE="tests/pi_extension/package-lock.json"
 MARKER_FILE="tests/pi_extension/node_modules/.daydream-lock-sha256"
-LOCK_SHA="$(python3 - "$LOCK_FILE" <<'PY'
+LOCK_SHA="$("$PYTHON" - "$LOCK_FILE" <<'PY'
 import hashlib, sys
 from pathlib import Path
 print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())
 PY
 )"
-INSTALLED_PI="$(python3 - <<'PY'
+INSTALLED_PI="$("$PYTHON" - <<'PY'
 import json
 from pathlib import Path
 p = Path("tests/pi_extension/node_modules/@earendil-works/pi-coding-agent/package.json")
@@ -86,7 +99,7 @@ if [[ "$INSTALL" -eq 1 ]]; then
       echo "check-pi-extension: npm was not found beside ${NODE_BIN}" >&2
       exit 1
     fi
-    PATH="$(dirname "$NODE_BIN"):$PATH" "$NPM_BIN" --prefix tests/pi_extension ci --ignore-scripts
+    PATH="$(dirname "$NODE_BIN"):$PATH" "$NPM_BIN" --prefix tests/pi_extension ci --ignore-scripts --include=dev
     printf '%s\n' "$LOCK_SHA" > "$MARKER_FILE"
   fi
   exit 0

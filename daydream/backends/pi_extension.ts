@@ -106,7 +106,7 @@ function scrubRootString(value: string, sourceRoot: string, rawRoot: string): st
 function scrubOversizedNotice(value: string, sourceRoot: string, rawRoot: string): string {
   const scrubbed = scrubRootString(value, sourceRoot, rawRoot);
   return scrubbed.replace(
-    /\. Use bash: sed -n '\d+p' (.+?) \| head -c \d+\]$/,
+    /\. Use bash: sed -n '\d+p' ([\s\S]+?) \| head -c \d+\]$/,
     " for $1; cannot be displayed in read-only mode]",
   );
 }

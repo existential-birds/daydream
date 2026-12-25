@@ -7,9 +7,9 @@ architecture and runtime contracts. Start with the
 
 ## Setup
 
-From the repo root (requires Python >= 3.14, [`uv`](https://docs.astral.sh/uv/), and Node `24.18.1`
-matching `tests/pi_extension/package.json`, e.g. via `mise install node@24.18.1`; the gate needs no
-backend CLIs or model credentials):
+From the repo root (requires Python >= 3.14, [`uv`](https://docs.astral.sh/uv/), Node `24.18.1`
+matching `tests/pi_extension/package.json`, e.g. via `mise install node@24.18.1`, and `rg` on `PATH`
+for the Pi extension `grep` proof; the gate needs no backend CLIs or model credentials):
 
 ```bash
 make install

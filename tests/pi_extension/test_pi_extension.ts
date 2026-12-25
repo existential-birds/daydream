@@ -182,9 +182,17 @@ test("pi_extension confines stock read-only tools, scrubs roots and oversized no
     const hugeStructured = typeof huge.structuredContent === "string" ? huge.structuredContent : "";
     for (const text of [hugeText, hugeStructured]) {
       assert.ok(text.includes("/workspace/huge.txt"), text);
+      assert.ok(text.includes("cannot be displayed in read-only mode]"), text);
       assert.equal(text.includes(root), false, text);
       assert.doesNotMatch(text, /\bbash\b|\bsed\b/i);
     }
+
+    // before_agent_start pins cwd to /workspace; input fails closed before session_start finishes.
+    const promptEvent = { systemPromptOptions: { cwd: root, contextFiles: [] } };
+    await harness.fire("before_agent_start", promptEvent);
+    assert.equal(promptEvent.systemPromptOptions.cwd, "/workspace");
+    const preReady = await mountExtension({ source_root: root, hosted_read_only: true }, packetDir);
+    assert.deepEqual(await preReady.fire("input"), { action: "handled" });
 
     // grep and ls stay confined and report workspace contents.
     const lsOk = await ls.execute("ls1", { path: "/workspace" });
@@ -196,16 +204,21 @@ test("pi_extension confines stock read-only tools, scrubs roots and oversized no
     const grepEsc = await grep.execute("g2", { pattern: "TOP_SECRET", path: ".." });
     assert.equal(grepEsc.isError, true);
 
-    // scrubToolResult scrubs error results in both content and structuredContent, leaving normal reads verbatim.
+    // scrubToolResult scrubs distinct sourceRoot and rawRoot in error results, leaving normal reads verbatim.
+    const rawRoot = `${root}-raw`;
     const errRes = scrubToolResult(
-      { content: [{ type: "text", text: `boom at ${root}/f.txt` }], structuredContent: `err ${root}/f.txt`, isError: true },
+      {
+        content: [{ type: "text", text: `boom at ${root}/f.txt and ${rawRoot}/g.txt` }],
+        structuredContent: `err ${root}/f.txt ${rawRoot}/g.txt`,
+        isError: true,
+      },
       root,
-      root,
+      rawRoot,
     );
-    assert.equal(errRes.content[0].text, "boom at /workspace/f.txt");
-    assert.equal(errRes.structuredContent, "err /workspace/f.txt");
+    assert.equal(errRes.content[0].text, "boom at /workspace/f.txt and /workspace/g.txt");
+    assert.equal(errRes.structuredContent, "err /workspace/f.txt /workspace/g.txt");
     const okRes = { content: [{ type: "text", text: `literal ${root}` }], structuredContent: `literal ${root}` };
-    assert.equal(scrubToolResult(okRes, root, root), okRes);
+    assert.equal(scrubToolResult(okRes, root, rawRoot), okRes);
 
     // Host tool bridge returns terminate:true with structured details when host endpoint is absent.
     const submitted = await structured.execute("s1", { ok: true });
