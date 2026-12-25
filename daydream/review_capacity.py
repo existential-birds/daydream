@@ -57,15 +57,7 @@ class ReviewChange:
 
 
 @dataclass(frozen=True, kw_only=True)
-class _ReviewPlanAcceleration:
-    """Optional precompiled context, prior decisions, and one-shot fast path."""
-
-    acceleration: ReviewAcceleration = field(default_factory=ReviewAcceleration)
-    prepared: PreparedAcceleration = field(default_factory=PreparedAcceleration)
-
-
-@dataclass(frozen=True, kw_only=True)
-class ReviewPlan(_ReviewPlanAcceleration):
+class ReviewPlan:
     """What one review covers, with which authority, beyond the profile, workspace and backends."""
 
     run_id: str
@@ -78,6 +70,8 @@ class ReviewPlan(_ReviewPlanAcceleration):
     system1_env: Mapping[str, str] | None = None
     requested: frozenset[str] = frozenset()
     guidance: ReviewGuidance = field(default_factory=ReviewGuidance)
+    acceleration: ReviewAcceleration = field(default_factory=ReviewAcceleration)
+    prepared: PreparedAcceleration = field(default_factory=PreparedAcceleration)
 
 
 @dataclass(frozen=True)

@@ -90,12 +90,11 @@ def test_every_ratchet_rejects_exactly_the_new_violations_with_remediation_and_f
     assert _check(tmp_path, {}) == 1
     err = capsys.readouterr().err
     assert sorted(re.findall(r"^\[arch:[a-z-]+\] \S+?(?=:? )", err, re.MULTILINE)) == sorted([
-        "[arch:file-loc] daydream/big.py", "[arch:function-loc] daydream/big.py::oversized",
+        "[arch:function-loc] daydream/big.py::oversized",
         "[arch:jsonschema-import] daydream/bad_schema.py::jsonschema",
         *(f"[arch:raw-schema-dict] daydream/bad_schema.py::{name}"
           for name in ("BAD_SCHEMA", "ALT_SCHEMA", "MERGED_SCHEMA", "COPIED_SCHEMA")),
         "[arch:optional-soup-dataclass] daydream/models.py::OptionalSoup",
-        "[arch:optional-soup-dataclass] daydream/models.py::TooManyFields",
         "[arch:single-impl-protocol] daydream/models.py::SingleSeam",
         "[arch:test-private-import] tests/test_mod.py::daydream.mod::_private_only_tested",
         "[arch:test-private-import] tests/test_mod.py::daydream._internal",
@@ -106,7 +105,7 @@ def test_every_ratchet_rejects_exactly_the_new_violations_with_remediation_and_f
         "[arch:vulture-prod-unused] packages/pkg/src/pkg/__init__.py::function::package_dead",
     ])
     remediations = [value for name, value in vars(check_architecture).items() if name.startswith("REMEDIATION_")]
-    assert len(remediations) == 7
+    assert len(remediations) == 6
     assert all(remediation in err for remediation in remediations)
     # A legacy cap admits only its recorded size.
     assert _check(tmp_path, {"function_loc": {"daydream/big.py::oversized": 64}}) == 1

@@ -61,13 +61,7 @@ __all__ = ["CommittedReviewRequest", "HostedPhase", "HostedPhaseOverride", "Host
 
 
 @dataclass(frozen=True, kw_only=True)
-class _HostedPolicyOverrides:
-    thinking: str | None = None
-    phases: Mapping[HostedPhase, HostedPhaseOverride] = field(default_factory=dict)
-
-
-@dataclass(frozen=True, kw_only=True)
-class HostedReviewPolicy(_HostedPolicyOverrides):
+class HostedReviewPolicy:
     """Trusted operator Pi authority: isolated ``agent_dir`` config and the complete child ``environment``."""
     agent_dir: Path
     environment: Mapping[str, str] = field(repr=False, compare=False)
@@ -78,6 +72,8 @@ class HostedReviewPolicy(_HostedPolicyOverrides):
     backend: str = "pi"
     provider: str = "nous"
     model: str = "deepseek/deepseek-v4.1-flash-1214"
+    thinking: str | None = None
+    phases: Mapping[HostedPhase, HostedPhaseOverride] = field(default_factory=dict)
     telemetry: RunTelemetryIdentity | None = None
 
     def __post_init__(self) -> None:
@@ -99,15 +95,8 @@ class HostedReviewPolicy(_HostedPolicyOverrides):
         return thinking, resolved
 
 
-@dataclass(frozen=True, kw_only=True)
-class _CommittedAcceleration:
-    precompiled_context: Sequence[PrecompiledContextBlock] = ()
-    prior_decisions: PriorReviewDecisions | None = None
-    one_shot: OneShotConfig | None = None
-
-
 @dataclass(frozen=True)
-class CommittedReviewRequest(RequestedOutputs, _CommittedAcceleration):
+class CommittedReviewRequest(RequestedOutputs):
     """Select pinned committed or final working source; no edit or external posting authority."""
     source: Path
     base: str
@@ -118,6 +107,9 @@ class CommittedReviewRequest(RequestedOutputs, _CommittedAcceleration):
     local: bool = False
     operator_instructions: str | None = field(default=None, repr=False)
     repository_rules: Sequence[RepositoryRuleInput] | None = field(default=None, repr=False)
+    precompiled_context: Sequence[PrecompiledContextBlock] = field(default=(), kw_only=True)
+    prior_decisions: PriorReviewDecisions | None = field(default=None, kw_only=True)
+    one_shot: OneShotConfig | None = field(default=None, kw_only=True)
     prepared_source: snapshot.IsolatedRepo | None = field(default=None, kw_only=True)
 
 
