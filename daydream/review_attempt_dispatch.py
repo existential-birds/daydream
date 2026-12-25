@@ -42,8 +42,7 @@ def _record_fast_breaker(system1: System1Hooks, attempt: Attempt, route: str, ba
 
 
 def failover_fast_attempt(
-    review: Review, attempt: Attempt, route: str, refund_point: int, orig_limit: tuple[int | None, BudgetLedger],
-    exc: Exception,
+    review: Review, attempt: Attempt, route: str, refund_point: int, exc: Exception,
 ) -> tuple[StopRecord | None, str | None]:
     """Refund and close a failed fast-tier turn, returning ``(None, cont_id_or_empty)`` or ``(stop, None)``."""
     binding = attempt.bound()
@@ -59,9 +58,7 @@ def failover_fast_attempt(
     if not rem_targets and not rem_claims:
         review.close(attempt.attempt_id)
         return None, ""
-    with budget.reserve.lock:
-        budget.limit, budget.limit_owner = orig_limit
-        budget._sync_reserved()  # noqa: SLF001 -- restore pooled reserve under lock before transfer
+    budget.restore_cap()
     return None, review.continue_attempt(attempt.attempt_id, targets=rem_targets, claims=rem_claims)
 
 
@@ -158,8 +155,7 @@ class AttemptDispatch:
             finish_phase_for_stop(scope, stop, ok=settled and binding.cleanup_complete)
             return stop, settled
 
-    async def _run_multi_attempt(self, attempt: Attempt, dispatch: DispatchSpec, route: str, token: str,
-                                 orig_limit: tuple[int | None, BudgetLedger]) -> str | None:
+    async def _run_multi_attempt(self, attempt: Attempt, dispatch: DispatchSpec, route: str, token: str) -> str | None:
         review, binding, aid = self.review, attempt.bound(), attempt.attempt_id
         budget, refund_point = binding.budget, binding.budget.charged
         stop: StopRecord | None = None
@@ -170,7 +166,7 @@ class AttemptDispatch:
             stop = budget.stopped or budget.stop(ReasonCode.INTERRUPTION)
             raise
         except UnsubmittedTurn as exc:
-            stop, cont_id = failover_fast_attempt(review, attempt, route, refund_point, orig_limit, exc)
+            stop, cont_id = failover_fast_attempt(review, attempt, route, refund_point, exc)
             if escalated := stop is None:
                 _record_fast_breaker(self.system1, attempt, route, self.backends[route])
                 return cont_id
@@ -191,7 +187,6 @@ class AttemptDispatch:
         route, backend = (self.system1.route(attempt, self.backends) if allow_fast
                           else self.system1.route(attempt, self.backends, allow_fast=False))
         budget = dispatch.budget or dispatch.parent.carve(f"committed:{attempt.kind}", limit=dispatch.allocation)
-        orig_limit = (budget.limit, budget.limit_owner)
         if route == "challenge_fast":
             budget.cap_remaining(self.system1.fast_challenge_allocation(cap.remaining_calls(budget), MIN_WORK_CALLS))
         incremental = self._announce(attempt, route, budget, supply=dispatch.supply,
@@ -201,7 +196,7 @@ class AttemptDispatch:
         binding.retry_context = lambda: (f"\n{token} Admitted by earlier attempts of this work: "
                                          f"{instruction_json(review.admitted(attempt_id))}\n")
         try:
-            if cont_id := await self._run_multi_attempt(attempt, dispatch, route, token, orig_limit):
+            if cont_id := await self._run_multi_attempt(attempt, dispatch, route, token):
                 cap.emit_schedule_event(get_current_recorder(), attempt.kind, "fast_tier_failover", {
                     "attempt_id": attempt_id, "kind": attempt.kind, "route": route,
                     "backend_type": type(backend).__name__, "model": redact_value(backend.model),

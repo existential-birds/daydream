@@ -293,7 +293,7 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     _assert_canonical_captured_root(reviewer.calls, discovery["cwd"])
     # The challenge sees only the claim it judges, in its own dispatch, pooled on the remaining review ledger.
     challenge = next(call for call in reviewer.calls if call["kind"] == "challenge")
-    assert (challenge["budget"].limit, challenge["budget"].reserve.minimum,
+    assert (challenge["budget"].limit, challenge["budget"].minimum,
             [c["uid"] for c in challenge["work"]["claims"]], challenge["prompt"].count(SUPPLIED)) == (
         None, 1, [finding["uid"]], 0)
 
@@ -1939,7 +1939,7 @@ async def _assert_pooled_followup_and_queued_cancel(split: Path, monkeypatch: py
     cancelled = json.loads((split / ".daydream/committed-review.json").read_text())
     disc_attempts = [a for a in cancelled["attempts"] if a["kind"] == "discovery"]
     assert (len(disc_attempts) >= 2, all(a["allocation"] is None for a in disc_attempts),
-            observed_locals[0].reserve.subtree) == (True, True, 0)
+            observed_locals[0].pool.reserved_under(observed_locals[0].bucket_id)) == (True, True, 0)
 
 
 async def _assert_insufficient_capacity_and_followup_refusal(split: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -573,7 +573,6 @@ async def _assert_pooled_reclaim_and_floor() -> None:
     p_early = BudgetLedger("committed:local", deadline=110.0, limit=7, start_floor=1)
     ea, eb, ec = p_early.carve_pool("committed:discovery", 3, minimum=2) or []
     assert ea.charge(terminal=True)
-    ea.clear_held_terminal()
     ea.release()
     assert (eb.remaining_tool_calls, ec.remaining_tool_calls) == (4, 4)
     eb.release()
@@ -614,7 +613,6 @@ async def _assert_pooled_exhaustion_and_concurrent_release() -> None:
             a4.submit("sub", _RESULT)
         # Refund restored A's reservation: total remaining is 5 (7 - 2), so C sees 4 (5 - A's 1).
         assert (sa.charged, sa.remaining_tool_calls, sc.remaining_tool_calls) == (2, 3, 4)
-        assert sa.refund_held_terminal() is False
     with pytest.raises(ValueError, match="nested pool"):
         sa.carve_pool("nested", 2, minimum=2)
     sa.release()

@@ -729,7 +729,8 @@ def test_carve_pool_validates_limit_and_preserves_uncapped_pool() -> None:
     children = parent.carve_pool("stage:uncapped/w", 2, minimum=1, limit=None)
     assert children is not None
     child_a, child_b = children
-    assert (child_a.limit, child_a.limit_owner is parent, child_a.remaining_tool_calls) == (None, True, 14)
+    assert (child_a.pool is parent.pool, child_b.pool is parent.pool,
+            child_a.limit, child_a.limit_owner is parent, child_a.remaining_tool_calls) == (True, True, None, True, 14)
     assert all(child_a.charge() for _ in range(14))
     assert not child_a.charge()
     assert child_b.charge()
@@ -737,7 +738,8 @@ def test_carve_pool_validates_limit_and_preserves_uncapped_pool() -> None:
     assert (stop.bound, stop.limit, stop.spent) == ("stage:uncapped", 15, 15)
     child_a.release()
     child_b.release()
-    assert (parent.charged, parent.remaining_tool_calls) == (15, 0)
+    assert (parent.charged, parent.remaining_tool_calls,
+            parent.pool.reserved_under(parent.bucket_id)) == (15, 0, 0)
 
     eq_parent = BudgetLedger("stage:eq", limit=10)
     eq_a, eq_b = eq_parent.carve_pool("stage:eq/w", 2, minimum=2, limit=2) or []
@@ -748,6 +750,17 @@ def test_carve_pool_validates_limit_and_preserves_uncapped_pool() -> None:
     eq_a.release()
     eq_b.release()
     assert (eq_parent.charged, eq_parent.remaining_tool_calls) == (2, 8)
+    capped = eq_parent.carve("stage:eq/cap")
+    capped.cap_remaining(3)
+    capped_rem = (capped.limit, capped.remaining_tool_calls)
+    capped_dst = capped.transfer("stage:eq/cap-cont")
+    capped_dst.restore_cap()
+    capped_dst.restore_cap()
+    root_src = BudgetLedger("stage:root", deadline=1_060.0, limit=4)
+    root_dst = root_src.transfer("stage:root-cont")
+    assert (capped_rem, (capped_dst.limit, capped_dst.limit_owner is eq_parent, capped_dst.remaining_tool_calls),
+            (root_dst.pool is root_src.pool, root_src.pool.bucket(root_src.bucket_id).released)) == (
+        (3, 3), (8, True, 8), (True, True))
 
 
 def test_carve_pool_optional_limit() -> None:
