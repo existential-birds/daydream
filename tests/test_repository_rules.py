@@ -461,9 +461,13 @@ async def _assert_one_shot_rule_id_contract(tmp_path: Path) -> None:
                 "id": "msg-1", "choices": [{"finish_reason": "stop", "message": {"content": text}}],
             })),
         )
+        backend = OneShotHttpBackend(cfg)
         binding = HostToolBinding(accept=_accept, deadline=clock.monotonic() + 30.0)
-        _ = [ev async for ev in OneShotHttpBackend(cfg).execute(
-            tmp_path, AgentRequest("go", output=HostToolOutput(schema, binding)))]
+        try:
+            _ = [ev async for ev in backend.execute(
+                tmp_path, AgentRequest("go", output=HostToolOutput(schema, binding)))]
+        finally:
+            await backend.cancel()
         assert bool(accepted) is should_accept
         observed.append(accepted[0] if accepted else None)
     plain_out, forged_out, rule_out = observed
