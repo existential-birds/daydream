@@ -136,7 +136,7 @@ class LifecycleCollector:
         return gap if prev is None else max(prev, gap)
 
     def line(self) -> None:
-        if self._finalized:
+        if self._finalized or self._stdout_closed:
             return
         elapsed = self._elapsed()
         first = elapsed if self._snapshot.first_line_s is None else self._snapshot.first_line_s
@@ -159,8 +159,9 @@ class LifecycleCollector:
     def eof(self) -> None:
         if self._finalized or self._snapshot.stdout_eof:
             return
+        max_gap = self._snapshot.max_stdout_gap_s if self._stdout_closed else self._max_gap(self._elapsed())
         self._stdout_closed = True
-        self._update(replace(self._snapshot, stdout_eof=True, max_stdout_gap_s=self._max_gap(self._elapsed())))
+        self._update(replace(self._snapshot, stdout_eof=True, max_stdout_gap_s=max_gap))
 
     def stop_stdout(self) -> None:
         """Freeze ``max_stdout_gap_s`` when reading ends (before teardown/cleanup runs)."""

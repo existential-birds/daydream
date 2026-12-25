@@ -545,9 +545,13 @@ def _assert_stdout_gap_bounds(fake: FakeClock) -> None:
     fake.advance(11.0)
     open_lc.stop_stdout()
     fake.advance(10.0)
+    open_lc.line()
+    fake.advance(5.0)
+    open_lc.eof()
     open_snap = open_lc.finalize()
     assert (eof_snap is not None and eof_snap.max_stdout_gap_s,
-            open_snap is not None and open_snap.max_stdout_gap_s) == (9.0, 11.0)
+            open_snap is not None and (open_snap.max_stdout_gap_s, open_snap.lines, open_snap.stdout_eof)) == (
+        9.0, (11.0, 0, True))
 
 
 async def _assert_late_spawn_reaped(monkeypatch: pytest.MonkeyPatch) -> None:
