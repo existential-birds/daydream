@@ -272,7 +272,7 @@ class CliProcess:
 
     @property
     def has_pending_late_spawn(self) -> bool:
-        return (self._late_spawn is not None and not self._late_spawn.done()) or bool(self._late_reaps)
+        return self._late_spawn is not None or bool(self._late_reaps)
 
     def on_late_settled(self, callback: Callable[[], None]) -> None:
         if not self.has_pending_late_spawn:
@@ -401,8 +401,9 @@ class CliProcess:
 
     async def _reclaim_before_close(self, cleanup_timeout_s: float | None) -> None:
         if self._spawn is not None and cleanup_timeout_s is None:
-            async with asyncio.timeout(0.0):
-                await self._reclaim_spawn()
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(0.0):
+                    await self._reclaim_spawn()
         else:
             await self._reclaim_spawn()
 

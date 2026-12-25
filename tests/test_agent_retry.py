@@ -202,11 +202,13 @@ async def test_backoff_waits_are_credited_to_the_ledger_tree_once_and_within_the
     with later.wait_credit.wait(clock.monotonic, 103.0):
         fake_clock.advance(10.0)
     assert (root.remaining_s(), later.remaining_s()) == (13.0, 3.0)
-    # A pre-call stall retries immediately with 0.0s backoff; an ordinary stall still waits provider backoff.
-    for pre_call, expected_waits in ((True, []), (False, [4.0])):
+    # Retry backoff keys on pre_call, independent of stage.
+    for stall, expected_waits in (
+        (StreamStalledError("pi", 7.0, stage=None, pre_call=True), []),
+        (StreamStalledError("pi", 7.0, stage="launch_first_line", pre_call=False), [4.0]),
+    ):
         waits: list[float] = []
         monkeypatch.setattr("daydream.agent_attempt.anyio.sleep", lambda d, _w=waits: _sleep_record(_w, d))
-        stall = StreamStalledError("pi", 7.0, stage="launch_first_line" if pre_call else None, pre_call=pre_call)
         stalled_backend = ScriptedBackend(
             model="mock-model", retry_policy=RetryPolicy(1, 4.0, 4.0),
             script=[[stall], [TextEvent("ok"), ResultEvent(None, None)]])

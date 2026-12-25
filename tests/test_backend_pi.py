@@ -750,10 +750,13 @@ async def _assert_launch_stall(case: str, stall: StreamStalledError, snap: Attem
         "stall-ready": "launch_ready",
         "stall-ready-unbound": "launch_ready",
     }[case]
-    expected_msg = (f"{stall.cli} CLI did not finish launching within {stall.timeout_s:g}s during {stage}; "
+    expected_msg = (f"pi CLI did not finish launching within {stall.timeout_s:g}s during {stage}; "
                     "the subprocess was terminated.")
-    assert (stall.stage, stall.pre_call, str(stall)) == (stage, True, expected_msg)
+    assert (stall.cli, stall.stage, stall.pre_call, str(stall)) == ("pi", stage, True, expected_msg)
+    assert stall.timeout_s == pytest.approx(62.0, abs=1.0)
     assert "DAYDREAM_STREAM_IDLE_TIMEOUT_S" not in str(stall)
+    assert spawn_timeouts
+    assert spawn_timeouts[-1] == pytest.approx(62.0, abs=1.0)
     if case == "stall-ready-unbound":
         assert snap is None
         return
@@ -819,8 +822,7 @@ async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
            (120 if case.startswith("stall-") else 60))
     binding = HostToolBinding(deadline=clock.monotonic() + ttl, accept=lambda value: value)
     procs = _host_peer(monkeypatch, case)
-    if case.startswith("stall-"):
-        patch_stall_when_blocked(monkeypatch)
+    stall_timeouts = patch_stall_when_blocked(monkeypatch) if case.startswith("stall-") else []
     request = AgentRequest("Review", HostToolOutput(_SCHEMA, binding), read_only=True, persist_session=False)
     expected = {
         "unsubmitted": UnsubmittedTurn, "old-version": PiError, "refused": PiError, "fatal": PiError,
@@ -846,8 +848,8 @@ async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
                 assert isinstance(raised.value.__cause__, StreamStalledError)
             elif case.startswith("stall-"):
                 snap = None if collector is None else collector.finalize()
-                await _assert_launch_stall(case, cast("StreamStalledError", raised.value), snap, spawn_timeouts,
-                                           monkeypatch)
+                await _assert_launch_stall(case, cast("StreamStalledError", raised.value), snap,
+                                           spawn_timeouts or stall_timeouts, monkeypatch)
             return
         recorder = make_recorder(tmp_path)
         backend = PiBackend(model="m")
