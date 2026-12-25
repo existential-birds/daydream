@@ -399,7 +399,18 @@ async def _assert_export_fit_exactness(
 def _assert_worst_case_envelope_fits_reserve(
     captured: Any, head: str, base_sha: str, incomplete_tr: TerminalResult,  # noqa: ANN401
 ) -> None:
-    max_tr = incomplete_tr.model_copy(update={"run_id": "r" * 256})
+    max_stop = StopRecord.model_validate({
+        "code": ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "owner": "d" * 128, "bound": "b" * 128,
+        "limit": 1.2345678901234567e+100, "spent": 1.2345678901234567e+100, "attempts": 999_999_999_999,
+        "error": {"type": "E" * 128, "failure_class": "NOT_RETRYABLE", "category": "C" * 64,
+                  "status": 599, "retryable": False},
+        "progress": {"idle_s": 1.2345678901234567e+100, "active_tools": 999_999_999_999},
+        "expired_stage": "preterminal_stream", "returncode": -2_147_483_648, "stdout_eof": False,
+        "lines": 999_999_999_999, "elapsed_s": 1.2345678901234567e+100, "retry_suppressed": "possibly_accepted",
+    })
+    max_rev = incomplete_tr.analyzed_revision.model_copy(update={
+        "head_sha": "a" * 512, "merge_base_sha": "b" * 512, "diff_key": "c" * 512, "pr_base_sha": "d" * 512})
+    max_tr = incomplete_tr.model_copy(update={"run_id": "r" * 512, "analyzed_revision": max_rev, "cause": max_stop})
     worst = build_findings_artifact(
         captured.git,
         PRInfo(999_999_999, head, base_sha, "", "", "o" * 127, "r" * 128, ""),
