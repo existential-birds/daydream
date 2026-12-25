@@ -169,7 +169,9 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
             mp.setattr(clock, "now_iso", lambda: next(stamps))
             for phase in (DaydreamPhase.REVIEW, DaydreamPhase.CHALLENGE):
                 scope = recorder.next_id("phase")
-                recorder.emit_phase_event(PhaseBoundary(phase=phase, event="phase_start", scope_id=scope))
+                recorder.emit_phase_event(PhaseBoundary(
+                    phase=phase, event="phase_start", scope_id=scope,
+                    metadata={"note": "Bearer sk-secret-canary"}))
                 recorder.emit_phase_event(PhaseBoundary(phase=phase, event="phase_end", scope_id=scope,
                                                         status=LifecycleStatus.SUCCEEDED))
         recorder.emit_phase_event(RetryBackoff(
@@ -212,7 +214,7 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
             {"phase": "challenge", "event": "diagnostic_warning", "timestamp": "2026-01-01T00:00:00Z",
              "metadata": {"component": "sk-secret-canary", "code": "stage_error"}},
             {"phase": "challenge", "event": "diagnostic_warning", "timestamp": "2026-01-01T00:00:00Z",
-             "metadata": {"component": "system1", "code": "system1_timeout"}}],
+             "trajectory_id": "fork-1", "metadata": {"component": "system1", "code": "system1_timeout"}}],
             "invocations": [{"invocation_id": "inv-2", "phase": "review", "ttft_ns": [500, True, -5, "bad"]}]})
         summary = build_review_summary(sealed, models=_MODELS, recorder=recorder, delivered=1)
         fork_warnings = [e for e in recorder.typed_phase_events()
@@ -256,6 +258,13 @@ def _assert_compaction_rows(phase_rows: list[dict[str, Any]], compaction_inv_id:
     assert any(
         row.get("event") == "compaction" and row.get("metadata") == {
             "invocation_id": compaction_inv_id, "phase": "weird", "aborted": True, "willRetry": True}
+        for row in phase_rows)
+    assert any(
+        row.get("event") == "compaction" and row.get("metadata") == {
+            "phase": "end", "aborted": "false", "willRetry": "0"}
+        for row in phase_rows)
+    assert any(
+        row.get("event") == "phase_start" and (row.get("metadata") or {}).get("note") == "Bearer [REDACTED_API_KEY]"
         for row in phase_rows)
 
 
@@ -366,6 +375,9 @@ def _assert_empty_phase_timestamps(tmp_path: Path) -> None:
     decoded = read_journal((tmp_path / "fork_strip.jsonl").read_bytes())
     assert decoded.problem is None
     assert any(isinstance(r, RetryBackoff) for r in decoded.records)
+    assert isinstance(parse_phase_record({
+        "phase": "review", "event": "retry_backoff", "timestamp": "2026-01-01T00:00:00Z",
+        "trajectory_id": "fork-1", "metadata": {"delay_s": 1.0}}), RetryBackoff)
     from daydream.evidence.journal import read_document_view  # noqa: PLC0415
     for bad_payload in (
         {"kind": "phase_event", "seq": 0, "phase": "review", "event": "compaction",
