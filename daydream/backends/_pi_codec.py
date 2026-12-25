@@ -222,12 +222,15 @@ class PiStream:
         return [DiagnosticEvent("pi_compaction", f"Pi native {event.type}", {
             "phase": event.type.removeprefix("compaction_"), **counts, **flags})]
 
-    def _on_ready(self, _event: Event) -> Iterable[AgentEvent]:
-        if self.endpoint is None or not self.endpoint.ready or self.binding is None:
-            raise PiError("Native host readiness was not established", category="HOST_TOOLS")
+    def _mark_ready(self) -> None:
         self._ready = True
         if (lifecycle := current_lifecycle()) is not None:
             lifecycle.ready()
+
+    def _on_ready(self, _event: Event) -> Iterable[AgentEvent]:
+        if self.endpoint is None or not self.endpoint.ready or self.binding is None:
+            raise PiError("Native host readiness was not established", category="HOST_TOOLS")
+        self._mark_ready()
         return [DiagnosticEvent("pi_native_capacity", "Native model limits", dict(self.binding.native_limits or {}))]
 
     def _on_native_fatal(self, event: Event) -> Iterable[AgentEvent]:
@@ -423,6 +426,8 @@ class PiStream:
             raise PiError("Native stream did not settle", category="STREAM_TRUNCATION", retryable=True)
 
     def _pre_call_launch_stage(self, error: Exception) -> LifecycleStage | None:
+        if self.endpoint is not None and self.endpoint.ready:
+            self._mark_ready()
         if (not isinstance(error, StreamStalledError) or self.deadline_bound
                 or self._ready or self._provider_started or self._turn_error is not None):
             return None
