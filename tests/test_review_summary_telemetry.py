@@ -179,7 +179,8 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
                                                metadata=RetryBackoffMetadata(delay_s=1.25)))
         async with accumulate(recorder, DaydreamPhase.REVIEW) as acc:
             acc.observe(DiagnosticEvent("pi_compaction", "compaction", {
-                "phase": "end", "reason": "Bearer sk-secret-canary", "aborted": "no", "willRetry": "0"}))
+                "phase": "end", "reason": "Bearer sk-secret-canary", "aborted": "no", "willRetry": "0",
+                "providerNote": "Bearer sk-secret-canary"}))
             acc.observe(DiagnosticEvent("pi_compaction", "compaction", {
                 "phase": "start", "reason": True, "aborted": "no", "willRetry": "0"}))
         recorder.emit_phase_event(Compaction(
@@ -236,6 +237,7 @@ def _assert_compaction_rows(phase_rows: list[dict[str, Any]]) -> None:
         row["metadata"] for row in phase_rows
         if row.get("event") == "compaction" and row.get("metadata", {}).get("phase") == "end")
     assert compaction_end["reason"] == "Bearer [REDACTED_API_KEY]"
+    assert compaction_end["providerNote"] == "Bearer [REDACTED_API_KEY]"
 
 
 def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(tmp_path: Path) -> None:

@@ -88,18 +88,28 @@ def _compaction_flag(value: object) -> bool | None:
     return None
 
 
+_KNOWN_COMPACTION_KEYS = frozenset({
+    "invocation_id", "phase", "reason", "aborted", "willRetry", "tokensBefore", "estimatedTokensAfter",
+})
+
+
 def _compaction_metadata(raw: object, invocation_id: str) -> CompactionMetadata:
     data = raw if isinstance(raw, dict) else {}
     phase = data.get("phase")
     phase_label: Literal["start", "end"] | None = "start" if phase == "start" else "end" if phase == "end" else None
     raw_reason = data.get("reason")
     reason: str | bool | None = raw_reason if isinstance(raw_reason, (str, bool)) else None
-    return CompactionMetadata(
-        invocation_id=invocation_id, phase=phase_label, reason=reason,
-        aborted=_compaction_flag(data.get("aborted")),
-        willRetry=_compaction_flag(data.get("willRetry")),
-        tokensBefore=nonneg_int(data.get("tokensBefore")),
-        estimatedTokensAfter=nonneg_int(data.get("estimatedTokensAfter")))
+    extras = {k: v for k, v in data.items() if isinstance(k, str) and k not in _KNOWN_COMPACTION_KEYS}
+    return CompactionMetadata.model_validate({
+        **extras,
+        "invocation_id": invocation_id,
+        "phase": phase_label,
+        "reason": reason,
+        "aborted": _compaction_flag(data.get("aborted")),
+        "willRetry": _compaction_flag(data.get("willRetry")),
+        "tokensBefore": nonneg_int(data.get("tokensBefore")),
+        "estimatedTokensAfter": nonneg_int(data.get("estimatedTokensAfter")),
+    })
 
 
 class AttemptAccumulator:

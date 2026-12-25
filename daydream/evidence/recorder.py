@@ -166,6 +166,14 @@ def flush_active_signal_recorders() -> None:
         ACTIVE_SIGNAL_RUNS[-1].flush_active()
 
 
+def _redact_json_map(raw: Mapping[str, object]) -> JsonObject | None:
+    try:
+        safe = plain_json(redact(dict(raw)).value)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return safe if isinstance(safe, dict) else None
+
+
 @dataclass
 class EvidenceRecorder:
     """Own one evidence document, its child recorders and its run's snapshots.
@@ -293,19 +301,20 @@ class EvidenceRecorder:
     @staticmethod
     def _redact_event_metadata(event: PhaseRecord) -> object:
         if isinstance(event, (PhaseBoundary, ScheduleEvent, HostEvent)):
-            try:
-                safe = plain_json(redact(dict(event.metadata or {})).value)
-            except (TypeError, ValueError, RecursionError):
-                safe = None
-            return (safe or None) if isinstance(safe, dict) else None
+            return (_redact_json_map(event.metadata or {}) or None)
+        extra = event.metadata.model_extra or {}
         if isinstance(event, Compaction):
             updates = {k: redact_structured_text(v) for k in ("reason", "invocation_id")
                        if isinstance(v := getattr(event.metadata, k), str)}
-            return event.metadata.model_copy(update=updates) if updates else event.metadata
-        if isinstance(event, RetryBackoff) and event.metadata.failure_class is not None:
-            return event.metadata.model_copy(
-                update={"failure_class": redact_structured_text(event.metadata.failure_class)})
-        return event.metadata
+        elif isinstance(event, RetryBackoff) and event.metadata.failure_class is not None:
+            updates = {"failure_class": redact_structured_text(event.metadata.failure_class)}
+        else:
+            updates = {}
+        if not updates and not extra:
+            return event.metadata
+        base = {k: v for k, v in event.metadata.model_dump(mode="python").items() if k not in extra}
+        safe_extra = _redact_json_map(extra) if extra else None
+        return type(event.metadata).model_validate({**base, **(safe_extra or {}), **updates})
 
     def emit_phase_event(self, event: PhaseRecord) -> None:
         """Append one typed phase event; free-form metadata is redacted and omitted when it cannot be kept safely.
