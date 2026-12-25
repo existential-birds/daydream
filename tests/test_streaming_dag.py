@@ -1892,3 +1892,18 @@ def _assert_retained_claim_continuations(tmp_path: Path) -> None:
         assert ([c["title"] for c in fu_retained["claims"]],
                 [c["title"] for c in cast("list[dict[str, Any]]", rev.admitted(fu_cont)["claims"])]) == (
             ["Early", "Follow"], ["Follow"])
+        rev.close(fu_cont)
+        pending_uid = next(uid for uid, c in rev.claims.items() if c.title == "Early")
+        (ch_id,) = rev.plan("challenge", claims=[{pending_uid: 1}])
+        cb, _ = rev.open(ch_id, budget=BudgetLedger("c", limit=10, deadline=clock.monotonic() + 30.0),
+                         reserves=None, incremental=True)
+        cb.state = Open()
+        cb.admit("ad3", "review_admit", None)
+        cb.call("ad3", "review_admit", {"verdicts": [
+            {"uid": pending_uid, "revision": 1, "verdict": "unresolved", "grounds": "Need more.",
+             "duplicate_of": None, "evidence_refs": [_ref(rev, "a.py")]}], "claims": []})
+        ch_cont = rev.continue_attempt(ch_id, claims={pending_uid: 1})
+        assert rev.admitted(ch_cont)["verdicts"] == [pending_uid]
+        lead = review_dispatch_prompt._dispatch_lead("challenge", incremental=True, one_shot=False)  # noqa: SLF001
+        assert ", admit batches with review_admit" in lead
+        assert "Do not wait until all targets are checked" not in lead

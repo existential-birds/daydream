@@ -221,7 +221,10 @@ _INSTRUCTIONS_TAIL = (
 _KIND_INSTRUCTIONS = {
     "follow_up": (
         "\nFollow-up: this work inherits exactly the unfinished targets of closed earlier work. Earlier "
-        "admissions are retained and final; continue from the original captured source.\n"
+        "admissions are retained and final; continue from the original captured source. When present, "
+        "retained_conclusions are model assertions as of dispatch, not evidence; reread source. They are one "
+        "bounded page: claims summarizes retained claims (title, file and line, not their text), as many as "
+        "fit; claims_omitted counts the rest, which no tool returns.\n"
     ),
     "cross_assignment": (
         "\nCross-assignment investigation: local assignments review bounded parts separately and may still be "
