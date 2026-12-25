@@ -170,8 +170,9 @@ class Schedule(AttemptDispatch):
         fatal = resolved.binding.fatal_error if resolved.binding is not None else None
         if (fatal is not None and fatal.code == "native_capacity"
                 and (left := [t for t in ordered if t not in self.review.decisions])):
+            retry_aid = self.review.plan("follow_up" if resolved.progress else "discovery", [left])[0]
             await self._slot_dispatch(self._gate.slot(discovery, priority=cap.SlotPriority.DISCOVERY),
-                self.review.plan("discovery", [left])[0], DispatchSpec(b.local, b.local_reserves, supply=False))
+                                      retry_aid, DispatchSpec(b.local, b.local_reserves, supply=False))
 
     def _new_challenge_pool(
         self, recorder: EvidenceRecorder | None, ledger: BudgetLedger, *,

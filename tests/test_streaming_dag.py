@@ -560,6 +560,7 @@ async def _assert_discovery_and_single_lanes(repo: Path, tmp_path: Path, monkeyp
         sched = _make_schedule(rev, diff, [("f0.py",)])
         disc_bk = sched.backends["discovery"]
         gated, batched = _install_gate_recorders(monkeypatch, sched._gate)  # noqa: SLF001
+        retries: list[tuple[str, bool]] = []
 
         async def _cap_then_ok(slot: AbstractAsyncContextManager[None], aid: str, dispatch: DispatchSpec,
                                **_kw: object) -> None:
@@ -568,13 +569,44 @@ async def _assert_discovery_and_single_lanes(repo: Path, tmp_path: Path, monkeyp
                     rev.open(aid, budget=dispatch.parent, reserves={}, incremental=False)[0].fail(
                         HostToolFatal("cap", code="native_capacity", preacceptance=True))
                 else:
+                    retries.append((rev.attempts[aid].kind, dispatch.supply))
                     _decide(rev, "f0.py", aid)
                 rev.close(aid)
 
         monkeypatch.setattr(sched, "_slot_dispatch", _cap_then_ok)
         await sched._investigate_single()  # noqa: SLF001
-        assert (gated, batched) == ([(disc_bk, cap.SlotPriority.DISCOVERY)] * 2, [])
+        assert (gated, batched, retries) == (
+            [(disc_bk, cap.SlotPriority.DISCOVERY)] * 2, [], [("discovery", False)])
+    await _assert_single_capacity_retry_with_early_claim(repo, tmp_path, monkeypatch)
     await _assert_enrichment_default_lane(repo, tmp_path, monkeypatch)
+
+
+async def _assert_single_capacity_retry_with_early_claim(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _open_review(repo, tmp_path / "single_early_state") as (rev, diff):
+        sched = _make_schedule(rev, diff, [("f0.py",)])
+        seen: list[tuple[str, bool, list[str]]] = []
+
+        async def _claim_then_cap(slot: AbstractAsyncContextManager[None], aid: str, dispatch: DispatchSpec,
+                                  **_kw: object) -> None:
+            async with slot:
+                if dispatch.supply:
+                    b, _ = rev.open(aid, budget=dispatch.parent, reserves={}, incremental=True)
+                    b.state = Open()
+                    b.admit("ad1", "review_admit", None)
+                    b.call("ad1", "review_admit", {
+                        "targets": [], "claims": [_claim("EarlyCap", "f0.py", _ref(rev, "f0.py"))]})
+                    b.fail(HostToolFatal("cap", code="native_capacity", preacceptance=False))
+                else:
+                    retained = cast("dict[str, Any]", rev.context(aid)["retained_conclusions"])
+                    seen.append((rev.attempts[aid].kind, dispatch.supply, [c["title"] for c in retained["claims"]]))
+                    _decide(rev, "f0.py", aid)
+                rev.close(aid)
+
+        monkeypatch.setattr(sched, "_slot_dispatch", _claim_then_cap)
+        await sched._investigate_single()  # noqa: SLF001
+        assert seen == [("follow_up", False, ["EarlyCap"])]
 
 
 async def _assert_one_slot_discovery_keeps_cross_serial(
@@ -1815,4 +1847,6 @@ def _assert_retained_claim_continuations(tmp_path: Path) -> None:
         fb.call("ad2", "review_admit", {"targets": [], "claims": [_claim("Follow", "b.py", _ref(rev, "b.py"))]})
         fu_cont = rev.continue_attempt(fu_id, targets=["b.py"])
         fu_retained = cast("dict[str, Any]", rev.context(fu_cont)["retained_conclusions"])
-        assert [c["title"] for c in fu_retained["claims"]] == ["Early", "Follow"]
+        assert ([c["title"] for c in fu_retained["claims"]],
+                [c["title"] for c in cast("list[dict[str, Any]]", rev.admitted(fu_cont)["claims"])]) == (
+            ["Early", "Follow"], ["Follow"])
