@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import Field, JsonValue
+from pydantic import Field, JsonValue, ValidationInfo, model_validator
 
 from daydream.repo_config import StrictModel
 from daydream.repository_paths import RepoPath
@@ -228,13 +228,17 @@ def _is_none(value: object) -> bool:
 class PayloadSubmission(_Payload):
     evidence_refs: Annotated[Selectors, Field(min_length=1, description=(
         f"Required non-empty (1 to 4 selectors): {_REFS_RULE}"))]
-
-
-class RulePayloadSubmission(PayloadSubmission):
     rule_id: RuleId | None = Field(
         default=None,
         description="Exact id of a supplied repository rule this claim violates, or null if none applies.",
     )
+
+    @model_validator(mode="after")
+    def _check_rule_id_allowed(self, info: ValidationInfo[object]) -> Self:
+        ctx = info.context
+        if isinstance(ctx, dict) and not ctx.get("allow_rule_id", True) and "rule_id" in self.model_fields_set:
+            raise ValueError("rule_id is not permitted when no repository rules are supplied")
+        return self
 
 
 class ClaimPayload(_Payload):
@@ -249,15 +253,6 @@ class ClaimSubmission(StrictModel):
     revision: Annotated[int, Field(ge=0)]
     title: Text
     payload: PayloadSubmission
-
-
-class RuleClaimSubmission(StrictModel):
-    """A claim submission when matched repository rules are active for this dispatch."""
-
-    uid: Identifier
-    revision: Annotated[int, Field(ge=0)]
-    title: Text
-    payload: RulePayloadSubmission
 
 
 type Verdict = Literal["confirmed", "rejected", "duplicate", "unresolved"]
@@ -340,16 +335,6 @@ class DiscoverySubmission(StrictModel):
 class ChallengeSubmission(StrictModel):
     verdicts: Annotated[list[VerdictSubmission], Field(max_length=MAX_BATCH_ITEMS)]
     claims: Annotated[list[ClaimSubmission], Field(max_length=MAX_BATCH_ITEMS)]
-
-
-class RuleDiscoverySubmission(StrictModel):
-    targets: Annotated[list[TargetSubmission], Field(max_length=MAX_BATCH_ITEMS)]
-    claims: Annotated[list[RuleClaimSubmission], Field(max_length=MAX_BATCH_ITEMS)]
-
-
-class RuleChallengeSubmission(StrictModel):
-    verdicts: Annotated[list[VerdictSubmission], Field(max_length=MAX_BATCH_ITEMS)]
-    claims: Annotated[list[RuleClaimSubmission], Field(max_length=MAX_BATCH_ITEMS)]
 
 
 class LookupRequest(StrictModel):

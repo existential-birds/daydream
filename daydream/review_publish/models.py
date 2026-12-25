@@ -169,36 +169,25 @@ class PlacementEntry(StrictModel):
     confidence: str | None
     placement: Literal["inline", "file", "body"]
     line: int | None
-
-
-class RulePlacementEntry(PlacementEntry):
-    """A findings-artifact entry carrying optional repository-rule attribution (schemas 10 and 11)."""
-    rule_id: RuleId | None
+    rule_id: RuleId | None = None
 
 
 def placement_entry(placement: FindingPlacement, *, include_rule_id: bool = False) -> dict[str, JsonValue]:
     finding = placement.finding
-    base = PlacementEntry(
+    entry = PlacementEntry(
         fingerprint=finding.fingerprint, path=finding.path, title=finding.title, body=placed_body(placement),
         severity=None if finding.severity is None else finding.severity.value, confidence=finding.confidence,
         placement=placement.kind, line=placement.posted_line if isinstance(placement, InlineComment) else None,
+        rule_id=finding.rule_id if include_rule_id else None,
     )
-    if include_rule_id:
-        return RulePlacementEntry.model_validate({**base.model_dump(), "rule_id": finding.rule_id}).model_dump()
-    return base.model_dump()
+    return entry.model_dump() if include_rule_id else entry.model_dump(exclude={"rule_id"})
 
 
 def placement_from_entry(entry: Mapping[str, object]) -> FindingPlacement:
     """Rebuild an artifact entry; its body already carries any relocation note."""
-    if "rule_id" in entry:
-        re = RulePlacementEntry.model_validate(entry)
-        e: PlacementEntry = re
-        rule_id = re.rule_id
-    else:
-        e = PlacementEntry.model_validate(entry)
-        rule_id = None
+    e = PlacementEntry.model_validate(entry)
     finding = ReviewFinding(path=e.path, line=e.line, title=e.title, body=e.body, fingerprint=e.fingerprint,
-                            severity=normalize_severity(e.severity), confidence=e.confidence, rule_id=rule_id)
+                            severity=normalize_severity(e.severity), confidence=e.confidence, rule_id=e.rule_id)
     if e.placement == "inline" and e.line is not None:
         return InlineComment(finding=finding, posted_line=e.line)
     return FileComment(finding=finding) if e.placement == "file" else SummaryOnly(finding=finding)

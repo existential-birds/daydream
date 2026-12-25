@@ -14,7 +14,7 @@ import logging
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 
-from pydantic import Field, JsonValue, TypeAdapter, ValidationError, model_validator
+from pydantic import Field, JsonValue, TypeAdapter, ValidationError, ValidationInfo, model_validator
 
 from daydream.committed_review_model import HOST_STATUSES, head_line
 from daydream.git.models import RepoId
@@ -76,14 +76,21 @@ class _Entry(StrictModel):
     placement: Literal["inline", "file", "body"]
     severity: str | None
     confidence: str | None
+    rule_id: RuleId | None = None
 
-
-class _RuleEntry(_Entry):
-    rule_id: RuleId | None
+    @model_validator(mode="after")
+    def _check_rule_id(self, info: ValidationInfo[object]) -> Self:
+        ctx = info.context
+        require = bool(isinstance(ctx, dict) and ctx.get("require_rule_id"))
+        has_key = "rule_id" in self.model_fields_set
+        if require and not has_key:
+            raise ValueError("rule_id is required for rules schema versions")
+        if not require and has_key:
+            raise ValueError("rule_id is not permitted for non-rules schema versions")
+        return self
 
 
 _ENTRIES = TypeAdapter(list[_Entry])
-_RULE_ENTRIES = TypeAdapter(list[_RuleEntry])
 
 
 class FindingsArtifact(StrictModel):
@@ -115,8 +122,10 @@ class FindingsArtifact(StrictModel):
         version = data.get("schema_version")
         if type(version) is not int or version not in _SUPPORTED_VERSIONS:
             return data
-        adapter = _RULE_ENTRIES if version in _RULES_VERSIONS else _ENTRIES
-        parsed = tuple(placement_from_entry(entry.model_dump()) for entry in adapter.validate_python(data["findings"]))
+        require_rule_id = version in _RULES_VERSIONS
+        entries = _ENTRIES.validate_python(data["findings"], context={"require_rule_id": require_rule_id})
+        exclude = set() if require_rule_id else {"rule_id"}
+        parsed = tuple(placement_from_entry(entry.model_dump(exclude=exclude)) for entry in entries)
         return {**data, "findings": parsed}
 
     @property

@@ -8,14 +8,20 @@ import secrets
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
 import jsonschema  # type: ignore[import-untyped]
 import pytest
 
 from daydream import clock
-from daydream.backends.openai_compat import OneShotConfig
+from daydream.backends import AgentRequest, HostToolOutput
+from daydream.backends.openai_compat import (
+    ONE_SHOT_RULE_SCHEMAS,
+    ONE_SHOT_SCHEMAS,
+    OneShotConfig,
+    OneShotHttpBackend,
+)
 from daydream.backends.pi import PiBackend
 from daydream.committed_review import CommittedReviewRequest, HostedReviewPolicy, run_committed_review
 from daydream.committed_review_model import ADMIT_TOOL, AttemptKind
@@ -426,6 +432,64 @@ def _oneshot_rule_handler(seen_system: list[str]) -> Any:  # noqa: ANN401 -- htt
     return handler
 
 
+async def _run_one_shot_case(tmp_path: Path, schema: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any] | None:
+    accepted: list[dict[str, Any]] = []
+    raw_content = json.dumps(payload)
+
+    def _accept(value: dict[str, Any]) -> dict[str, Any]:
+        accepted.append(value)
+        return {"ok": True}
+
+    cfg = OneShotConfig(
+        endpoint_url="https://api.example.test/v1", model="fast", provider="test",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={
+            "id": "msg-1", "choices": [{"finish_reason": "stop", "message": {"content": raw_content}}],
+        })),
+    )
+    backend = OneShotHttpBackend(cfg)
+    binding = HostToolBinding(accept=_accept, deadline=clock.monotonic() + 30.0)
+    try:
+        _ = [ev async for ev in backend.execute(tmp_path, AgentRequest("go", output=HostToolOutput(schema, binding)))]
+    finally:
+        await backend.cancel()
+    return accepted[0] if accepted else None
+
+
+async def _assert_one_shot_rule_id_contract(tmp_path: Path) -> None:
+    """Public OneShotHttpBackend contract: non-rule schemas strip/reject rule_id (incl. null); rule schemas keep it."""
+    base_payload: dict[str, Any] = {
+        "claim": "X becomes zero.", "trigger": "Divisor is X.", "consequence": "Crash.",
+        "grounds": "Line 1 sets X = 0.", "file": "api.py", "line": 1, "severity": "high",
+        "evidence_refs": [{"source_id": "source:1", "basis": "supplied_diff", "source_range": None}],
+    }
+    plain_claim: dict[str, Any] = {"uid": "", "revision": 0, "title": "Zero in api.py", "payload": base_payload}
+    null_claim: dict[str, Any] = {**plain_claim, "payload": {**base_payload, "rule_id": None}}
+    rule_claim: dict[str, Any] = {**plain_claim, "payload": {**base_payload, "rule_id": "r-api"}}
+    pairs: tuple[tuple[Literal["discovery", "challenge"], str], ...] = (
+        ("discovery", "targets"), ("challenge", "verdicts"),
+    )
+    for kind, key in pairs:
+        plain_schema = cast("dict[str, Any]", ONE_SHOT_SCHEMAS[kind])
+        rule_schema = cast("dict[str, Any]", ONE_SHOT_RULE_SCHEMAS[kind])
+        plain_props = plain_schema["properties"]["claims"]["items"]["properties"]["payload"]
+        rule_props = rule_schema["properties"]["claims"]["items"]["properties"]["payload"]
+        assert ("rule_id" in plain_props["properties"], "rule_id" in plain_props["required"]) == (False, False)
+        assert ("rule_id" in rule_props["properties"], "rule_id" in rule_props["required"]) == (True, True)
+        plain_out = await _run_one_shot_case(tmp_path, plain_schema, {
+            key: [], "claims": [plain_claim], "need_more_context": None})
+        forged_out = await _run_one_shot_case(tmp_path, plain_schema, {
+            key: [], "claims": [rule_claim], "need_more_context": None})
+        null_out = await _run_one_shot_case(tmp_path, plain_schema, {
+            key: [], "claims": [null_claim], "need_more_context": None})
+        rule_out = await _run_one_shot_case(tmp_path, rule_schema, {
+            key: [], "claims": [rule_claim], "need_more_context": None})
+        assert (plain_out is not None, forged_out, null_out, rule_out is not None) == (True, None, None, True)
+        assert plain_out is not None
+        assert "rule_id" not in cast("list[dict[str, Any]]", plain_out["claims"])[0]["payload"]
+        assert rule_out is not None
+        assert cast("list[dict[str, Any]]", rule_out["claims"])[0]["payload"]["rule_id"] == "r-api"
+
+
 async def test_one_shot_and_prior_decisions_with_repository_rules(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -448,6 +512,7 @@ async def test_one_shot_and_prior_decisions_with_repository_rules(
     assert all(_rules_from_instructions(text) == rules_a for text in seen_system)
     rules_meta = cast("dict[str, Any]", sealed1.settings["repository_rules"])
     digest_a = str(rules_meta["sha256"])
+    await _assert_one_shot_rule_id_contract(tmp_path)
 
     base_sha, head_sha = git(repo, "rev-parse", "main"), git(repo, "rev-parse", "HEAD")
     captured = capture_source(repo, tmp_path / "cap", base_sha=base_sha, head_sha=head_sha, local=False, exclude=[])

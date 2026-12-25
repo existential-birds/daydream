@@ -21,8 +21,6 @@ from daydream.committed_review_model import (
     ChallengeSubmission,
     DiscoverySubmission,
     Identifier,
-    RuleChallengeSubmission,
-    RuleDiscoverySubmission,
 )
 from daydream.output_schema import strict_model_schema
 from daydream.pricing import compute_cost_from_totals, effective_prices
@@ -127,34 +125,21 @@ class OneShotChallengeSubmission(ChallengeSubmission):
     need_more_context: ContextNeed | None = None
 
 
-class OneShotRuleDiscoverySubmission(RuleDiscoverySubmission):
-    need_more_context: ContextNeed | None = None
-
-
-class OneShotRuleChallengeSubmission(RuleChallengeSubmission):
-    need_more_context: ContextNeed | None = None
-
-
-type OneShotSubmission = (
-    OneShotDiscoverySubmission
-    | OneShotChallengeSubmission
-    | OneShotRuleDiscoverySubmission
-    | OneShotRuleChallengeSubmission
-)
+type OneShotSubmission = OneShotDiscoverySubmission | OneShotChallengeSubmission
 
 ONE_SHOT_SCHEMAS: dict[Literal["discovery", "challenge"], JsonObject] = {
+    "discovery": strict_model_schema(OneShotDiscoverySubmission, exclude_fields=frozenset({"rule_id"})),
+    "challenge": strict_model_schema(OneShotChallengeSubmission, exclude_fields=frozenset({"rule_id"})),
+}
+ONE_SHOT_RULE_SCHEMAS: dict[Literal["discovery", "challenge"], JsonObject] = {
     "discovery": strict_model_schema(OneShotDiscoverySubmission),
     "challenge": strict_model_schema(OneShotChallengeSubmission),
 }
-ONE_SHOT_RULE_SCHEMAS: dict[Literal["discovery", "challenge"], JsonObject] = {
-    "discovery": strict_model_schema(OneShotRuleDiscoverySubmission),
-    "challenge": strict_model_schema(OneShotRuleChallengeSubmission),
-}
-_ONE_SHOT_SCHEMA_MODELS: tuple[tuple[JsonObject, type[OneShotSubmission]], ...] = (
-    (ONE_SHOT_SCHEMAS["discovery"], OneShotDiscoverySubmission),
-    (ONE_SHOT_SCHEMAS["challenge"], OneShotChallengeSubmission),
-    (ONE_SHOT_RULE_SCHEMAS["discovery"], OneShotRuleDiscoverySubmission),
-    (ONE_SHOT_RULE_SCHEMAS["challenge"], OneShotRuleChallengeSubmission),
+_ONE_SHOT_SCHEMA_MODELS: tuple[tuple[JsonObject, type[OneShotSubmission], bool], ...] = (
+    (ONE_SHOT_SCHEMAS["discovery"], OneShotDiscoverySubmission, False),
+    (ONE_SHOT_SCHEMAS["challenge"], OneShotChallengeSubmission, False),
+    (ONE_SHOT_RULE_SCHEMAS["discovery"], OneShotDiscoverySubmission, True),
+    (ONE_SHOT_RULE_SCHEMAS["challenge"], OneShotChallengeSubmission, True),
 )
 
 
@@ -412,8 +397,9 @@ def _reject_json_constant(token: str) -> object:
     raise ValueError(f"non-finite JSON constant: {token}")
 
 
-def _committed_review_model(schema: JsonObject) -> type[OneShotSubmission] | None:
-    return next((model for expected, model in _ONE_SHOT_SCHEMA_MODELS if schema == expected), None)
+def _committed_review_model(schema: JsonObject) -> tuple[type[OneShotSubmission], bool] | None:
+    return next(((model, allow_rules) for expected, model, allow_rules in _ONE_SHOT_SCHEMA_MODELS
+                 if schema == expected), None)
 
 
 def _replace_last(text: str, old: str, new: str) -> str:
@@ -437,9 +423,14 @@ def decode_one_shot_content(content: str, schema: JsonObject) -> tuple[JsonObjec
     raw = json.loads(content, parse_constant=_reject_json_constant)
     if not isinstance(raw, dict):
         raise TypeError("one-shot structured response must be a JSON object")
-    if (model := _committed_review_model(schema)) is not None:
-        parsed = model.model_validate(raw)
+    if (spec := _committed_review_model(schema)) is not None:
+        model, allow_rules = spec
+        parsed = model.model_validate(raw, context={"allow_rule_id": allow_rules})
         if parsed.need_more_context is not None:
             return None, parsed.need_more_context
-        return parsed.model_dump(mode="json", exclude={"need_more_context"}), None
+        if allow_rules:
+            return parsed.model_dump(mode="json", exclude={"need_more_context"}), None
+        return parsed.model_dump(
+            mode="json", exclude={"need_more_context": True, "claims": {"__all__": {"payload": {"rule_id"}}}}
+        ), None
     return raw, None
