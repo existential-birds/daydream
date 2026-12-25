@@ -264,8 +264,8 @@ def parse_phase_record(raw: object) -> PhaseRecord | None:
         return None
     payload = {key: value for key, value in raw.items() if key != "trajectory_id"}
     try:
-        return PHASE_RECORD.validate_python(payload, strict=False)
-    except ValidationError:
+        return PHASE_RECORD.validate_json(json.dumps(payload))
+    except (ValidationError, TypeError, ValueError):
         return None
 
 

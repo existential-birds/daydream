@@ -29,6 +29,7 @@ from daydream.evidence.models import (
     RetryBackoffMetadata,
     System1Call,
     System1CallMetadata,
+    parse_phase_record,
 )
 from daydream.repo_config import RepoConfig
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
@@ -261,6 +262,9 @@ def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(
     ):
         with pytest.raises(ValidationError):
             PHASE_RECORD.validate_python(bad_event, strict=False)
+    assert parse_phase_record({"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": "1.5"}}) is None
+    assert parse_phase_record({"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": True}}) is None
+    assert parse_phase_record({"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": 1.5}}) is not None
     legacy_line = (json.dumps({
         "kind": "phase_event", "seq": 0, "phase": "review", "event": "compaction",
         "metadata": {"aborted": "false", "willRetry": "true", "reason": True, "extra_v1": 1}}) + "\n").encode()
