@@ -463,7 +463,7 @@ async def test_active_claims_export_capacity_allows_verdicts_and_reclaims_reject
     assert review.host_reject_claim(uid_host, FastPath("skip", 0.9, 0.1, 0.5)) is True
 
     # Measure reserve + two claims, then set CLAIMS_MAX_BYTES to fit exactly those two compact entries.
-    env_bytes = committed_export_reserve_bytes(None)
+    env_bytes = committed_export_reserve_bytes(review.run_id, review.subject)
     async with _attempt(review, "cross_assignment") as binding:
         accepted = _submit(binding, {"targets": [], "claims": [_claim(review, claim="First active " + "a" * 300)]})
     u1 = accepted["admitted"]["claims"][0]["uid"]

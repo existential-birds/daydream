@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from daydream.committed_review_model import AttemptKind, ReviewTarget, SealedReview
     from daydream.host_tools import HostToolBinding
     from daydream.repository_rules import RepositoryRules
-    from daydream.review_result import JsonObject
+    from daydream.review_result import AnalyzedSubject, JsonObject
     from daydream.review_stage_inputs import SourceResolver, StageInputs
 
 
@@ -324,8 +324,9 @@ def _offending_claim(
 class ClaimExportTracker:
     """Incremental O(1) active-claim ``findings.json`` byte tracker."""
 
-    def __init__(self, *, immutable_input: JsonObject | None, include_rule_id: bool) -> None:
-        self._envelope = committed_export_reserve_bytes(immutable_input)
+    def __init__(self, run_id: str, subject: AnalyzedSubject, *, immutable_input: JsonObject | None,
+                 include_rule_id: bool) -> None:
+        self._envelope = committed_export_reserve_bytes(run_id, subject, immutable_input=immutable_input)
         self._include_rule_id, self._claims, self._active_bytes = include_rule_id, dict[str, int](), 0
 
     def release(self, uid: str) -> None:

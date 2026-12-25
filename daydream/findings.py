@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
     from daydream.committed_review_model import Claim, SealedReview
     from daydream.git.repo import GitRepo
+    from daydream.review_result import AnalyzedSubject
 
 FINDINGS_SCHEMA_VERSION = 8
 IMMUTABLE_FINDINGS_SCHEMA_VERSION = 9
@@ -53,7 +54,7 @@ _SUPPORTED_VERSIONS = frozenset({
     IMMUTABLE_RULES_FINDINGS_SCHEMA_VERSION,
 })
 MAX_ARTIFACT_BYTES = 1_048_576
-FINDINGS_ENVELOPE_RESERVE_BYTES = 10 * 1024
+FINDINGS_ENVELOPE_RESERVE_BYTES = 8 * 1024
 # Verification artifacts dropped first to fit the cap; the test verdict goes last.
 _KEEP_PRIORITY = {"test-verdict.json": 2, "remote-ci-verdict.json": 1}
 _PLACEMENT_ORDER = ("inline", "file", "body")
@@ -293,9 +294,17 @@ def _payload(artifact: object) -> bytes:
     return (json.dumps(artifact, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def committed_export_reserve_bytes(immutable_input: JsonObject | None) -> int:
-    """Reserved UTF-8 bytes for the ``findings.json`` envelope (fixed reserve plus any immutable input)."""
-    return FINDINGS_ENVELOPE_RESERVE_BYTES + (0 if immutable_input is None else len(_payload(immutable_input)))
+def committed_export_reserve_bytes(
+    run_id: str, subject: AnalyzedSubject, *, immutable_input: JsonObject | None = None,
+) -> int:
+    """Reserved UTF-8 bytes for the compact ``findings.json`` envelope (fixed reserve plus caller identity/input)."""
+    identity = (
+        2 * len(_payload(run_id))
+        + len(_payload(subject.model_dump(mode="json")))
+        + len(_payload(subject.head_sha))
+    )
+    immutable = 0 if immutable_input is None else len(_payload(immutable_input))
+    return FINDINGS_ENVELOPE_RESERVE_BYTES + identity + immutable
 
 
 def committed_finding_bytes(claim: Claim, *, include_rule_id: bool = False) -> int:
