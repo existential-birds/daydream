@@ -584,29 +584,38 @@ async def _assert_discovery_and_single_lanes(repo: Path, tmp_path: Path, monkeyp
 async def _assert_single_capacity_retry_with_early_claim(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with _open_review(repo, tmp_path / "single_early_state") as (rev, diff):
-        sched = _make_schedule(rev, diff, [("f0.py",)])
-        seen: list[tuple[str, bool, list[str]]] = []
+    for label, via_cont in (("direct", False), ("cont", True)):
+        with _open_review(repo, tmp_path / f"single_early_{label}") as (rev, diff):
+            sched = _make_schedule(rev, diff, [("f0.py",)])
+            seen: list[tuple[str, bool, list[str]]] = []
 
-        async def _claim_then_cap(slot: AbstractAsyncContextManager[None], aid: str, dispatch: DispatchSpec,
-                                  **_kw: object) -> None:
-            async with slot:
-                if dispatch.supply:
-                    b, _ = rev.open(aid, budget=dispatch.parent, reserves={}, incremental=True)
-                    b.state = Open()
-                    b.admit("ad1", "review_admit", None)
-                    b.call("ad1", "review_admit", {
-                        "targets": [], "claims": [_claim("EarlyCap", "f0.py", _ref(rev, "f0.py"))]})
-                    b.fail(HostToolFatal("cap", code="native_capacity", preacceptance=False))
-                else:
-                    retained = cast("dict[str, Any]", rev.context(aid)["retained_conclusions"])
-                    seen.append((rev.attempts[aid].kind, dispatch.supply, [c["title"] for c in retained["claims"]]))
-                    _decide(rev, "f0.py", aid)
-                rev.close(aid)
+            async def _claim_then_cap(slot: AbstractAsyncContextManager[None], aid: str, dispatch: DispatchSpec,
+                                      *, _rev: Review = rev, _seen: list[tuple[str, bool, list[str]]] = seen,
+                                      _cont: bool = via_cont, **_kw: object) -> None:
+                async with slot:
+                    if dispatch.supply:
+                        b, _ = _rev.open(aid, budget=dispatch.parent, reserves={}, incremental=True)
+                        b.state = Open()
+                        b.admit("ad1", "review_admit", None)
+                        b.call("ad1", "review_admit", {
+                            "targets": [], "claims": [_claim("EarlyCap", "f0.py", _ref(_rev, "f0.py"))]})
+                        if _cont:
+                            cid = _rev.continue_attempt(aid, targets=["f0.py"])
+                            _rev.open(cid, budget=dispatch.parent, reserves={}, incremental=False)[0].fail(
+                                HostToolFatal("cap", code="native_capacity", preacceptance=False))
+                            _rev.close(cid)
+                            return
+                        b.fail(HostToolFatal("cap", code="native_capacity", preacceptance=False))
+                    else:
+                        retained = cast("dict[str, Any]", _rev.context(aid)["retained_conclusions"])
+                        _seen.append((_rev.attempts[aid].kind, dispatch.supply,
+                                      [c["title"] for c in retained["claims"]]))
+                        _decide(_rev, "f0.py", aid)
+                    _rev.close(aid)
 
-        monkeypatch.setattr(sched, "_slot_dispatch", _claim_then_cap)
-        await sched._investigate_single()  # noqa: SLF001
-        assert seen == [("follow_up", False, ["EarlyCap"])]
+            monkeypatch.setattr(sched, "_slot_dispatch", _claim_then_cap)
+            await sched._investigate_single()  # noqa: SLF001
+            assert seen == [("follow_up", False, ["EarlyCap"])]
 
 
 async def _assert_one_slot_discovery_keeps_cross_serial(
