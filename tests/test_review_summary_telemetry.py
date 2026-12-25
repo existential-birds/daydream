@@ -116,7 +116,7 @@ def _assert_v2_telemetry(summary: ReviewSummary) -> None:
     assert (telemetry.timing.phases.review, telemetry.timing.phases.arbiter) == (2.5, 4.0)
     assert telemetry.timing.retry_backoff_seconds == 1.75
     assert telemetry.timing.ttft_ns.model_dump() == {"median": 250.0, "max": 500.0}
-    assert telemetry.timing.compactions == 3
+    assert telemetry.timing.compactions == 2
     assert telemetry.one_shot.model_dump() == {
         "attempts": 3, "settled": 1, "escalations": 2, "by_reason": {"http_429": 1, "need_more_context": 1}}
     assert telemetry.system1.model_dump() == {
@@ -209,9 +209,9 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
                    {"component": component, "code": code})
         recorder.append_summary({"invocation_id": "inv-1", "phase": "review", "ttft_ns": [100, 300, 200]})
         recorder.append_summary({"trajectory_id": "fork-1", "phase_events": [
-            {"phase": "challenge", "event": "diagnostic_warning",
+            {"phase": "challenge", "event": "diagnostic_warning", "timestamp": "2026-01-01T00:00:00Z",
              "metadata": {"component": "sk-secret-canary", "code": "stage_error"}},
-            {"phase": "challenge", "event": "diagnostic_warning",
+            {"phase": "challenge", "event": "diagnostic_warning", "timestamp": "2026-01-01T00:00:00Z",
              "metadata": {"component": "system1", "code": "system1_timeout"}}],
             "invocations": [{"invocation_id": "inv-2", "phase": "review", "ttft_ns": [500, True, -5, "bad"]}]})
         summary = build_review_summary(sealed, models=_MODELS, recorder=recorder, delivered=1)
@@ -254,7 +254,8 @@ def _assert_compaction_rows(phase_rows: list[dict[str, Any]], compaction_inv_id:
         if row.get("event") == "compaction" and row.get("metadata", {}).get("aborted") == "unknown")
     assert compaction_unknown["willRetry"] == "Bearer [REDACTED_API_KEY]"
     assert any(
-        row.get("event") == "compaction" and set(row.get("metadata", {})) == {"invocation_id"}
+        row.get("event") == "compaction" and row.get("metadata") == {
+            "invocation_id": compaction_inv_id, "phase": "weird", "aborted": True, "willRetry": True}
         for row in phase_rows)
 
 
@@ -299,9 +300,12 @@ def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(
     ):
         with pytest.raises(ValidationError):
             PHASE_RECORD.validate_python(bad_event, strict=False)
-    assert parse_phase_record({"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": "1.5"}}) is None
-    assert parse_phase_record({"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": True}}) is None
-    parsed_extra = parse_phase_record({"phase": "review", "event": "retry_backoff",
+    ts = "2026-01-01T00:00:00Z"
+    assert parse_phase_record({"phase": "review", "event": "retry_backoff", "timestamp": ts,
+                               "metadata": {"delay_s": "1.5"}}) is None
+    assert parse_phase_record({"phase": "review", "event": "retry_backoff", "timestamp": ts,
+                               "metadata": {"delay_s": True}}) is None
+    parsed_extra = parse_phase_record({"phase": "review", "event": "retry_backoff", "timestamp": ts,
                                        "metadata": {"delay_s": 1.5, "extra_v1": 1}})
     assert parsed_extra is not None
     assert parsed_extra.model_dump(mode="json")["metadata"]["extra_v1"] == 1
@@ -383,8 +387,12 @@ def _assert_empty_phase_timestamps(tmp_path: Path) -> None:
         nxt: dict[str, object] = {}
         leaf["x"] = nxt
         leaf = nxt
-    assert parse_phase_record({"phase": "review", "event": "retry_backoff",
+    assert parse_phase_record({"phase": "review", "event": "retry_backoff", "timestamp": "2026-01-01T00:00:00Z",
                                "metadata": {"delay_s": 1.0, "deep": nested}}) is None
+    assert parse_phase_record({"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": 1.5}}) is None
+    assert parse_phase_record({"phase": "review", "event": "retry_backoff", "timestamp": "",
+                               "metadata": {"delay_s": 1.5}}) is None
+    assert parse_phase_record(bare_event) is None
 
 
 async def test_review_summary_reads_root_ledger_with_folded_fork_usage(
@@ -513,8 +521,9 @@ async def test_runtime_telemetry_sanitizes_overflowing_evidence_numbers(tmp_path
     """Out-of-range JSON integers drop invalid phase events and sanitize usage/ttft to null/zero."""
     huge = 10**400
     huge_events: list[Any] = [
-        {"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": huge}},
-        {"phase": "review", "event": "system1_call",
+        {"phase": "review", "event": "retry_backoff", "timestamp": "2026-01-01T00:00:00Z",
+         "metadata": {"delay_s": huge}},
+        {"phase": "review", "event": "system1_call", "timestamp": "2026-01-01T00:00:00Z",
          "metadata": {"purpose": "prefetch", "outcome": "decided", "latency_s": huge}},
     ]
     assert all(parse_phase_record(ev) is None for ev in huge_events)
@@ -589,9 +598,11 @@ def test_runtime_telemetry_timing_open_recorder_defaults_and_unparseable(
       {"phase": "start"}, {"phase": "end", "willRetry": True},
       {"phase": "start"}, {"phase": "end"}), 1),
     (({},), 1),
+    (({"phase": "weird"}, {"phase": 123}, {"phase": "end", "aborted": "   "}, {"phase": "end", "willRetry": 9}), 0),
     (({"phase": "start"}, {"phase": "end"}, {"phase": "start"}, {"phase": "end"}), 2),
 ], ids=["start-end-pair", "successful-end-false-flags", "aborted-end", "will-retry-end", "aborted-str-true",
-        "will-retry-str-true", "false-str-flags", "mixed-cycles", "legacy-no-phase", "two-cycles"])
+        "will-retry-str-true", "false-str-flags", "mixed-cycles", "legacy-no-phase", "malformed-excluded",
+        "two-cycles"])
 async def test_runtime_telemetry_counts_completed_compaction_cycles(
     tmp_path: Path, metadata_events: Sequence[Mapping[str, Any]], expected: int,
 ) -> None:

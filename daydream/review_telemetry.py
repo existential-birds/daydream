@@ -175,8 +175,8 @@ def _ttft_summary(recorder: EvidenceRecorder | None) -> dict[str, float | None]:
 def _compaction_count(events: Iterable[PhaseRecord]) -> int:
     """Count completed successful compaction cycles; Pi emits paired start/end phase events."""
     return sum(1 for event in events if isinstance(event, Compaction)
-               and not (event.metadata.phase == "start"
-                        or parse_compaction_flag(event.metadata.aborted)
+               and event.metadata.phase in (None, "end")
+               and not (parse_compaction_flag(event.metadata.aborted)
                         or parse_compaction_flag(event.metadata.willRetry)))
 
 

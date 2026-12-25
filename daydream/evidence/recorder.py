@@ -307,7 +307,8 @@ class EvidenceRecorder:
             return (_redact_json_map(event.metadata or {}) or None)
         extra = event.metadata.model_extra or {}
         if isinstance(event, Compaction):
-            updates = {k: redact_structured_text(v) for k in ("reason", "invocation_id", "aborted", "willRetry")
+            keys = ("phase", "reason", "invocation_id", "aborted", "willRetry")
+            updates = {k: redact_structured_text(v) for k in keys
                        if isinstance(v := getattr(event.metadata, k), str)}
         elif isinstance(event, RetryBackoff) and event.metadata.failure_class is not None:
             updates = {"failure_class": redact_structured_text(event.metadata.failure_class)}

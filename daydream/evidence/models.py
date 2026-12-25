@@ -173,8 +173,9 @@ _FALSE_COMPACTION_TOKENS = frozenset({"false", "0", "no", "off", "f"})
 
 
 def parse_compaction_flag(value: object) -> bool | str | None:
-    """Normalize canonical compaction flag strings to booleans, retaining unknown non-empty strings."""
-    if isinstance(value, bool):
+    """Normalize compaction flags: canonical tokens map to bool, unknown non-empty strings stay strings,
+    and other non-None values follow Python truthiness."""
+    if value is None or isinstance(value, bool):
         return value
     if isinstance(value, str):
         lowered = value.strip().lower()
@@ -182,13 +183,13 @@ def parse_compaction_flag(value: object) -> bool | str | None:
             return True
         if lowered in _FALSE_COMPACTION_TOKENS:
             return False
-        return value if lowered else None
-    return None
+        return value if lowered else (True if value else None)
+    return bool(value)
 
 
 class CompactionMetadata(_PhaseMeta):
     invocation_id: str | None = Field(default=None, exclude_if=_is_none)
-    phase: Literal["start", "end"] | None = Field(default=None, exclude_if=_is_none)
+    phase: str | None = Field(default=None, exclude_if=_is_none)
     reason: str | bool | None = Field(default=None, exclude_if=_is_none)
     aborted: bool | str | None = Field(default=None, exclude_if=_is_none)
     willRetry: bool | str | None = Field(default=None, exclude_if=_is_none)
@@ -285,14 +286,15 @@ PHASE_RECORD = TypeAdapter[PhaseRecord](PhaseRecord)
 def parse_phase_record(raw: object) -> PhaseRecord | None:
     """Validate an in-run fork summary phase-event dict (ignoring ``trajectory_id``) into a typed ``PhaseRecord``."""
     if isinstance(raw, _PHASE_RECORD_TYPES):
-        return raw
+        return raw if raw.timestamp else None
     if not isinstance(raw, dict):
         return None
     payload = {key: value for key, value in raw.items() if key != "trajectory_id"}
     try:
-        return PHASE_RECORD.validate_json(json.dumps(payload))
+        record = PHASE_RECORD.validate_json(json.dumps(payload))
     except (ValidationError, TypeError, ValueError, RecursionError):
         return None
+    return record if record.timestamp else None
 
 
 class SummaryRecord(_Record):

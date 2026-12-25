@@ -11,7 +11,7 @@ from __future__ import annotations
 import copy
 import time
 from contextlib import asynccontextmanager, suppress
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import anyio
 
@@ -83,8 +83,10 @@ _KNOWN_COMPACTION_KEYS = frozenset({
 
 def _compaction_metadata(raw: object, invocation_id: str) -> CompactionMetadata:
     data = raw if isinstance(raw, dict) else {}
-    phase = data.get("phase")
-    phase_label: Literal["start", "end"] | None = "start" if phase == "start" else "end" if phase == "end" else None
+    raw_phase = data.get("phase")
+    phase_label: str | None = (
+        None if raw_phase is None or raw_phase == ""
+        else raw_phase if isinstance(raw_phase, str) else "invalid")
     raw_reason = data.get("reason")
     reason: str | bool | None = raw_reason if isinstance(raw_reason, (str, bool)) else None
     extras = {k: v for k, v in data.items() if isinstance(k, str) and k not in _KNOWN_COMPACTION_KEYS}
