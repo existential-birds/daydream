@@ -346,6 +346,12 @@ def _assert_empty_phase_timestamps(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="timestamp"):
         make_recorder(tmp_path / "rec_bare").record(bare_event)
     assert (nonneg_int(2**63 - 1), nonneg_int(2**63)) == (2**63 - 1, None)
+    write_evidence(tmp_path / "fork_strip.jsonl", {"session_id": "s", "trajectory_id": "t", "extra": {
+        "phase_events": [{"phase": "review", "event": "retry_backoff", "timestamp": "2026-01-01T00:00:00Z",
+                          "trajectory_id": "fork-1", "metadata": {"delay_s": 1.0}}]}})
+    decoded = read_journal((tmp_path / "fork_strip.jsonl").read_bytes())
+    assert decoded.problem is None
+    assert any(isinstance(r, RetryBackoff) for r in decoded.records)
 
 
 async def test_review_summary_reads_root_ledger_with_folded_fork_usage(
