@@ -163,17 +163,17 @@ _SUBMISSION_INCREMENTAL_INVESTIGATION = (
 )
 
 _EARLY_CLAIM_WORKFLOW = (
-    "\n\nEarly claim admission (required workflow):\n"
-    "Never wait until you have finished investigating all targets to make your first review_admit call, and\n"
-    "never hold an already-verified claim to bundle it with later targets. Investigate targets incrementally:\n"
-    "as soon as you verify one concrete claim against captured source (trigger, consequence, file/line, and\n"
-    "assigned source_id) and still have other targets, callers, or tests to inspect, call\n"
-    "review_admit(targets=[], claims=[...]) IMMEDIATELY in that turn (alongside your read/grep calls for the\n"
-    "next target). Every review_admit immediately launches an independent challenge worker in parallel with\n"
-    "your remaining investigation. Only admit claims already verified from source (admitted claims are final\n"
-    "and cannot be withdrawn or revised here). Skip mid-investigation review_admit only when remaining\n"
-    "tool-call capacity is tight (fewer than 8 calls left). Keep targets=[] on mid-investigation claim\n"
-    "admissions so no target is locked early; for large assignments (over 128 targets or 32 KiB of\n"
+    "\n\nEarly claim admission (required when you find a defect):\n"
+    "When you verify a concrete claim against captured source (trigger, consequence, file/line, and assigned\n"
+    "source_id) and still have other targets, callers, or tests to inspect, call review_admit(targets=[],\n"
+    "claims=[...]) IMMEDIATELY in that turn (alongside your read/grep calls for the next target) instead of\n"
+    "holding the claim until all targets are finished. Any review_admit that includes claims immediately\n"
+    "launches an independent challenge worker in parallel with your remaining investigation (target-only\n"
+    "batches record decisions without launching challenge). If no defect is found, finish directly with\n"
+    "structured_output without calling review_admit. Only admit claims already verified from source (admitted\n"
+    "claims are final and cannot be withdrawn or revised here). Skip mid-investigation review_admit only when\n"
+    "remaining tool-call capacity is tight (fewer than 8 calls left). Keep targets=[] on mid-investigation\n"
+    "claim admissions so no target is locked early; for large assignments (over 128 targets or 32 KiB of\n"
     "decisions), admit finished target batches via review_admit so structured_output stays within the\n"
     "128-item and 128 KiB limits.\n"
 )

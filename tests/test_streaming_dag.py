@@ -1695,8 +1695,8 @@ async def test_single_batch_incremental_claim_overlaps_challenge_and_keeps_one_s
         chal_entered.set()
         return val
 
-    install(monkeypatch, Reviewer(claimed=lambda p: p == "a.py",
-                                  hooks={"discovery": disc_hook, "challenge": chal_hook}))
+    reviewer = Reviewer(claimed=lambda p: p == "a.py", hooks={"discovery": disc_hook, "challenge": chal_hook})
+    install(monkeypatch, reviewer)
     sealed = sealed_of(await run_committed_review(request_for(repo, profile=_profile(60))))
     dispatches = [e["metadata"] for e in root_trajectory(repo)["extra"]["phase_events"]
                   if e["event"] == "work_dispatch"]
@@ -1705,6 +1705,9 @@ async def test_single_batch_incremental_claim_overlaps_challenge_and_keeps_one_s
             [(d["kind"], d["incremental_admission"]) for d in dispatches]) == (
         {"disc_admit": True, "chal_admit": False}, False, "complete", 1,
         [("discovery", True), ("challenge", False)])
+    prompts = {c["kind"]: c["prompt"] for c in reviewer.calls}
+    assert "Do not wait until all targets are checked" in prompts["discovery"]
+    assert "Do not wait until all targets are checked" not in prompts["challenge"]
 
     seed_feature_branch(
         os_repo := tmp_path / "single_batch_oneshot",

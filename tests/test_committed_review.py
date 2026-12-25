@@ -1298,7 +1298,12 @@ def _bundle_reviewer(mode: str, source: Path, running: list[asyncio.Future[objec
                         hooks={"challenge": _interrupting(running)} if mode == "interrupted" else {},
                         after={"challenge": change_source} if mode == "caller-change" else {})
     if mode == "complete":
+        def _follow_up_hook(binding: HostToolBinding, val: dict[str, Any], _: int) -> dict[str, Any]:
+            assert "review_admit" in binding.host_tools
+            return val
+
         reviewer.hooks.update({"discovery": _defer_two_discovery_targets,
+                               "follow_up": _follow_up_hook,
                                "challenge": _revise_first_challenge_round(reviewer)})
     return reviewer
 
@@ -1311,7 +1316,8 @@ def _assert_decomposed_prompt_hygiene(reviewer: Reviewer, source: Path, *, compl
     profile = discoveries[0]["work"]["profile"]
     assert {"strategies", "native_contexts", "hosted_policy"}.isdisjoint(profile)
     assert {"navigation", "limits", "assignment_policy", "historical_context", "operator_instructions"} <= set(profile)
-    cross_token = _assert_shared_round([call for call in reviewer.calls if call["kind"] == "cross_assignment"])
+    cross_calls = [call for call in reviewer.calls if call["kind"] == "cross_assignment"]
+    cross_token = _assert_shared_round(cross_calls)
     assert cross_token != discovery_token
     if not complete:
         return
@@ -1319,6 +1325,8 @@ def _assert_decomposed_prompt_hygiene(reviewer: Reviewer, source: Path, *, compl
     follow_up_tokens = [call["prompt"].split(" ", 1)[0] for call in follow_ups]
     assert (len(follow_ups) >= 2, len(set(follow_up_tokens))) == (True, len(follow_ups))
     challenges = [call for call in reviewer.calls if call["kind"] == "challenge"]
+    assert all("Do not wait until all targets are checked" in c["prompt"] for c in (*follow_ups, *cross_calls))
+    assert all("Do not wait until all targets are checked" not in c["prompt"] for c in challenges)
     round_1 = [call for call in challenges if {c["revision"] for c in call["work"]["claims"]} == {1}]
     round_2 = [call for call in challenges if {c["revision"] for c in call["work"]["claims"]} == {2}]
     assert len(round_1) + len(round_2) == len(challenges)
@@ -2097,6 +2105,7 @@ async def test_cross_assignment_batched_lookups_spanning_defect_and_clean_twin(
 
     # Clean twin with a sequential single-call-at-a-time backend produces zero findings and zero challenges.
     def sequential_clean_cross(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
+        assert "review_admit" in binding.host_tools
         for idx, tid in enumerate(("a_callee.py", "z_caller.py")):
             q = _lookup_query(target_id=tid)
             binding.admit(f"seq-{idx}", "review_source", q)

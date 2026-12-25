@@ -404,3 +404,14 @@ def test_build_dispatch_instructions_static_prefix_for_precompiled_and_one_shot(
     assert cross_first.partition(HOST_TOKEN_FRAMING_PREFIX)[0] == cross_second.partition(HOST_TOKEN_FRAMING_PREFIX)[0]
     for other_kind in ("discovery", "follow_up", "challenge"):
         assert batch_guidance not in build_dispatch_instructions(other_kind, "Check correctness.", "1" * 32, base_opts)
+
+    inc_opts = DispatchPromptOptions(
+        supplied=True, incremental_admission=True, focused_cross=False, advisory_hints=False,
+    )
+    inc_disc = build_dispatch_instructions("discovery", "Check correctness.", "1" * 32, inc_opts)
+    inc_chal = build_dispatch_instructions("challenge", "Check correctness.", "1" * 32, inc_opts)
+    assert "Pass targets=[] when admitting" in inc_disc
+    assert "Early claim admission (required when you find a defect):" in inc_disc
+    assert "Any review_admit that includes claims" in inc_disc
+    assert "Admit\nverdicts as you reach them" in inc_chal
+    assert "Early claim admission" not in inc_chal
