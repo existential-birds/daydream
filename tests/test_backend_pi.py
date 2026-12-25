@@ -506,10 +506,12 @@ def _assert_lifecycle_idempotency(monkeypatch: pytest.MonkeyPatch) -> None:
     lc.process_started()
     lc.line()
     lc.ready()
+    fake.advance(2.0)
+    lc.line()
     snap = lc.finalize()
     assert snap is not None
     assert (snap.process_started_s, snap.first_line_s, snap.ready_s, snap.last_progress_s, snap.lines,
-            snap.max_stdout_gap_s) == (1.0, 2.0, 3.0, 10.0, 2, 8.0)
+            snap.max_stdout_gap_s) == (1.0, 2.0, 3.0, 12.0, 3, 8.0)
     ep_lc = LifecycleCollector(attempt=3, started_at=fake.monotonic_value)
     ep_lc.activate("pi")
     token = ep_lc.bind()
@@ -533,7 +535,7 @@ def _assert_lifecycle_idempotency(monkeypatch: pytest.MonkeyPatch) -> None:
     eof_snap = eof_lc.finalize()
     open_lc = LifecycleCollector(attempt=5, started_at=fake.monotonic_value)
     open_lc.activate("pi")
-    open_lc.line()
+    open_lc.process_started()
     fake.advance(11.0)
     open_snap = open_lc.finalize()
     assert (eof_snap is not None and eof_snap.max_stdout_gap_s,
