@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import httpx2
@@ -278,6 +279,36 @@ async def test_unsuccessful_turns_are_classified_and_cleaned_up(
     assert not replay.run_dirs[0].exists()
 
 
+def _assert_agy_launch_stages() -> None:
+    cases = (
+        (False, False, StreamStalledError("agy", 60.0, stage="launch_process_start", pre_call=True),
+         "launch_process_start", False),
+        (False, False, StreamStalledError("agy", 60.0), "launch_first_line", True),
+        (True, True, StreamStalledError("agy", 60.0), "launch_ready", True),
+    )
+    for bound, send_init, err, expected_stage, raises_wrapped in cases:
+        lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+        lifecycle.activate("antigravity")
+        token = lifecycle.bind()
+        try:
+            codec = AgyCodec(SpawnSpec(["agy"], {}), "daydream-review",
+                             host=None if not bound else SimpleNamespace(binding=SimpleNamespace(fatal_error=None)),  # type: ignore[arg-type]
+                             model=None, native_schema=False, persist_session=False, idle_timeout_s=60.0)
+            if send_init:
+                list(codec.decode(_INIT))
+            if raises_wrapped:
+                with pytest.raises(StreamStalledError) as wrapped:
+                    list(codec.failed(err, ExitStatus(-15, cleanup_expired=False)))
+                assert (wrapped.value.stage, wrapped.value.pre_call) == (expected_stage, True)
+            else:
+                list(codec.failed(err, ExitStatus(-15, cleanup_expired=False)))
+        finally:
+            LifecycleCollector.reset(token)
+        snap = lifecycle.finalize()
+        assert snap is not None
+        assert snap.expired == expected_stage
+
+
 async def test_a_result_without_stream_close_is_not_retried(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A stall after the terminal result is a non-retryable timeout, unlike a stall before it.
 
@@ -292,31 +323,7 @@ async def test_a_result_without_stream_close_is_not_retried(monkeypatch: pytest.
     assert (raised.value.category, raised.value.retryable) == ("TIMEOUT", False)
     assert replay.spawner.procs[1].reaped
     assert not replay.run_dirs[0].exists()
-    lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
-    lifecycle.activate("antigravity")
-    token = lifecycle.bind()
-    try:
-        codec = AgyCodec(SpawnSpec(["agy"], {}), "daydream-edit", None, None,
-                         native_schema=False, persist_session=False, idle_timeout_s=60.0)
-        list(codec.failed(StreamStalledError("agy", 60.0, stage="launch_process_start", pre_call=True),
-                          ExitStatus(-15, cleanup_expired=False)))
-    finally:
-        LifecycleCollector.reset(token)
-    snap = lifecycle.finalize()
-    assert snap is not None
-    assert snap.expired == "launch_process_start"
-    fl_lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
-    fl_lifecycle.activate("antigravity")
-    fl_token = fl_lifecycle.bind()
-    try:
-        with pytest.raises(StreamStalledError) as fl_err:
-            list(codec.failed(StreamStalledError("agy", 60.0), ExitStatus(-15, cleanup_expired=False)))
-    finally:
-        LifecycleCollector.reset(fl_token)
-    assert (fl_err.value.stage, fl_err.value.pre_call) == ("launch_first_line", True)
-    fl_snap = fl_lifecycle.finalize()
-    assert fl_snap is not None
-    assert fl_snap.expired == "launch_first_line"
+    _assert_agy_launch_stages()
 
 
 async def test_shapes_outside_the_recorded_contract_are_reported_not_interpreted(
@@ -444,8 +451,8 @@ async def test_host_tool_turn_settles_on_the_accepted_submission(
     assert (binding.calls, binding.rejections, binding.budget.charged) == (2, 1, 5)
     snapshot = lifecycle.finalize()
     assert snapshot is not None
-    assert (snapshot.backend, snapshot.returncode, snapshot.stdout_eof) == ("antigravity", 0, True)
-    assert snapshot.terminal_s is not None
+    assert (snapshot.backend, snapshot.returncode, snapshot.stdout_eof,
+            snapshot.ready_s is not None, snapshot.terminal_s is not None) == ("antigravity", 0, True, True, True)
 
     (argv,) = replay.invocations
     assert argv == ("agy", *_FORMAT, "--add-dir", str(replay.run_dirs[0]), "--agent", "daydream-review",

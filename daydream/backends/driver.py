@@ -191,6 +191,17 @@ class StreamStalledError(Exception):
         self.cli, self.timeout_s, self.stage, self.pre_call = cli, timeout_s, stage, pre_call
 
 
+def pre_call_launch_stage(
+    error: StreamStalledError, *, saw_line: bool, ready: bool, bound: bool,
+) -> LifecycleStage | None:
+    """Classify a pre-provider launch stall regardless of whether a collector is bound."""
+    if error.stage == "launch_process_start":
+        return "launch_process_start"
+    if not saw_line:
+        return "launch_first_line"
+    return "launch_ready" if bound and not ready else None
+
+
 @dataclass
 class SpawnSpec:
     """One child's argv, complete environment and input; ``merge_stderr`` reads stderr as stdout."""
@@ -252,6 +263,7 @@ class CliProcess:
         self._in_key = self._in_backtrace = False
         self._closed: asyncio.Future[bool] | None = None
         self._spawn: asyncio.Task[asyncio.subprocess.Process] | None = None
+        self._late_reaps: set[asyncio.Task[None]] = set()
 
     @property
     def returncode(self) -> int | None:
@@ -364,6 +376,30 @@ class CliProcess:
                 raise
         except Exception:  # noqa: BLE001 - a failed late spawn leaves no child to reap
             pass
+        if self._spawn.done():
+            self._spawn = None
+
+    def _arm_late_spawn_cleanup(self, cleanup_timeout_s: float | None) -> None:
+        spawn = self._spawn
+        if self.proc is not None or spawn is None:
+            return
+        self._spawn = None
+
+        def _reap_late(task: asyncio.Task[asyncio.subprocess.Process]) -> None:
+            if task.cancelled() or task.exception() is not None:
+                return
+            proc = task.result()
+            self.proc = proc
+            self.lifecycle.process_started()
+            reaper = asyncio.get_running_loop().create_task(
+                terminate_process(proc, cleanup_timeout_s=cleanup_timeout_s))
+            self._late_reaps.add(reaper)
+            reaper.add_done_callback(self._late_reaps.discard)
+
+        if spawn.done():
+            _reap_late(spawn)
+        else:
+            spawn.add_done_callback(_reap_late)
 
     async def close(self, cleanup_timeout_s: float | None) -> bool:
         """Terminate, reap and join the stderr drain once; True when cleanup outlived its allowance."""
@@ -381,6 +417,7 @@ class CliProcess:
                         await asyncio.gather(self._drain, return_exceptions=True)
             except TimeoutError:
                 expired = True  # recorded by the driver after the codec names any earlier expiry
+            self._arm_late_spawn_cleanup(cleanup_timeout_s)
             if self.returncode is not None:
                 self.lifecycle.exited(self.returncode)
         self._closed.set_result(expired)

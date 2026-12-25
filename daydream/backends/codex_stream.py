@@ -14,7 +14,14 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from daydream import backends as core, clock
-from daydream.backends.driver import Soft, StreamStalledError, Wire, attempt_lifecycle, process_exit_message
+from daydream.backends.driver import (
+    Soft,
+    StreamStalledError,
+    Wire,
+    attempt_lifecycle,
+    pre_call_launch_stage,
+    process_exit_message,
+)
 from daydream.backends.host_endpoint import HOST_SERVER, McpHostEndpoint
 from daydream.backends.policy import unwrap_shell_command
 from daydream.host_tools import UnsubmittedTurn
@@ -220,7 +227,7 @@ class CodexCodec:
         self._root, self._model = Path(argv[argv.index("--cd") + 1]), argv[argv.index("--model") + 1]
         self._lifecycle, self._coverage = attempt_lifecycle(), _Coverage()
         self._terminal: float | None = None
-        self._completed = False
+        self._completed = self._saw_line = self._ready = False
         self._thread_id: str | None = None
         self._pending: core.ResultEvent | None = None
         self._fifo: dict[str, list[str]] = {}
@@ -231,6 +238,7 @@ class CodexCodec:
         return self._idle_s if self._terminal is None else max(0.0, self._terminal - clock.monotonic())
 
     def decode(self, line: str) -> Iterator[core.AgentEvent]:
+        self._saw_line = True
         # A diagnostic precedes the event whose decoding revealed the gap.
         for event in self._dispatch(parsed) if (parsed := self._parse(line)) is not None else ():
             yield from self._coverage.take(final=False)
@@ -276,6 +284,7 @@ class CodexCodec:
         if self._host is not None:
             if not self._host.ready:
                 raise self._host.fatal("Codex did not list the host tools before model work", code="native_readiness")
+            self._ready = True
             self._lifecycle.ready()
 
     def _turn_completed(self, usage: JsonValue) -> Iterator[core.AgentEvent]:
@@ -422,13 +431,11 @@ class CodexCodec:
         if isinstance(error, StreamStalledError):
             if self._terminal is not None:
                 raise self._expired("terminal_drain", self._drain_s, status, stdout_eof=False) from error
-            snap = self._lifecycle.snapshot()
-            if error.stage == "launch_process_start":
-                self._lifecycle.expiry("launch_process_start")
-            elif snap is not None and snap.first_line_s is None:
-                self._lifecycle.expiry("launch_first_line")
-                raise StreamStalledError(error.cli, error.timeout_s, stage="launch_first_line",
-                                         pre_call=True) from error
+            if (stage := pre_call_launch_stage(error, saw_line=self._saw_line, ready=self._ready,
+                                               bound=self._host is not None)) is not None:
+                self._lifecycle.expiry(stage)
+                if stage != "launch_process_start":
+                    raise StreamStalledError(error.cli, error.timeout_s, stage=stage, pre_call=True) from error
             else:
                 self._lifecycle.expiry("preterminal_stream")
         if type(error) is TimeoutError:  # the reap outlived its allowance

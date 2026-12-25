@@ -9,6 +9,7 @@ import os
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -550,7 +551,41 @@ async def _assert_late_spawn_reaped(monkeypatch: pytest.MonkeyPatch) -> None:
         assert snap is not None
         assert snap.process_started_s is not None
         assert (late_proc.terminate_calls, late_proc.reaped) == (1, True)
+    await _assert_post_cleanup_late_spawn_reaped(monkeypatch)
     await _assert_codex_and_unbound_launch_stage(monkeypatch, raised.value)
+
+
+async def _assert_post_cleanup_late_spawn_reaped(monkeypatch: pytest.MonkeyPatch) -> None:
+    release = asyncio.Event()
+    late_proc = FakeCliProcess([], hang=True)
+
+    async def _delayed_exec(*_args: object, **_kwargs: object) -> FakeCliProcess:
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+        return late_proc
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(_SPAWN, _delayed_exec)
+        orig = asyncio.timeout
+        ctx.setattr("daydream.backends.driver.asyncio.timeout",
+                    lambda delay: orig(0.0) if delay == 62.0 else orig(delay))
+        lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+        lifecycle.activate("codex")
+        wrapper = CliProcess("codex", SpawnSpec(["codex"], {}), lifecycle)
+        with pytest.raises(StreamStalledError):
+            await wrapper.start(62.0)
+        spawn = wrapper._spawn  # noqa: SLF001 - observe deterministic late-spawn completion
+        assert spawn is not None
+        assert await wrapper.close(0.0) is True
+        release.set()
+        await asyncio.gather(spawn, return_exceptions=True)
+        await asyncio.gather(*list(wrapper._late_reaps))  # noqa: SLF001 - join armed late reaper deterministically
+        snap = lifecycle.finalize()
+    assert snap is not None
+    assert snap.process_started_s is not None
+    assert (late_proc.terminate_calls, late_proc.reaped) == (1, True)
 
 
 async def _assert_unbound_pi_launch_stage(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -621,7 +656,33 @@ async def _assert_codex_and_unbound_launch_stage(monkeypatch: pytest.MonkeyPatch
     fl_snap = codex_fl.finalize()
     assert fl_snap is not None
     assert fl_snap.expired == "launch_first_line"
+    await _assert_codex_ready_stall()
     await _assert_unbound_pi_launch_stage(monkeypatch)
+
+
+async def _assert_codex_ready_stall() -> None:
+    spec = SpawnSpec(["codex", "--cd", "/tmp", "--model", "m"], {})
+    for bound, expected_stage in ((True, "launch_ready"), (False, "preterminal_stream")):
+        lc = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+        lc.activate("codex")
+        tok = lc.bind()
+        try:
+            codec = CodexCodec(
+                spec, CodexSettings(), idle_s=60.0,
+                host=cast("Any", SimpleNamespace(binding=SimpleNamespace(fatal_error=None))) if bound else None,
+                resumable=False)
+            list(codec.decode('{"type":"thread.started","thread_id":"t1"}'))
+            if bound:
+                with pytest.raises(StreamStalledError) as err:
+                    list(codec.failed(StreamStalledError("codex", 60.0), ExitStatus(-15, cleanup_expired=False)))
+                assert (err.value.stage, err.value.pre_call) == ("launch_ready", True)
+            else:
+                list(codec.failed(StreamStalledError("codex", 60.0), ExitStatus(-15, cleanup_expired=False)))
+        finally:
+            LifecycleCollector.reset(tok)
+        snap = lc.finalize()
+        assert snap is not None
+        assert snap.expired == expected_stage
 
 
 async def _assert_launch_stall(case: str, stall: StreamStalledError, snap: AttemptLifecycle | None,
