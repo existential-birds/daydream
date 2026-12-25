@@ -453,8 +453,10 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProces
         assert argv[0] == "pi"
         is_version = "--version" in argv
         if not is_version and case == "stall-process-start":
-            await asyncio.Event().wait()
-            raise AssertionError("unreachable")
+            await asyncio.sleep(0)
+            proc = FakeCliProcess([], hang=True)
+            procs.append(proc)
+            return proc
         if not is_version and case in {"stall-first-line", "stall-ready", "stall-after-provider",
                                        "stall-post-ready", "stall-deadline-bound"}:
             if case == "stall-post-ready":
@@ -469,7 +471,7 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProces
             else:
                 lines = {
                     "stall-first-line": [],
-                    "stall-after-provider": ["{}", _row("daydream_provider_response", status=200, headers={})],
+                    "stall-after-provider": ["{}", _row("daydream_provider_request", system_prompt="p")],
                 }.get(case, ["{}"])
             proc = FakeCliProcess(lines, hang=True)
             procs.append(proc)
@@ -507,13 +509,12 @@ def _assert_lifecycle_idempotency(monkeypatch: pytest.MonkeyPatch) -> None:
 
 async def _assert_late_spawn_reaped(monkeypatch: pytest.MonkeyPatch) -> None:
     late_proc = FakeCliProcess([], hang=True)
+    release = asyncio.Event()
 
     async def _late_exec(*_args: object, **_kwargs: object) -> FakeCliProcess:
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            return late_proc
-        raise AssertionError("unreachable")
+        asyncio.get_running_loop().call_soon(release.set)
+        await release.wait()
+        return late_proc
 
     with monkeypatch.context() as ctx:
         ctx.setattr(_SPAWN, _late_exec)
@@ -549,18 +550,18 @@ async def _assert_zero_and_cancelled_spawn(monkeypatch: pytest.MonkeyPatch) -> N
         zero_lc.activate("pi")
         with pytest.raises(StreamStalledError) as zero_err:
             await CliProcess("pi", SpawnSpec(["pi"], {}), zero_lc).start(0)
+        zero_snap = zero_lc.finalize()
         assert (zero_err.value.stage, zero_err.value.pre_call, spawned) == ("launch_process_start", True, False)
+        assert zero_snap is not None
+        assert zero_snap.process_started_s is None
     # Outer cancellation while spawn is pending still reclaims, timestamps, and reaps the child.
     cancel_proc = FakeCliProcess([], hang=True)
-    started = asyncio.Event()
+    started, release = asyncio.Event(), asyncio.Event()
 
     async def _cancel_exec(*_args: object, **_kwargs: object) -> FakeCliProcess:
         started.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            return cancel_proc
-        raise AssertionError("unreachable")
+        await release.wait()
+        return cancel_proc
 
     with monkeypatch.context() as ctx:
         ctx.setattr(_SPAWN, _cancel_exec)
@@ -570,6 +571,7 @@ async def _assert_zero_and_cancelled_spawn(monkeypatch: pytest.MonkeyPatch) -> N
         start_task = asyncio.create_task(cancel_wrapper.start(62.0))
         await started.wait()
         start_task.cancel()
+        asyncio.get_running_loop().call_soon(asyncio.get_running_loop().call_soon, release.set)
         with pytest.raises(asyncio.CancelledError):
             await start_task
         assert await cancel_wrapper.close(2.0) is False
@@ -644,7 +646,7 @@ async def _assert_launch_stall(
     assert timeouts
     assert timeouts[-1] == pytest.approx(62.0, abs=1.0)
     assert snap is not None
-    assert (snap.process_started_s is not None) == (case != "stall-process-start")
+    assert snap.process_started_s is not None
     assert snap.ready_s is None
     assert (snap.first_line_s is not None) == (case == "stall-ready")
     assert snap.expired == stage

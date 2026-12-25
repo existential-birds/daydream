@@ -372,11 +372,11 @@ class AgyCodec:
         self._mark_ready()
 
     def _expire_stall(self, error: StreamStalledError, *, done: bool) -> None:
+        if self.host is not None and self.host.ready:
+            self._mark_ready()
         if done:
             _expire("terminal_drain")
             return
-        if self.host is not None and self.host.ready:
-            self._mark_ready()
         stage = pre_call_launch_stage(
             error, saw_line=self.seen.saw_line, ready=self.seen.ready, bound=self.host is not None)
         if stage is None:

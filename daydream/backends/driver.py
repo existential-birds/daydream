@@ -278,10 +278,10 @@ class CliProcess:
         if not self._in_backtrace and not self._in_key and line:
             self.excerpt.append(redact_structured_text(line)[:_EXCERPT_CHARS])
 
-    async def _reclaim_after_cancel(self, spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
-        # A spawn that completes after cancellation is still this invocation's child to reap.
-        spawn.cancel()
-        with anyio.CancelScope(shield=True), contextlib.suppress(Exception, asyncio.CancelledError):
+    async def _reclaim_spawn(self, spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
+        # Never cancel spawn: cancelling create_subprocess_exec mid-setup closes pipes without
+        # terminating the child and awaits transp._wait(). Let the shielded spawn settle so close() reaps it.
+        with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
             self.proc = await spawn
         if self.proc is not None:
             self.lifecycle.process_started()
@@ -300,10 +300,10 @@ class CliProcess:
             async with asyncio.timeout(timeout_s):
                 self.proc = await asyncio.shield(spawn)
         except TimeoutError as exc:
-            await self._reclaim_after_cancel(spawn)
+            await self._reclaim_spawn(spawn)
             raise StreamStalledError(self.cli, timeout_s or 0, stage="launch_process_start", pre_call=True) from exc
         except asyncio.CancelledError:
-            await self._reclaim_after_cancel(spawn)
+            await self._reclaim_spawn(spawn)
             raise
         self.lifecycle.process_started()
         if spec.stdin is not None and self.proc.stdin is not None:

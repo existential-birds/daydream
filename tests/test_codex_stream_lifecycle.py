@@ -35,6 +35,7 @@ from daydream.process_teardown import ProcessCleanupTimeout
 from daydream.review_budget import BudgetLedger
 from tests.harness.codex_lifecycle_cli import LifecycleMode, install_codex_lifecycle_cli
 from tests.harness.fake_cli_process import (
+    FakeCliProcess,
     install_fake_cli_process,
     make_mock_process,
     make_request,
@@ -318,6 +319,35 @@ async def _assert_codex_fatal_beats_stall(tmp_path: Path, monkeypatch: pytest.Mo
     assert snap.expired is None
 
 
+async def _assert_codex_process_start_stall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    late_proc = FakeCliProcess([], hang=True)
+    release = asyncio.Event()
+
+    async def _late_exec(*_args: object, **_kwargs: object) -> FakeCliProcess:
+        asyncio.get_running_loop().call_soon(release.set)
+        await release.wait()
+        return late_proc
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr("daydream.backends.driver.asyncio.create_subprocess_exec", _late_exec)
+        orig_timeout = asyncio.timeout
+        ctx.setattr("daydream.backends.driver.asyncio.timeout",
+                    lambda delay: orig_timeout(0.0) if delay == 600.0 else orig_timeout(delay))
+        lc = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+        token = lc.bind()
+        try:
+            with pytest.raises(StreamStalledError) as raised:
+                [event async for event in _codex().execute(tmp_path, make_request("stall"))]
+        finally:
+            LifecycleCollector.reset(token)
+    snap = lc.finalize()
+    assert snap is not None
+    assert (raised.value.stage, raised.value.pre_call, snap.expired) == (
+        "launch_process_start", True, "launch_process_start")
+    assert snap.process_started_s is not None
+    assert late_proc.reaped
+
+
 async def _assert_codex_launch_stalls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     started = json.dumps({"type": "thread.started", "thread_id": "t"})
     turn_started = json.dumps({"type": "turn.started"})
@@ -325,6 +355,7 @@ async def _assert_codex_launch_stalls(tmp_path: Path, monkeypatch: pytest.Monkey
     cases: tuple[tuple[list[str], bool, bool, str, bool], ...] = (
         ([], True, False, "launch_first_line", True),
         ([started], True, False, "launch_ready", True),
+        ([started], True, True, "preterminal_stream", False),
         ([started, turn_started], True, True, "preterminal_stream", False),
         ([started], False, False, "preterminal_stream", False),
     )
@@ -355,3 +386,4 @@ async def _assert_codex_launch_stalls(tmp_path: Path, monkeypatch: pytest.Monkey
             assert (raised.value.stage, raised.value.pre_call) == (
                 expected_stage if expected_pre_call else None, expected_pre_call)
     await _assert_codex_fatal_beats_stall(tmp_path, monkeypatch)
+    await _assert_codex_process_start_stall(tmp_path, monkeypatch)

@@ -279,13 +279,16 @@ class CodexCodec:
             case _:
                 self._coverage.record_unknown("unknown_event_types", kind)
 
+    def _mark_ready(self) -> None:
+        self._ready = True
+        self._lifecycle.ready()
+
     def _start_turn(self) -> None:
         self._completed = False  # only an explicit public turn.started opens a new accounting boundary
         if self._host is not None:
             if not self._host.ready:
                 raise self._host.fatal("Codex did not list the host tools before model work", code="native_readiness")
-            self._ready = True
-            self._lifecycle.ready()
+            self._mark_ready()
 
     def _turn_completed(self, usage: JsonValue) -> Iterator[core.AgentEvent]:
         if self._completed:
@@ -428,6 +431,8 @@ class CodexCodec:
             raise UnsubmittedTurn("Codex completed its turn without an accepted structured_output submission")
 
     def _stall_failed(self, error: StreamStalledError, status: ExitStatus) -> None:
+        if self._host is not None and self._host.ready:
+            self._mark_ready()
         if self._terminal is not None:
             raise self._expired("terminal_drain", self._drain_s, status, stdout_eof=False) from error
         stage = pre_call_launch_stage(
