@@ -140,7 +140,8 @@ _DEFAULT_STRATEGIES: dict[str, tuple[str, str]] = {
         "confined to local developer tooling or test-harness scripts below equivalent product-code "
         "issues. Keep genuinely independent defects separate (the same defect at two places is two "
         "claims, not duplicates), but mark redundant symptom claims from one mechanism as duplicate "
-        "when a consolidated design-level claim already covers it.",
+        "only when an already-confirmed consolidated design-level claim covers that exact trigger "
+        "and consequence.",
         "authored: #1845 committed review challenge",
     ),
     "verification": (
