@@ -393,11 +393,11 @@ async def _assert_export_fit_exactness(
         non_imm_claim = _mk_claim(1, file="a.py", line=8, rule_id="rule-1" if include_rules else None)
         item_bound = committed_finding_bytes(non_imm_claim, include_rule_id=include_rules)
         assert bound + item_bound >= non_imm_bytes
-    _assert_worst_case_envelope_fits_reserve(captured, head, base_sha, incomplete_tr)
+    _assert_worst_case_envelope_fits_reserve(tmp_path, captured, base_sha, incomplete_tr)
 
 
 def _assert_worst_case_envelope_fits_reserve(
-    captured: Any, head: str, base_sha: str, incomplete_tr: TerminalResult,  # noqa: ANN401
+    tmp_path: Path, captured: Any, base_sha: str, incomplete_tr: TerminalResult,  # noqa: ANN401
 ) -> None:
     max_stop = StopRecord.model_validate({
         "code": ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "owner": "d" * 128, "bound": "b" * 128,
@@ -408,17 +408,20 @@ def _assert_worst_case_envelope_fits_reserve(
         "expired_stage": "preterminal_stream", "returncode": -2_147_483_648, "stdout_eof": False,
         "lines": 999_999_999_999, "elapsed_s": 1.2345678901234567e+100, "retry_suppressed": "possibly_accepted",
     })
+    max_head = "a" * 512
     max_rev = incomplete_tr.analyzed_revision.model_copy(update={
-        "head_sha": "a" * 512, "merge_base_sha": "b" * 512, "diff_key": "c" * 512, "pr_base_sha": "d" * 512})
+        "head_sha": max_head, "merge_base_sha": "b" * 512, "diff_key": "c" * 512, "pr_base_sha": "d" * 512})
     max_tr = incomplete_tr.model_copy(update={"run_id": "r" * 512, "analyzed_revision": max_rev, "cause": max_stop})
     worst = build_findings_artifact(
         captured.git,
-        PRInfo(999_999_999, head, base_sha, "", "", "o" * 127, "r" * 128, ""),
+        PRInfo(999_999_999, max_head, base_sha, "", "", "o" * 127, "r" * 128, ""),
         [],
         Handoff(max_tr.model_dump(mode="json"), captured.diff, run_info="r" * 2048,
                 review_warnings=("w" * 256,) * 4, include_rule_id=True),
     )
-    assert _size(worst) <= committed_export_reserve_bytes(None)
+    worst_path = tmp_path / "worst_envelope.json"
+    write_findings_artifact(worst_path, worst)
+    assert worst_path.stat().st_size <= committed_export_reserve_bytes(None)
 
 
 async def _assert_over_512kib_review_export(
