@@ -192,6 +192,12 @@ async def test_review_summary_v2_serializes_runtime_telemetry_and_counts(
         summary = build_review_summary(sealed, models=_MODELS, recorder=recorder, delivered=1)
 
     _assert_v2_telemetry(summary)
+    phase_rows = [row for line in recorder.path.read_text(encoding="utf-8").splitlines()
+                  if (row := json.loads(line)).get("kind") == "phase_event"]
+    assert phase_rows
+    assert all(all(v is not None for v in meta.values())
+               for row in phase_rows if isinstance(meta := row.get("metadata"), dict))
+    assert CompactionMetadata(aborted=False, willRetry=False).model_dump() == {"aborted": False, "willRetry": False}
 
 
 def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads() -> None:
@@ -412,13 +418,16 @@ def test_runtime_telemetry_timing_open_recorder_defaults_and_unparseable(
     (({"phase": "start"}, {"phase": "end", "aborted": False, "willRetry": False}), 1),
     (({"phase": "start"}, {"phase": "end", "aborted": True}), 0),
     (({"phase": "start"}, {"phase": "end", "willRetry": True}), 0),
+    (({"phase": "start"}, {"phase": "end", "aborted": "true"}), 0),
+    (({"phase": "start"}, {"phase": "end", "willRetry": "true"}), 0),
+    (({"phase": "start"}, {"phase": "end", "aborted": "false", "willRetry": "false"}), 1),
     (({"phase": "start"}, {"phase": "end", "aborted": True},
       {"phase": "start"}, {"phase": "end", "willRetry": True},
       {"phase": "start"}, {"phase": "end"}), 1),
     (({},), 1),
     (({"phase": "start"}, {"phase": "end"}, {"phase": "start"}, {"phase": "end"}), 2),
-], ids=["start-end-pair", "successful-end-false-flags", "aborted-end", "will-retry-end", "mixed-cycles",
-        "legacy-no-phase", "two-cycles"])
+], ids=["start-end-pair", "successful-end-false-flags", "aborted-end", "will-retry-end", "aborted-str-true",
+        "will-retry-str-true", "false-str-flags", "mixed-cycles", "legacy-no-phase", "two-cycles"])
 async def test_runtime_telemetry_counts_completed_compaction_cycles(
     tmp_path: Path, metadata_events: Sequence[Mapping[str, Any]], expected: int,
 ) -> None:

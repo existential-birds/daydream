@@ -152,31 +152,35 @@ type HostEventName = Literal[
 ]
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
 class _PhaseMeta(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
 
 class RetryBackoffMetadata(_PhaseMeta):
     delay_s: NonNegFloat
-    attempt: NonNegInt | None = None
-    failure_class: str | None = None
+    attempt: NonNegInt | None = Field(default=None, exclude_if=_is_none)
+    failure_class: str | None = Field(default=None, exclude_if=_is_none)
 
 
 class CompactionMetadata(_PhaseMeta):
-    invocation_id: str = ""
-    phase: Literal["start", "end"] | None = None
-    reason: str | None = None
-    aborted: bool | None = None
-    willRetry: bool | None = None
-    tokensBefore: NonNegInt | None = None
-    estimatedTokensAfter: NonNegInt | None = None
+    invocation_id: str | None = Field(default=None, exclude_if=_is_none)
+    phase: Literal["start", "end"] | None = Field(default=None, exclude_if=_is_none)
+    reason: str | None = Field(default=None, exclude_if=_is_none)
+    aborted: bool | None = Field(default=None, exclude_if=_is_none)
+    willRetry: bool | None = Field(default=None, exclude_if=_is_none)
+    tokensBefore: NonNegInt | None = Field(default=None, exclude_if=_is_none)
+    estimatedTokensAfter: NonNegInt | None = Field(default=None, exclude_if=_is_none)
 
 
 class System1CallMetadata(_PhaseMeta):
     purpose: System1Purpose
     outcome: Literal["decided", "fallback"]
-    reason: System1FallbackReason | None = None
-    latency_s: NonNegFloat | None = None
+    reason: System1FallbackReason | None = Field(default=None, exclude_if=_is_none)
+    latency_s: NonNegFloat | None = Field(default=None, exclude_if=_is_none)
 
 
 class DiagnosticWarningMetadata(_PhaseMeta):

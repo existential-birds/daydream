@@ -78,6 +78,15 @@ def _nonneg_int(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+def _compaction_flag(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        return False if lowered == "false" else bool(lowered)
+    return None
+
+
 def _compaction_metadata(raw: object, invocation_id: str) -> CompactionMetadata:
     data = raw if isinstance(raw, dict) else {}
     phase = data.get("phase")
@@ -85,8 +94,8 @@ def _compaction_metadata(raw: object, invocation_id: str) -> CompactionMetadata:
     return CompactionMetadata(
         invocation_id=invocation_id, phase=phase_label,
         reason=reason if isinstance(reason := data.get("reason"), str) else None,
-        aborted=aborted if isinstance(aborted := data.get("aborted"), bool) else None,
-        willRetry=will_retry if isinstance(will_retry := data.get("willRetry"), bool) else None,
+        aborted=_compaction_flag(data.get("aborted")),
+        willRetry=_compaction_flag(data.get("willRetry")),
         tokensBefore=_nonneg_int(data.get("tokensBefore")),
         estimatedTokensAfter=_nonneg_int(data.get("estimatedTokensAfter")))
 
