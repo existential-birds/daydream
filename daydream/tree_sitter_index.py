@@ -133,25 +133,16 @@ class CallSite(NamedTuple):
     symbol: str
 
 
-_CHAIN_WRAPPERS = frozenset({
-    "non_null_expression", "instantiation_expression", "parenthesized_expression",
-    "as_expression", "satisfies_expression",
-})
-
-
-def _unwrap_chain_step(cur: Node) -> Node | None:
-    if cur.type in _CHAIN_WRAPPERS or cur.type == "type_assertion":
-        non_comment = [child for child in cur.named_children if child.type != "comment"]
-        return (non_comment[-1] if cur.type == "type_assertion" else non_comment[0]) if non_comment else None
-    return cur.child_by_field_name("object") or cur.child_by_field_name("function")
-
-
 def _in_optional_chain(node: Node) -> bool:
     cur: Node | None = node
     while cur is not None:
         if any(child.type == "optional_chain" for child in cur.children):
             return True
-        cur = _unwrap_chain_step(cur)
+        if cur.type in {"non_null_expression", "instantiation_expression"}:
+            non_comment = [child for child in cur.named_children if child.type != "comment"]
+            cur = non_comment[0] if non_comment else None
+        else:
+            cur = cur.child_by_field_name("object") or cur.child_by_field_name("function")
     return False
 
 

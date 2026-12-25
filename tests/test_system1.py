@@ -917,6 +917,15 @@ def _assert_modern_syntax_parsing() -> None:
         assert ts_idx is not None
         assert ts_idx.has_error is False
         assert any(site.symbol == "sql" for site in call_sites(ts_idx.tree.root_node))
+    for valid_grouped in (
+        b"const q = (a?.b).tag<{ id: string }>`select 1`;\n",
+        b"const q = (a?.b as T).tag<{ id: string }>`select 1`;\n",
+        b"const q = (a?.b satisfies T).tag<{ id: string }>`select 1`;\n",
+        b"const q = (<T>a?.b).tag<{ id: string }>`select 1`;\n",
+    ):
+        grouped_idx = file_index("typescript", valid_grouped)
+        assert grouped_idx is not None
+        assert grouped_idx.has_error is False
     js_invalid = b"const q = sql<{ id: string; name: string }>`select 1`;\n"
     js_idx = file_index("javascript", js_invalid)
     assert js_idx is not None
@@ -948,10 +957,6 @@ def _assert_modern_syntax_parsing() -> None:
         b"const q = obj?.tag<{ id: string }>`select 1`;\n",
         b"const q = a?.b.tag<{ id: string }>`select 1`;\n",
         b"const q = a?.b!.tag<{ id: string }>`select 1`;\n",
-        b"const q = (a?.b).tag<{ id: string }>`select 1`;\n",
-        b"const q = (a?.b as T).tag<{ id: string }>`select 1`;\n",
-        b"const q = (a?.b satisfies T).tag<{ id: string }>`select 1`;\n",
-        b"const q = (<T>a?.b).tag<{ id: string }>`select 1`;\n",
     ):
         bad_idx = file_index("typescript", bad_ts)
         assert bad_idx is not None
