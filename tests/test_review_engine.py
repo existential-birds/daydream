@@ -1012,6 +1012,8 @@ def test_item_identities_survive_renumbering_and_name_their_sources() -> None:
     # Formatting, comments, and line continuations across all five grammars.
     ("python", b's = "hello\\nworld"\nx = 1 + 2\n', b'# explain\ns = "hello\\nworld"\nx = 1 + \\\n    2\n', True),
     ("python", b"", b"# comment only\n", True),
+    ("python", b"class X[T = int]:\n    pass\n", b"# doc\nclass X[T = int]:\n    pass\n", True),
+    ("python", b"class X[T = int]:\n    pass\n", b"class X[T = str]:\n    pass\n", False),
     ("typescript", b"export const x = 1;\n", b"// note\nexport const x =\n  /* block */ 1;\n", True),
     ("tsx", b"export const C = () => (<div>hello</div>);\n",
      b"// note\nexport const C = () => (\n  <div>hello</div>\n);\n", True),

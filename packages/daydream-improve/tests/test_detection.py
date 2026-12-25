@@ -132,8 +132,6 @@ def test_unavailable_package_evidence_cannot_borrow_a_valid_siblings_framework(
     bodies.update(
         {
             "react.ts": 'import React from "react";',
-            "react_tpl.mts": 'import React from "react";\nexport const q = sql<{ id: string }>`select 1`;\n',
-            "react_tpl.cts": 'import React from "react";\nexport const q = sql<{ id: string }>`select 1`;\n',
             "malformed/package.json": "{broken",
             "invalid-workspace-date/pnpm-workspace.yaml": 'packages: ["apps/*"]\ninvalid: 2026-99-99\n',
             "cycle/tsconfig.json": '{"extends":"./base.json"}',
@@ -165,17 +163,34 @@ def test_unavailable_package_evidence_cannot_borrow_a_valid_siblings_framework(
         return original_open(candidate, flags)
 
     monkeypatch.setattr("daydream_improve.framework_detection.os.open", inspect_open)
-    changed = [
-        "react.ts", "react_tpl.mts", "react_tpl.cts",
-        *(f"{name}/App.tsx" for name in packages), f"../{outside_source.name}",
-    ]
+    changed = ["react.ts", *(f"{name}/App.tsx" for name in packages), f"../{outside_source.name}"]
     result = detect_stacks(changed, target_dir=tmp_path)
     assert {stack.stack_name: stack.files for stack in result} == {
-        "react": ["react.ts", "react_tpl.cts", "react_tpl.mts"],
-        "generic": sorted(changed[3:]),
+        "react": ["react.ts"],
+        "generic": sorted(changed[1:]),
     }
     assert tmp_path / "unreadable/package.json" in opened
     assert not {escaped, metadata_link, outside_source, outside_metadata}.intersection(opened)
+    _assert_ts_module_suffix_detection(tmp_path)
+
+
+def _assert_ts_module_suffix_detection(tmp_path: Path) -> None:
+    ts_body = (
+        'import React from "react";\nexport const s = <string>x;\n'
+        'export const q = sql<{ id: string }>`select 1`;\n'
+    )
+    js_body = 'import React from "react";\nexport const q = sql<{ id: string; name: string }>`select 1`;\n'
+    for name, body in (
+        ("react_tpl.mts", ts_body), ("react_tpl.cts", ts_body),
+        ("bad_ts_in_js.js", js_body), ("bad_ts_in_jsx.jsx", js_body),
+    ):
+        (tmp_path / name).write_text(body)
+    result = detect_stacks(["react_tpl.mts", "react_tpl.cts", "bad_ts_in_js.js", "bad_ts_in_jsx.jsx"],
+                           target_dir=tmp_path)
+    assert {stack.stack_name: stack.files for stack in result} == {
+        "react": ["react_tpl.cts", "react_tpl.mts"],
+        "generic": ["bad_ts_in_js.js", "bad_ts_in_jsx.jsx"],
+    }
 
 
 def test_workspace_inventory_keeps_each_unowned_child_generic(tmp_path: Path) -> None:

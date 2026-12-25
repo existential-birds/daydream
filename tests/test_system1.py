@@ -916,10 +916,11 @@ def _assert_modern_syntax_parsing() -> None:
         assert ts_idx is not None
         assert ts_idx.has_error is False
         assert any(site.symbol == "sql" for site in call_sites(ts_idx.tree.root_node))
-    js_idx = file_index("javascript", ts_src)
+    js_invalid = b"const q = sql<{ id: string; name: string }>`select 1`;\n"
+    js_idx = file_index("javascript", js_invalid)
     assert js_idx is not None
     assert js_idx.has_error is True
-    assert direct_import_paths_for_source("q.js", ts_src) is None
+    assert direct_import_paths_for_source("q.js", js_invalid) is None
     assert direct_import_paths_for_source("q.ts", ts_src) == ["dep.ts", "dep.tsx", "dep.d.ts", "dep.js", "dep.jsx"]
     empty_py = file_index("python", b"")
     assert empty_py is not None
@@ -938,6 +939,8 @@ def _assert_modern_syntax_parsing() -> None:
         b"const q = sql<{ id: }>`select 1`;\n",
         b"const q = obj?.tag<{ id: string }>`select 1`;\n",
         b"const q = a?.b.tag<{ id: string }>`select 1`;\n",
+        b"const q = a?.b!.tag<{ id: string }>`select 1`;\n",
+        b"const q = (a?.b).tag<{ id: string }>`select 1`;\n",
     ):
         bad_idx = file_index("typescript", bad_ts)
         assert bad_idx is not None

@@ -120,7 +120,8 @@ def _is_skippable(language_id: str, node: Node) -> bool:
 
 def _is_verbatim(language_id: str, node: Node) -> bool:
     """True when *node*'s raw source bytes must match verbatim (leaves, comments, literals, Python debug f-strings)."""
-    if node.type in _COMMENT_NODES or node.type in _VERBATIM_INTERIOR_NODES or not node.children:
+    if (node.type in _COMMENT_NODES or node.type in _VERBATIM_INTERIOR_NODES
+            or node.type == "ERROR" or not node.children):
         return True
     return language_id == "python" and node.type == "interpolation" and any(c.type == "=" for c in node.children)
 
@@ -163,10 +164,7 @@ def is_ast_equivalent(language_id: str, old_bytes: bytes, new_bytes: bytes) -> b
     if old_index is None or new_index is None:
         return False
     old_root, new_root = old_index.tree.root_node, new_index.tree.root_node
-    has_error = (old_index.has_error or new_index.has_error
-                 if language_id in {"typescript", "tsx"}
-                 else old_root.has_error or new_root.has_error)
-    if has_error:
+    if old_index.has_error or new_index.has_error:
         return False
     # Go cgo compiles comments immediately before ``import "C"`` as C code; never strip comments in cgo files.
     if language_id == "go" and ("C" in old_index.imports or "C" in new_index.imports):

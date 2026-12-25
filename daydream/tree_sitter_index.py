@@ -136,7 +136,11 @@ def _in_optional_chain(node: Node) -> bool:
     while cur is not None:
         if any(child.type == "optional_chain" for child in cur.children):
             return True
-        cur = cur.child_by_field_name("object") or cur.child_by_field_name("function")
+        if cur.type in {"non_null_expression", "instantiation_expression", "parenthesized_expression"}:
+            non_comment = [child for child in cur.named_children if child.type != "comment"]
+            cur = non_comment[0] if non_comment else None
+        else:
+            cur = cur.child_by_field_name("object") or cur.child_by_field_name("function")
     return False
 
 
@@ -157,6 +161,16 @@ def _is_ts_generic_tagged_template_missing_bang(node: Node) -> bool:
         return False
     target = non_comment[0].named_children[0] if non_comment[0].named_children else None
     return target is not None and not _in_optional_chain(target)
+
+
+def _has_real_python_error(source: bytes | None) -> bool:
+    if source is None:
+        return True
+    try:
+        ast.parse(source)
+    except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError):
+        return True
+    return False
 
 
 def _has_real_ts_error(root: Node) -> bool:
@@ -347,17 +361,11 @@ class FileAstIndex:
     @cached_property
     def has_error(self) -> bool:
         """Whether this file has a real syntax error, accounting for known grammar gaps."""
-        if self.language_id == "python" or (not self.language_id and self.spec is LANGUAGE_SPECS["python"]):
-            if self.source is None:
-                return True
-            try:
-                ast.parse(self.source)
-            except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError):
-                return True
+        if not self.tree.root_node.has_error:
             return False
-        if self.language_id in {"typescript", "tsx"}:
-            return _has_real_ts_error(self.tree.root_node)
-        return self.tree.root_node.has_error
+        if self.language_id == "python" or (not self.language_id and self.spec is LANGUAGE_SPECS["python"]):
+            return _has_real_python_error(self.source)
+        return _has_real_ts_error(self.tree.root_node) if self.language_id in {"typescript", "tsx"} else True
 
     def _captures(self, query: str, name: str) -> list[Node]:
         try:
