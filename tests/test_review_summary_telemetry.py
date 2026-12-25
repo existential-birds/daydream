@@ -315,12 +315,16 @@ def test_review_summary_and_runtime_telemetry_reject_invalid_schema_v2_payloads(
     assert isinstance(contents.records[0], LegacyPhaseEvent)
     assert contents.problem == "journal is not sealed"
     from tests.harness.trajectory import write_evidence  # noqa: PLC0415
-    legacy_doc = {"session_id": "s", "trajectory_id": "t", "extra": {"phase_events": [
+    legacy_events: list[dict[str, Any]] = [
         {"phase": "review", "event": "legacy_ev", "timestamp": "2026-01-01T00:00:00Z", "metadata": {"k": 1}},
         {"phase": "review", "event": "compaction", "timestamp": "2026-01-01T00:00:00Z",
-         "metadata": {"aborted": 123, "willRetry": "true", "reason": True}}]}}
-    with pytest.raises(ValidationError):
-        write_evidence(tmp_path / "strict.jsonl", legacy_doc)
+         "metadata": {"aborted": 123, "willRetry": "true", "reason": True}},
+    ]
+    legacy_doc: dict[str, Any] = {"session_id": "s", "trajectory_id": "t", "extra": {"phase_events": legacy_events}}
+    for idx, bad_ev in enumerate(legacy_events):
+        with pytest.raises(ValidationError):
+            write_evidence(tmp_path / f"strict_{idx}.jsonl", {"session_id": "s", "trajectory_id": "t",
+                                                               "extra": {"phase_events": [bad_ev]}})
     with pytest.raises(ValueError, match="timestamp"):
         write_evidence(tmp_path / "no_ts.jsonl", {"session_id": "s", "trajectory_id": "t", "extra": {
             "phase_events": [{"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": 1.0}}]}})
@@ -473,18 +477,21 @@ def test_review_summary_without_recorder_nulls_evidence_values_and_sanitizes_one
 
 
 async def test_runtime_telemetry_sanitizes_overflowing_evidence_numbers(tmp_path: Path) -> None:
-    """Out-of-range JSON integers in evidence sanitize to null/zero instead of crashing summary builds."""
+    """Out-of-range JSON integers drop invalid phase events and sanitize usage/ttft to null/zero."""
     huge = 10**400
+    huge_events: list[Any] = [
+        {"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": huge}},
+        {"phase": "review", "event": "system1_call",
+         "metadata": {"purpose": "prefetch", "outcome": "decided", "latency_s": huge}},
+    ]
+    assert all(parse_phase_record(ev) is None for ev in huge_events)
     recorder = make_recorder(tmp_path, run_flow=DaydreamRunFlow.COMMITTED_REVIEW)
     async with recorder:
         recorder.usage.charge(DaydreamPhase.REVIEW.value, prompt=1, cost=huge, cost_source="reported")
         recorder.emit_phase_event(System1Call(
             phase=DaydreamPhase.REVIEW, scope_id=recorder.next_id("event"),
             metadata=System1CallMetadata(purpose="prefetch", outcome="decided")))
-        recorder.append_summary({"trajectory_id": "fork-huge", "phase_events": [
-            {"phase": "review", "event": "retry_backoff", "metadata": {"delay_s": huge}},
-            {"phase": "review", "event": "system1_call",
-             "metadata": {"purpose": "prefetch", "outcome": "decided", "latency_s": huge}}]})
+        recorder.append_summary({"trajectory_id": "fork-huge", "phase_events": huge_events})
         recorder.append_summary({"invocation_id": "inv-huge", "phase": "review", "ttft_ns": [huge]})
         summary = build_review_summary(_sealed_review(), models=_MODELS, recorder=recorder, delivered=0)
     telemetry = summary.runtime_telemetry
