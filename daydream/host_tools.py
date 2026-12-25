@@ -412,9 +412,10 @@ class HostToolBinding:
 class HostToolEndpoint:
     """One attempt's native callback transport; offers ``schemas()`` and retires safely on close."""
 
-    def __init__(self, binding: HostToolBinding) -> None:
+    def __init__(self, binding: HostToolBinding, *, on_ready: Callable[[], None] | None = None) -> None:
         self.binding = binding
         self._ready_flag = False
+        self._on_ready = on_ready
         self.closed = self._closing = False
 
     @property
@@ -424,11 +425,8 @@ class HostToolEndpoint:
     @ready.setter
     def ready(self, value: bool) -> None:
         self._ready_flag = value
-        if value:
+        if value and self._on_ready is not None:
             self._on_ready()
-
-    def _on_ready(self) -> None:
-        pass
 
     def schemas(self) -> JsonObject:
         """Exact model-visible schemas: nonterminal host tools, then the terminal submission."""

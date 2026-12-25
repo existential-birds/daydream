@@ -364,6 +364,7 @@ async def test_codex_launch_stalls_fatal_and_process_start(tmp_path: Path, monke
         ([started], True, False, "launch_ready", True),
         ([started], True, True, "preterminal_stream", False),
         ([started, turn_started], True, True, "preterminal_stream", False),
+        ([started, json.dumps({"type": "turn.completed"})], True, True, "terminal_drain", False),
         ([started], False, False, "preterminal_stream", False),
     )
     for rows, bound_flag, mark_ready, expected_stage, expected_pre_call in cases:
@@ -382,15 +383,17 @@ async def test_codex_launch_stalls_fatal_and_process_start(tmp_path: Path, monke
             request = make_request("stall", output_schema={"type": "object"} if bound else None,
                                    read_only=bound is not None,
                                    review_instructions="policy" if bound else None, host_tools=bound)
+            expected_exc = CodexError if expected_stage == "terminal_drain" else StreamStalledError
             try:
-                with pytest.raises(StreamStalledError) as raised:
+                with pytest.raises(expected_exc) as raised:
                     [event async for event in _codex().execute(tmp_path, request)]
             finally:
                 LifecycleCollector.reset(token)
             snap = lc.finalize()
             assert snap is not None
             assert (snap.expired, snap.ready_s is not None) == (expected_stage, mark_ready)
-            assert (raised.value.stage, raised.value.pre_call) == (
-                expected_stage if expected_pre_call else None, expected_pre_call)
+            if isinstance(raised.value, StreamStalledError):
+                assert (raised.value.stage, raised.value.pre_call) == (
+                    expected_stage if expected_pre_call else None, expected_pre_call)
     await _assert_codex_fatal_beats_stall(tmp_path, monkeypatch)
     await _assert_codex_process_start_stall(tmp_path, monkeypatch)

@@ -180,7 +180,7 @@ def attempt_lifecycle() -> LifecycleCollector:
 
 
 class StreamStalledError(Exception):
-    """The CLI produced no stdout for the idle window; one fresh subprocess may recover it."""
+    """A CLI subprocess stalled during launch or produced no stdout for the idle window; one fresh retry may recover."""
     retryable = True
     max_retries = 1
 

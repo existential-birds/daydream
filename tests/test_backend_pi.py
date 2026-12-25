@@ -629,7 +629,7 @@ async def _assert_hung_spawn_case(
         ctx.setattr(_SPAWN, _hung_exec)
         orig = asyncio.timeout
         ctx.setattr("daydream.backends.driver.asyncio.timeout",
-                    lambda delay: orig(0.0) if delay is not None and delay >= 2.0 else orig(delay))
+                    lambda delay: orig(0.0) if delay in {62.0, 2.0} else orig(delay))
         lc = LifecycleCollector(attempt=attempt, started_at=clock.monotonic())
         lc.activate("pi")
         wrapper = CliProcess("pi", SpawnSpec(["pi"], {}), lc)
@@ -640,8 +640,8 @@ async def _assert_hung_spawn_case(
         snap = lc.finalize()
         assert snap is not None
         assert snap.process_started_s is None
-        release.set()
-        await asyncio.wait_for(reaped_done.wait(), timeout=2.0)
+    release.set()
+    await asyncio.wait_for(reaped_done.wait(), timeout=2.0)
     assert (hung_proc.terminate_calls, hung_proc.reaped) == (1, True)
 
 

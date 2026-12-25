@@ -83,8 +83,8 @@ class McpHostEndpoint(HostToolEndpoint):
 
     def __init__(self, binding: HostToolBinding, *, native_owner: str,
                  tool_meta: dict[str, JsonValue] | None = None) -> None:
-        self._lifecycle = current_lifecycle()
-        super().__init__(binding)
+        lifecycle = current_lifecycle()
+        super().__init__(binding, on_ready=None if lifecycle is None else lifecycle.ready)
         self._tool_meta = tool_meta
         self.token = secrets.token_urlsafe(32)
         self.url = ""
@@ -92,10 +92,6 @@ class McpHostEndpoint(HostToolEndpoint):
         self._calls = 0
         self._stop = asyncio.Event()
         self._serving: asyncio.Task[None] | None = None
-
-    def _on_ready(self) -> None:
-        if self._lifecycle is not None:
-            self._lifecycle.ready()
 
     @property
     def mcp_url(self) -> str:
