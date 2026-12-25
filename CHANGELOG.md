@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.62.0] - 2026-12-25
+
+### Added
+
+- Investigation assignments can admit verified claims early via `review_admit` so independent
+  challenge workers start in parallel with remaining discovery; continuations preserve admitted
+  claims and settled verdicts while keeping `Attempt.progress` separate from cumulative
+  `Review.chain_progress` (`daydream/review_engine.py`, `daydream/review_capacity.py`,
+  `daydream/review_scheduler.py`, `daydream/committed_review_prompts.py`,
+  `daydream/review_dispatch_prompt.py`, #2293).
+- Backend lifecycle telemetry records max stdout gap (frozen at `CliProcess.close()`), shortens
+  the Pi idle window to 180s, and preserves the first retry error on `StopRecord`
+  (`daydream/backends/driver.py`, `daydream/backends/__init__.py`, `daydream/agent_attempt.py`,
+  `daydream/review_budget.py`, #2297).
+- Backend launch-stage timestamps are recorded and pre-call backoff is skipped when no request
+  was sent (`daydream/backends/`, `daydream/agent_attempt.py`, #2288).
+- Import resolution adds JS/TS module suffixes and supports additional Python and TypeScript
+  import forms (`daydream/import_resolution.py`, `daydream/tree_sitter_index.py`, #2280).
+
+### Changed
+
+- Evidence phase events use a typed Pydantic discriminated union (`PhaseRecord`) with signed
+  64-bit `NonNegInt` bounds (`MAX_NONNEG_INT`), required non-empty timestamps across write,
+  encode, decode, and `parse_phase_record`, recursion-safe parsing, required System 1 fallback
+  reasons, malformed compaction exclusion, and free-form metadata redaction, while continuing to
+  read historical `LegacyPhaseEvent` records (`daydream/evidence/models.py`,
+  `daydream/evidence/journal.py`, `daydream/evidence/recorder.py`,
+  `daydream/evidence/accumulator.py`, `daydream/review_telemetry.py`, #2289).
+- Review scheduling replaces `CapacityGate` and pump shadow state with `PriorityLimiter` (#2291),
+  replaces the `RLock`-tree `BudgetLedger` with flat `BudgetPool` (#2294), unifies the committed
+  review kernel without the `items_file` round-trip (#2290), and moves attempt shadow state onto
+  `Attempt` while folding sealing stops once (#2292).
+- Findings export emits compact `findings.json` without the byte simulator (#2287) and collapses
+  duplicated `Rule*` submission and entry models (#2286).
+- The SQL migration lock analyzer is opt-in via `precompiled_analyzers` (#2284), target planning
+  hunks share `diff_parser` hunk splitting (#2277), blunt file-LOC and dataclass-field caps are
+  removed (#2275), and System 1 helpers and warning-code mappings are deduplicated (#2276).
+- `pi_extension.ts` is tested against the pinned Pi package and scrubs oversized-line reads (#2279).
+
+### Fixed
+
+- `DAYDREAM_FANOUT_CONCURRENCY` overrides are honored as a review-wide `PriorityLimiter` ceiling
+  across distinct phase backends while unset reviews remain at `FANOUT_CEILING = 10`
+  (`daydream/review_capacity.py`, `daydream/committed_review.py`, `daydream/deep/review_terminal.py`,
+  #2296).
+- Deletion PRs converge cleanly and guide deleted-file citations (#2285).
+- AST parsing accepts TypeScript generic tagged templates and Python PEP 696 defaults (#2283).
+- `writable_copy` preserves unborn repository object format and deleted-file prior reuse is
+  verified (#2278).
+
 ## [0.61.2] - 2026-12-24
 
 ### Fixed
@@ -4647,7 +4697,8 @@ Initial release of Daydream - an automated code review and fix loop using the Cl
 - `rich` - Terminal UI components
 - `pyfiglet` - ASCII art header generation
 
-[unreleased]: https://github.com/existential-birds/daydream/compare/v0.61.2...HEAD
+[unreleased]: https://github.com/existential-birds/daydream/compare/v0.62.0...HEAD
+[0.62.0]: https://github.com/existential-birds/daydream/compare/v0.61.2...v0.62.0
 [0.61.2]: https://github.com/existential-birds/daydream/compare/v0.61.1...v0.61.2
 [0.61.1]: https://github.com/existential-birds/daydream/compare/v0.61.0...v0.61.1
 [0.61.0]: https://github.com/existential-birds/daydream/compare/v0.60.0...v0.61.0
