@@ -121,9 +121,10 @@ class LifecycleCollector:
 
     def _max_gap(self, elapsed: float) -> float | None:
         prev = self._snapshot.max_stdout_gap_s
-        if self._last_line_s is None:
+        anchor = self._last_line_s if self._last_line_s is not None else self._snapshot.process_started_s
+        if anchor is None:
             return prev
-        gap = max(0.0, elapsed - self._last_line_s)
+        gap = max(0.0, elapsed - anchor)
         return gap if prev is None else max(prev, gap)
 
     def line(self) -> None:
