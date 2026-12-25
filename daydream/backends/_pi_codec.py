@@ -50,7 +50,9 @@ from daydream.review_budget import BudgetExhausted
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
 
+    from daydream.backends.driver import LifecycleCollector
     from daydream.backends.host_endpoint import McpHostEndpoint
+    from daydream.review_budget import LifecycleStage
 
 _PEM = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----")
 _MAX_PAYLOAD_BYTES = 128 * 1024
@@ -220,6 +222,8 @@ class PiStream:
         if self.endpoint is None or not self.endpoint.ready or self.binding is None:
             raise PiError("Native host readiness was not established", category="HOST_TOOLS")
         self._ready = True
+        if (lifecycle := current_lifecycle()) is not None:
+            lifecycle.ready()
         return [DiagnosticEvent("pi_native_capacity", "Native model limits", dict(self.binding.native_limits or {}))]
 
     def _on_native_fatal(self, event: Event) -> Iterable[AgentEvent]:
@@ -414,6 +418,14 @@ class PiStream:
         if self._unsettled() or (self._turns and self._finish is None):
             raise PiError("Native stream did not settle", category="STREAM_TRUNCATION", retryable=True)
 
+    def _launch_stall_stage(self, error: StreamStalledError) -> tuple[LifecycleCollector | None, LifecycleStage]:
+        lifecycle = current_lifecycle()
+        snap = None if lifecycle is None else lifecycle.snapshot()
+        no_line = snap.first_line_s is None if snap is not None else self._first
+        if no_line and error.timeout_s <= 0:
+            return lifecycle, "launch_process_start"
+        return lifecycle, "launch_first_line" if no_line else "launch_ready"
+
     def failed(self, error: Exception, status: ExitStatus) -> Iterator[AgentEvent]:
         yield from self._totals()
         yield DiagnosticEvent("pi_process_failure", "Pi process failure context", {
@@ -425,5 +437,10 @@ class PiStream:
             raise PiError(str(fatal), category="HOST_TOOLS", retryable=False) from fatal
         if self.deadline_bound and isinstance(error, StreamStalledError):
             raise BudgetExhausted("Budget ledger deadline reached") from error
+        if isinstance(error, StreamStalledError) and self.binding is not None and not self._ready:
+            lifecycle, stage = self._launch_stall_stage(error)
+            if lifecycle is not None:
+                lifecycle.expiry(stage)
+            raise StreamStalledError(error.cli, error.timeout_s, stage=stage, pre_call=True) from error
         if (unruled := self._unruled()) is not None:
             raise unruled from error

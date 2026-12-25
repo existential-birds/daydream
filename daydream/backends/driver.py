@@ -114,8 +114,19 @@ class LifecycleCollector:
         self._active = True
         self._update(replace(self._snapshot, backend=backend))
 
+    def process_started(self) -> None:
+        if self._snapshot.process_started_s is None:
+            self._update(replace(self._snapshot, process_started_s=self._elapsed()))
+
     def line(self) -> None:
-        self._update(replace(self._snapshot, lines=self._snapshot.lines + 1, last_progress_s=self._elapsed()))
+        elapsed = self._elapsed()
+        first = elapsed if self._snapshot.first_line_s is None else self._snapshot.first_line_s
+        self._update(replace(self._snapshot, lines=self._snapshot.lines + 1, first_line_s=first,
+                             last_progress_s=elapsed))
+
+    def ready(self) -> None:
+        if self._snapshot.ready_s is None:
+            self._update(replace(self._snapshot, ready_s=self._elapsed()))
 
     def active_tools(self, count: int) -> None:
         self._update(replace(self._snapshot, active_tools=max(0, count), last_progress_s=self._elapsed()))
@@ -166,11 +177,13 @@ class StreamStalledError(Exception):
     retryable = True
     max_retries = 1
 
-    def __init__(self, cli: str, timeout_s: float) -> None:
-        super().__init__(f"{cli} CLI produced no output for {timeout_s:g}s; the stream is stalled. The subprocess "
-                         f"was terminated. Set {STREAM_IDLE_TIMEOUT_ENV} to widen the window (0 disables idle "
-                         "detection entirely).")
-        self.cli, self.timeout_s = cli, timeout_s
+    def __init__(self, cli: str, timeout_s: float, *, stage: LifecycleStage | None = None,
+                 pre_call: bool = False) -> None:
+        phase = f" during {stage}" if stage else ""
+        super().__init__(f"{cli} CLI produced no output for {timeout_s:g}s{phase}; the stream is stalled. The "
+                         f"subprocess was terminated. Set {STREAM_IDLE_TIMEOUT_ENV} to widen the window (0 disables "
+                         "idle detection entirely).")
+        self.cli, self.timeout_s, self.stage, self.pre_call = cli, timeout_s, stage, pre_call
 
 
 @dataclass
@@ -264,6 +277,7 @@ class CliProcess:
             with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
                 self.proc = await spawn
             raise
+        self.lifecycle.process_started()
         if spec.stdin is not None and self.proc.stdin is not None:
             self.proc.stdin.write(spec.stdin)
             self.proc.stdin.close()

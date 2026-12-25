@@ -63,7 +63,10 @@ _Name = Annotated[str, WithJsonSchema({"type": "string", "pattern": f"^{_NAME.pa
 _Count = Annotated[int, Field(ge=0)]
 _Seconds = Annotated[float, Field(ge=0)]
 _ReturnCode = Annotated[int, Field(ge=-2_147_483_648, le=4_294_967_295)]
-LifecycleStage = Literal["preterminal_stream", "terminal_drain", "process_reap", "cleanup"]
+LifecycleStage = Literal[
+    "launch_process_start", "launch_first_line", "launch_ready",
+    "preterminal_stream", "terminal_drain", "process_reap", "cleanup",
+]
 _is_none = partial(is_, None)
 
 
@@ -91,6 +94,9 @@ class AttemptLifecycle:
     attempt: int
     backend: str = ""
     elapsed_s: float = 0.0
+    process_started_s: float | None = None
+    first_line_s: float | None = None
+    ready_s: float | None = None
     lines: int = 0
     last_progress_s: float | None = None
     active_tools: int = 0

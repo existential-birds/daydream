@@ -31,7 +31,7 @@ from daydream.backends import (
     TurnEndEvent,
     UsageEvent,
 )
-from daydream.backends.driver import StreamStalledError, SubprocessJsonlDriver
+from daydream.backends.driver import LifecycleCollector, StreamStalledError, SubprocessJsonlDriver
 from daydream.backends.pi import PiBackend, PiError
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy, check_hosted_request
 from daydream.committed_review_prompts import DispatchPromptOptions, build_dispatch_instructions
@@ -42,7 +42,7 @@ from daydream.json_utils import canonical_json
 from daydream.prompts.grounding import READ_ONLY_PI_SEARCH_GUIDANCE
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.retry import classify_failure, message_category
-from daydream.review_budget import BudgetExhausted, BudgetLedger
+from daydream.review_budget import AttemptLifecycle, BudgetExhausted, BudgetLedger
 from tests.harness.fake_cli_process import (
     FakeCliProcess,
     collect,
@@ -51,6 +51,7 @@ from tests.harness.fake_cli_process import (
     patch_stall_when_blocked,
     replay_process,
 )
+from tests.harness.fake_clock import FakeClock
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 if TYPE_CHECKING:
@@ -407,12 +408,26 @@ raise SystemExit(7)
     assert (max(map(len, tail)) <= 1024, "canary" in json.dumps(tail)) == (True, False)
 
 
-def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProcess]:
+def _make_peer_proc(case: str, argv: tuple[str, ...], fake_clock: FakeClock | None) -> FakeCliProcess:
+    is_version = "--version" in argv
+    proc = FakeCliProcess(["1.6.0" if case == "old-version" else "1.10.0"] if is_version else [], hang=not is_version)
+    if not is_version and fake_clock is not None:
+        fake_clock.advance(63.0)
+    return proc
+
+
+def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str, *,
+               fake_clock: FakeClock | None = None) -> list[FakeCliProcess]:
     """A scripted Pi peer: answers ``--version``, then drives readiness and submission like the extension."""
     monkeypatch.setenv("PATH", "")
     procs: list[FakeCliProcess] = []
 
     async def converse(env: dict[str, str], proc: FakeCliProcess) -> None:
+        if case in {"stall-process-start", "stall-first-line"}:
+            return
+        if case == "stall-ready":
+            await proc.deliver(["{}"])
+            return
         packet = json.loads(Path(env["DAYDREAM_PI_PACKET"]).read_text())
         host = packet["host"]
         async with httpx.AsyncClient(base_url=host["url"], trust_env=False,
@@ -443,8 +458,7 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProces
 
     async def fake_exec(*argv: str, env: dict[str, str], **_kwargs: object) -> FakeCliProcess:
         assert argv[0] == "pi"
-        version = "1.6.0" if case == "old-version" else "1.10.0"
-        proc = FakeCliProcess([version] if "--version" in argv else [], hang="--version" not in argv)
+        proc = _make_peer_proc(case, argv, fake_clock)
         procs.append(proc)
         if "--version" not in argv:
             asyncio.get_running_loop().create_task(converse(env, proc))
@@ -454,28 +468,73 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProces
     return procs
 
 
-@pytest.mark.parametrize("case", ["accepted", "resent", "unsubmitted", "old-version", "refused", "fatal"])
+def _assert_launch_timestamps(snap: AttemptLifecycle | None) -> None:
+    assert snap is not None
+    assert snap.process_started_s is not None
+    assert snap.first_line_s is not None
+    assert snap.ready_s is not None
+    assert 0.0 <= snap.process_started_s <= snap.first_line_s <= snap.ready_s <= snap.elapsed_s
+
+
+def _assert_launch_stall(case: str, stall: StreamStalledError, snap: AttemptLifecycle | None) -> None:
+    stage = {
+        "stall-process-start": "launch_process_start",
+        "stall-first-line": "launch_first_line",
+        "stall-ready": "launch_ready",
+    }[case]
+    assert (stall.stage, stall.pre_call, stage in str(stall)) == (stage, True, True)
+    assert snap is not None
+    assert snap.process_started_s is not None
+    assert snap.ready_s is None
+    assert (snap.first_line_s is not None) == (case == "stall-ready")
+    assert snap.expired == stage
+    if case == "stall-process-start":
+        assert snap.process_started_s == 63.0
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["accepted", "resent", "unsubmitted", "old-version", "refused", "fatal",
+     "stall-process-start", "stall-first-line", "stall-ready"],
+)
 async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
     monkeypatch: pytest.MonkeyPatch, case: str, tmp_path: Path,
 ) -> None:
     """Readiness precedes provider work; only a host-accepted submission is the result, also after a resend."""
-    binding = HostToolBinding(deadline=clock.monotonic() + 60, accept=lambda value: value)
-    procs = _host_peer(monkeypatch, case)
+    fake_clock = FakeClock(monotonic_value=100.0).install(monkeypatch) if case == "stall-process-start" else None
+    binding = HostToolBinding(deadline=clock.monotonic() + (120 if case.startswith("stall-") else 60),
+                              accept=lambda value: value)
+    procs = _host_peer(monkeypatch, case, fake_clock=fake_clock)
+    if case in {"stall-process-start", "stall-first-line", "stall-ready"}:
+        patch_stall_when_blocked(monkeypatch)
     request = AgentRequest("Review", HostToolOutput(_SCHEMA, binding), read_only=True, persist_session=False)
-    expected = {"unsubmitted": UnsubmittedTurn, "old-version": PiError, "refused": PiError, "fatal": PiError}.get(case)
-    if expected is not None:
-        events: list[AgentEvent] = []
-        with pytest.raises(expected):
-            await collect(PiBackend(model="m").execute(Path("/tmp"), request), events)
-        assert (binding.accepted, binding.accepted_result, "fatal-canary" in repr(events)) == (False, None, False)
-        return
-    recorder = make_recorder(tmp_path)
-    backend = PiBackend(model="m")
-    backend.bind_review_context(tmp_path)
-    async with recorder, recorder.invocation(phase=DaydreamPhase.REVIEW) as invocation:
-        events = [event async for event in backend.execute(tmp_path, request)]
-        for event in events:
-            invocation.observe(event)
+    expected = {
+        "unsubmitted": UnsubmittedTurn, "old-version": PiError, "refused": PiError, "fatal": PiError,
+        "stall-process-start": StreamStalledError, "stall-first-line": StreamStalledError,
+        "stall-ready": StreamStalledError,
+    }.get(case)
+    collector = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+    token = collector.bind()
+    try:
+        if expected is not None:
+            events: list[AgentEvent] = []
+            with pytest.raises(expected) as raised:
+                await collect(PiBackend(model="m").execute(Path("/tmp"), request), events)
+            assert (binding.accepted, binding.accepted_result, "fatal-canary" in repr(events)) == (False, None, False)
+            if case.startswith("stall-"):
+                _assert_launch_stall(case, cast("StreamStalledError", raised.value), collector.finalize())
+            return
+        recorder = make_recorder(tmp_path)
+        backend = PiBackend(model="m")
+        backend.bind_review_context(tmp_path)
+        async with recorder, recorder.invocation(phase=DaydreamPhase.REVIEW) as invocation:
+            events = [event async for event in backend.execute(tmp_path, request)]
+            for event in events:
+                invocation.observe(event)
+    finally:
+        LifecycleCollector.reset(token)
+    if case == "accepted":
+        _assert_launch_timestamps(collector.finalize())
     extra = read_trajectory(recorder.path)["extra"]
     (recorded,) = extra["subtrajectories"][0]["requests"]
     context = extra["request_contexts"][recorded["context_sha256"]]
