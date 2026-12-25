@@ -246,6 +246,7 @@ class CliProcess:
         self._drain: asyncio.Task[None] | None = None
         self._in_key = self._in_backtrace = False
         self._closed: asyncio.Future[bool] | None = None
+        self._late_reaps: set[asyncio.Task[None]] = set()
 
     @property
     def returncode(self) -> int | None:
@@ -262,7 +263,22 @@ class CliProcess:
         if not self._in_backtrace and not self._in_key and line:
             self.excerpt.append(redact_structured_text(line)[:_EXCERPT_CHARS])
 
-    async def start(self) -> None:
+    def _reap_late_spawn(self, done: asyncio.Task[asyncio.subprocess.Process]) -> None:
+        if done.cancelled() or done.exception() is not None:
+            return
+        proc = done.result()
+        task = asyncio.create_task(terminate_process(proc, cleanup_timeout_s=None))
+        self._late_reaps.add(task)
+        task.add_done_callback(self._late_reaps.discard)
+
+    async def _await_spawn(self, spawn: asyncio.Task[asyncio.subprocess.Process],
+                           timeout_s: float | None) -> asyncio.subprocess.Process:
+        async with asyncio.timeout(timeout_s):
+            return await asyncio.shield(spawn)
+
+    async def start(self, timeout_s: float | None = None) -> None:
+        if timeout_s is not None and timeout_s <= 0:
+            raise StreamStalledError(self.cli, 0, stage="launch_process_start")
         spec = self._spec
         spawn = asyncio.create_task(asyncio.create_subprocess_exec(
             *spec.argv, stdin=asyncio.subprocess.PIPE if spec.stdin is not None else asyncio.subprocess.DEVNULL,
@@ -271,7 +287,11 @@ class CliProcess:
             start_new_session=True, limit=STDOUT_LIMIT_BYTES, env=spec.env,
             cwd=None if spec.cwd is None else str(spec.cwd)))
         try:
-            self.proc = await asyncio.shield(spawn)
+            self.proc = await self._await_spawn(spawn, timeout_s)
+        except TimeoutError as exc:
+            spawn.add_done_callback(self._reap_late_spawn)
+            spawn.cancel()
+            raise StreamStalledError(self.cli, timeout_s or 0, stage="launch_process_start") from exc
         except asyncio.CancelledError:
             # A spawn that completes after cancellation is still this invocation's child to reap.
             with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
@@ -365,7 +385,7 @@ class SubprocessJsonlDriver:
         process = CliProcess(self.cli, codec.spec, attempt_lifecycle())
         self._live.add(process)
         try:
-            await process.start()
+            await process.start(codec.line_timeout())
             async for line in process.lines(codec.line_timeout):
                 for event in codec.decode(line):
                     yield event

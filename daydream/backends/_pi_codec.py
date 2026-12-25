@@ -99,7 +99,9 @@ class PiStream:
         self._tail: deque[str] = deque(maxlen=20)
         self._usage: dict[str, int] = {}
         self._cost: float | None = None
-        self._first, self._in_pem, self.deadline_bound, self._totals_sent = True, False, False, False
+        self._first, self._saw_line, self._in_pem, self.deadline_bound, self._totals_sent = (
+            True, False, False, False, False
+        )
         self._turns = self._active = 0
         self._settled = self._ready = self._native_fatal = False
         self._finish: str | None = None
@@ -146,6 +148,7 @@ class PiStream:
         return event
 
     def decode(self, line: str) -> Iterable[AgentEvent]:
+        self._saw_line = True
         raw = self._parse(line)
         if raw is None:
             return ()
@@ -420,11 +423,9 @@ class PiStream:
 
     def _launch_stall_stage(self, error: StreamStalledError) -> tuple[LifecycleCollector | None, LifecycleStage]:
         lifecycle = current_lifecycle()
-        snap = None if lifecycle is None else lifecycle.snapshot()
-        no_line = snap.first_line_s is None if snap is not None else self._first
-        if no_line and error.timeout_s <= 0:
+        if error.stage == "launch_process_start":
             return lifecycle, "launch_process_start"
-        return lifecycle, "launch_first_line" if no_line else "launch_ready"
+        return lifecycle, "launch_ready" if self._saw_line else "launch_first_line"
 
     def failed(self, error: Exception, status: ExitStatus) -> Iterator[AgentEvent]:
         yield from self._totals()
