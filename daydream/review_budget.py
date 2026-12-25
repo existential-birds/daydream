@@ -127,8 +127,8 @@ class StopRecord(StrictModel):
 
     ``owner`` is the work that stopped; ``bound`` the ledger whose ``limit`` applied, with its ``spent``.
     ``error`` keeps the first failed attempt's error across retries (or a single attempt's last failed turn)
-    even when a deadline ended the call; optional lifecycle facts and ``retry_suppressed`` stay unset and
-    omitted when unobserved.
+    even when a deadline ended the call, unless a later attempt raises a permanent non-budget error; optional
+    lifecycle facts and ``retry_suppressed`` stay unset and omitted when unobserved.
     """
 
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)

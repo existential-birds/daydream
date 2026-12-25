@@ -532,6 +532,8 @@ def _assert_lifecycle_idempotency(monkeypatch: pytest.MonkeyPatch) -> None:
 def _assert_stdout_gap_bounds(fake: FakeClock) -> None:
     eof_lc = LifecycleCollector(attempt=4, started_at=fake.monotonic_value)
     eof_lc.activate("pi")
+    eof_lc.process_started()
+    fake.advance(9.0)
     eof_lc.line()
     fake.advance(6.0)
     eof_lc.eof()
@@ -541,9 +543,11 @@ def _assert_stdout_gap_bounds(fake: FakeClock) -> None:
     open_lc.activate("pi")
     open_lc.process_started()
     fake.advance(11.0)
+    open_lc.stop_stdout()
+    fake.advance(10.0)
     open_snap = open_lc.finalize()
     assert (eof_snap is not None and eof_snap.max_stdout_gap_s,
-            open_snap is not None and open_snap.max_stdout_gap_s) == (6.0, 11.0)
+            open_snap is not None and open_snap.max_stdout_gap_s) == (9.0, 11.0)
 
 
 async def _assert_late_spawn_reaped(monkeypatch: pytest.MonkeyPatch) -> None:

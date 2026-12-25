@@ -101,6 +101,7 @@ class LifecycleCollector:
         self._started_at = started_at
         self._snapshot = AttemptLifecycle(attempt=attempt)
         self._last_line_s: float | None = None
+        self._stdout_closed = False
         self._active = self._finalized = False
 
     def bind(self) -> Token[LifecycleCollector | None]:
@@ -158,7 +159,15 @@ class LifecycleCollector:
     def eof(self) -> None:
         if self._finalized or self._snapshot.stdout_eof:
             return
+        self._stdout_closed = True
         self._update(replace(self._snapshot, stdout_eof=True, max_stdout_gap_s=self._max_gap(self._elapsed())))
+
+    def stop_stdout(self) -> None:
+        """Freeze ``max_stdout_gap_s`` when reading ends (before teardown/cleanup runs)."""
+        if self._finalized or self._stdout_closed:
+            return
+        self._stdout_closed = True
+        self._update(replace(self._snapshot, max_stdout_gap_s=self._max_gap(self._elapsed())))
 
     def exited(self, returncode: int) -> None:
         if self._snapshot.returncode is None:
@@ -174,7 +183,7 @@ class LifecycleCollector:
         if self._finalized:
             return self._snapshot
         elapsed = self._elapsed()
-        max_gap = self._snapshot.max_stdout_gap_s if self._snapshot.stdout_eof else self._max_gap(elapsed)
+        max_gap = self._snapshot.max_stdout_gap_s if self._stdout_closed else self._max_gap(elapsed)
         return replace(self._snapshot, elapsed_s=elapsed, max_stdout_gap_s=max_gap)
 
     def finalize(self) -> AttemptLifecycle | None:
@@ -412,6 +421,7 @@ class CliProcess:
         """Terminate, reap and join the stderr drain once; True when cleanup outlived its allowance."""
         if self._closed is not None:
             return await asyncio.shield(self._closed)
+        self.lifecycle.stop_stdout()
         self._closed = asyncio.get_running_loop().create_future()
         expired = False
         with anyio.CancelScope(shield=True):
