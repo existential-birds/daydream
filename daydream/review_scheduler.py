@@ -175,7 +175,8 @@ class Schedule(AttemptDispatch):
         fatal = resolved.binding.fatal_error if resolved.binding is not None else None
         if (fatal is not None and fatal.code == "native_capacity"
                 and (left := [t for t in ordered if t not in self.review.decisions])):
-            progressed = bool(resolved.progress or resolved.admitted_claims or len(left) < len(ordered))
+            progressed = bool(
+                self.review.chain_progress(resolved.attempt_id) or resolved.admitted_claims or len(left) < len(ordered))
             retry_aid = self.review.plan("follow_up" if progressed else "discovery", [left])[0]
             await self._slot_dispatch(self._gate.slot(discovery, priority=cap.SlotPriority.DISCOVERY),
                                       retry_aid, DispatchSpec(b.local, b.local_reserves, supply=False))

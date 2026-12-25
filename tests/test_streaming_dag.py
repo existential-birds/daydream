@@ -649,6 +649,36 @@ async def _assert_single_capacity_retry_with_early_claim(
             monkeypatch.setattr(sched, "_slot_dispatch", _claim_then_cap)
             await sched._investigate_single()  # noqa: SLF001
             assert seen == [("follow_up", False, ["EarlyCap"])]
+    await _assert_single_capacity_retry_decided(repo, tmp_path, monkeypatch)
+
+
+async def _assert_single_capacity_retry_decided(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _open_review(repo, tmp_path / "single_decided") as (rev, diff):
+        sched = _make_schedule(rev, diff, [("f0.py", "f1.py")])
+        seen: list[tuple[str, bool, tuple[str, ...], bool]] = []
+
+        async def _decide_then_cap(slot: AbstractAsyncContextManager[None], aid: str, dispatch: DispatchSpec,
+                                   **_kw: object) -> None:
+            async with slot:
+                if dispatch.supply:
+                    b, _ = rev.open(aid, budget=dispatch.parent, reserves={}, incremental=True)
+                    b.state = Open()
+                    b.admit("ad1", "review_admit", None)
+                    b.call("ad1", "review_admit", {"targets": [
+                        {"target_id": "f0.py", "status": "reviewed", "reason": "", "evidence_refs": []}],
+                        "claims": []})
+                    b.fail(HostToolFatal("cap", code="native_capacity", preacceptance=False))
+                else:
+                    att = rev.attempts[aid]
+                    seen.append((att.kind, dispatch.supply, att.targets, "retained_conclusions" in rev.context(aid)))
+                    _decide(rev, "f1.py", aid)
+                rev.close(aid)
+
+        monkeypatch.setattr(sched, "_slot_dispatch", _decide_then_cap)
+        await sched._investigate_single()  # noqa: SLF001
+        assert seen == [("follow_up", False, ("f1.py",), False)]
 
 
 async def _assert_one_slot_discovery_keeps_cross_serial(
@@ -1880,34 +1910,52 @@ def _assert_retained_claim_continuations(tmp_path: Path) -> None:
         retained = cast("dict[str, Any]", rev.context(cont_id)["retained_conclusions"])
         assert ([c["title"] for c in retained["claims"]],
                 len(cast("list[dict[str, Any]]", rev.admitted(cont_id)["claims"]))) == (["Early"], 1)
+        rev.open(cont_id, budget=BudgetLedger("d2", limit=10, deadline=clock.monotonic() + 30.0),
+                 reserves=None, incremental=False)[0].fail(
+            HostToolFatal("cap", code="native_capacity", preacceptance=True))
         rev.close(cont_id)
-        (fu_id,) = rev.plan("follow_up", [["b.py"]])
-        fb, _ = rev.open(fu_id, budget=BudgetLedger("f", limit=10, deadline=clock.monotonic() + 30.0),
-                         reserves=None, incremental=True)
-        fb.state = Open()
-        fb.admit("ad2", "review_admit", None)
-        fb.call("ad2", "review_admit", {"targets": [], "claims": [_claim("Follow", "b.py", _ref(rev, "b.py"))]})
-        fu_cont = rev.continue_attempt(fu_id, targets=["b.py"])
-        fu_retained = cast("dict[str, Any]", rev.context(fu_cont)["retained_conclusions"])
-        assert ([c["title"] for c in fu_retained["claims"]],
-                [c["title"] for c in cast("list[dict[str, Any]]", rev.admitted(fu_cont)["claims"])]) == (
-            ["Early", "Follow"], ["Follow"])
-        rev.close(fu_cont)
-        pending_uid = next(uid for uid, c in rev.claims.items() if c.title == "Early")
-        follow_uid = next(uid for uid, c in rev.claims.items() if c.title == "Follow")
-        (ch_id,) = rev.plan("challenge", claims=[{pending_uid: 1, follow_uid: 1}])
-        cb, _ = rev.open(ch_id, budget=BudgetLedger("c", limit=10, deadline=clock.monotonic() + 30.0),
-                         reserves=None, incremental=True)
-        cb.state = Open()
-        cb.admit("ad3", "review_admit", None)
-        cb.call("ad3", "review_admit", {"verdicts": [
-            {"uid": pending_uid, "revision": 1, "verdict": "unresolved", "grounds": "Need more.",
-             "duplicate_of": None, "evidence_refs": [_ref(rev, "a.py")]},
-            {"uid": follow_uid, "revision": 1, "verdict": "confirmed", "grounds": "Real bug.",
-             "duplicate_of": None, "evidence_refs": [_ref(rev, "b.py")]}], "claims": []})
-        ch_cont = rev.continue_attempt(ch_id, claims={pending_uid: 1})
-        assert rev.admitted(ch_cont)["verdicts"] == [follow_uid]
-        assert rev.attempts[ch_cont].progress == rev.attempts[ch_id].progress
-        lead = review_dispatch_prompt._dispatch_lead("challenge", incremental=True, one_shot=False)  # noqa: SLF001
-        assert ", admit batches with review_admit" in lead
-        assert "Do not wait until all targets are checked" not in lead
+        assert (rev.attempts[cont_id].progress, rev.chain_progress(cont_id),
+                cap.capacity_stopped(rev, cont_id)) == (0, 1, True)
+        assert cap.follow_up_groups(
+            rev, System1Hooks(None, {}), set(), attempt_ids=[cont_id]) == [(["a.py"], True), (["b.py"], True)]
+        _assert_followup_and_challenge_continuations(rev)
+
+
+def _assert_followup_and_challenge_continuations(rev: Review) -> None:
+    (fu_id,) = rev.plan("follow_up", [["b.py"]])
+    fb, _ = rev.open(fu_id, budget=BudgetLedger("f", limit=10, deadline=clock.monotonic() + 30.0),
+                     reserves=None, incremental=True)
+    fb.state = Open()
+    fb.admit("ad2", "review_admit", None)
+    fb.call("ad2", "review_admit", {"targets": [], "claims": [
+        _claim("Follow", "b.py", _ref(rev, "b.py")),
+        _claim("Third", "b.py", _ref(rev, "b.py"), desc=("Alt.", "Run.", "Crash."))]})
+    fu_cont = rev.continue_attempt(fu_id, targets=["b.py"])
+    fu_retained = cast("dict[str, Any]", rev.context(fu_cont)["retained_conclusions"])
+    assert ([c["title"] for c in fu_retained["claims"]],
+            [c["title"] for c in cast("list[dict[str, Any]]", rev.admitted(fu_cont)["claims"])]) == (
+        ["Early", "Follow", "Third"], ["Follow", "Third"])
+    rev.close(fu_cont)
+    assert cap.capacity_stopped(rev, fu_cont) is False
+    assert cap.follow_up_groups(rev, System1Hooks(None, {}), set(), attempt_ids=[fu_cont]) == [(["b.py"], True)]
+    pending_uid = next(uid for uid, c in rev.claims.items() if c.title == "Early")
+    follow_uid = next(uid for uid, c in rev.claims.items() if c.title == "Follow")
+    third_uid = next(uid for uid, c in rev.claims.items() if c.title == "Third")
+    (ch_id,) = rev.plan("challenge", claims=[{pending_uid: 1, follow_uid: 1, third_uid: 1}])
+    cb, _ = rev.open(ch_id, budget=BudgetLedger("c", limit=10, deadline=clock.monotonic() + 30.0),
+                     reserves=None, incremental=True)
+    cb.state = Open()
+    cb.admit("ad3", "review_admit", None)
+    cb.call("ad3", "review_admit", {"verdicts": [
+        {"uid": pending_uid, "revision": 1, "verdict": "unresolved", "grounds": "Need more.",
+         "duplicate_of": None, "evidence_refs": [_ref(rev, "a.py")]},
+        {"uid": follow_uid, "revision": 1, "verdict": "confirmed", "grounds": "Real bug.",
+         "duplicate_of": None, "evidence_refs": [_ref(rev, "b.py")]}], "claims": []})
+    ch_cont = rev.continue_attempt(ch_id, claims={pending_uid: 1, third_uid: 1})
+    rev.close(ch_cont)
+    assert rev.admitted(ch_cont)["verdicts"] == [follow_uid]
+    assert (rev.attempts[ch_cont].progress, rev.chain_progress(ch_cont)) == (0, 1)
+    assert cap.retryable_claims(rev, [ch_id]) == ({(third_uid, 1)}, set())
+    lead = review_dispatch_prompt._dispatch_lead("challenge", incremental=True, one_shot=False)  # noqa: SLF001
+    assert ", admit batches with review_admit" in lead
+    assert "Do not wait until all targets are checked" not in lead

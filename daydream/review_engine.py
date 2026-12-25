@@ -234,7 +234,6 @@ class Review(ReviewTables):
         if self.sealed or len(set(items)) != len(items) or not self._valid_items(items, held, owner=attempt_id):
             raise ValueError("continuation takes only undecided targets and pending revisions held by the attempt")
         continuation_id = self._register_attempt(self.attempts[attempt_id].kind, items, held)
-        self.attempts[continuation_id].progress = self.attempts[attempt_id].progress
         self.attempts[continuation_id].admitted_claims.extend(self.attempts[attempt_id].admitted_claims)
         self.attempts[continuation_id].judged.update(self.attempts[attempt_id].judged - set(held))
         self.attempts[attempt_id].superseded_by = continuation_id
@@ -246,6 +245,16 @@ class Review(ReviewTables):
         while (nxt := self.attempts[attempt_id].superseded_by) is not None:
             attempt_id = nxt
         return attempt_id
+
+    def chain_progress(self, attempt_id: str) -> int:
+        """Total progress admitted by *attempt_id* and any predecessors that superseded into it."""
+        preds = {a.superseded_by: a.attempt_id for a in self.attempts.values() if a.superseded_by is not None}
+        total, cur = 0, attempt_id
+        while True:
+            total += self.attempts[cur].progress
+            if (prev := preds.get(cur)) is None:
+                return total
+            cur = prev
 
     def host_reject_claim(self, uid: str, fast: FastPath) -> bool:
         """Opt-in asymmetric System 1 fast rejection of an unowned pending claim: the host never confirms."""

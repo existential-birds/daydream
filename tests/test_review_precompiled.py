@@ -408,10 +408,12 @@ def test_build_dispatch_instructions_static_prefix_for_precompiled_and_one_shot(
     inc_opts = DispatchPromptOptions(
         supplied=True, incremental_admission=True, focused_cross=False, advisory_hints=False,
     )
-    inc_disc = build_dispatch_instructions("discovery", "Check correctness.", "1" * 32, inc_opts)
+    for inv_kind in ("discovery", "follow_up", "cross_assignment"):
+        inc_inv = build_dispatch_instructions(inv_kind, "Check correctness.", "1" * 32, inc_opts)
+        assert "Pass targets=[] when admitting" in inc_inv
+        assert "Early claim admission (required when you find a defect):" in inc_inv
+        assert "Any review_admit that includes claims" in inc_inv
+        assert "work.retained_conclusions is present" in inc_inv
     inc_chal = build_dispatch_instructions("challenge", "Check correctness.", "1" * 32, inc_opts)
-    assert "Pass targets=[] when admitting" in inc_disc
-    assert "Early claim admission (required when you find a defect):" in inc_disc
-    assert "Any review_admit that includes claims" in inc_disc
     assert "Admit\nverdicts as you reach them" in inc_chal
     assert "Early claim admission" not in inc_chal
