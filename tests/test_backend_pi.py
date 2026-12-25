@@ -526,6 +526,10 @@ def _assert_lifecycle_idempotency(monkeypatch: pytest.MonkeyPatch) -> None:
     ep_snap = ep_lc.finalize()
     assert ep_snap is not None
     assert (ep_snap.ready_s, ep_snap.elapsed_s) == (2.5, 52.5)
+    _assert_stdout_gap_bounds(fake)
+
+
+def _assert_stdout_gap_bounds(fake: FakeClock) -> None:
     eof_lc = LifecycleCollector(attempt=4, started_at=fake.monotonic_value)
     eof_lc.activate("pi")
     eof_lc.line()
