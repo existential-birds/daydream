@@ -8,7 +8,6 @@ an unknown name invalidates the whole query. JS uses the TS grammar and JSX uses
 from __future__ import annotations
 
 import importlib
-import posixpath
 import time
 from dataclasses import dataclass, replace
 from functools import cache, cached_property, lru_cache
@@ -17,6 +16,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from tree_sitter import Language, Parser, Query, QueryCursor
 
+from daydream.import_resolution import CANDIDATE_TAILS, python_import_paths, resolve_import
 from daydream.repository_paths import git_observed_path_is_confined
 
 if TYPE_CHECKING:
@@ -40,7 +40,10 @@ _TYPESCRIPT = LanguageSpec(
     grammar=_grammar("tree_sitter_typescript", "language_typescript"),
     import_query=(
         '(import_statement source: (string) @import) '
-        '(call_expression function: (identifier) @fn arguments: (arguments (string) @import) (#eq? @fn "require"))'
+        '(import_statement (import_require_clause source: (string) @import)) '
+        '(export_statement source: (string) @import) '
+        '(call_expression function: (identifier) @fn arguments: (arguments (string) @import) (#eq? @fn "require")) '
+        '(call_expression function: (import) arguments: (arguments (string) @import))'
     ),
     definition_query=(
         "(function_declaration name: (identifier)) @def (generator_function_declaration name: (identifier)) @def "
@@ -57,6 +60,7 @@ LANGUAGE_SPECS: Mapping[str, LanguageSpec] = {
         grammar=_grammar("tree_sitter_python", "language"),
         import_query=(
             "(import_statement name: (dotted_name) @import) "
+            "(import_statement name: (aliased_import name: (dotted_name) @import)) "
             "(import_from_statement module_name: (dotted_name) @import) "
             "(import_from_statement module_name: (relative_import)) @import"
         ),
@@ -86,16 +90,11 @@ _IMPORT_STATEMENT_NODES = frozenset({"import_statement", "import_from_statement"
                                      "use_declaration", "lexical_declaration", "variable_declaration",
                                      "expression_statement"})
 # Exact, case-sensitive file suffix -> language id.
-LANGUAGE_BY_SUFFIX: Mapping[str, str] = {".py": "python", ".ts": "typescript", ".tsx": "tsx", ".js": "javascript",
-                                         ".jsx": "tsx", ".go": "go", ".rs": "rust"}
-# Candidate tails by importer suffix, then by what a specifier names: an extension, "/" for a directory, else "".
-_TS, _TSX = (".ts", ".tsx", ".d.ts", ".js", ".jsx"), (".tsx", ".ts", ".d.ts", ".jsx", ".js")
-_MTS, _CTS, _INDEX = (".mts", ".d.mts", ".mjs"), (".cts", ".d.cts", ".cjs"), tuple(f"/index{ext}" for ext in _TS)
-_TS_TAILS = {**{ext: (ext,) for ext in (".ts", ".tsx", ".mts", ".cts")}, ".js": _TS, ".jsx": _TSX, ".mjs": _MTS,
-             ".cjs": _CTS, "/": _INDEX, "": (*_TS, *_INDEX)}
-_CANDIDATES: Mapping[str, Mapping[str, tuple[str, ...]]] = {
-    ".py": {"": (".py", "/__init__.py")}, ".go": {"": (".go",)}, ".rs": {"": (".rs", "/mod.rs")},
-    **dict.fromkeys((".ts", ".tsx", ".jsx"), _TS_TAILS)}
+LANGUAGE_BY_SUFFIX: Mapping[str, str] = {
+    ".py": "python", ".ts": "typescript", ".tsx": "tsx", ".mts": "typescript", ".cts": "typescript",
+    ".js": "javascript", ".jsx": "tsx", ".mjs": "javascript", ".cjs": "javascript",
+    ".go": "go", ".rs": "rust",
+}
 IMPORT_PARSE_WALL_BUDGET_S = 5.0
 _CALL_NODE_TYPES = frozenset({"call", "call_expression", "new_expression"})
 _CALL_LEAF_TYPES = frozenset({"identifier", "property_identifier", "field_identifier", "type_identifier"})
@@ -383,54 +382,36 @@ def index_for_path(path: str, source: bytes) -> FileAstIndex | None:
     return file_index(LANGUAGE_BY_SUFFIX.get(Path(path).suffix), source)
 
 
-def _resolve_import(import_str: str, file: str) -> list[str]:
-    """Candidate repository paths of one import; relative dots and ``..`` resolve from the importer's package.
-
-    Python dotted names include package ``__init__.py`` candidates; a TypeScript specifier that names a TypeScript file
-    is that file, a JavaScript one its sources, a directory its index, any other both; Rust its first non-prefix module.
-    """
-    suffix, text = PurePosixPath(file).suffix.lower(), import_str.strip()
-    if text.startswith("from ") and " import " in text:  # A whole ``from .x import y`` statement.
-        text = text[len("from "):text.index(" import ")].strip()
-    module = text.lstrip(".")
-    dots = len(text) - len(module)
-    parts = [part for part in module.lstrip("/").replace("::", "/").split("." if suffix == ".py" else "/") if part]
-    if suffix == ".rs":
-        parts = [part for part in parts if part not in {"crate", "self", "super"}][:1]
-    base = [part for part in PurePosixPath(file).parent.parts if part != "."]
-    stem = posixpath.normpath("/".join([*(base if dots else []), *[".."] * max(0, dots - 1), *parts]))
-    tails, last = _CANDIDATES.get(suffix, {}), text.rsplit("/", 1)[-1]
-    named = "/" if text and last in {"", ".", ".."} else next((ext for ext in tails if ext and stem.endswith(ext)), "")
-    if f"{stem}/".startswith("../") or not (parts or named == "/"):
-        return []
-    return [posixpath.normpath(stem.removesuffix(named) + tail) for tail in tails.get(named, ())]
+def _source_import_paths(file: str, source: bytes, *, require_clean: bool) -> list[str] | None:
+    suffix = PurePosixPath(file).suffix.lower()
+    if suffix == ".py":
+        return python_import_paths(file, source)
+    if suffix not in CANDIDATE_TAILS:
+        return None
+    index = file_index(LANGUAGE_BY_SUFFIX[suffix], source)
+    if index is None or (require_clean and index.tree.root_node.has_error):
+        return None
+    return list(dict.fromkeys(candidate for imp in index.imports for candidate in resolve_import(imp, file)))
 
 
-def _file_imports(repo_root: Path, file: str) -> tuple[str, ...] | None:
+def _file_import_paths(repo_root: Path, file: str) -> list[str] | None:
     suffix = PurePosixPath(file).suffix.lower()
     try:
-        source = (repo_root / file).read_bytes() if suffix in _CANDIDATES else None
+        source = (repo_root / file).read_bytes() if suffix in CANDIDATE_TAILS else None
     except OSError:
         return None
-    index = None if source is None else file_index(LANGUAGE_BY_SUFFIX[suffix], source)
-    return None if index is None else index.imports
+    return None if source is None else _source_import_paths(file, source, require_clean=False)
 
 
 def direct_import_paths_for_source(file: str, source: bytes) -> list[str] | None:
     """Candidate repository paths for every direct import of frozen *source*, or None if unsupported/unparsable."""
-    suffix = PurePosixPath(file).suffix.lower()
-    if suffix not in _CANDIDATES:
-        return None
-    index = file_index(LANGUAGE_BY_SUFFIX[suffix], source)
-    if index is None or index.tree.root_node.has_error:
-        return None
-    return [candidate for imp in index.imports for candidate in _resolve_import(imp, file)]
+    return _source_import_paths(file, source, require_clean=True)
 
 
 def direct_import_paths(repo: Path, changed_file: str) -> list[str]:
     """Candidate repository paths for every direct import of a confined *changed_file*."""
-    imports = (_file_imports(repo, changed_file) if git_observed_path_is_confined(repo, changed_file) else None) or ()
-    return [candidate for imp in imports for candidate in _resolve_import(imp, changed_file)]
+    found = _file_import_paths(repo, changed_file) if git_observed_path_is_confined(repo, changed_file) else None
+    return found or []
 
 
 def build_import_graph_with_status(changed_files: list[str], repo_root: Path) -> tuple[dict[str, set[str]], bool]:
@@ -442,9 +423,9 @@ def build_import_graph_with_status(changed_files: list[str], repo_root: Path) ->
     changed, graph, complete = set(changed_files), dict[str, set[str]](), True
     deadline = time.monotonic() + IMPORT_PARSE_WALL_BUDGET_S
     for index, file in enumerate(changed_files):
-        imports = None if time.monotonic() > deadline else _file_imports(repo_root, file)
-        hits = (next((c for c in _resolve_import(imp, file) if c in changed), None) for imp in imports or ())
-        graph[file], complete = {hit for hit in hits if hit is not None}, complete and imports is not None
+        found = None if time.monotonic() > deadline else _file_import_paths(repo_root, file)
+        graph[file] = {c for c in found or () if c in changed}
+        complete = complete and found is not None
         if time.monotonic() > deadline:
             return graph, complete and index + 1 == len(changed_files)
     return graph, complete

@@ -40,6 +40,7 @@ from daydream.run_spec import FrozenAuthorDescription, ModelChoice, ModelPolicy,
 from daydream.tree_sitter_index import (
     build_import_graph_with_status,
     direct_import_paths_for_source,
+    file_index,
     index_for_path,
 )
 from tests.harness.backend import ScriptedBackend
@@ -909,17 +910,26 @@ async def test_challenge_triage_rules_clustering_and_grouping(tmp_path: Path) ->
 
 def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
     """The import graph cross-assignment gating reads resolves each language and retains no-edge siblings."""
-    bodies = {"a.py": "import b\n", "b.py": "x = 1\n", "pkg/mod.py": "from .util import helper\n",
-              "pkg/util.py": "def helper(): pass\n", "notes.txt": "no grammar\n", "a.ts": 'import { b } from "./b"\n',
+    bodies = {"a.py": "import b as b_alias\n", "b.py": "x = 1\n",
+              "pkg/mod.py": "from . import util\nfrom pkg import sub\n",
+              "pkg/util.py": "def helper(): pass\n", "pkg/sub.py": "S = 1\n",
+              "notes.txt": "no grammar\n", "a.ts": 'export * from "./b";\n',
               "b.ts": "export const b = 1;\n", "a.go": 'package a\nimport "b"\n', "b.go": "package b\n",
-              "ui/kit/c.tsx": 'import { b } from "../../b.js"\nimport { a } from "../../a.ts"\nimport "../../../b"\n',
-              "r.ts": 'import { b } from "../b"\n', "ui/d.tsx": 'import "./kit"\nimport "../m.mjs"\nimport "."\n',
-              "ui/kit/index.js": "export {};\n", "m.mts": "export {};\n", "ui/index.ts": "export {};\n",
+              "ui/kit/c.tsx": 'import { b } from "../../b.js"\nexport { a } from "../../a.ts"\n'
+                              'const k = await import("../../../b");\n',
+              "r.ts": 'import z = require("../b");\n',
+              "ui/d.tsx": 'import "./kit"\nimport "../m.mjs"\nimport "."\n',
+              "ui/kit/index.js": 'import "./leaf.js";\n', "ui/kit/leaf.js": "export const l = 1;\n",
+              "m.mts": 'import "./b.mjs";\n', "m.cts": 'import "./b.cjs";\n', "b.cjs": "module.exports = {};\n",
+              "b.mjs": "export const bm = 1;\n", "ui/index.ts": "export {};\n",
               "a.rs": "use b::c;\n", "b.rs": "pub fn c() {}\n"}
     _write(tmp_path, bodies)
-    edges = {"a.py": {"b.py"}, "pkg/mod.py": {"pkg/util.py"}, "a.ts": {"b.ts"}, "ui/kit/c.tsx": {"a.ts", "b.ts"},
-             "ui/d.tsx": {"ui/kit/index.js", "m.mts", "ui/index.ts"}, "a.go": {"b.go"}, "a.rs": {"b.rs"}}
-    unparsed = {"notes.txt", "ui/kit/index.js", "m.mts"}
+    edges = {"a.py": {"b.py"}, "pkg/mod.py": {"pkg/util.py", "pkg/sub.py"},
+             "a.ts": {"b.ts"}, "ui/kit/c.tsx": {"a.ts", "b.ts"},
+             "ui/d.tsx": {"ui/kit/index.js", "m.mts", "ui/index.ts"},
+             "ui/kit/index.js": {"ui/kit/leaf.js"}, "m.mts": {"b.mjs"}, "m.cts": {"b.cjs"},
+             "a.go": {"b.go"}, "a.rs": {"b.rs"}}
+    unparsed = {"notes.txt"}
     assert build_import_graph_with_status(list(bodies), tmp_path) == (
         {name: edges.get(name, set()) for name in bodies}, False)
     assert build_import_graph_with_status([name for name in bodies if name not in unparsed], tmp_path)[1] is True
@@ -931,13 +941,27 @@ def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
     for named, tails in families.items():
         source = f'import "../a{named}"\nimport "../../b"\n'.encode()
         assert direct_import_paths_for_source("ui/c.tsx", source) == [f"a{tail}" for tail in tails], named
-    index = [f"/index{ext}" for ext in ts]
+    assert direct_import_paths_for_source("a.mts", b'import "./b.mjs"\n') == ["b.mts", "b.d.mts", "b.mjs"]
+    assert direct_import_paths_for_source("a.js", b'import "./b.js"\n') == [f"b{tail}" for tail in ts]
+    index = [f"/index{ext}" for ext in (*ts, ".mjs", ".cjs")]
     assert direct_import_paths_for_source("c.ts", b'import "./d"\n') == [f"d{tail}" for tail in (*ts, *index)]
     for directory, stem in (("..", "ui"), ("../..", ""), ("./", "ui/kit"), ("../../..", None)):
         expected = [] if stem is None else [f"{stem}{tail}".lstrip("/") for tail in index]
         assert direct_import_paths_for_source("ui/kit/c.ts", f'import "{directory}"\n'.encode()) == expected, directory
     assert direct_import_paths_for_source("pkg/sub/m.py", b"from ..util import h\nfrom ....b import x\n") == [
-        "pkg/util.py", "pkg/util/__init__.py"]
+        "pkg/util.py", "pkg/util/__init__.py", "pkg/util/h.py", "pkg/util/h/__init__.py"]
+    assert direct_import_paths_for_source("pkg/m.py", b"from . import x\nimport os.path as p\n") == [
+        "pkg/x.py", "pkg/x/__init__.py", "pkg/__init__.py", "os/path.py", "os/path/__init__.py"]
+    py_idx = file_index("python", b"import os.path as p\n")
+    ts_idx = file_index(
+        "typescript",
+        b"export * from './w';\nexport { a } from './a';\n"
+        b"const k = await import('./dyn');\nimport z = require('./req');\n",
+    )
+    assert py_idx is not None
+    assert py_idx.imports == ("os.path",)
+    assert ts_idx is not None
+    assert set(ts_idx.imports) == {"./w", "./a", "./dyn", "./req"}
 
 
 async def test_cross_assignment_noop_fails_closed_and_edges_rank_first() -> None:

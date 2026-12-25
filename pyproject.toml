@@ -248,6 +248,7 @@ allow_indirect_imports = true
 source_modules = [
     "daydream.diff_parser",
     "daydream.git",
+    "daydream.import_resolution",
     "daydream.tree_sitter_index",
     "daydream.remote_ci",
     "daydream.prompts",
@@ -295,7 +296,7 @@ layers = [
     # Git, GitHub, budgets, host tools and retry
     "diagnostics : generated_files : git : github_app : host_tool_state : host_tools : pricing : remote_ci : repository_rules : retry : review_budget : review_profile : review_result",
     # leaf utilities and configuration
-    "bot_identity : clock : config : diff_parser : file_group_budget : json_utils : output_schema : process_teardown : prompts : redaction : redaction_filters : repo_config : repository_paths : severity : templates : tree_sitter_index",
+    "bot_identity : clock : config : diff_parser : file_group_budget : import_resolution : json_utils : output_schema : process_teardown : prompts : redaction : redaction_filters : repo_config : repository_paths : severity : templates : tree_sitter_index",
 ]
 broken_contract_guidance = "A lower layer must never import a higher one: move the shared type down a layer or invert the dependency; never add ignore_imports."
 
