@@ -554,19 +554,23 @@ async def _assert_late_spawn_reaped(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def _assert_unbound_pi_launch_stage(monkeypatch: pytest.MonkeyPatch) -> None:
-    unbound_lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
-    unbound_token = unbound_lifecycle.bind()
-    try:
-        install_fake_cli_process(monkeypatch, "pi", lines=[], hang=True)
-        patch_stall_when_blocked(monkeypatch)
-        with pytest.raises(StreamStalledError) as unbound_err:
-            await collect(PiBackend(model="m").execute(Path("/tmp"), AgentRequest("p")), [])
-    finally:
-        LifecycleCollector.reset(unbound_token)
-    unbound_snap = unbound_lifecycle.finalize()
-    assert (unbound_err.value.stage, unbound_err.value.pre_call) == ("launch_first_line", True)
-    assert unbound_snap is not None
-    assert unbound_snap.expired == "launch_first_line"
+    for lines, expected_stage, expected_pre_call in (
+        ([], "launch_first_line", True),
+        (["{}"], None, False),
+    ):
+        unbound_lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+        unbound_token = unbound_lifecycle.bind()
+        try:
+            install_fake_cli_process(monkeypatch, "pi", lines=lines, hang=True)
+            patch_stall_when_blocked(monkeypatch)
+            with pytest.raises(StreamStalledError) as unbound_err:
+                await collect(PiBackend(model="m").execute(Path("/tmp"), AgentRequest("p")), [])
+        finally:
+            LifecycleCollector.reset(unbound_token)
+        unbound_snap = unbound_lifecycle.finalize()
+        assert (unbound_err.value.stage, unbound_err.value.pre_call) == (expected_stage, expected_pre_call)
+        assert unbound_snap is not None
+        assert unbound_snap.expired == expected_stage
     spawn_lifecycle = LifecycleCollector(attempt=1, started_at=clock.monotonic())
     spawn_token = spawn_lifecycle.bind()
     try:
@@ -619,7 +623,9 @@ async def _assert_launch_stall(case: str, stall: StreamStalledError, snap: Attem
         "stall-ready": "launch_ready",
         "stall-ready-unbound": "launch_ready",
     }[case]
-    assert (stall.stage, stall.pre_call, stage in str(stall)) == (stage, True, True)
+    expected_msg = (f"{stall.cli} CLI did not finish launching within {stall.timeout_s:g}s during {stage}; "
+                    "the subprocess was terminated.")
+    assert (stall.stage, stall.pre_call, str(stall)) == (stage, True, expected_msg)
     assert "DAYDREAM_STREAM_IDLE_TIMEOUT_S" not in str(stall)
     if case == "stall-ready-unbound":
         assert snap is None
