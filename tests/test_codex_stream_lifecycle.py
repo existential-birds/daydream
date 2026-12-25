@@ -28,12 +28,14 @@ from daydream.backends import (
     UsageEvent,
 )
 from daydream.backends.codex import CodexBackend, CodexError
-from daydream.backends.driver import LifecycleCollector
+from daydream.backends.driver import CliProcess, LifecycleCollector, StreamStalledError
+from daydream.backends.host_endpoint import McpHostEndpoint
 from daydream.host_tools import HostToolBinding, HostToolFatal, UnsubmittedTurn
 from daydream.process_teardown import ProcessCleanupTimeout
 from daydream.review_budget import BudgetLedger
 from tests.harness.codex_lifecycle_cli import LifecycleMode, install_codex_lifecycle_cli
 from tests.harness.fake_cli_process import (
+    FakeCliProcess,
     install_fake_cli_process,
     make_mock_process,
     make_request,
@@ -213,8 +215,18 @@ async def test_host_tool_outcomes_require_acceptance_and_zero_exit(
             served = install_codex_lifecycle_cli(tmp_path / mode / name, mode=mode)
             monkeypatch.setenv("PATH", f"{served.bin_dir}{os.pathsep}{environment['PATH']}")
             bound = _binding(limit, check if name == "ended during a check" else None)
-            async with asyncio.timeout(30):
-                events, stop = await _host_attempt(tmp_path, name, bound, prompt, checking)
+            lc = LifecycleCollector(attempt=1, started_at=clock.monotonic()) if name == "settled" else None
+            token = lc.bind() if lc is not None else None
+            try:
+                async with asyncio.timeout(30):
+                    events, stop = await _host_attempt(tmp_path, name, bound, prompt, checking)
+            finally:
+                if token is not None:
+                    LifecycleCollector.reset(token)
+            if lc is not None:
+                snap = lc.finalize()
+                assert snap is not None
+                assert snap.ready_s is not None
             (observation,) = served.observations()
             await wait_for_process_group_gone(observation["pid"])
             # The request and the child carry exactly the instructions, the host environment kept neither
@@ -275,3 +287,113 @@ async def test_bound_invocation_stops_report_what_happened(
         [event async for event in _codex().execute(tmp_path, request)]
     assert (getattr(stopped.value, "code", None), bound.fatal_error) == (code, stopped.value if code else None)
     assert (bound.closed, bound.cleanup_complete, bound.possibly_accepted) == (code is not None, True, False)
+
+
+async def _assert_codex_fatal_beats_stall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bound = _binding(2)
+    with monkeypatch.context() as ctx:
+        install_fake_cli_process(ctx, "codex", lines=[], hang=True)
+        orig_readline = CliProcess._readline  # noqa: SLF001 - inject fatal error when stdout read stalls
+
+        async def _stall_after_fatal(self: CliProcess, stdout: asyncio.StreamReader,
+                                     timeout_s: float | None) -> bytes:
+            if timeout_s is None:
+                return await orig_readline(self, stdout, timeout_s)
+            bound.fail(HostToolFatal("host revoked", code="authority_closed"))
+            raise StreamStalledError("codex", 60.0)
+
+        ctx.setattr(CliProcess, "_readline", _stall_after_fatal)
+        lc = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+        token = lc.bind()
+        request = make_request("stall", output_schema={"type": "object"}, read_only=True,
+                               review_instructions="policy", host_tools=bound)
+        try:
+            with pytest.raises(HostToolFatal, match="host revoked"):
+                [event async for event in _codex().execute(tmp_path, request)]
+        finally:
+            LifecycleCollector.reset(token)
+    snap = lc.finalize()
+    assert snap is not None
+    assert snap.expired is None
+
+
+async def _assert_codex_process_start_stall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    late_proc = FakeCliProcess([], hang=True)
+    release = asyncio.Event()
+
+    async def _late_exec(*_args: object, **_kwargs: object) -> FakeCliProcess:
+        asyncio.get_running_loop().call_soon(release.set)
+        await release.wait()
+        return late_proc
+
+    seen: list[float | None] = []
+    with monkeypatch.context() as ctx:
+        ctx.setattr("daydream.backends.driver.asyncio.create_subprocess_exec", _late_exec)
+        orig_timeout = asyncio.timeout
+
+        def _timeout(delay: float | None) -> asyncio.Timeout:
+            if delay is not None and delay > 60.0:
+                seen.append(delay)
+                return orig_timeout(0.0)
+            return orig_timeout(delay)
+
+        ctx.setattr("daydream.backends.driver.asyncio.timeout", _timeout)
+        lc = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+        token = lc.bind()
+        try:
+            with pytest.raises(StreamStalledError) as raised:
+                [event async for event in _codex().execute(tmp_path, make_request("stall"))]
+        finally:
+            LifecycleCollector.reset(token)
+    assert seen
+    snap = lc.finalize()
+    assert snap is not None
+    assert (raised.value.stage, raised.value.pre_call, snap.expired) == (
+        "launch_process_start", True, "launch_process_start")
+    assert snap.process_started_s is not None
+    assert late_proc.reaped
+
+
+async def test_codex_launch_stalls_fatal_and_process_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    FakeClock(monotonic_value=100.0).install(monkeypatch)
+    started = json.dumps({"type": "thread.started", "thread_id": "t"})
+    turn_started = json.dumps({"type": "turn.started"})
+    orig_start = McpHostEndpoint.start
+    cases: tuple[tuple[list[str], bool, bool, str, bool], ...] = (
+        ([], True, False, "launch_first_line", True),
+        ([started], True, False, "launch_ready", True),
+        ([started], True, True, "preterminal_stream", False),
+        ([started, turn_started], True, True, "preterminal_stream", False),
+        ([started, json.dumps({"type": "turn.completed"})], True, True, "terminal_drain", False),
+        ([started], False, False, "preterminal_stream", False),
+    )
+    for rows, bound_flag, mark_ready, expected_stage, expected_pre_call in cases:
+        with monkeypatch.context() as ctx:
+            bound = _binding(2) if bound_flag else None
+            if mark_ready:
+                async def _start_ready(self: McpHostEndpoint) -> None:
+                    await orig_start(self)
+                    self.ready = True
+
+                ctx.setattr(McpHostEndpoint, "start", _start_ready)
+            install_fake_cli_process(ctx, "codex", lines=rows, hang=True)
+            patch_stall_when_blocked(ctx)
+            lc = LifecycleCollector(attempt=1, started_at=clock.monotonic())
+            token = lc.bind()
+            request = make_request("stall", output_schema={"type": "object"} if bound else None,
+                                   read_only=bound is not None,
+                                   review_instructions="policy" if bound else None, host_tools=bound)
+            expected_exc = CodexError if expected_stage == "terminal_drain" else StreamStalledError
+            try:
+                with pytest.raises(expected_exc) as raised:
+                    [event async for event in _codex().execute(tmp_path, request)]
+            finally:
+                LifecycleCollector.reset(token)
+            snap = lc.finalize()
+            assert snap is not None
+            assert (snap.expired, snap.ready_s is not None) == (expected_stage, mark_ready)
+            if isinstance(raised.value, StreamStalledError):
+                assert (raised.value.stage, raised.value.pre_call) == (
+                    expected_stage if expected_pre_call else None, expected_pre_call)
+    await _assert_codex_fatal_beats_stall(tmp_path, monkeypatch)
+    await _assert_codex_process_start_stall(tmp_path, monkeypatch)

@@ -423,7 +423,9 @@ class OneShotHttpBackend:
                                           tool_count=0, native_schema=True, host_tools=True))
         api_key = self._config.resolve_api_key(self._env)
         try:
-            async with binding.attempt(HostToolEndpoint) as endpoint:
+            async with binding.attempt(
+                lambda b: HostToolEndpoint(b, on_ready=None if lifecycle is None else lifecycle.ready)
+            ) as endpoint:
                 endpoint.ready = True
                 async for ev in self._run_turns(request, binding, schema, api_key, prompts=prompts):
                     yield ev

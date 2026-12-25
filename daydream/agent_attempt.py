@@ -364,6 +364,10 @@ class AttemptLadder:
             await display.retry(f"Backend turn unsubmitted ({type(exc).__name__}), "
                                 f"retrying attempt {attempt + 2}/{cap + 1} with 0.0s backoff...")
             display.discard()
+        elif getattr(exc, "pre_call", False):
+            await display.retry(f"Backend failed before provider call ({type(exc).__name__}), "
+                                f"retrying attempt {attempt + 2}/{cap + 1} with 0.0s backoff...")
+            display.discard()
         elif not await self._backoff(exc, attempt, cap, display):
             return "raise"
         self.pending_refund += self.call.budget.charged - self.refund_point

@@ -13,6 +13,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from daydream import clock, retry
 from daydream.agent import run_agent
 from daydream.backends import AgentEvent, Backend, BackendExecutionInput, ResultEvent, TextEvent
+from daydream.backends.driver import StreamStalledError
 from daydream.backends.pi import PiBackend, PiError
 from daydream.evidence.lifecycle import TRACE_EVENT
 from daydream.evidence.models import DaydreamPhase
@@ -201,6 +202,23 @@ async def test_backoff_waits_are_credited_to_the_ledger_tree_once_and_within_the
     with later.wait_credit.wait(clock.monotonic, 103.0):
         fake_clock.advance(10.0)
     assert (root.remaining_s(), later.remaining_s()) == (13.0, 3.0)
+    # Retry backoff keys on pre_call across all combinations with stage.
+    for stall, expected_waits in (
+        (StreamStalledError("pi", 7.0, stage="launch_first_line", pre_call=True), []),
+        (StreamStalledError("pi", 7.0, stage=None, pre_call=True), []),
+        (StreamStalledError("pi", 7.0, stage="launch_first_line", pre_call=False), [4.0]),
+    ):
+        waits: list[float] = []
+        monkeypatch.setattr("daydream.agent_attempt.anyio.sleep", lambda d, _w=waits: _sleep_record(_w, d))
+        stalled_backend = ScriptedBackend(
+            model="mock-model", retry_policy=RetryPolicy(1, 4.0, 4.0),
+            script=[[stall], [TextEvent("ok"), ResultEvent(None, None)]])
+        result = await run_agent(stalled_backend, tmp_path, "go", phase=DaydreamPhase.FIX)
+        assert (result.output, waits) == ("ok", expected_waits)
+
+
+async def _sleep_record(waits: list[float], delay: float) -> None:
+    waits.append(delay)
 
 
 @pytest.mark.parametrize("broken", ["recorder", "trace"])

@@ -1304,7 +1304,9 @@ that completes with nothing accepted and no host failure (`UnsubmittedTurn`, cla
 is retried under this rule with zero backoff (no `retry_backoff` wait) only as the invocation's
 first retry unless `HostToolBinding(..., retry_unsubmitted=False)` disables that retry; an
 invocation that still ends unsubmitted keeps `missing_output` unless a budget or deadline limit
-stops it first.
+stops it first. Pre-call launch stalls (`StreamStalledError` with `pre_call=True` for
+`launch_process_start`, `launch_first_line`, or `launch_ready`) also retry immediately with zero
+backoff (`0.0s`, no `retry_backoff` wait) without spending provider backoff.
 Apart from that rejected submission, paths that do not retry are never refunded,
 including a committed challenge re-dispatch. Committed
 batches admitted before a provider failure stay installed while that attempt's starts
@@ -1331,7 +1333,8 @@ exception-to-code mapping, build one. Its facts are content-free and observed:
   whether a generation was open, where the backend observes them (Pi).
 - Optional lifecycle facts from the stopped attempt's finalized observation after abort
   cleanup, each omitted from serialized JSON when unset: `expired_stage` (the first expired
-  `AttemptLifecycle` stage: `preterminal_stream`, `terminal_drain`, `process_reap` or
+  `AttemptLifecycle` stage: `launch_process_start`, `launch_first_line`, `launch_ready`,
+  `preterminal_stream`, `terminal_drain`, `process_reap` or
   `cleanup`), `returncode`, `stdout_eof`, `lines` and `elapsed_s`. They are populated only from a real attempt
   lifecycle snapshot and never carry raw monotonic timestamps.
 - Optional `retry_suppressed`, omitted when unset: the bounded cause that prevented an

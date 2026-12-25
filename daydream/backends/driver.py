@@ -47,6 +47,13 @@ _EXCERPT_LINES, _EXCERPT_CHARS = 20, 256
 # A stripped Rust backtrace frame (`N: symbol`) or its location (`at path:line`).
 _BACKTRACE_FRAME = re.compile(r"\d+: |at ")
 _PEM = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----")
+_ORPHAN_REAPS: set[asyncio.Task[None]] = set()
+_SPAWN_RECLAIM_TIMEOUT_S = 2.0
+
+
+async def _terminate_orphan(proc: asyncio.subprocess.Process) -> None:
+    with contextlib.suppress(Exception):
+        await terminate_process(proc)
 
 
 def _soft(value: object, handler: ValidatorFunctionWrapHandler) -> object:
@@ -114,8 +121,19 @@ class LifecycleCollector:
         self._active = True
         self._update(replace(self._snapshot, backend=backend))
 
+    def process_started(self) -> None:
+        if self._snapshot.process_started_s is None:
+            self._update(replace(self._snapshot, process_started_s=self._elapsed()))
+
     def line(self) -> None:
-        self._update(replace(self._snapshot, lines=self._snapshot.lines + 1, last_progress_s=self._elapsed()))
+        elapsed = self._elapsed()
+        first = elapsed if self._snapshot.first_line_s is None else self._snapshot.first_line_s
+        self._update(replace(self._snapshot, lines=self._snapshot.lines + 1, first_line_s=first,
+                             last_progress_s=elapsed))
+
+    def ready(self) -> None:
+        if self._snapshot.ready_s is None:
+            self._update(replace(self._snapshot, ready_s=self._elapsed()))
 
     def active_tools(self, count: int) -> None:
         self._update(replace(self._snapshot, active_tools=max(0, count), last_progress_s=self._elapsed()))
@@ -162,15 +180,33 @@ def attempt_lifecycle() -> LifecycleCollector:
 
 
 class StreamStalledError(Exception):
-    """The CLI produced no stdout for the idle window; one fresh subprocess may recover it."""
+    """A CLI subprocess stalled during launch or produced no stdout for the idle window; one fresh retry may recover."""
     retryable = True
     max_retries = 1
 
-    def __init__(self, cli: str, timeout_s: float) -> None:
-        super().__init__(f"{cli} CLI produced no output for {timeout_s:g}s; the stream is stalled. The subprocess "
-                         f"was terminated. Set {STREAM_IDLE_TIMEOUT_ENV} to widen the window (0 disables idle "
-                         "detection entirely).")
-        self.cli, self.timeout_s = cli, timeout_s
+    def __init__(self, cli: str, timeout_s: float, *, stage: LifecycleStage | None = None,
+                 pre_call: bool = False) -> None:
+        if pre_call and stage is not None:
+            message = (f"{cli} CLI did not finish launching within {timeout_s:g}s during {stage}; "
+                       "the subprocess was terminated.")
+        else:
+            message = (f"{cli} CLI produced no output for {timeout_s:g}s; the stream is stalled. The subprocess "
+                       f"was terminated. Set {STREAM_IDLE_TIMEOUT_ENV} to widen the window (0 disables idle "
+                       "detection entirely).")
+        super().__init__(message)
+        self.cli, self.timeout_s, self.stage, self.pre_call = cli, timeout_s, stage, pre_call
+
+
+def pre_call_launch_stage(error: StreamStalledError, *, saw_line: bool, ready: bool,
+                          bound: bool) -> LifecycleStage | None:
+    """Classify a stall before model/host readiness as one of the three pre-call launch stages."""
+    if error.stage == "launch_process_start":
+        return "launch_process_start"
+    if ready:
+        return None
+    if not saw_line:
+        return "launch_first_line"
+    return "launch_ready" if bound else None
 
 
 @dataclass
@@ -230,6 +266,7 @@ class CliProcess:
         self.cli, self._spec, self.lifecycle = cli, spec, lifecycle
         self.excerpt: deque[str] = deque(maxlen=_EXCERPT_LINES)
         self.proc: asyncio.subprocess.Process | None = None
+        self._spawn: asyncio.Task[asyncio.subprocess.Process] | None = None
         self._drain: asyncio.Task[None] | None = None
         self._in_key = self._in_backtrace = False
         self._closed: asyncio.Future[bool] | None = None
@@ -249,7 +286,40 @@ class CliProcess:
         if not self._in_backtrace and not self._in_key and line:
             self.excerpt.append(redact_structured_text(line)[:_EXCERPT_CHARS])
 
-    async def start(self) -> None:
+    async def _reclaim_spawn(self, timeout_s: float | None) -> None:
+        # Never cancel spawn: cancelling create_subprocess_exec mid-setup closes pipes without
+        # terminating the child and awaits transp._wait(). Always bound the reclaim wait.
+        spawn = self._spawn
+        if spawn is None:
+            return
+        limit = _SPAWN_RECLAIM_TIMEOUT_S if timeout_s is None else timeout_s
+        async with asyncio.timeout(limit):
+            with contextlib.suppress(Exception):
+                self.proc = await asyncio.shield(spawn)
+        self._spawn = None
+        if self.proc is not None:
+            self.lifecycle.process_started()
+
+    def _detach_pending_spawn(self) -> None:
+        spawn = self._spawn
+        if spawn is None:
+            return
+        self._spawn = None
+
+        def _cleanup_orphan(done: asyncio.Task[asyncio.subprocess.Process]) -> None:
+            if done.cancelled() or done.exception() is not None:
+                return
+            proc = done.result()
+            with contextlib.suppress(RuntimeError):
+                task = asyncio.get_running_loop().create_task(_terminate_orphan(proc))
+                _ORPHAN_REAPS.add(task)
+                task.add_done_callback(_ORPHAN_REAPS.discard)
+
+        spawn.add_done_callback(_cleanup_orphan)
+
+    async def start(self, timeout_s: float | None = None) -> None:
+        if timeout_s is not None and timeout_s <= 0:
+            raise StreamStalledError(self.cli, 0, stage="launch_process_start", pre_call=True)
         spec = self._spec
         spawn = asyncio.create_task(asyncio.create_subprocess_exec(
             *spec.argv, stdin=asyncio.subprocess.PIPE if spec.stdin is not None else asyncio.subprocess.DEVNULL,
@@ -257,13 +327,14 @@ class CliProcess:
             stderr=asyncio.subprocess.STDOUT if spec.merge_stderr else asyncio.subprocess.PIPE,
             start_new_session=True, limit=STDOUT_LIMIT_BYTES, env=spec.env,
             cwd=None if spec.cwd is None else str(spec.cwd)))
+        self._spawn = spawn
         try:
-            self.proc = await asyncio.shield(spawn)
-        except asyncio.CancelledError:
-            # A spawn that completes after cancellation is still this invocation's child to reap.
-            with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
-                self.proc = await spawn
-            raise
+            async with asyncio.timeout(timeout_s):
+                self.proc = await asyncio.shield(spawn)
+        except TimeoutError as exc:
+            raise StreamStalledError(self.cli, timeout_s or 0, stage="launch_process_start", pre_call=True) from exc
+        self._spawn = None
+        self.lifecycle.process_started()
         if spec.stdin is not None and self.proc.stdin is not None:
             self.proc.stdin.write(spec.stdin)
             self.proc.stdin.close()
@@ -327,12 +398,14 @@ class CliProcess:
         with anyio.CancelScope(shield=True):
             try:
                 async with asyncio.timeout(cleanup_timeout_s):
+                    await self._reclaim_spawn(cleanup_timeout_s)
                     if self.proc is not None:
                         await terminate_process(self.proc, cleanup_timeout_s=cleanup_timeout_s)
                     if self._drain is not None:
                         await asyncio.gather(self._drain, return_exceptions=True)
             except TimeoutError:
                 expired = True  # recorded by the driver after the codec names any earlier expiry
+                self._detach_pending_spawn()
             if self.returncode is not None:
                 self.lifecycle.exited(self.returncode)
         self._closed.set_result(expired)
@@ -351,7 +424,7 @@ class SubprocessJsonlDriver:
         process = CliProcess(self.cli, codec.spec, attempt_lifecycle())
         self._live.add(process)
         try:
-            await process.start()
+            await process.start(codec.line_timeout())
             async for line in process.lines(codec.line_timeout):
                 for event in codec.decode(line):
                     yield event

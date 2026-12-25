@@ -39,13 +39,14 @@ from daydream.backends.driver import (
     StagedRequestEvent,
     StreamStalledError,
     current_lifecycle,
+    pre_call_launch_stage,
     process_exit_message,
 )
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.host_tool_state import PI_VERSION
 from daydream.redaction import redact_structured_text, scrub_literals
 from daydream.retry import decode_retry_seconds, message_category
-from daydream.review_budget import BudgetExhausted
+from daydream.review_budget import BudgetExhausted, LifecycleStage
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
@@ -97,9 +98,11 @@ class PiStream:
         self._tail: deque[str] = deque(maxlen=20)
         self._usage: dict[str, int] = {}
         self._cost: float | None = None
-        self._first, self._in_pem, self.deadline_bound, self._totals_sent = True, False, False, False
+        self._first, self._saw_line, self._in_pem, self.deadline_bound, self._totals_sent = (
+            True, False, False, False, False
+        )
         self._turns = self._active = 0
-        self._settled = self._ready = self._native_fatal = False
+        self._settled = self._ready = self._provider_started = self._native_fatal = False
         self._finish: str | None = None
         self._submission: dict[str, JsonValue] | None = None
         self._started: float | None = None
@@ -144,6 +147,7 @@ class PiStream:
         return event
 
     def decode(self, line: str) -> Iterable[AgentEvent]:
+        self._saw_line = True
         raw = self._parse(line)
         if raw is None:
             return ()
@@ -185,6 +189,7 @@ class PiStream:
                         controls=controls, timestamp=clock.now_iso())]
 
     def _on_request(self, event: Event) -> Iterable[AgentEvent]:
+        self._provider_started = True
         self._stream, self._response, self._hints = {}, None, None
         self._sampling = event.sampling.model_dump(exclude_none=True) if event.sampling else None
         return self._on_system_prompt(event)
@@ -195,6 +200,7 @@ class PiStream:
 
     def _on_response(self, event: Event) -> Iterable[AgentEvent]:
         """Independently admitted status and case-insensitive allowlisted, redacted, bounded headers."""
+        self._provider_started = True
         if event.status is None:
             return ()
         headers = {name.lower(): redact_structured_text(value) for name, value in (event.headers or {}).items()
@@ -216,10 +222,17 @@ class PiStream:
         return [DiagnosticEvent("pi_compaction", f"Pi native {event.type}", {
             "phase": event.type.removeprefix("compaction_"), **counts, **flags})]
 
+    def _mark_ready(self, *, only_if_endpoint: bool = False) -> None:
+        if only_if_endpoint and (self.endpoint is None or not self.endpoint.ready):
+            return
+        self._ready = True
+        if (lifecycle := current_lifecycle()) is not None:
+            lifecycle.ready()
+
     def _on_ready(self, _event: Event) -> Iterable[AgentEvent]:
         if self.endpoint is None or not self.endpoint.ready or self.binding is None:
             raise PiError("Native host readiness was not established", category="HOST_TOOLS")
-        self._ready = True
+        self._mark_ready()
         return [DiagnosticEvent("pi_native_capacity", "Native model limits", dict(self.binding.native_limits or {}))]
 
     def _on_native_fatal(self, event: Event) -> Iterable[AgentEvent]:
@@ -414,10 +427,18 @@ class PiStream:
         if self._unsettled() or (self._turns and self._finish is None):
             raise PiError("Native stream did not settle", category="STREAM_TRUNCATION", retryable=True)
 
+    def _pre_call_launch_stage(self, error: Exception) -> LifecycleStage | None:
+        if (not isinstance(error, StreamStalledError) or self.deadline_bound
+                or self._ready or self._provider_started or self._turn_error is not None):
+            return None
+        return pre_call_launch_stage(
+            error, saw_line=self._saw_line, ready=self._ready, bound=self.binding is not None)
+
     def failed(self, error: Exception, status: ExitStatus) -> Iterator[AgentEvent]:
         yield from self._totals()
         yield DiagnosticEvent("pi_process_failure", "Pi process failure context", {
             "process_returncode": status.returncode, "diagnostic_tail": list(self._tail)})
+        self._mark_ready(only_if_endpoint=True)
         fatal = self.binding.fatal_error if self.binding is not None else None
         if fatal is not None:
             yield DiagnosticEvent("pi_host_tool_fatal", redact_structured_text(str(fatal))[:1024],
@@ -427,3 +448,9 @@ class PiStream:
             raise BudgetExhausted("Budget ledger deadline reached") from error
         if (unruled := self._unruled()) is not None:
             raise unruled from error
+        if (stage := self._pre_call_launch_stage(error)) is not None and isinstance(error, StreamStalledError):
+            if (lifecycle := current_lifecycle()) is not None:
+                lifecycle.expiry(stage)
+            if stage == "launch_process_start":
+                return
+            raise StreamStalledError(error.cli, error.timeout_s, stage=stage, pre_call=True) from error
