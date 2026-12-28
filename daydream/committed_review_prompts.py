@@ -148,6 +148,19 @@ frozen bytes; a large target pages through review_source cursors. A claim line m
 source_range of the claim's file.
 """
 
+_TEST_CLAIM_RULES = (
+    "Test claims: a defect in a test is high or medium when the test fails on valid contractual behavior or data,\n"
+    "cannot fail even when the behavior it states it checks is broken, is non-deterministic (clock, sleep, order or\n"
+    "network races), or changes external or production state it should not.\n"
+    "A claim that only asks for another test or assertion over captured code that is itself sound is a coverage wish:\n"
+    "rate it low. Never report one when the test checks its stated scope and another test layer owns the invariant\n"
+    "(an end-to-end or integration spec need not repeat unit-level schema, header or parser cases), or when it asks\n"
+    "to test a defensive error-handling, fallback or malformed-input branch. A missing test for a core security\n"
+    "boundary or the change's primary contract is not a wish: rate its consequence.\n"
+    "When a test file re-implements a parser, normalizer, scanner or in-memory store, recommend deleting that helper\n"
+    "or importing its canonical production owner; never ask for more edge cases inside it.\n"
+)
+
 _SUBMISSION_TAIL = (
     "structured_output submits the final batch and ends this assignment; call it alone in a completed generation.\n"
     "Every batch is atomic: a rejected batch changes nothing and may be corrected within the original cumulative\n"
@@ -243,6 +256,10 @@ _KIND_INSTRUCTIONS = {
         "restatement as verdict=\"duplicate\" with duplicate_of naming that retained claim's uid (it may be "
         "one of work.other_pending, which summarizes other challenges' pending claims); a duplicate is never "
         "delivered.\n"
+        "Test claims: reject a coverage wish the rules above say never to report, naming the test layer that owns "
+        "the invariant or the defensive branch, and revise any other wish rated above low. Confirm a test that "
+        "fails on valid behavior or cannot fail. When a claim asks to harden a re-implemented test helper, revise "
+        "it to recommend deletion or the canonical import.\n"
     ),
 }
 
@@ -386,7 +403,7 @@ def build_dispatch_instructions(kind: str, strategy_text: str, token: str, optio
                   else _SUBMISSION_INCREMENTAL_CHALLENGE if kind == "challenge"
                   else _SUBMISSION_INCREMENTAL_INVESTIGATION)
     return "".join([
-        _INSTRUCTIONS_HEAD, submission, _LIMITS_COMMON,
+        _INSTRUCTIONS_HEAD, _TEST_CLAIM_RULES, submission, _LIMITS_COMMON,
         capacity, _INSTRUCTIONS_TAIL, _KIND_INSTRUCTIONS.get(kind, ""), _ASSIGNMENT_INSTRUCTIONS,
         *(text for text, on in optional if on), "\nReview strategy:\n", strategy_text,
         _EARLY_CLAIM_WORKFLOW if incremental and kind != "challenge" else "",
