@@ -919,8 +919,8 @@ reuses cached verified `.git/index` bytes (with upfront stat-cache population an
 paid for one check, so an assignment can pay for up to 32 of them beyond its charged
 starts. Direct binding callers run the check inside the callback, on the loop.
 
-Full history still consumes private disk, up to the physical object-store limits
-in [Immutable PR inputs](#immutable-pr-inputs). Python payload buffers are
+Full history still consumes private disk when it can't be hard-linked; only
+[immutable PR inputs](#immutable-pr-inputs) limit its size. Python payload buffers are
 fixed-size; Git may reconstruct a whole admitted blob, and concurrent readers
 multiply native memory. Manifest/diff memory remains bounded by its existing
 policies.
@@ -929,14 +929,15 @@ Local `head_sha` remains real HEAD provenance. `source_id` binds the accepted
 before/after contents, modes, eligible population and exclusions; new-side supporting
 references read that captured content, old-side ones the pinned base. True rename paths,
 deletion old sides, explicit absence, binary and header-only metadata remain represented.
-Ordinary capture admits at most 100,000 entries and 256 MiB per side; text lookup retains
-its 8 MiB limit, so larger native files remain captured while optional textual context is
-unavailable. Symlinks/submodules retain metadata without native traversal or expansion.
-Initialized submodules use their final checked-out commit; uninitialized directories
-retain the recorded gitlink commit. Nested dirty files are not captured. This
-materialization is not an OS sandbox. Native configuration/trust/authentication
-still resolve in the original project, while native cwd/read/search use the capture.
-Mismatched identities and local-to-PR relabeling are explicitly rejected.
+Ordinary capture admits a repository of any size, since the user already has it on disk;
+only its diff is bounded, at 256 MiB. Text lookup retains its 8 MiB limit, so larger
+native files remain captured while optional textual context is unavailable.
+Symlinks/submodules retain metadata without native traversal or expansion. Initialized
+submodules use their final checked-out commit; uninitialized directories retain the
+recorded gitlink commit. Nested dirty files are not captured. This materialization is not
+an OS sandbox. Native configuration/trust/authentication still resolve in the original
+project, while native cwd/read/search use the capture. Mismatched identities and
+local-to-PR relabeling are explicitly rejected.
 
 Run-record capture keeps `head_sha` as real provenance and retains local `source_id`
 in the task and final state. `captured_working` identifies its population policy;
@@ -1200,7 +1201,7 @@ Title and body take what GitHub accepts: at most 256 and 65,536 characters (code
 points), which can reach 1,024 and 262,144 UTF-8 bytes. Context is bounded to 65,536
 UTF-8 bytes. Unsupported versions, sizes, plans, missing objects and inconsistent
 evidence are errors before dispatch, never successful empty reviews.
-The [inert Git owner](../daydream/git/snapshot.py) owns source limits:
+The [inert Git owner](../daydream/git/snapshot.py) owns this input's source limits:
 100,000 files and objects, 8 MiB per source blob and 256 MiB of source bytes per
 tree. Bundles and physical object stores, including metadata, are bounded at
 2 GiB; the aggregate reconstructed object population also stops at 2 GiB before

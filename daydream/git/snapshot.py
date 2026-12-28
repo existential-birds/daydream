@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import stat
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
 _MAX_SOURCE_BYTES = 256 * 1024 * 1024
 _MAX_OBJECT_BYTES = 2 * 1024 * 1024 * 1024
 _MAX_FILES = 100_000
+_WRITE_TIMEOUT_S = 300  # every file of a repository of any size
 _REGULAR = frozenset({"100644", "100755"})
 _DIFF = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/")
 _EXCLUDES = ("--", ".", ":(exclude).daydream", ":(exclude).review-output.md")
@@ -72,11 +74,11 @@ def _init(root: Path, sha: str, base: Mapping[str, str] | None = None) -> GitRep
     return git
 
 
-def _inventory(git: GitRepo, revision: str, max_blob: int = _MAX_SOURCE_BYTES) -> list[tuple[str, str, str]]:
-    """Bounded ``(mode, oid, path)`` entries of a commit; size limits apply to blobs only."""
+def _inventory(git: GitRepo, revision: str, *, bounded: bool = False) -> list[tuple[str, str, str]]:
+    """``(mode, oid, path)`` entries of a commit; ``bounded`` applies an immutable input's limits, by blob size."""
     entries = git.entries("ls-tree", "-r", "-l", revision)
-    if (len(entries) > _MAX_FILES or sum(e.size or 0 for e in entries) > _MAX_SOURCE_BYTES
-            or any((e.size or 0) > max_blob for e in entries)):
+    if bounded and (len(entries) > _MAX_FILES or sum(e.size or 0 for e in entries) > _MAX_SOURCE_BYTES
+                    or any((e.size or 0) > MAX_BLOB_BYTES for e in entries)):
         raise SourceTooLargeError("source files exceed the supported size or count")
     reader_for(git).seed_tree(revision, entries)
     return [(entry.mode, entry.oid, entry.path) for entry in entries]
@@ -172,7 +174,7 @@ def _materialize(git: GitRepo, revision: str, *, write: bool = True) -> None:
     attrs = f"--attr-source={_EMPTY_TREE[len(revision)]}"
     if write:
         git.run(attrs, "checkout-index", "-u", "-z", "--stdin", input=_nul(sorted(written)),
-                check="isolated checkout failed")
+                timeout=_WRITE_TIMEOUT_S, check="isolated checkout failed")
     else:
         git.run(attrs, "update-index", "-q", "--refresh", "--ignore-submodules")
     (_storage(git) / "HEAD").write_text(revision + "\n")
@@ -221,12 +223,11 @@ def _population(source: GitRepo) -> tuple[list[str], dict[str, str]]:
             "local capture has omitted skip-worktree files; materialize those working contents and rerun the review")
     paths = sorted({e.path for e in index} | set(source.untracked()), key=os.fsencode)
     selected = [p for p in paths if not is_runtime_artifact(p)]
-    if len(selected) > _MAX_FILES:
-        raise SourceTooLargeError("captured source file count exceeds the supported size")
     return selected, {e.path: e.oid for e in index if e.mode == "160000"}
 
 
-def _native_entry(git: GitRepo, source: Path, path: str, gitlinks: Mapping[str, str]) -> tuple[str, str] | None:
+def _native_entry(git: GitRepo, source: Path, path: str, gitlinks: Mapping[str, str]) -> tuple[str, str | None] | None:
+    """A path's mode and object, which is ``None`` for a regular file still to be stored."""
     absolute = source / path
     require_confined(source, path, allow_leaf_symlink=True)
     info = absolute.lstat() if absolute.is_symlink() or absolute.exists() else None
@@ -240,9 +241,15 @@ def _native_entry(git: GitRepo, source: Path, path: str, gitlinks: Mapping[str, 
         return "160000", GitRepo(absolute).head_sha() if nested else gitlinks[path]
     if not stat.S_ISREG(info.st_mode):
         raise FrozenSourceRejected("captured source entry is not a regular file, symlink or gitlink")
-    mode = "100755" if info.st_mode & stat.S_IXUSR else "100644"
-    oid = git.run("hash-object", "-w", "--no-filters", "--", str(absolute), check="hash failed").stdout
-    return mode, oid.decode().strip()
+    return "100755" if info.st_mode & stat.S_IXUSR else "100644", None
+
+
+def _store_files(git: GitRepo, files: Sequence[Path]) -> Iterator[str]:
+    """Store the files' raw bytes with one Git process; names are C-quoted, since one may hold a newline."""
+    names = (os.fsencode(file).replace(b"\\", b"\\\\").replace(b'"', b'\\"').replace(b"\n", b"\\n") for file in files)
+    stored = git.run("hash-object", "-w", "--no-filters", "--stdin-paths", timeout=_WRITE_TIMEOUT_S,
+                     input=b"".join(b'"' + name + b'"\n' for name in names), check="hash failed").stdout
+    return iter(stored.decode().split())
 
 
 def _local_revision(git: GitRepo, source: Path, head_sha: str) -> str:
@@ -252,13 +259,15 @@ def _local_revision(git: GitRepo, source: Path, head_sha: str) -> str:
         raise SourceUnstable(RERUN)
     population, gitlinks = _population(user)
     before = {path: _fingerprint(source / path) for path in population}
-    if sum((source / p).lstat().st_size for p, fp in before.items() if fp and stat.S_ISREG(fp[0])) > _MAX_SOURCE_BYTES:
-        raise SourceTooLargeError("captured source population exceeds the supported 256 MiB limit")
-    lines = [f"{entry[0]} {entry[1]}\t{path}".encode("utf-8", "surrogateescape") + b"\0"
-             for path in population if (entry := _native_entry(git, source, path, gitlinks)) is not None]
-    if _population(user)[0] != population or user.head_sha() != head_sha or any(
-            _fingerprint(source / path) != fingerprint for path, fingerprint in before.items()):
-        raise SourceUnstable(RERUN)
+    entries = {path: entry for path in population if (entry := _native_entry(git, source, path, gitlinks)) is not None}
+    try:
+        stored = _store_files(git, [source / path for path, (_, oid) in entries.items() if oid is None])
+    finally:  # A file removed before it was stored fails the store, and is a change to retry.
+        if _population(user)[0] != population or user.head_sha() != head_sha or any(
+                _fingerprint(source / path) != fingerprint for path, fingerprint in before.items()):
+            raise SourceUnstable(RERUN)
+    lines = [f"{mode} {oid or next(stored)}\t{path}".encode("utf-8", "surrogateescape") + b"\0"
+             for path, (mode, oid) in entries.items()]
     index = _storage(git) / "capture-index"
     staged = GitRepo(git.root, {**(git.env or {}), "GIT_INDEX_FILE": str(index)})
     staged.run("update-index", "-z", "--index-info", input=b"".join(lines), check="captured index failed")
@@ -277,8 +286,7 @@ def _refuse_tracked_artifacts(git: GitRepo, *revisions: str) -> None:
 def _capture_once(source: Path, destination: Path, base_sha: str, head_sha: str, scope: Sequence[str], *,
                   local: bool) -> IsolatedRepo:
     git = _init(destination, head_sha)
-    copy_object_store(source_git_dir(source)[1], destination / ".git",
-                      max_files=_MAX_FILES, max_bytes=_MAX_OBJECT_BYTES)
+    copy_object_store(source_git_dir(source)[1], destination / ".git", max_files=math.inf, max_bytes=math.inf)
     _require_commits(git, base_sha, head_sha)
     _refuse_tracked_artifacts(git, base_sha, head_sha)
     revision = _local_revision(git, source, head_sha) if local else head_sha
@@ -354,7 +362,7 @@ def _restore_identity(git: GitRepo, local: _Materialization, bundle: bytes | Non
     if git.read("merge-base", local.requested_base_sha, local.head_sha) != local.comparison_base_sha:
         raise GitError("immutable comparison does not match the local merge base")
     for commit, tree in ((local.head_sha, local.head_tree_sha), (local.comparison_base_sha, local.comparison_tree_sha)):
-        _inventory(git, commit, MAX_BLOB_BYTES)
+        _inventory(git, commit, bounded=True)
         if git.read("rev-parse", f"{commit}^{{tree}}") != tree:
             raise GitError("immutable source tree identity mismatch")
     if synthetic and sorted(name for name, kind, _ in objects if kind == "commit") != sorted(synthetic):

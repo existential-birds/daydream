@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Reviews of a local checkout no longer refuse repositories over 256 MiB, 100,000 files or 2 GiB of
+  Git objects, and capturing one with uncommitted edits hashes its files in one Git process instead
+  of one per file. Immutable PR inputs keep their limits (`daydream/git/snapshot.py`,
+  `daydream/git/object_store.py`).
 - Git is stopped as soon as a review diff passes its 256 MiB limit, instead of producing all of it in
   memory first (`daydream/git/repo.py`, `daydream/git/snapshot.py`).
 
