@@ -103,6 +103,11 @@ selection.
 - **No tests of third-party code.** Docker, package managers, Harbor, and SDK or CLI
   behavior are not ours to prove. Test the files we generate and the arguments and
   output we own at that boundary.
+- **Test doubles are observation seams.** Before removing or weakening an assertion
+  that inspects a fake, spy, recorder, or harness patch, trace every production
+  boundary that double replaces and confirm a surviving assertion still observes
+  each one. Blocking one seam (for example HTTP transport) does not prove another
+  patched seam (for example a `gh` subprocess fake) is unused.
 - **Additions must earn their place.** A new test must show that no existing test can
   be extended to cover the behavior. Changes are net-neutral or negative in test count
   unless they add a new contract.
