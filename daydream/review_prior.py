@@ -1,4 +1,4 @@
-"""Fail-closed prior-decision verification for incremental PR delta reviews (#2114).
+"""What earlier rounds settled: answered findings, and fail-closed prior-decision reuse (#2114).
 
 An unchanged target from an earlier sealed review is reused as ``host_cached_unchanged``
 only when profile and operator-instruction digests match, the target is outside hard-denied
@@ -63,6 +63,24 @@ class PriorReviewDecisions(StrictModel):
     targets: Annotated[tuple[PriorTargetDecision, ...], Field(max_length=4096)] = ()
     open_claim_files: Annotated[frozenset[RepoPath], Field(max_length=4096)] = frozenset()
     open_claim_targets: Annotated[frozenset[TargetId], Field(max_length=4096)] = frozenset()
+
+
+class AnsweredFinding(StrictModel):
+    """One point an earlier round raised and the reply that settled it."""
+
+    file: RepoPath
+    title: Annotated[str, Field(min_length=1, max_length=512)]
+    answer: Annotated[str, Field(min_length=1, max_length=2000)]
+
+
+class AnsweredFindings(StrictModel):
+    """Points a follow-up review should not repeat while the captured source supports their answers."""
+
+    findings: Annotated[tuple[AnsweredFinding, ...], Field(max_length=100)]
+
+    def captured_text(self) -> str:
+        """One canonical JSON record per line."""
+        return "\n".join(canonical_json(finding.model_dump(mode="json")) for finding in self.findings)
 
 
 @dataclass(frozen=True)

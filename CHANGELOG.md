@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `CommittedReviewRequest.answered_findings` tells a follow-up review which points earlier rounds
+  raised and the reply that settled each. Discovery and challenge still cover the whole change at the
+  same severity bar, but are asked not to repeat a point whose answer the captured source supports.
+  Titles and answers stay untrusted data, and omitting the field leaves prompts unchanged
+  (`daydream/review_prior.py`, `daydream/review_dispatch_prompt.py`, #2309).
+
 ## [0.63.0] - 2026-12-28
 
 ### Changed

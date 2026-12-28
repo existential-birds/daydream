@@ -47,7 +47,7 @@ from daydream.committed_review import (
     run_committed_review,
 )
 from daydream.committed_review_model import LineRange
-from daydream.committed_review_prompts import OPERATOR_GUIDANCE_LINE
+from daydream.committed_review_prompts import ANSWERED_FINDINGS_LABEL, OPERATOR_GUIDANCE_LINE
 from daydream.evidence.journal import read_document_view
 from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.git import github
@@ -69,7 +69,13 @@ from daydream.review_enrichment_packets import (
 )
 from daydream.review_output import render_committed_review
 from daydream.review_precompiled import PRECOMPILED_CONTEXT_LABEL, PrecompiledContextBlock
-from daydream.review_prior import PriorReviewDecisions, PriorTargetDecision, compute_target_cache_keys
+from daydream.review_prior import (
+    AnsweredFinding,
+    AnsweredFindings,
+    PriorReviewDecisions,
+    PriorTargetDecision,
+    compute_target_cache_keys,
+)
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_result import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput, analyzed_subject
 from daydream.review_stage_inputs import StageInputs
@@ -1729,6 +1735,7 @@ async def test_committed_review_precompiled_prior_and_one_shot_end_to_end(
     for bad_fields, match in (
         ({"precompiled_context": "not-a-sequence"}, "precompiled_context"),
         ({"prior_decisions": "not-prior"}, "prior_decisions"),
+        ({"answered_findings": "not-answered"}, "answered_findings"),
         ({"one_shot": "not-config"}, "one_shot config"),
     ):
         with pytest.raises(ValueError, match=match):
@@ -1762,9 +1769,10 @@ async def test_committed_review_precompiled_prior_and_one_shot_end_to_end(
         endpoint_url="https://api.example.test/v1", model="fast-model", provider="test-provider",
         transport=httpx.MockTransport(_oneshot_settle_handler(seen_prompts)),
     )
+    answered = AnsweredFinding(file="worker.py", title="Zero", answer="ANSWER-MARK\nANSWER-MARK\u2028ANSWER-MARK")
     mixed_sealed = sealed_of(await run_committed_review(request_for(
         repo, profile=profile, prior_decisions=prior_with_op, precompiled_context=precompiled,
-        one_shot=one_shot, operator_instructions=GUIDANCE,
+        one_shot=one_shot, operator_instructions=GUIDANCE, answered_findings=AnsweredFindings(findings=(answered,)),
     )))
     assert (mixed_sealed["terminal_result"]["analysis_state"],
             mixed_sealed["terminal_result"]["targets"]["host_cached_unchanged"],
@@ -1775,6 +1783,11 @@ async def test_committed_review_precompiled_prior_and_one_shot_end_to_end(
             "FORGED-UNTRUSTED-LINE" not in seen_prompts[0],
             PRECOMPILED_CONTEXT_LABEL in seen_prompts[1], "def ok() -> int:" in seen_prompts[1]) == (
         True, True, True, True, True)
+    for prompt in seen_prompts:  # Untrusted answers stay JSON on one host line, for discovery and challenge alike.
+        host_line, = [line for line in prompt.splitlines() if "ANSWER-MARK" in line]
+        assert json.loads(host_line.removeprefix(f"{prompt.split(' ', 1)[0]} {ANSWERED_FINDINGS_LABEL} ")) == {
+            "findings": [answered.model_dump()], "omitted": 0}
+    assert (mixed_sealed["settings"]["answered_findings"], "ANSWER-MARK" in json.dumps(mixed_sealed)) == (1, False)
     assert (mixed_sealed["settings"]["precompiled_context"]["admitted"],
             mixed_sealed["settings"]["precompiled_context"]["dropped"],
             mixed_sealed["settings"]["one_shot"]["settled"],

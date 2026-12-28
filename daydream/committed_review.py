@@ -31,6 +31,7 @@ from daydream.observability.spans import trace_run
 from daydream.repo_config import PhaseSettings, RepoConfig, load_repo_config
 from daydream.review_enrichment_models import RequestedOutputs
 from daydream.review_oneshot import ReviewAcceleration, validate_acceleration
+from daydream.review_prior import AnsweredFindings
 from daydream.review_profile import ResolvedProfile, resolve_profile
 from daydream.review_result import ImmutableReviewInput, analyzed_subject
 from daydream.review_scheduler import ReviewChange, ReviewPlan
@@ -98,6 +99,7 @@ class CommittedReviewRequest(RequestedOutputs):
     """Select pinned committed or final working source; no edit or external posting authority."""
     precompiled_context: Sequence[PrecompiledContextBlock] = field(default=(), kw_only=True)
     prior_decisions: PriorReviewDecisions | None = field(default=None, kw_only=True)
+    answered_findings: AnsweredFindings | None = field(default=None, kw_only=True, repr=False)
     one_shot: OneShotConfig | None = field(default=None, kw_only=True)
     source: Path
     base: str
@@ -121,6 +123,8 @@ async def run_committed_review(request: CommittedReviewRequest) -> CommittedRevi
         raise ValueError("local captured review requires ordinary local source, without hosted/immutable authority")
     guidance = validate_review_guidance(request.operator_instructions, request.repository_rules)
     acceleration = validate_acceleration(request.precompiled_context, request.prior_decisions, request.one_shot)
+    if not isinstance(request.answered_findings, AnsweredFindings | None):
+        raise ValueError("answered_findings must be a validated AnsweredFindings")  # noqa: TRY004 -- public contract
     hosted = request.hosted_policy
     if hosted is not None and not isinstance(hosted.telemetry, RunTelemetryIdentity | None):
         raise UnsupportedHostedPolicy("Hosted review telemetry must be a RunTelemetryIdentity or None")
@@ -309,6 +313,7 @@ class _Run:
             git=None if prep is None else prep.git)
         run_id = str(uuid.uuid4())
         original, work, historical = await self._work(lifetime, spec, owner, run_id, historical)
+        historical = self._with_answered(historical, settings)
         lifetime.enter_context(bind_run_context(RunContext(
             InteractionPolicy(interactive=False, quiet=spec.presentation.quiet), hooks=resolve_run_context().hooks)))
         hosted_out = None if hosted is None else hosted.output_dir
@@ -357,6 +362,13 @@ class _Run:
         provenance = self.request.immutable_input.to_dict()["provenance"]
         return (GitHubTarget(repo=provenance["repository"], pr_number=provenance["pr_number"]),
                 {key: provenance[key] for key in ("title", "body", "context")})
+
+    def _with_answered(self, historical: dict[str, str] | None, settings: Settings) -> dict[str, str] | None:
+        answered = self.request.answered_findings
+        if answered is None or not answered.findings:
+            return historical
+        settings["answered_findings"] = len(answered.findings)
+        return {**(historical or {}), "answered_findings": answered.captured_text()}
 
     def _subject(self, original: WorkContext, captured: snapshot.IsolatedRepo) -> AnalyzedSubject:
         assert original.head_sha is not None
