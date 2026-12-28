@@ -139,8 +139,8 @@ _DEFAULT_STRATEGIES: dict[str, tuple[str, str]] = {
         "tests as regressions when no live caller or active contract breaks. Unless a claim "
         "crosses a security boundary or loses data, reject it when it only happens in an "
         "unconfigured deployment, through a hand-edited link or on malformed input, when it rests "
-        "on a guess about how a library behaves, or when the repository's AGENTS.md says not to "
-        "fix it. Weigh edge cases "
+        "on a guess about how a library behaves, or when the AGENTS.md the host supplied says "
+        "not to fix it. Weigh edge cases "
         "confined to local developer tooling or test-harness scripts below equivalent product-code "
         "issues. The same defect at two places is two claims, not duplicates.",
         "authored: #1845 committed review challenge",
