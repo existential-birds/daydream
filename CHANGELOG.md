@@ -7,10 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-
-- Hosted read-only Pi reviews require Node `26.15.1` instead of `24.18.1`.
-
 ### Fixed
 
 - Reviews of a local checkout no longer refuse repositories over 256 MiB, 100,000 files or 2 GiB of
