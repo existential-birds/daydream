@@ -127,7 +127,7 @@ dispatch is one native conversation:
   in system instructions, not duplicated in the user prompt), and a last line naming the
   dispatch's host token. They omit dynamic wall-clock countdowns and dispatch-time tool-call
   snapshots (which travel in the user prompt tail, while host tool results report live
-  remaining capacity) and do not grow with the change (under 10 KiB with the default profile
+  remaining capacity) and do not grow with the change (under 16 KiB with the default profile
   and no operator instructions), since Codex and Claude pass them as one command-line
   argument ([Codex](#codex-host-tools)). Parallel sibling `discovery`, `cross_assignment` and `challenge`
   dispatches share a fresh per-round host token, and those within the same round and dispatch options

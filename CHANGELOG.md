@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.63.0] - 2026-12-28
+
 ### Changed
 
 - Reviews separate defects in tests from coverage wishes. A test that fails on valid behavior, cannot
@@ -16,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   count in full. For a re-implemented test helper, reviews recommend deletion or the canonical import.
   The default profile's digest changes, so prior decisions from earlier versions are not reused
   (`daydream/committed_review_prompts.py`, `daydream/review_profile.py`, #2310, #2308, #2307).
+- Reviews separate findings to resolve from `low` advisory notes. A complete review with only `low`
+  findings scores 5 without a judge, and its rationale counts advisory notes apart. Posted reviews
+  collect `low` findings in a collapsed advisory section instead of opening threads, and the
+  actionable count leaves them out (`daydream/review_enrichments.py`, `daydream/review_publish/`, #2306).
+- Development, CI and hosted Pi reviews run on Node 26.15.1 instead of 24.18.1, and hosted reviews
+  refuse any other version (`.github/workflows/ci.yml`, `daydream/backends/pi.py`, #2313).
 
 ### Fixed
 
@@ -25,13 +33,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `daydream/git/object_store.py`).
 - Git is stopped as soon as a review diff passes its 256 MiB limit, instead of producing all of it in
   memory first (`daydream/git/repo.py`, `daydream/git/snapshot.py`).
-
-### Changed
-
-- Reviews separate findings to resolve from `low` advisory notes. A complete review with only `low`
-  findings scores 5 without a judge, and its rationale counts advisory notes apart. Posted reviews
-  collect `low` findings in a collapsed advisory section instead of opening threads, and the
-  actionable count leaves them out (`daydream/review_enrichments.py`, `daydream/review_publish/`, #2306).
 
 ## [0.62.0] - 2026-12-25
 
@@ -4723,7 +4724,8 @@ Initial release of Daydream - an automated code review and fix loop using the Cl
 - `rich` - Terminal UI components
 - `pyfiglet` - ASCII art header generation
 
-[unreleased]: https://github.com/existential-birds/daydream/compare/v0.62.0...HEAD
+[unreleased]: https://github.com/existential-birds/daydream/compare/v0.63.0...HEAD
+[0.63.0]: https://github.com/existential-birds/daydream/compare/v0.62.0...v0.63.0
 [0.62.0]: https://github.com/existential-birds/daydream/compare/v0.61.2...v0.62.0
 [0.61.2]: https://github.com/existential-birds/daydream/compare/v0.61.1...v0.61.2
 [0.61.1]: https://github.com/existential-birds/daydream/compare/v0.61.0...v0.61.1
