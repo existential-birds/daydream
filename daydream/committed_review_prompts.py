@@ -256,10 +256,10 @@ _KIND_INSTRUCTIONS = {
         "restatement as verdict=\"duplicate\" with duplicate_of naming that retained claim's uid (it may be "
         "one of work.other_pending, which summarizes other challenges' pending claims); a duplicate is never "
         "delivered.\n"
-        "Test claims: reject a coverage wish the rules above say never to report, naming the test layer that owns "
-        "the invariant or the defensive branch, and revise any other wish rated above low. Confirm a "
-        "test defect those rules rate high or medium. When a claim asks to harden a re-implemented test helper, revise "
-        "it to recommend deletion or the canonical import.\n"
+        "Test claims: reject a coverage wish the rules above say never to report, even when it is accurate; the "
+        "counterevidence is the test layer that owns the invariant or the defensive branch it asks to test. Revise "
+        "any other wish rated above low. Confirm a test defect those rules rate high or medium. When a claim asks "
+        "to harden a re-implemented test helper, revise it to recommend deletion or the canonical import.\n"
     ),
 }
 
