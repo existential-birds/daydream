@@ -92,12 +92,15 @@ selection.
   is deleted or replaced with a faster one.
 - **Overlap is a deletion reason.** If another test already covers the same branches
   of our code, the duplicate goes. Merge a unique assertion into the keeper first.
-- **Architectural fixes only.** Test cleanup must move each contract to the boundary
-  that owns it and remove only the superseded duplicate. Never delete or weaken the
-  sole assertion for a behavior to hit a LOC or test-count target; restore or add the
-  owner-boundary test instead. Test names and docstrings must describe the checks
-  they actually run, and every removed or changed assertion needs a named keeper plus
-  mutation proof.
+- **Architectural fixes only.** Add every assertion at the boundary that owns the
+  contract: renderer/format/prompt/telemetry details belong in their component tests,
+  while end-to-end tests assert wiring and user-visible outcomes. A test that asserts
+  a component-owned contract only because it was convenient in an integration journey
+  should never have been written there; move that contract to its owning test and
+  delete the misplaced assertion. Never drop or weaken a behavior to hit a LOC or
+  test-count target, and keep unique owner-boundary coverage before deleting the old
+  assertion. Test names and docstrings must describe the checks they actually run,
+  and every removed or changed assertion needs a named keeper plus mutation proof.
 - **No tests of third-party code.** Docker, package managers, Harbor, and SDK or CLI
   behavior are not ours to prove. Test the files we generate and the arguments and
   output we own at that boundary.
