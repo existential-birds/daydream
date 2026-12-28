@@ -10,6 +10,7 @@ import base64
 import os
 import re
 import subprocess
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -102,34 +103,37 @@ class GitRepo:
     def run_bounded(self, *args: str, limit: int, check: str, timeout: float = 30) -> bytes:
         """The output of ``git``, which is stopped and refused as soon as it passes ``limit`` bytes."""
         output, expired = bytearray(), threading.Event()
-        try:
-            proc = subprocess.Popen(["git", *args], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        except OSError as exc:
-            raise GitError(f"{check}: {type(exc).__name__}") from exc
-
-        def expire() -> None:
-            expired.set()
-            proc.kill()
-
-        watchdog = threading.Timer(timeout, expire)
-        with proc:
-            assert proc.stdout is not None
-            watchdog.start()
+        with tempfile.TemporaryFile() as errors:
             try:
-                while len(output) <= limit and (chunk := os.read(proc.stdout.fileno(), 1024 * 1024)):
-                    output += chunk
-                if len(output) <= limit:
-                    proc.wait()
-            finally:  # Leaving the block waits for Git, so excess output or an interrupt must end it here.
-                watchdog.cancel()
+                proc = subprocess.Popen(["git", *args], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=errors)
+            except OSError as exc:
+                raise GitError(f"{check}: {type(exc).__name__}") from exc
+
+            def expire() -> None:
+                expired.set()
                 proc.kill()
+
+            watchdog = threading.Timer(timeout, expire)
+            with proc:
+                assert proc.stdout is not None
+                watchdog.start()
+                try:
+                    while len(output) <= limit and (chunk := os.read(proc.stdout.fileno(), 1024 * 1024)):
+                        output += chunk
+                    if len(output) <= limit:
+                        proc.wait()
+                finally:  # Leaving the block waits for Git, so excess output or an interrupt must end it here.
+                    watchdog.cancel()
+                    proc.kill()
+            errors.seek(0)
+            reason = redact_text(os.fsdecode(errors.read(64 * 1024)).strip())
         if len(output) > limit:
             raise SourceTooLargeError(f"{check}: output exceeds the supported size")
         if expired.is_set():
             raise GitTimeoutError(f"{check}: git timed out after {timeout}s")
         if proc.returncode != 0:
-            raise GitError(f"{check}: git exited with status {proc.returncode}")
+            raise GitError(f"{check}: {reason}")
         return bytes(output)
 
     def read(self, *args: str, check: str | None = None, timeout: float = 30) -> str:

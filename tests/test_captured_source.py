@@ -76,18 +76,20 @@ def test_capture_uses_working_bytes_of_a_staged_addition(source: tuple[Path, str
 
 
 def test_bounded_git_output_is_stopped_while_it_is_produced(tmp_path: Path) -> None:
-    """Git is stopped at the output limit or the timeout, even if it would never exit; other failures say why."""
+    """Git is stopped past the output limit or the timeout, even if it would never exit; other failures say why."""
     shim = tmp_path / "bin/git"
     shim.parent.mkdir()
-    shim.write_text("#!/bin/sh\ncase $1 in\n  excess) head -c 4096 /dev/zero; exec tail -f /dev/null ;;\n"
-                    "  silent) exec tail -f /dev/null ;;\nesac\nexit 128\n")
+    shim.write_text("#!/bin/sh\ncase $1 in\n  full) exec head -c 1024 /dev/zero ;;\n"
+                    "  excess) head -c 1025 /dev/zero; exec tail -f /dev/null ;;\n"
+                    "  silent) exec tail -f /dev/null ;;\nesac\necho 'fatal: broken' >&2\nexit 128\n")
     shim.chmod(0o755)
     repo = GitRepo(tmp_path, {"PATH": f"{shim.parent}{os.pathsep}{os.environ['PATH']}"})
+    assert repo.run_bounded("full", limit=1024, check="output unavailable") == bytes(1024)
     absent = GitRepo(tmp_path, {"PATH": str(tmp_path / "absent")})
     for git_repo, command, timeout, error, message in (
         (repo, "excess", 30, SourceTooLargeError, "exceeds the supported size"),
-        (repo, "silent", 0, GitTimeoutError, "timed out"),
-        (repo, "broken", 30, GitError, "status 128"),
+        (repo, "silent", 0.1, GitTimeoutError, "timed out after 0.1s"),
+        (repo, "broken", 30, GitError, "output unavailable: fatal: broken"),
         (absent, "missing", 30, GitError, "FileNotFoundError"),
     ):
         with pytest.raises(error, match=message):
