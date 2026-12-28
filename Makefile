@@ -67,7 +67,7 @@ check: lockcheck install static test coverage-report
 # Independent static checks run in parallel, so the gate pays for the slowest
 # one rather than their sum. Run `make check` itself without -j so pytest starts
 # only after them: a loaded host starves its real-Git timing windows.
-# Proof of daydream/backends/pi_extension.ts against the pinned Node 24.18.1 / Pi runtime (#2233, #2232).
+# Proof of daydream/backends/pi_extension.ts against the pinned Node 26.15.1 / Pi runtime (#2233, #2232).
 pi-extension-test:
 	bash scripts/check-pi-extension.sh
 

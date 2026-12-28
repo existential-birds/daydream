@@ -258,12 +258,12 @@ class PiBackend:
     async def _require_versions(self, deadline: float, cwd: Path) -> None:
         """Pin the fail-closed extension loader (and Node, when hosted) before host authority is used."""
         hosted, env = self._settings.hosted_read_only, self._execution.child_environment()
-        for command, expected in [*([("node", "v24.18.1")] if hosted else []), ("pi", PI_VERSION)]:
+        for command, expected in [*([("node", "v26.15.1")] if hosted else []), ("pi", PI_VERSION)]:
             observed = await self._mismatch(command, expected, env, cwd, deadline)
             message = f"`{command} --version` reported {observed}; expected {expected}"
             if observed is not None and hosted:
                 raise UnsupportedHostedPolicy(
-                    f"Hosted read-only policy requires official Pi {PI_VERSION} / Node 24.18.1; {message}")
+                    f"Hosted read-only policy requires official Pi {PI_VERSION} / Node 26.15.1; {message}")
             if observed is not None:
                 raise PiError(f"Native host tools require Pi {PI_VERSION}; {message}", category="HOST_TOOLS")
 
