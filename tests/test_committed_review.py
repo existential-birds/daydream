@@ -1160,12 +1160,15 @@ def _assert_root_evidence(line: bytes, reviewer: Reviewer, telemetry: RunTelemet
               for name in ("review_plan", "work_round", "work_dispatch")}
     assert [(plan["decomposed"], plan["total_targets"]) for plan in events["review_plan"]] == [(True, 17)]
     rounds_by_kind = {round_["kind"]: round_ for round_ in events["work_round"]}
-    assert {"discovery", "challenge"} <= set(rounds_by_kind)
+    assert {"discovery", "challenge", "follow_up"} <= set(rounds_by_kind)
     disc_round, chal_round = rounds_by_kind["discovery"], rounds_by_kind["challenge"]
+    follow_round = rounds_by_kind["follow_up"]
     assert (disc_round["allocations"], disc_round["minimum_per_assignment"],
             chal_round["allocations"], chal_round["minimum_per_assignment"] in {1, 2}) == ([], 2, [], True)
     assert disc_round["shared_calls"] >= 2 * len(disc_round["attempt_ids"])
     assert chal_round["shared_calls"] > 0
+    assert (follow_round["allocations"], follow_round["minimum_per_assignment"],
+            follow_round["shared_calls"] >= 4) == ([], 2, True)
     assert len(events["work_dispatch"]) == len(reviewer.calls) - reviewer.kinds().count("summary")
     assert all(d["queue_wait_ns"] >= 0 and d["trajectory_id"] and d["route"] for d in events["work_dispatch"])
     pooled = [d for d in events["work_dispatch"] if d["kind"] in {"discovery", "follow_up"}]
