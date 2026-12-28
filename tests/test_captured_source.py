@@ -82,6 +82,8 @@ def test_bounded_git_output_is_stopped_while_it_is_produced(tmp_path: Path, monk
     shim.parent.mkdir()
     shim.write_text("#!/bin/sh\ncase $1 in\n  full) exec head -c 1024 /dev/zero ;;\n"
                     "  excess) head -c 1025 /dev/zero; exec tail -f /dev/null ;;\n"
+                    "  shared) head -c 600 /dev/zero; head -c 600 /dev/zero >&2; exec tail -f /dev/null ;;\n"
+                    "  trickle) while :; do echo; sleep 0.02; done ;;\n"
                     "  noisy) exec yes >&2 ;;\n  silent) exec tail -f /dev/null ;;\n"
                     "  closed) exec sleep 3600 >&- 2>&- ;;\nesac\necho 'fatal: broken' >&2\nexit 128\n")
     shim.chmod(0o755)
@@ -91,6 +93,8 @@ def test_bounded_git_output_is_stopped_while_it_is_produced(tmp_path: Path, monk
     for git_repo, command, timeout, error, message in (
         (repo, "excess", 30, SourceTooLargeError, "exceeds the supported size"),
         (repo, "noisy", 30, SourceTooLargeError, "exceeds the supported size"),
+        (repo, "shared", 30, SourceTooLargeError, "exceeds the supported size"),
+        (repo, "trickle", 0.1, GitTimeoutError, "timed out after 0.1s"),  # Twenty seconds short of the limit.
         (repo, "silent", 0.1, GitTimeoutError, "timed out after 0.1s"),
         (repo, "closed", 0.1, GitTimeoutError, "timed out after 0.1s"),
         (repo, "broken", 30, GitError, "output unavailable: fatal: broken"),
