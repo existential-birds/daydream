@@ -101,8 +101,9 @@ def test_post_findings_approves_only_on_the_flag_and_minimizes_stale_threads(
     assert cli_main([*_post_argv(artifact), "--approve-on-clean"]) == 0
     posts = fake_gh.calls("POST", _REVIEWS)
     assert [post.payload["event"] for post in posts] == ["COMMENT", "APPROVE"]
-    assert all(len(post.payload["comments"]) == 1 for post in posts)
-    assert posts[1].payload["body"].startswith("Actionable comments posted: 1\n\n")
+    assert all(post.payload["comments"] == [] for post in posts)
+    assert posts[1].payload["body"].startswith("Actionable comments posted: 0\n\n")
+    assert "<summary>Advisory notes, non-blocking (1)</summary>" in posts[1].payload["body"]
     assert sum("minimizeComment" in call.payload.get("query", "") for call in fake_gh.calls("POST", "graphql")) == 2
 
 
@@ -116,7 +117,7 @@ def test_post_findings_matched_blocking_finding_prevents_approval(fake_gh: FakeG
     assert cli_main(argv) == 0
     (post,) = fake_gh.calls("POST", _REVIEWS)
     assert post.payload["event"] == "COMMENT"
-    assert [parse_finding_markers(comment["body"]) for comment in post.payload["comments"]] == [["b" * 64]]
+    assert (post.payload["comments"], parse_finding_markers(post.payload["body"])) == ([], ["b" * 64])
     assert "Retained concern" not in json.dumps(post.payload)
     fake_gh.serve_prior_threads(fingerprints=["a" * 64, "b" * 64], viewer_did_author=True)
     assert cli_main(argv) == 0

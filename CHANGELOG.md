@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Reviews separate findings to resolve from `low` advisory notes. A complete review with only `low`
+  findings scores 5 without a judge, and its rationale counts advisory notes apart. Posted reviews
+  collect `low` findings in a collapsed advisory section instead of opening threads, and the
+  actionable count leaves them out (`daydream/review_enrichments.py`, `daydream/review_publish/`, #2306).
+
 ### Fixed
 
 - Reviews of a local checkout no longer refuse repositories over 256 MiB, 100,000 files or 2 GiB of

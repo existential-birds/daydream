@@ -336,7 +336,8 @@ class SummaryContext:
 def default_render_finding(finding: ReviewFinding, ctx: FindingRenderContext) -> str:
     """The finding's human block; the host adds identity markers and the footer."""
     emoji = _SEVERITY_EMOJI.get(finding.severity or "")
-    tags = " · ".join(f"{name}: `{value}`" for name, value in (("severity", finding.severity),
+    line = finding.line if ctx.placement == "summary" else None
+    tags = " · ".join(f"{name}: `{value}`" for name, value in (("line", line), ("severity", finding.severity),
                                                                 ("confidence", finding.confidence)) if value)
     bold = ctx.placement != "inline" or finding.title
     title = (f"{emoji} " if emoji else "") + f"**{finding.title}**" if bold else ""
@@ -346,15 +347,21 @@ def default_render_finding(finding: ReviewFinding, ctx: FindingRenderContext) ->
     return "\n\n".join(filter(None, (header, finding.body)))
 
 
-def default_render_summary(ctx: SummaryContext) -> str:
-    """Body-only findings grouped by file, then run details."""
+def _summary_section(label: str, entries: list[SummaryFinding]) -> str:
     grouped: dict[str, list[str]] = {}
-    for entry in ctx.findings:
+    for entry in entries:
         grouped.setdefault(entry.finding.path, []).append(entry.body_block)
-    section = "\n".join(["<details>", f"<summary>Additional findings ({len(ctx.findings)})</summary>",
-                         *(f"\n#### `{path}` ({len(blocks)})\n\n" + "\n\n---\n\n".join(blocks)
-                           for path, blocks in grouped.items()), "\n</details>"]) if ctx.findings else ""
-    return "\n\n".join(part for part in (section, ctx.review_info) if part)
+    return "\n".join(["<details>", f"<summary>{label} ({len(entries)})</summary>",
+                      *(f"\n#### `{path}` ({len(blocks)})\n\n" + "\n\n---\n\n".join(blocks)
+                        for path, blocks in grouped.items()), "\n</details>"]) if entries else ""
+
+
+def default_render_summary(ctx: SummaryContext) -> str:
+    """Body-only findings and non-blocking advisory notes, each grouped by file, then run details."""
+    return "\n\n".join(filter(None, (
+        _summary_section("Additional findings", [e for e in ctx.findings if e.finding.blocks_approval]),
+        _summary_section("Advisory notes, non-blocking", [e for e in ctx.findings if not e.finding.blocks_approval]),
+        ctx.review_info)))
 
 
 @dataclass(frozen=True)

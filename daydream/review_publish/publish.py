@@ -92,8 +92,9 @@ def review_body(submission: ReviewSubmission, placements: tuple[FindingPlacement
         if submission.review_warnings else "")
     commit = (f"{_REVIEWED_COMMIT} [`{pr.head_sha[:7]}`]"
               f"(https://github.com/{pr.head_repo or pr.slug}/commit/{pr.head_sha})")
-    return "\n\n".join(part for part in (f"Actionable comments posted: {len(placements)}", notice, commit,
-                                         summary, DAYDREAM_FOOTER) if part)
+    return "\n\n".join(part for part in (
+        f"Actionable comments posted: {sum(placement.finding.blocks_approval for placement in placements)}",
+        notice, commit, summary, DAYDREAM_FOOTER) if part)
 
 
 def submit_review(client: GitHubClient, submission: ReviewSubmission) -> PublishResult:
@@ -180,8 +181,14 @@ class PublishPolicy:
 
 def publish_review(client: GitHubClient, submission: ReviewSubmission, policy: PublishPolicy, *,
                    console: Console) -> PublishResult:
-    """Gate, optionally confirm, revalidate and submit one review; report the outcome on ``console``."""
+    """Gate, optionally confirm, revalidate and submit one review; report the outcome on ``console``.
+
+    Advisory findings fold into the body, so only findings to resolve open threads.
+    """
     pr = submission.pr
+    submission = replace(submission, placements=tuple(
+        placement if placement.finding.blocks_approval else SummaryOnly(finding=placement.finding)
+        for placement in submission.placements))
     if not (submission.placements or submission.approve
             or submission.review_warnings or submission.review_summary):
         notice = (superseding_notice(client, pr, author=policy.author, console=console)

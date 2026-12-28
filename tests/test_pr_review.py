@@ -82,7 +82,7 @@ def test_custom_renderers_are_framed_by_the_host_and_fall_back_on_error(
         return "**Custom Summary**\n\n" + "\n".join(rows)
 
     body = _body(pr, note, renderers=ReviewRenderers(summary=collapsible), run_info=_RUN_INFO)
-    assert body.startswith("Actionable comments posted: 1\n\n")
+    assert body.startswith("Actionable comments posted: 0\n\n")
     assert body.index("Reviewed commit") < body.index("**Custom Summary**")
     assert "<summary>b.py — File note</summary>" in body
     assert parse_finding_markers(body) == ["b" * 64]
@@ -273,7 +273,7 @@ async def test_live_publication_follows_review_state(git_repo: Path, fake_gh: Fa
         replace(sealed, complete=False), sealed,
         replace(sealed, findings=(low.model_copy(update={"severity": Severity.MEDIUM}),)),
         unreadable, replace(unreadable, review_summary=outcome),
-    )] == [("posted", "COMMENT", ["feature.py"]), ("posted", "APPROVE", ["feature.py"]),
+    )] == [("posted", "COMMENT", []), ("posted", "APPROVE", []),
            ("posted", "COMMENT", ["feature.py"]), ("nothing", None, []), ("posted", "COMMENT", [])]
     assert outcome in fake_gh.calls("POST", "repos/o/r/pulls/7/reviews")[-1].payload["body"]
     printed = StringIO()

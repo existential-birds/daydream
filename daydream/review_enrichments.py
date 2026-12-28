@@ -77,13 +77,14 @@ __all__ = ["Enrichments", "RequestedOutputs", "SummaryTask", "rated_risk", "scor
 
 
 def scored_confidence(score: int, findings: Sequence[Claim], scorer: em.Scorer) -> em.ScoredConfidence:
-    if score == 5:
-        return em.ScoredConfidence(score=5, rationale="Complete review with no findings.", scorer=scorer)
     counts = Counter[str](finding.payload.severity for finding in findings)
-    breakdown = ", ".join(f"{counts[level]} {level}" for level in Severity if counts[level])
-    label, total = prompts.REVIEW_CONFIDENCE_CRITERIA[score].split(":", 1)[0], len(findings)
-    return em.ScoredConfidence(score=score, scorer=scorer, rationale=(
-        f"{label}: {total} finding{'' if total == 1 else 's'} to resolve ({breakdown})."))
+    breakdown = ", ".join(f"{counts[level]} {level}{' advisory' if level is Severity.LOW else ''}"
+                          for level in Severity if counts[level])
+    total = len(findings) - counts[Severity.LOW]
+    lead = ("Complete review with no findings" if score == 5 else
+            f"{prompts.REVIEW_CONFIDENCE_CRITERIA[score].split(':', 1)[0]}: {total} finding{'s' * (total != 1)}")
+    return em.ScoredConfidence(score=score, scorer=scorer,
+                               rationale=f"{lead} to resolve ({breakdown})." if findings else f"{lead}.")
 
 
 def rated_risk(level: em.RiskLevel, stats: tuple[int, int, int], scorer: em.Scorer) -> em.RatedRisk:
@@ -257,12 +258,13 @@ class Enrichments:
         flag = "DAYDREAM_SYSTEM1_SCORE_CONFIDENCE"
         client = resolve_system1_client(self.env, flag=flag)
         reviewer = self._reviewer
-        if not findings and client is not None:
-            return scored_confidence(5, [], em.Scorer(id="system1", model=client.config.model))
-        if not findings and reviewer is not None:
+        clean = all(finding.payload.severity == "low" for finding in findings)
+        if clean and client is not None:
+            return scored_confidence(5, findings, em.Scorer(id="system1", model=client.config.model))
+        if clean and reviewer is not None:
             if system1_flag_enabled(self.env, flag):
                 _warn_judge("confidence", DaydreamPhase.CHALLENGE, "system1_missing_api_key")
-            return scored_confidence(5, [], em.Scorer(id="model", model=reviewer.model))
+            return scored_confidence(5, findings, em.Scorer(id="model", model=reviewer.model))
         ordered = sorted(findings, key=lambda f: SEVERITY_RANK[f.payload.severity])
         rows: list[JsonValue] = [{"severity": f.payload.severity, "line": f.payload.line, "title": _cut(f.title),
                                   "file": _cut(f.payload.file), "claim": _cut(f.payload.claim),
