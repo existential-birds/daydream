@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Reviews separate defects in tests from coverage wishes. A test that fails on valid behavior, cannot
+  fail or is non-deterministic keeps its severity. A claim that only asks for more tests over sound
+  code is `low`, and is not reported when another test layer owns the invariant or it targets a
+  defensive branch. Missing tests for a core security boundary or the change's primary contract still
+  count in full. For a re-implemented test helper, reviews recommend deletion or the canonical import.
+  The default profile's digest changes, so prior decisions from earlier versions are not reused
+  (`daydream/committed_review_prompts.py`, `daydream/review_profile.py`, #2310, #2308, #2307).
+
 ### Fixed
 
 - Reviews of a local checkout no longer refuse repositories over 256 MiB, 100,000 files or 2 GiB of
