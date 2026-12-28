@@ -39,6 +39,7 @@ from daydream.review_publish.models import (
     SummaryFinding,
     SummaryOnly,
     finding_marker,
+    folded_into_body,
 )
 from daydream.review_publish.placement import place_findings, pr_diff
 from daydream.severity import Severity
@@ -177,7 +178,7 @@ def publish_review(client: GitHubClient, submission: ReviewSubmission, *, consol
     """
     pr = submission.pr
     submission = replace(submission, placements=tuple(
-        placement if placement.finding.blocks_approval else SummaryOnly(finding=placement.finding)
+        placement if placement.finding.blocks_approval else folded_into_body(placement)
         for placement in submission.placements))
     if not (submission.placements or submission.approve
             or submission.review_warnings or submission.review_summary):

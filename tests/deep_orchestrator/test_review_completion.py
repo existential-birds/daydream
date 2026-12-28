@@ -330,6 +330,7 @@ async def test_spent_challenge_exports_truthful_incomplete_coverage(
     assert review.post(partial) == 0
     (notice,) = (call.payload for call in fake_gh.calls('POST', REVIEWS))
     assert (notice['event'], notice['comments']) == ('COMMENT', [])
+    assert f'Route defect in {ROUTES[0]}' in notice['body']
     assert '**Review incomplete.**\n\n- challenge: host_tool_budget_exhaustion\n\n' in notice['body']
     assert notice['body'].count(ALLOWANCE.format('<code>', '</code>')) == 1
 

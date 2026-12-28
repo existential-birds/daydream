@@ -159,6 +159,12 @@ def placed_body(placement: FindingPlacement) -> str:
     return f"{body}\n\n{note}" if body else note
 
 
+def folded_into_body(placement: FindingPlacement) -> SummaryOnly:
+    """The finding for the review body, at the line it moved to."""
+    line = placement.posted_line if isinstance(placement, InlineComment) else placement.finding.line
+    return SummaryOnly(finding=placement.finding.model_copy(update={"body": placed_body(placement), "line": line}))
+
+
 def placement_entry(placement: FindingPlacement, *, include_rule_id: bool = False) -> dict[str, JsonValue]:
     """A findings-artifact entry: raw fields, placement and posted line, never rendered comments."""
     finding = placement.finding

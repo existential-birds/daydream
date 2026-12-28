@@ -29,6 +29,7 @@ from daydream.review_publish.models import (
     SummaryContext,
     SummaryOnly,
     extract_anchors,
+    folded_into_body,
     parse_finding_markers,
 )
 from daydream.review_publish.publish import (
@@ -239,6 +240,8 @@ def test_place_findings_against_real_changed_ranges(git_repo: Path) -> None:
     assert all(p.finding is f for p, f in zip(placed, findings, strict=True))  # placement never rewrites
     note = "**Placement:** moved to line 7; reviewer cited line 4."
     assert DEFAULT_RENDERERS.comment_body(inline[1]).count(note) == 1
+    folded = folded_into_body(inline[1]).finding
+    assert (folded.line, folded.body.count(note)) == (7, 1)
     assert "moved to line 24; reviewer cited line 2" in DEFAULT_RENDERERS.comment_body(inline[5])
     assert all("**Placement:**" not in DEFAULT_RENDERERS.comment_body(p) for p in inline[-2:])
     # Default anchor ordering feeds persisted fingerprints; rationale prose still crowds `ttl` out of the cap.
