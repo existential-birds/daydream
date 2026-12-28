@@ -86,12 +86,12 @@ def _drain(proc: subprocess.Popen[bytes], limit: int, timeout: float, check: str
             if remaining <= 0 or not (ready := streams.select(remaining)):
                 raise subprocess.TimeoutExpired(proc.args, timeout)
             for key, _ in ready:
-                chunk = os.read(key.fd, 1024 * 1024)
+                chunk = os.read(key.fd, min(1024 * 1024, limit + 1 - len(output) - len(errors)))
                 key.data.extend(chunk)
                 if not chunk:
                     streams.unregister(key.fileobj)
-            if len(output) + len(errors) > limit:
-                raise SourceTooLargeError(f"{check}: output exceeds the supported size")
+                if len(output) + len(errors) > limit:
+                    raise SourceTooLargeError(f"{check}: output exceeds the supported size")
     proc.wait(max(0.0, deadline - time.monotonic()))
     return bytes(output), bytes(errors)
 
