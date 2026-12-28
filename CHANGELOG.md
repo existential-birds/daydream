@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Reviewers see the repository's root `AGENTS.md`, read from the base revision. Outside security and
+  data loss, challenge rejects claims that need an unconfigured deployment, a hand-edited link or
+  malformed input, that guess how a library behaves, or that `AGENTS.md` says not to fix. The default
+  profile's digest changes, so prior decisions from earlier versions are not reused
+  (`daydream/review_profile.py`, `daydream/review_dispatch_prompt.py`).
+
 ## [0.64.0] - 2026-12-28
 
 ### Added

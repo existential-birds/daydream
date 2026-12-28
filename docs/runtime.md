@@ -124,6 +124,9 @@ the first message of every dispatch carries all of it as untrusted data on one h
 `settings.answered_findings` holds only `count` and `sha256`. None or an empty list adds nothing to
 the prompts, and any other type is refused before source capture.
 
+The first message of every dispatch also carries the root `AGENTS.md` from the base revision, cut to
+32,768 characters, on one host line. A repository without one adds nothing.
+
 The complete planned population is computed from the full captured patch before any
 prompt bounding. Host-dispatched investigation work, followed by host-scheduled fresh
 challenge, navigates it under the [assignment rule](#assignment-policy-and-work). Each

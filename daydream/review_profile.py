@@ -136,7 +136,11 @@ _DEFAULT_STRATEGIES: dict[str, tuple[str, str]] = {
         "never grounds for rejection: a stale comment or document, "
         "duplicated code or a departure from a neighboring pattern is confirmed when the "
         "source shows it. Reject claims that only cite intentionally deleted behavior or harness "
-        "tests as regressions when no live caller or active contract breaks. Weigh edge cases "
+        "tests as regressions when no live caller or active contract breaks. Unless a claim "
+        "crosses a security boundary or loses data, reject it when it only happens in an "
+        "unconfigured deployment, through a hand-edited link or on malformed input, when it rests "
+        "on a guess about how a library behaves, or when the repository's AGENTS.md says not to "
+        "fix it. Weigh edge cases "
         "confined to local developer tooling or test-harness scripts below equivalent product-code "
         "issues. The same defect at two places is two claims, not duplicates.",
         "authored: #1845 committed review challenge",
