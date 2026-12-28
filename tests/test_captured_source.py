@@ -81,13 +81,18 @@ def test_bounded_git_output_is_stopped_while_it_is_produced(tmp_path: Path) -> N
     shim.parent.mkdir()
     shim.write_text("#!/bin/sh\ncase $1 in\n  full) exec head -c 1024 /dev/zero ;;\n"
                     "  excess) head -c 1025 /dev/zero; exec tail -f /dev/null ;;\n"
-                    "  silent) exec tail -f /dev/null ;;\nesac\necho 'fatal: broken' >&2\nexit 128\n")
+                    "  noisy) exec yes >&2 ;;\n  silent) exec tail -f /dev/null ;;\nesac\n"
+                    "echo 'fatal: broken' >&2\nexit 128\n")
     shim.chmod(0o755)
     repo = GitRepo(tmp_path, {"PATH": f"{shim.parent}{os.pathsep}{os.environ['PATH']}"})
+    # Output that never pauses still ends at the timeout.
+    with pytest.raises(GitTimeoutError, match="timed out"):
+        repo.run_bounded("noisy", limit=2**40, check="output unavailable", timeout=0.1)
     assert repo.run_bounded("full", limit=1024, check="output unavailable") == bytes(1024)
     absent = GitRepo(tmp_path, {"PATH": str(tmp_path / "absent")})
     for git_repo, command, timeout, error, message in (
         (repo, "excess", 30, SourceTooLargeError, "exceeds the supported size"),
+        (repo, "noisy", 30, SourceTooLargeError, "exceeds the supported size"),
         (repo, "silent", 0.1, GitTimeoutError, "timed out after 0.1s"),
         (repo, "broken", 30, GitError, "output unavailable: fatal: broken"),
         (absent, "missing", 30, GitError, "FileNotFoundError"),
