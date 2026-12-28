@@ -61,6 +61,9 @@ Use this checklist for authoring and discovery:
 - fixtures that prewrite artifacts, verdicts, or lifecycle events the production
   path should produce, or assertions against a store that path never writes;
 - capability/config tests that restate flags without exercising their promises;
+- assertions on prompt wording, or a field, flag or host rule added so that a prompt
+  change has something to assert, even when the issue asks for a deterministic test;
+  record a before/after live review in the Test Plan instead;
 - negative controls that pass at the wrong guard or never reach the rejection;
 - names that promise a stronger outcome than the assertions actually establish.
 
