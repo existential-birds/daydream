@@ -9,7 +9,9 @@ from __future__ import annotations
 import base64
 import os
 import re
+import selectors
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -20,6 +22,7 @@ from daydream.git.models import (
     GitError,
     GitTimeoutError,
     PathAbsentError,
+    SourceTooLargeError,
 )
 from daydream.redaction import redact_text
 from daydream.repository_paths import git_observed_path_is_confined
@@ -69,6 +72,30 @@ def parse_entries(raw: bytes) -> list[Entry]:
     return entries
 
 
+def _drain(proc: subprocess.Popen[bytes], limit: int, timeout: float, check: str) -> tuple[bytes, bytes]:
+    """Read stdout and stderr to their end, holding both to one byte limit and one deadline, and reap the process."""
+    deadline = time.monotonic() + timeout
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    output, errors = bytearray(), bytearray()
+    with selectors.DefaultSelector() as streams:
+        streams.register(proc.stdout, selectors.EVENT_READ, output)
+        streams.register(proc.stderr, selectors.EVENT_READ, errors)
+        while streams.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not (ready := streams.select(remaining)):
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+            for key, _ in ready:
+                chunk = os.read(key.fd, min(1024 * 1024, limit + 1 - len(output) - len(errors)))
+                key.data.extend(chunk)
+                if not chunk:
+                    streams.unregister(key.fileobj)
+                if len(output) + len(errors) > limit:
+                    raise SourceTooLargeError(f"{check}: output exceeds the supported size")
+    proc.wait(max(0.0, deadline - time.monotonic()))
+    return bytes(output), bytes(errors)
+
+
 @dataclass(frozen=True)
 class GitRepo:
     """One repository root and the exact environment its commands run with (``None`` inherits)."""
@@ -96,6 +123,24 @@ class GitRepo:
                 raise GitError(f"{check}: {redact_text(os.fsdecode(proc.stderr).strip())}")
             return proc
         raise AssertionError("unreachable")
+
+    def run_bounded(self, *args: str, limit: int, check: str, timeout: float = 30) -> bytes:
+        """The output of ``git``, stopped as soon as its output and errors together pass ``limit`` bytes."""
+        try:
+            with subprocess.Popen(["git", *args], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    output, errors = _drain(proc, limit, timeout, check)
+                except BaseException:  # As subprocess.run does: leaving the block waits for Git to exit.
+                    proc.kill()
+                    raise
+        except subprocess.TimeoutExpired as exc:
+            raise GitTimeoutError(f"{check}: git timed out after {timeout}s") from exc
+        except OSError as exc:
+            raise GitError(f"{check}: {type(exc).__name__}") from exc
+        if proc.returncode != 0:
+            raise GitError(f"{check}: {redact_text(os.fsdecode(errors).strip())}")
+        return output
 
     def read(self, *args: str, check: str | None = None, timeout: float = 30) -> str:
         """Run a retried read and return stripped text; failure raises only with ``check``."""

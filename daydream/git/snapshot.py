@@ -196,11 +196,8 @@ def _accept(git: GitRepo, base: str, head: str, revision: str, *, exclude: Seque
 
 def _review_diff(git: GitRepo, base: str, revision: str, paths: Sequence[str]) -> str:
     """The bounded review diff, reading attributes from the reviewed revision itself."""
-    diff = decode_diff(git.run(f"--attr-source={revision}", *_DIFF, base, revision, *paths,
-                               check="review diff unavailable").stdout)
-    if len(diff) > _MAX_SOURCE_BYTES:
-        raise SourceTooLargeError("review diff exceeds the supported size")
-    return diff
+    return decode_diff(git.run_bounded(f"--attr-source={revision}", *_DIFF, base, revision, *paths,
+                                       limit=_MAX_SOURCE_BYTES, check="review diff unavailable"))
 
 
 def _require_commits(git: GitRepo, *shas: str) -> None:

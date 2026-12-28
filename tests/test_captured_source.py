@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import selectors
 import shutil
 import subprocess
 from dataclasses import replace
@@ -19,6 +20,7 @@ from daydream.git.models import (
     BinarySource,
     FrozenSourceRejected,
     GitError,
+    GitTimeoutError,
     MissingSource,
     PathAbsentError,
     SnapshotPreparationError,
@@ -72,6 +74,41 @@ def test_capture_uses_working_bytes_of_a_staged_addition(source: tuple[Path, str
         blob_bytes(captured.read("old", "added.py"))
     assert ("added.py" in captured.files, "+value = 2\n" in captured.diff, (captured.root / "added.py").read_bytes(),
             blob_bytes(captured.read("new", "added.py"))[1]) == (True, True, b"value = 2\n", b"value = 2\n")
+
+
+def test_bounded_git_output_is_stopped_while_it_is_produced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Git that would never exit is stopped at the output limit, the timeout or an interrupt; other failures say why."""
+    shim = tmp_path / "bin/git"
+    shim.parent.mkdir()
+    shim.write_text("#!/bin/sh\ncase $1 in\n  full) exec head -c 1024 /dev/zero ;;\n"
+                    "  excess) head -c 1025 /dev/zero; exec tail -f /dev/null ;;\n"
+                    "  shared) head -c 600 /dev/zero; head -c 600 /dev/zero >&2; exec tail -f /dev/null ;;\n"
+                    "  trickle) while :; do echo; sleep 0.02; done ;;\n"
+                    "  noisy) exec yes >&2 ;;\n  silent) exec tail -f /dev/null ;;\n"
+                    "  closed) exec sleep 3600 >&- 2>&- ;;\nesac\necho 'fatal: broken' >&2\nexit 128\n")
+    shim.chmod(0o755)
+    repo = GitRepo(tmp_path, {"PATH": f"{shim.parent}{os.pathsep}{os.environ['PATH']}"})
+    assert repo.run_bounded("full", limit=1024, check="output unavailable") == bytes(1024)
+    absent = GitRepo(tmp_path, {"PATH": str(tmp_path / "absent")})
+    for git_repo, command, timeout, error, message in (
+        (repo, "excess", 30, SourceTooLargeError, "exceeds the supported size"),
+        (repo, "noisy", 30, SourceTooLargeError, "exceeds the supported size"),
+        (repo, "shared", 30, SourceTooLargeError, "exceeds the supported size"),
+        (repo, "trickle", 0.1, GitTimeoutError, "timed out after 0.1s"),  # Twenty seconds short of the limit.
+        (repo, "silent", 0.1, GitTimeoutError, "timed out after 0.1s"),
+        (repo, "closed", 0.1, GitTimeoutError, "timed out after 0.1s"),
+        (repo, "broken", 30, GitError, "output unavailable: fatal: broken"),
+        (absent, "missing", 30, GitError, "FileNotFoundError"),
+    ):
+        with pytest.raises(error, match=message):
+            git_repo.run_bounded(command, limit=1024, check="output unavailable", timeout=timeout)
+
+    def interrupted() -> None:
+        raise SystemExit
+
+    monkeypatch.setattr(selectors, "DefaultSelector", interrupted)
+    with pytest.raises(SystemExit):
+        repo.run_bounded("silent", limit=1024, check="output unavailable")
 
 
 def test_capture_of_a_shallow_clone_stays_copyable(source: tuple[Path, str, str], tmp_path: Path) -> None:
