@@ -351,7 +351,7 @@ def _saturation_hooks(total_batches: int) -> tuple[dict[str, Any], Callable[[], 
     return hooks, lambda: (peak, finished_when_summary_started)
 
 
-async def test_concurrent_change_summary_orders_cancellation_priority_and_serial_fallback(
+async def test_concurrent_change_summary_orders_cancellation_cleanup_and_serial_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Concurrent summary proves both completion orders, cancellation cleanup and serial fallback."""
