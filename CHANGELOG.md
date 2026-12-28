@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Git is stopped as soon as a review diff passes its 256 MiB limit, instead of producing all of it in
+  memory first (`daydream/git/repo.py`, `daydream/git/snapshot.py`).
+
 ## [0.62.0] - 2026-12-25
 
 ### Added

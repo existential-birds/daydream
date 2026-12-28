@@ -19,6 +19,7 @@ from daydream.git.models import (
     BinarySource,
     FrozenSourceRejected,
     GitError,
+    GitTimeoutError,
     MissingSource,
     PathAbsentError,
     SnapshotPreparationError,
@@ -72,6 +73,25 @@ def test_capture_uses_working_bytes_of_a_staged_addition(source: tuple[Path, str
         blob_bytes(captured.read("old", "added.py"))
     assert ("added.py" in captured.files, "+value = 2\n" in captured.diff, (captured.root / "added.py").read_bytes(),
             blob_bytes(captured.read("new", "added.py"))[1]) == (True, True, b"value = 2\n", b"value = 2\n")
+
+
+def test_bounded_git_output_is_stopped_while_it_is_produced(tmp_path: Path) -> None:
+    """Git is stopped at the output limit or the timeout, even if it would never exit; other failures keep a reason."""
+    shim = tmp_path / "bin/git"
+    shim.parent.mkdir()
+    shim.write_text("#!/bin/sh\ncase $1 in\n  excess) head -c 4096 /dev/zero; exec tail -f /dev/null ;;\n"
+                    "  silent) exec tail -f /dev/null ;;\nesac\necho 'fatal: broken' >&2\nexit 1\n")
+    shim.chmod(0o755)
+    repo = GitRepo(tmp_path, {"PATH": f"{shim.parent}{os.pathsep}{os.environ['PATH']}"})
+    absent = GitRepo(tmp_path, {"PATH": str(tmp_path / "absent")})
+    for git_repo, command, timeout, error, message in (
+        (repo, "excess", 30, SourceTooLargeError, "exceeds the supported size"),
+        (repo, "silent", 0, GitTimeoutError, "timed out"),
+        (repo, "broken", 30, GitError, "fatal: broken"),
+        (absent, "missing", 30, GitError, "FileNotFoundError"),
+    ):
+        with pytest.raises(error, match=message):
+            git_repo.run_bounded(command, limit=1024, check="output unavailable", timeout=timeout)
 
 
 def test_capture_of_a_shallow_clone_stays_copyable(source: tuple[Path, str, str], tmp_path: Path) -> None:
