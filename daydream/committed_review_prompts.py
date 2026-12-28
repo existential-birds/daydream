@@ -257,8 +257,8 @@ _KIND_INSTRUCTIONS = {
         "one of work.other_pending, which summarizes other challenges' pending claims); a duplicate is never "
         "delivered.\n"
         "Test claims: reject a coverage wish the rules above say never to report, naming the test layer that owns "
-        "the invariant or the defensive branch, and revise any other wish rated above low. Confirm a test that "
-        "fails on valid behavior or cannot fail. When a claim asks to harden a re-implemented test helper, revise "
+        "the invariant or the defensive branch, and revise any other wish rated above low. Confirm a "
+        "test defect those rules rate high or medium. When a claim asks to harden a re-implemented test helper, revise "
         "it to recommend deletion or the canonical import.\n"
     ),
 }
