@@ -178,7 +178,7 @@ def test_cli_requested_branch_ignores_current_checkout_pr(
     (captured,) = read_runs(store)
     items = captured["findings"]["value"]["items"]
     assert [(item["description"], item["line"], item["severity"]) for item in items] == [
-        ("Sample issue", 1, "high"), ("Removed return", None, "low")]
+        ("Sample issue", 1, "high"), ("Removed return", None, "medium")]
     assert finding_marker(items[0]["fingerprint"]) in inline["body"]
     assert finding_marker(items[1]["fingerprint"]) in on_file["body"]
     assert [item["item_uid"] for item in items] == [finding["item_uid"] for finding in sealed["findings"]]
