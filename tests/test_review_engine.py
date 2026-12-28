@@ -633,16 +633,15 @@ async def test_navigation_pages_exact_bytes_and_never_mutates_review(
     """Catalog, target, path and historical pages reassemble exact bytes behind query-bound cursors."""
     files = {f"m{index:02d}.py": "VALUE = 1\n" for index in range(6)}
     body = "é" * 40
-    answered = '{"answer":"Callers pass 1."}\n{"answer":"' + "é" * 20 + '"}'
     review = _make_review(tmp_path, {**files, "wide.py": "X = 1\n"},
                           {**dict.fromkeys(files, "VALUE = 0\n"), "wide.py": f"X = '{body}'\n"},
-                          historical={"title": "Fix ☃", "body": "", "answered_findings": answered})
+                          historical={"title": "Fix ☃", "body": "", "context": "Captured intent."})
     monkeypatch.setattr(first_message_context, "CATALOG_PAGE_MAX_BYTES", 300)
     monkeypatch.setattr(first_message_context, "LOOKUP_PAGE_MAX_BYTES", 64)
     nav = review.navigator
     assert nav.descriptor == {"delivery": "review_source", "fields": {
         key: {"bytes": len(text.encode()), "sha256": hashlib.sha256(text.encode()).hexdigest()}
-        for key, text in (("title", "Fix ☃"), ("answered_findings", answered))}}
+        for key, text in (("title", "Fix ☃"), ("context", "Captured intent."))}}
     catalog: dict[str, Any] = nav.catalog()
     listed = [entry["target_id"] for page in _pages(nav, catalog) for entry in page["entries"]]
     assert (catalog["status"], catalog["total_files"], listed) == ("partial", 7, list(review.targets))
@@ -650,10 +649,8 @@ async def test_navigation_pages_exact_bytes_and_never_mutates_review(
     assert (content, first["status"], first["page"]["content_sha256"], first["target"]["file"],
             first["target"]["decided"]) == (review.inputs.diffs["wide.py"].encode(), "partial",
                                             hashlib.sha256(content).hexdigest(), "wide.py", None)
-    assert (_read_all(nav, historical_context="answered_findings")[1],
-            _lookup(nav, path="wide.py")["entries"][0]["target_id"]) == (answered.encode(), "wide.py")
-    assert first_message_context.answered_findings_preview(nav.historical["answered_findings"]) == {
-        "findings": [{"answer": "Callers pass 1."}], "omitted": 1}
+    assert (_read_all(nav, historical_context="title")[1], _lookup(nav, path="wide.py")["entries"][0]["target_id"]) == (
+        "Fix ☃".encode(), "wide.py")
     for selector in ({"target_id": "$(touch pwned)"}, {"path": "unchanged.py"}, {"historical_context": "body"}):
         assert _lookup(nav, **selector)["status"] == "unavailable"
     with pytest.raises(HostToolRejected, match="at most one"):

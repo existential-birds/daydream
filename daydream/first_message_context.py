@@ -52,7 +52,6 @@ __all__ = [
     "Block",
     "Navigator",
     "SideReader",
-    "answered_findings_preview",
     "claim_context",
     "conventional_test_paths",
     "extract_claim_enclosing_source",
@@ -102,18 +101,6 @@ def historical_context_preview(historical_fields: Mapping[str, bytes]) -> JsonOb
         preview[name] = {"text": text[:low], "preview_bytes": len(text[:low].encode()), "total_bytes": len(raw),
                          "truncated": low < len(text)}
     return preview or None
-
-
-def answered_findings_preview(records: bytes) -> JsonObject:
-    """The leading whole records that fit one ``review_source`` page, and how many it leaves out."""
-    findings: list[JsonValue] = [json.loads(record) for record in records.decode().split("\n")]
-    shown, used = 0, 0
-    for finding in findings:
-        used += len(instruction_json(finding).encode())
-        if used > LOOKUP_PAGE_MAX_BYTES:
-            break
-        shown += 1
-    return {"findings": findings[:shown], "omitted": len(findings) - shown}
 
 
 def _pos_int(value: object) -> int | None:

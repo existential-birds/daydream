@@ -340,7 +340,7 @@ class ChallengeSubmission(StrictModel):
 class LookupRequest(StrictModel):
     target_id: Annotated[str, Field(max_length=4096)] | None
     path: Annotated[str, Field(max_length=4096)] | None
-    historical_context: Literal["title", "body", "context", "answered_findings"] | None
+    historical_context: Literal["title", "body", "context"] | None
     cursor: Annotated[str, Field(max_length=256)] | None
 
 

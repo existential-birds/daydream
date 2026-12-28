@@ -115,17 +115,14 @@ total (512 bytes for `title`, 2 KiB per other field), each with `text`, `preview
 `total_bytes` and `truncated`. `review_source` serves each field's exact frozen bytes, and
 the result keeps an immutable input's text in `immutable_input`.
 
-`answered_findings` ([`AnsweredFindings`](../daydream/review_prior.py), at most 100) tells a
-follow-up review which points earlier rounds raised and the reply that settled each. The review
-still covers the whole change at the same severity bar. It is asked not to repeat a point whose
-answer the captured source supports, and to file it when the source contradicts the answer or the
-answer misses it; the host suppresses nothing itself. Titles and answers are untrusted data. They
-travel as the historical field `answered_findings`, one JSON record per line: every dispatch that
-carries previews, challenge included, shows the leading whole records up to 32 KiB on their own
-host line with an `omitted` count, and `review_source` pages the full list. The sealed settings
-hold the field's size and SHA-256 and the count (`settings.answered_findings`), never the text.
-None or an empty list adds nothing to the prompts, and any other type is refused before source
-capture.
+`answered_findings` ([`AnsweredFindings`](../daydream/review_prior.py)) tells a follow-up review
+which points earlier rounds raised and the reply that settled each. The review still covers the
+whole change at the same severity bar. It is asked not to repeat a point whose answer the captured
+source supports, and to file it when the source contradicts the answer or the answer misses it; the
+host suppresses nothing itself. A list over 100 records or 32 KiB of canonical JSON is refused, so
+the first message of every dispatch carries all of it as untrusted data on one host line. The sealed
+`settings.answered_findings` holds only `count` and `sha256`. None or an empty list adds nothing to
+the prompts, and any other type is refused before source capture.
 
 The complete planned population is computed from the full captured patch before any
 prompt bounding. Host-dispatched investigation work, followed by host-scheduled fresh
@@ -180,7 +177,7 @@ dispatch is one native conversation:
   `status`, `total_targets`, `decided_targets`, each entry's `decided` status and `owner`,
   and omitted counts); `path` lists one changed path's targets; `target_id` returns the
   target with its `source_options` and its exact captured diff; `historical_context`
-  (`title`, `body`, `context` or `answered_findings`) returns that field's exact text. Content arrives in pages
+  (`title`, `body` or `context`) returns that field's exact text. Content arrives in pages
   of at most 32 KiB, each within 64 KiB once JSON-escaped, with the page's and the whole
   content's SHA-256. It takes at most one selector; cursors are opaque and bound to their
   query. Unknown targets, absent fields and unchanged paths return `status: unavailable`

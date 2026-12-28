@@ -16,12 +16,7 @@ from daydream.committed_review_prompts import (
     build_dispatch_instructions,
     instruction_json,
 )
-from daydream.first_message_context import (
-    answered_findings_preview,
-    historical_context_preview,
-    preinlined_claim_blocks,
-    supplied_target_context,
-)
+from daydream.first_message_context import historical_context_preview, preinlined_claim_blocks, supplied_target_context
 from daydream.review_oneshot import is_one_shot_eligible, preinlined_for_attempt, prompt_within_limit
 from daydream.review_precompiled import PRECOMPILED_CONTEXT_LABEL, VerifiedPrecompiledContext, render_precompiled_blocks
 from daydream.target_context import CALLER_SCAN_WALL_BUDGET_S
@@ -35,6 +30,7 @@ if TYPE_CHECKING:
     from daydream.host_tool_state import JsonObject
     from daydream.review_admission import Attempt
     from daydream.review_engine import Review
+    from daydream.review_prior import AnsweredFindings
     from daydream.review_system1_hooks import System1Hooks
     from daydream.system1_triage import CoupledBatchPair
 
@@ -167,20 +163,11 @@ def _advisory(
     return {**(hints or {}), "coupled_batch_pairs": [pair.advisory_entry() for pair in kept]}, kept
 
 
-def _historical_lines(historical: Mapping[str, bytes], token: str) -> str:
-    """One host line each for the captured author text preview and the answered findings, when present."""
-    lines = ""
-    if (preview := historical_context_preview(historical)) is not None:
-        lines += f"{token} {HISTORICAL_PREVIEW_LABEL} {instruction_json(preview)}\n"
-    if (answered := historical.get("answered_findings")) is not None:
-        lines += f"{token} {ANSWERED_FINDINGS_LABEL} {instruction_json(answered_findings_preview(answered))}\n"
-    return lines
-
-
 async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch inputs once
     review: Review, settings: Settings, system1: System1Hooks, attempt: Attempt, token: str,
     diff_by_file: Mapping[str, str], *, supply: bool, incremental: bool, one_shot: bool = False,
     precompiled: VerifiedPrecompiledContext | None = None, operator: OperatorInstructions | None = None,
+    answered: AnsweredFindings | None = None,
     preinlined: Sequence[tuple[JsonObject, str]] | None = None,
     supplied: Sequence[tuple[JsonObject, str]] | None = None,
     captured_root: str = VIRTUAL_WORKSPACE_ROOT, cross_pairs: Sequence[CoupledBatchPair] = (),
@@ -206,12 +193,14 @@ async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch 
         advisory_hints=hints is not None or (kind == "discovery" and system1.hints is not None),
         precompiled_context=_has_precompiled(precompiled, kind=kind, supplied=supplies, has_claims=bool(claims)),
         one_shot=one_shot, operator=operator, repository_rules=attempt.repository_rules,
-        answered_findings="answered_findings" in review.navigator.historical)
+        answered_findings=answered is not None)
     instructions = build_dispatch_instructions(kind, str(strategy), token, options)
     lead = _dispatch_lead(kind, incremental=incremental, one_shot=one_shot)
     prompt = f"{token} {lead}\n{token} Committed review assignment: {instruction_json(assignment)}\n"
-    if supply:
-        prompt += _historical_lines(review.navigator.historical, token)
+    if supply and (preview := historical_context_preview(review.navigator.historical)) is not None:
+        prompt += f"{token} {HISTORICAL_PREVIEW_LABEL} {instruction_json(preview)}\n"
+    if answered is not None:
+        prompt += f"{token} {ANSWERED_FINDINGS_LABEL} {answered.json_text}\n"
     blocks = await _build_attempt_blocks(review, attempt.targets if supplies else (), claims, diff_by_file,
                                          precompiled=precompiled, preinlined=preinlined, supplied=supplied)
     blocks.extend(("Focused cross-batch pair excerpt (untrusted repository bytes):", pair.advisory_entry(),

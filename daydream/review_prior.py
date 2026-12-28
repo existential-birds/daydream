@@ -12,12 +12,13 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from daydream import clock
 from daydream.committed_review_model import MAX_REFS, HostCachedUnchangedDecision
+from daydream.committed_review_prompts import instruction_json
 from daydream.diff_parser import diff_old_paths
 from daydream.git.models import BinarySource, GitError, MissingSource, TextSource, TooLargeSource
 from daydream.json_utils import canonical_json
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
 # Target identifier: either a whole-file RepoPath or a hunk-split `part:NNNNNN` identifier.
 type TargetId = Annotated[str, Field(min_length=1, max_length=REPOSITORY_FILE_PATH_MAX_LENGTH)]
 _PART_TARGET_ID = re.compile(r"part:[0-9]{6}")
+ANSWERED_FINDINGS_MAX_BYTES = 32 * 1024
 
 
 class PriorTargetDecision(StrictModel):
@@ -78,9 +80,21 @@ class AnsweredFindings(StrictModel):
 
     findings: Annotated[tuple[AnsweredFinding, ...], Field(max_length=100)]
 
-    def captured_text(self) -> str:
-        """One canonical JSON record per line."""
-        return "\n".join(canonical_json(finding.model_dump(mode="json")) for finding in self.findings)
+    @model_validator(mode="after")
+    def _fits_first_message(self) -> Self:
+        if (size := len(self.json_text.encode())) > ANSWERED_FINDINGS_MAX_BYTES:
+            raise ValueError(f"answered findings exceed {ANSWERED_FINDINGS_MAX_BYTES} bytes of canonical JSON: {size}")
+        return self
+
+    @property
+    def json_text(self) -> str:
+        """The canonical JSON every dispatch carries on one host line."""
+        return instruction_json([finding.model_dump(mode="json") for finding in self.findings])
+
+    @property
+    def descriptor(self) -> JsonObject:
+        """Sealed summary holding only the count and SHA-256, never the text."""
+        return {"count": len(self.findings), "sha256": _sha256(self.json_text)}
 
 
 @dataclass(frozen=True)
@@ -129,6 +143,13 @@ def validate_prior_decisions(prior: object) -> PriorReviewDecisions | None:
     if any(ch in "\r\n\t" for ch in prior.prior_run_id) or REFUSED_TEXT_CHARS.search(prior.prior_run_id):
         raise ValueError("prior_decisions.prior_run_id must not contain control or refused characters")
     return prior
+
+
+def validate_answered_findings(answered: object) -> AnsweredFindings | None:
+    """Pre-capture type check of embedder-supplied answered findings; an empty list is absent."""
+    if answered is not None and not isinstance(answered, AnsweredFindings):
+        raise ValueError("answered_findings must be a validated AnsweredFindings")
+    return answered if answered is not None and answered.findings else None
 
 
 class _CachedBlobReader:

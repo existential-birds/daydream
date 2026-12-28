@@ -1742,6 +1742,9 @@ async def test_committed_review_precompiled_prior_and_one_shot_end_to_end(
             await run_committed_review(request_for(repo, profile=profile, **bad_fields))
         assert not (repo / ".daydream").exists()
 
+    with pytest.raises(ValueError, match="answered findings exceed"):
+        AnsweredFindings(findings=(AnsweredFinding(file="a.py", title="t", answer="é" * 2000),) * 10)
+
     prior_all = _prior_for_snapshot(repo, tmp_path / "cap1", profile.digest)
     reviewer = Reviewer()
     install(monkeypatch, reviewer)
@@ -1785,9 +1788,8 @@ async def test_committed_review_precompiled_prior_and_one_shot_end_to_end(
         True, True, True, True, True)
     for prompt in seen_prompts:  # Untrusted answers stay JSON on one host line, for discovery and challenge alike.
         host_line, = [line for line in prompt.splitlines() if "ANSWER-MARK" in line]
-        assert json.loads(host_line.removeprefix(f"{prompt.split(' ', 1)[0]} {ANSWERED_FINDINGS_LABEL} ")) == {
-            "findings": [answered.model_dump()], "omitted": 0}
-    assert (mixed_sealed["settings"]["answered_findings"], "ANSWER-MARK" in json.dumps(mixed_sealed)) == (1, False)
+        assert json.loads(host_line.removeprefix(f"{prompt.split(' ', 1)[0]} {ANSWERED_FINDINGS_LABEL} ")) == [
+            answered.model_dump()]
     assert (mixed_sealed["settings"]["precompiled_context"]["admitted"],
             mixed_sealed["settings"]["precompiled_context"]["dropped"],
             mixed_sealed["settings"]["one_shot"]["settled"],
