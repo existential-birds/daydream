@@ -9,6 +9,8 @@ import anyio
 
 from daydream.committed_review_model import AssignedRef, Claim, Settings, section
 from daydream.committed_review_prompts import (
+    AGENTS_FILE_LABEL,
+    AGENTS_FILE_MAX_CHARS,
     ANSWERED_FINDINGS_LABEL,
     HISTORICAL_PREVIEW_LABEL,
     DispatchPromptOptions,
@@ -163,6 +165,11 @@ def _advisory(
     return {**(hints or {}), "coupled_batch_pairs": [pair.advisory_entry() for pair in kept]}, kept
 
 
+async def _agents_file_line(review: Review, token: str) -> str:
+    text = await anyio.to_thread.run_sync(review.source_text, "old", "AGENTS.md")
+    return f"{token} {AGENTS_FILE_LABEL} {instruction_json(text[:AGENTS_FILE_MAX_CHARS])}\n" if text else ""
+
+
 async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch inputs once
     review: Review, settings: Settings, system1: System1Hooks, attempt: Attempt, token: str,
     diff_by_file: Mapping[str, str], *, supply: bool, incremental: bool, one_shot: bool = False,
@@ -199,6 +206,7 @@ async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch 
     prompt = f"{token} {lead}\n{token} Committed review assignment: {instruction_json(assignment)}\n"
     if supply and (preview := historical_context_preview(review.navigator.historical)) is not None:
         prompt += f"{token} {HISTORICAL_PREVIEW_LABEL} {instruction_json(preview)}\n"
+    prompt += await _agents_file_line(review, token)
     if answered is not None:
         prompt += f"{token} {ANSWERED_FINDINGS_LABEL} {answered.json_text}\n"
     blocks = await _build_attempt_blocks(review, attempt.targets if supplies else (), claims, diff_by_file,
