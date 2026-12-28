@@ -157,8 +157,8 @@ _TEST_CLAIM_RULES = (
     "(an end-to-end or integration spec need not repeat unit-level schema, header or parser cases), or when it asks\n"
     "to test a defensive error-handling, fallback or malformed-input branch. A missing test for a core security\n"
     "boundary or the change's primary contract is not a wish: rate its consequence.\n"
-    "When a test file re-implements a parser, normalizer, scanner or in-memory store, recommend deleting that helper\n"
-    "or importing its canonical production owner; never ask for more edge cases inside it.\n"
+    "When a test file re-implements production code, such as a parser or in-memory store, recommend deleting that\n"
+    "helper or importing its canonical production owner; never ask for more edge cases inside it.\n"
 )
 
 _SUBMISSION_TAIL = (
