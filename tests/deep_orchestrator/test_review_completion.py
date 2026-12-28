@@ -262,9 +262,9 @@ async def test_moved_pr_head_stays_pinned_and_posts_only_for_its_event(
     review.backend.review_claims, review.backend.review_script = claims, _restate_first_challenge()
     assert await review.run(change_summary=True, risk=True) == 0
     assert [judged[0] for call in review.backend.calls
-            if (judged := judge_packet(call['prompt'])) is not None] == ['summary', 'confidence', 'risk']
-    assert collapse_panel_text(capsys).count('Review complete: 3 confirmed findings. Confidence: 3/5. Risk: low.') == 1
-    assert all(line in review.report() for line in ('Confidence: 3/5. Implementation issues: ',
+            if (judged := judge_packet(call['prompt'])) is not None] == ['summary', 'risk']
+    assert collapse_panel_text(capsys).count('Review complete: 3 confirmed findings. Confidence: 5/5. Risk: low.') == 1
+    assert all(line in review.report() for line in ('no findings to resolve (3 low advisory).',
                                                     'Risk: low. Low risk: ', '## Change summary'))
     data = review.load()
     assert data['terminal_result']['analysis_state'] == 'complete'
@@ -280,8 +280,8 @@ async def test_moved_pr_head_stays_pinned_and_posts_only_for_its_event(
     (posted,) = fake_gh.calls('POST', REVIEWS)
     # A complete review whose only findings the reviewer rated low earns the opted-in approval.
     assert (posted.payload['event'], posted.payload['commit_id']) == ('APPROVE', review.pr.head_sha)
-    assert sorted((comment['path'], comment['line']) for comment in posted.payload['comments']) == sorted([
-        ('api.py', 2), *((route, 2) for route in ROUTES)])
+    assert posted.payload['comments'] == []
+    assert posted.payload['body'].count('line: `2` · severity: `low`') == 3
     # A delivery GitHub does not confirm is reported as unconfirmed, never as posted.
     fake_gh.set_response('POST', REVIEWS, {'__error__': 'HTTP 422: unprocessable'})
     printed = StringIO()
@@ -329,7 +329,8 @@ async def test_spent_challenge_exports_truthful_incomplete_coverage(
     assert [finding['title'] for finding in exported['findings']] == [f'Route defect in {ROUTES[0]}']
     assert review.post(partial) == 0
     (notice,) = (call.payload for call in fake_gh.calls('POST', REVIEWS))
-    assert (notice['event'], len(notice['comments'])) == ('COMMENT', 1)
+    assert (notice['event'], notice['comments']) == ('COMMENT', [])
+    assert f'Route defect in {ROUTES[0]}' in notice['body']
     assert '**Review incomplete.**\n\n- challenge: host_tool_budget_exhaustion\n\n' in notice['body']
     assert notice['body'].count(ALLOWANCE.format('<code>', '</code>')) == 1
 

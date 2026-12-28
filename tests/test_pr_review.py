@@ -29,6 +29,7 @@ from daydream.review_publish.models import (
     SummaryContext,
     SummaryOnly,
     extract_anchors,
+    folded_into_body,
     parse_finding_markers,
 )
 from daydream.review_publish.publish import (
@@ -82,7 +83,7 @@ def test_custom_renderers_are_framed_by_the_host_and_fall_back_on_error(
         return "**Custom Summary**\n\n" + "\n".join(rows)
 
     body = _body(pr, note, renderers=ReviewRenderers(summary=collapsible), run_info=_RUN_INFO)
-    assert body.startswith("Actionable comments posted: 1\n\n")
+    assert body.startswith("Actionable comments posted: 0\n\n")
     assert body.index("Reviewed commit") < body.index("**Custom Summary**")
     assert "<summary>b.py — File note</summary>" in body
     assert parse_finding_markers(body) == ["b" * 64]
@@ -237,9 +238,11 @@ def test_place_findings_against_real_changed_ranges(git_repo: Path) -> None:
         "before outside tolerance", "between outside tolerance", "after outside tolerance"]
     assert [p.finding.title for p in placed if isinstance(p, SummaryOnly)] == ["unchanged", "unreadable at head"]
     assert all(p.finding is f for p, f in zip(placed, findings, strict=True))  # placement never rewrites
-    note = "**Placement:** posted on line 7; reviewer cited line 4."
+    note = "**Placement:** moved to line 7; reviewer cited line 4."
     assert DEFAULT_RENDERERS.comment_body(inline[1]).count(note) == 1
-    assert "posted on line 24; reviewer cited line 2" in DEFAULT_RENDERERS.comment_body(inline[5])
+    folded = folded_into_body(inline[1]).finding
+    assert (folded.line, folded.body.count(note)) == (7, 1)
+    assert "moved to line 24; reviewer cited line 2" in DEFAULT_RENDERERS.comment_body(inline[5])
     assert all("**Placement:**" not in DEFAULT_RENDERERS.comment_body(p) for p in inline[-2:])
     # Default anchor ordering feeds persisted fingerprints; rationale prose still crowds `ttl` out of the cap.
     assert extract_anchors(f"{_PROSE_HEAVY.title}\n{_PROSE_HEAVY.body}") == [
@@ -273,7 +276,7 @@ async def test_live_publication_follows_review_state(git_repo: Path, fake_gh: Fa
         replace(sealed, complete=False), sealed,
         replace(sealed, findings=(low.model_copy(update={"severity": Severity.MEDIUM}),)),
         unreadable, replace(unreadable, review_summary=outcome),
-    )] == [("posted", "COMMENT", ["feature.py"]), ("posted", "APPROVE", ["feature.py"]),
+    )] == [("posted", "COMMENT", []), ("posted", "APPROVE", []),
            ("posted", "COMMENT", ["feature.py"]), ("nothing", None, []), ("posted", "COMMENT", [])]
     assert outcome in fake_gh.calls("POST", "repos/o/r/pulls/7/reviews")[-1].payload["body"]
     printed = StringIO()

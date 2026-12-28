@@ -157,7 +157,7 @@ def test_cli_requested_branch_ignores_current_checkout_pr(
     # The second claim sits on a line that only the base side has.
     stub.review_claims = [
         {"title": "Sample issue", "file": "main.py", "line": 1, "severity": "high"},
-        {"title": "Removed return", "file": "main.py", "line": 2, "side": "old", "severity": "low"},
+        {"title": "Removed return", "file": "main.py", "line": 2, "side": "old", "severity": "medium"},
     ]
     monkeypatch.setattr("daydream.run_session.create_backend", lambda *_a, **_kw: stub)
     output = tmp_path / RUN_DOCUMENT_NAME
@@ -178,7 +178,7 @@ def test_cli_requested_branch_ignores_current_checkout_pr(
     (captured,) = read_runs(store)
     items = captured["findings"]["value"]["items"]
     assert [(item["description"], item["line"], item["severity"]) for item in items] == [
-        ("Sample issue", 1, "high"), ("Removed return", None, "low")]
+        ("Sample issue", 1, "high"), ("Removed return", None, "medium")]
     assert finding_marker(items[0]["fingerprint"]) in inline["body"]
     assert finding_marker(items[1]["fingerprint"]) in on_file["body"]
     assert [item["item_uid"] for item in items] == [finding["item_uid"] for finding in sealed["findings"]]
@@ -213,7 +213,7 @@ def _assert_publication(gh: FakeGitHubClient, head: str) -> tuple[dict[str, Any]
     assert reviews[0].payload["commit_id"] == head
     # A high finding withholds the opted-in approval, and every comment shows the reviewer's severity.
     assert reviews[0].payload["event"] == "COMMENT"
-    assert "- **Severity:** 1 high, 1 low" in reviews[0].payload["body"]
+    assert "- **Severity:** 1 high, 1 medium" in reviews[0].payload["body"]
     # Run details never name a recommendation verification this review-only run never made.
     assert "Verify Recommendations" not in reviews[0].payload["body"]
     (inline,) = reviews[0].payload["comments"]
@@ -224,7 +224,7 @@ def _assert_publication(gh: FakeGitHubClient, head: str) -> tuple[dict[str, Any]
     assert sorted(on_file) == ["body", "commit_id", "path", "subject_type"]
     assert (on_file["path"], on_file["subject_type"]) == ("main.py", "file")
     assert "**Removed return**" in on_file["body"]
-    assert "**Severity:** low" in on_file["body"]
+    assert "**Severity:** medium" in on_file["body"]
     return inline, on_file
 
 

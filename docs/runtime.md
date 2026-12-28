@@ -59,7 +59,8 @@ completeness.
 Approval requires explicit opt-in and no blocking severity among all retained
 findings, including deduplication matches: only `low` does not block, so `high`,
 `medium`, an unknown severity and a finding without severity block under every findings
-schema. A complete review whose findings are all `low` is approved. New findings post as COMMENT, while
+schema. A complete review whose findings are all `low` is approved. `low` findings post as
+advisory notes in a collapsed section of the review body, never as threads. New findings post as COMMENT, while
 an all-matched review may post nothing. Complete-empty reviews remain eligible for
 approval when coverage and warning checks permit it.
 
@@ -368,7 +369,7 @@ Every sealed result carries a `confidence` union: `{"kind": "scored", "score", "
 
 | Score | Meaning |
 |---|---|
-| `5` | Production ready: the review covered the whole change and found nothing to fix |
+| `5` | Production ready: the review covered the whole change and found nothing to resolve; `low` advisory notes may remain |
 | `4` | Minor polish |
 | `3` | Implementation issues |
 | `2` | Significant bugs |
@@ -380,8 +381,8 @@ investigation ran; otherwise the scorer's result, `scorer_unavailable` when no s
 run, or `scorer_failed` when a scorer ran (or was cancelled) without a usable answer. A judge never fails
 the review or adds a stop.
 
-A complete review with no findings scores `5` without a judge when a scorer is available,
-naming the scorer that would have judged. With findings, one judge reads a bounded packet (change counts, at most 20
+A complete review with no findings above `low` scores `5` without a judge when a scorer is
+available, naming the scorer that would have judged. With blocking findings, one judge reads a bounded packet (change counts, at most 20
 severity-ordered findings with fields cut to 512 bytes, and `omitted_findings`, treated as
 untrusted data) and chooses `0`–`4`. Scorers (`scorer`: `id`, `version: 1`, `model`)
 resolve in order ([`review_enrichments.py`](../daydream/review_enrichments.py)):
@@ -398,8 +399,9 @@ resolve in order ([`review_enrichments.py`](../daydream/review_enrichments.py)):
    only with System 1.
 
 The host composes `rationale` (1–240 characters, no model-written or repository prose) from
-the score and the findings' severities: `Complete review with no findings.` for `5`, or
-`<Level label>: <n> finding(s) to resolve (<counts by severity, highest first>).`. The
+the score and the findings' severities: `Complete review with no findings.` (or `... to resolve
+(<n> low advisory).`) for `5`, else `<Level label>: <n> finding(s) to resolve (<counts by severity,
+highest first>).`, where `<n>` leaves out `low` advisory notes. The
 score appears on the console outcome line and in the report's "Review outcome" section.
 
 ### Review risk
