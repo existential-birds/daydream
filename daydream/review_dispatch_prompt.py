@@ -9,6 +9,7 @@ import anyio
 
 from daydream.committed_review_model import AssignedRef, Claim, Settings, section
 from daydream.committed_review_prompts import (
+    ANSWERED_FINDINGS_LABEL,
     HISTORICAL_PREVIEW_LABEL,
     DispatchPromptOptions,
     OperatorInstructions,
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     from daydream.host_tool_state import JsonObject
     from daydream.review_admission import Attempt
     from daydream.review_engine import Review
+    from daydream.review_prior import AnsweredFindings
     from daydream.review_system1_hooks import System1Hooks
     from daydream.system1_triage import CoupledBatchPair
 
@@ -165,6 +167,7 @@ async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch 
     review: Review, settings: Settings, system1: System1Hooks, attempt: Attempt, token: str,
     diff_by_file: Mapping[str, str], *, supply: bool, incremental: bool, one_shot: bool = False,
     precompiled: VerifiedPrecompiledContext | None = None, operator: OperatorInstructions | None = None,
+    answered: AnsweredFindings | None = None,
     preinlined: Sequence[tuple[JsonObject, str]] | None = None,
     supplied: Sequence[tuple[JsonObject, str]] | None = None,
     captured_root: str = VIRTUAL_WORKSPACE_ROOT, cross_pairs: Sequence[CoupledBatchPair] = (),
@@ -189,12 +192,15 @@ async def compose_first_message(  # noqa: PLR0913 -- carries immutable dispatch 
         supplied=supplies, incremental_admission=incremental, focused_cross="coupled_batch_pairs" in (hints or {}),
         advisory_hints=hints is not None or (kind == "discovery" and system1.hints is not None),
         precompiled_context=_has_precompiled(precompiled, kind=kind, supplied=supplies, has_claims=bool(claims)),
-        one_shot=one_shot, operator=operator, repository_rules=attempt.repository_rules)
+        one_shot=one_shot, operator=operator, repository_rules=attempt.repository_rules,
+        answered_findings=answered is not None)
     instructions = build_dispatch_instructions(kind, str(strategy), token, options)
     lead = _dispatch_lead(kind, incremental=incremental, one_shot=one_shot)
     prompt = f"{token} {lead}\n{token} Committed review assignment: {instruction_json(assignment)}\n"
     if supply and (preview := historical_context_preview(review.navigator.historical)) is not None:
         prompt += f"{token} {HISTORICAL_PREVIEW_LABEL} {instruction_json(preview)}\n"
+    if answered is not None:
+        prompt += f"{token} {ANSWERED_FINDINGS_LABEL} {answered.json_text}\n"
     blocks = await _build_attempt_blocks(review, attempt.targets if supplies else (), claims, diff_by_file,
                                          precompiled=precompiled, preinlined=preinlined, supplied=supplied)
     blocks.extend(("Focused cross-batch pair excerpt (untrusted repository bytes):", pair.advisory_entry(),

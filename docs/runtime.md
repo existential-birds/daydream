@@ -91,7 +91,7 @@ Git blobs even when the original checkout uses filters/EOL conversion. The reque
 takes `hosted_policy`, `immutable_input`/`immutable_bundle` (or a caller-prepared
 `prepared_source`), opt-in `change_summary`,
 `risk` and [`diagram`](#sequence-diagram), [`operator_instructions`](#operator-instructions),
-[`repository_rules`](#repository-rules), and opt-in acceleration seams (`precompiled_context`,
+[`repository_rules`](#repository-rules), `answered_findings`, and opt-in acceleration seams (`precompiled_context`,
 `prior_decisions`, and `one_shot`; see [assignment policy](#assignment-policy-and-work)).
 
 Without a hosted policy, a request whose `spec.review.author` (a `FrozenAuthorDescription`)
@@ -115,6 +115,15 @@ total (512 bytes for `title`, 2 KiB per other field), each with `text`, `preview
 `total_bytes` and `truncated`. `review_source` serves each field's exact frozen bytes, and
 the result keeps an immutable input's text in `immutable_input`.
 
+`answered_findings` ([`AnsweredFindings`](../daydream/review_prior.py)) tells a follow-up review
+which points earlier rounds raised and the reply that settled each. The review still covers the
+whole change at the same severity bar. It is asked not to repeat a point whose answer the captured
+source supports, and to file it when the source contradicts the answer or the answer misses it; the
+host suppresses nothing itself. A list over 100 records or 32 KiB of canonical JSON is refused, so
+the first message of every dispatch carries all of it as untrusted data on one host line. The sealed
+`settings.answered_findings` holds only `count` and `sha256`. None or an empty list adds nothing to
+the prompts, and any other type is refused before source capture.
+
 The complete planned population is computed from the full captured patch before any
 prompt bounding. Host-dispatched investigation work, followed by host-scheduled fresh
 challenge, navigates it under the [assignment rule](#assignment-policy-and-work). Each
@@ -131,7 +140,7 @@ dispatch is one native conversation:
   and no operator instructions), since Codex and Claude pass them as one command-line
   argument ([Codex](#codex-host-tools)). Parallel sibling `discovery`, `cross_assignment` and `challenge`
   dispatches share a fresh per-round host token, and those within the same round and dispatch options
-  (`incremental_admission`, `supplied`, `advisory_hints`, `focused_cross`, and optional
+  (`incremental_admission`, `supplied`, `advisory_hints`, `focused_cross`, `answered_findings`, and optional
   `operator_instructions`) produce byte-identical system prompts for KV prefix caching (with
   `advisory_hints` enabled uniformly across sibling discovery batches whenever System 1
   prefetch ran), while `follow_up` and separate rounds mint

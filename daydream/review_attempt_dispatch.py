@@ -240,5 +240,6 @@ class AttemptDispatch:
         return await compose_first_message(self.review, self.settings, self.system1, attempt, token,
             self.diff_by_file, supply=supply, incremental=incremental, one_shot=backend is None,
             precompiled=self.plan.prepared.precompiled, operator=self.plan.guidance.operator,
+            answered=self.plan.acceleration.answered,
             preinlined=preinlined, supplied=supplied, captured_root=captured_root,
             cross_pairs=self._cross_pairs, cross_scope=attempt.dispatch.cross_scope)

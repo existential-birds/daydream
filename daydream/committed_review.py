@@ -52,7 +52,7 @@ if TYPE_CHECKING:
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.repository_rules import RepositoryRuleInput
     from daydream.review_precompiled import PrecompiledContextBlock
-    from daydream.review_prior import PriorReviewDecisions
+    from daydream.review_prior import AnsweredFindings, PriorReviewDecisions
     from daydream.review_result import AnalyzedSubject
 
 __all__ = ["CommittedReviewRequest", "HostedPhase", "HostedPhaseOverride", "HostedReviewPolicy", "run_committed_review"]
@@ -98,6 +98,7 @@ class CommittedReviewRequest(RequestedOutputs):
     """Select pinned committed or final working source; no edit or external posting authority."""
     precompiled_context: Sequence[PrecompiledContextBlock] = field(default=(), kw_only=True)
     prior_decisions: PriorReviewDecisions | None = field(default=None, kw_only=True)
+    answered_findings: AnsweredFindings | None = field(default=None, kw_only=True, repr=False)
     one_shot: OneShotConfig | None = field(default=None, kw_only=True)
     source: Path
     base: str
@@ -120,7 +121,8 @@ async def run_committed_review(request: CommittedReviewRequest) -> CommittedRevi
     if request.local and (request.immutable_input is not None or request.hosted_policy is not None):
         raise ValueError("local captured review requires ordinary local source, without hosted/immutable authority")
     guidance = validate_review_guidance(request.operator_instructions, request.repository_rules)
-    acceleration = validate_acceleration(request.precompiled_context, request.prior_decisions, request.one_shot)
+    acceleration = validate_acceleration(
+        request.precompiled_context, request.prior_decisions, request.one_shot, request.answered_findings)
     hosted = request.hosted_policy
     if hosted is not None and not isinstance(hosted.telemetry, RunTelemetryIdentity | None):
         raise UnsupportedHostedPolicy("Hosted review telemetry must be a RunTelemetryIdentity or None")

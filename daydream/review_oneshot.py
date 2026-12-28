@@ -32,7 +32,13 @@ from daydream.review_precompiled import (
     prepare_precompiled_context,
     validate_precompiled_blocks,
 )
-from daydream.review_prior import PriorReviewDecisions, validate_prior_decisions, verify_prior_decisions
+from daydream.review_prior import (
+    AnsweredFindings,
+    PriorReviewDecisions,
+    validate_answered_findings,
+    validate_prior_decisions,
+    verify_prior_decisions,
+)
 from daydream.review_telemetry import bounded_escalation_reason
 
 if TYPE_CHECKING:
@@ -63,11 +69,12 @@ _HARD_FATAL_CODES = frozenset({"deadline_expired", "input_unavailable", "authori
 
 @dataclass(frozen=True)
 class ReviewAcceleration:
-    """Validated opt-in committed-review acceleration inputs (#2114)."""
+    """Validated opt-in acceleration inputs and earlier rounds' answered findings (#2114)."""
 
     precompiled: tuple[PrecompiledContextBlock, ...] = ()
     prior: PriorReviewDecisions | None = None
     one_shot: OneShotConfig | None = None
+    answered: AnsweredFindings | None = None
 
 
 @dataclass(frozen=True)
@@ -79,11 +86,12 @@ class PreparedAcceleration:
 
 
 def validate_acceleration(
-    precompiled: Sequence[PrecompiledContextBlock] | None, prior: object, one_shot: object,
+    precompiled: Sequence[PrecompiledContextBlock] | None, prior: object, one_shot: object, answered: object,
 ) -> ReviewAcceleration:
     """Validate all opt-in acceleration inputs before source preparation."""
     return ReviewAcceleration(precompiled=validate_precompiled_blocks(precompiled),
-                              prior=validate_prior_decisions(prior), one_shot=validate_one_shot_config(one_shot))
+                              prior=validate_prior_decisions(prior), one_shot=validate_one_shot_config(one_shot),
+                              answered=validate_answered_findings(answered))
 
 
 def prepare_review_acceleration(  # noqa: PLR0913 -- coordinates frozen precompiled + prior verification once
@@ -110,6 +118,8 @@ def prepare_review_acceleration(  # noqa: PLR0913 -- coordinates frozen precompi
         )
         cached = verified_prior.admitted
         settings["prior_decisions"] = verified_prior.descriptor
+    if acceleration.answered is not None:
+        settings["answered_findings"] = acceleration.answered.descriptor
     verified_precompiled: VerifiedPrecompiledContext | None = None
     if host_blocks:
         settings["host_analyzer_diagnostics"] = sum(block.kind == "diagnostic" for block in host_blocks)
