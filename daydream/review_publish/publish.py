@@ -11,7 +11,7 @@ import logging
 import os
 import re
 from collections import Counter
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -92,12 +92,12 @@ def review_body(submission: ReviewSubmission, placements: tuple[FindingPlacement
         if submission.review_warnings else "")
     commit = (f"{_REVIEWED_COMMIT} [`{pr.head_sha[:7]}`]"
               f"(https://github.com/{pr.head_repo or pr.slug}/commit/{pr.head_sha})")
-    return "\n\n".join(part for part in (
+    return "\n\n".join(filter(None, (
         f"Actionable comments posted: {sum(placement.finding.blocks_approval for placement in placements)}",
-        notice, commit, summary, DAYDREAM_FOOTER) if part)
+        notice, commit, summary, DAYDREAM_FOOTER)))
 
 
-def submit_review(client: GitHubClient, submission: ReviewSubmission) -> PublishResult:
+def submit_review(client: GitHubClient, submission: ReviewSubmission) -> PostedReview | PublishFailed:
     """Post file threads in order, fold any that fail into the body, then post one final review."""
     pr, kept, folded = submission.pr, list[FindingPlacement](), list[FindingPlacement]()
     for placement in submission.placements:
@@ -130,12 +130,14 @@ def submit_review(client: GitHubClient, submission: ReviewSubmission) -> Publish
     return PostedReview(review_url=response.html_url, folded=len(folded))
 
 
-def superseding_notice(client: GitHubClient, pr: PRInfo, *, author: str, console: Console) -> str | None:
+def superseding_notice(client: GitHubClient, pr: PRInfo, *, author: str | None, console: Console) -> str | None:
     """A notice that this complete, findings-free review supersedes the author's newest unfinished notice.
 
     Only Daydream-footed reviews by ``author`` on the head or an ancestor count; lookup failures
     warn and supersede nothing.
     """
+    if author is None:
+        return None
     if author == "unknown":
         print_warning(console, "Posting identity is unknown; earlier unfinished review notices were not checked.")
         return None
@@ -145,19 +147,15 @@ def superseding_notice(client: GitHubClient, pr: PRInfo, *, author: str, console
     except (GitError, ValueError) as exc:
         print_warning(console, f"Could not check earlier review notices; an unfinished notice may remain ({exc}).")
         return None
-    latest = next((review for review in sorted(reviews, key=lambda item: item.id, reverse=True)
-                   if _own_notice_on_head(client, pr, review, author)), None)
-    if latest is None or latest.commit_id is None or not _UNFINISHED_NOTICE.search(latest.body or ""):
+    own = ((review.commit_id, review.body or "") for review in sorted(reviews, key=lambda r: r.id, reverse=True)
+           if review.commit_id is not None and DAYDREAM_FOOTER_PREFIX in (review.body or "")
+           and bot_login_matches(review.user.login if review.user else None, author)
+           and (review.commit_id == pr.head_sha or _github_ancestor(client, pr, review.commit_id)))
+    commit, body = next(own, ("", ""))
+    if not _UNFINISHED_NOTICE.search(body):
         return None
     return (f"✅ **Review complete.** No findings in the complete review of `{pr.head_sha[:7]}`; "
-            f"this supersedes the earlier unfinished review notice for `{latest.commit_id[:7]}`.")
-
-
-def _own_notice_on_head(client: GitHubClient, pr: PRInfo, review: GHReviewResponse, author: str) -> bool:
-    commit = review.commit_id
-    return (commit is not None and DAYDREAM_FOOTER_PREFIX in (review.body or "")
-            and bot_login_matches(review.user.login if review.user else None, author)
-            and (commit == pr.head_sha or _github_ancestor(client, pr, commit)))
+            f"this supersedes the earlier unfinished review notice for `{commit[:7]}`.")
 
 
 def _github_ancestor(client: GitHubClient, pr: PRInfo, commit: str) -> bool:
@@ -169,21 +167,13 @@ def _github_ancestor(client: GitHubClient, pr: PRInfo, commit: str) -> bool:
         return False
 
 
-@dataclass(frozen=True)
-class PublishPolicy:
-    """Who may be superseded, whether to ask first, and an optional pre-write target check."""
-    author: str | None = None
-    complete: bool = True
-    has_findings: bool = False
-    confirm: Callable[[str], bool] | None = None
-    revalidate: Callable[[], None] | None = field(default=None, repr=False)
-
-
-def publish_review(client: GitHubClient, submission: ReviewSubmission, policy: PublishPolicy, *,
-                   console: Console) -> PublishResult:
+def publish_review(client: GitHubClient, submission: ReviewSubmission, *, console: Console,
+                   supersede_as: str | None = None, confirm: Callable[[str], bool] | None = None,
+                   revalidate: Callable[[], None] | None = None) -> PublishResult:
     """Gate, optionally confirm, revalidate and submit one review; report the outcome on ``console``.
 
-    Advisory findings fold into the body, so only findings to resolve open threads.
+    Advisory findings fold into the body, so only findings to resolve open threads. A complete review
+    without findings passes ``supersede_as``, the author whose unfinished notice it may answer.
     """
     pr = submission.pr
     submission = replace(submission, placements=tuple(
@@ -191,30 +181,23 @@ def publish_review(client: GitHubClient, submission: ReviewSubmission, policy: P
         for placement in submission.placements))
     if not (submission.placements or submission.approve
             or submission.review_warnings or submission.review_summary):
-        notice = (superseding_notice(client, pr, author=policy.author, console=console)
-                  if policy.author is not None and policy.complete and not policy.has_findings else None)
+        notice = superseding_notice(client, pr, author=supersede_as, console=console)
         if notice is None:
             print_info(console, f"No new findings to post on PR #{pr.number}.")
             return NothingToPost()
         submission = replace(submission, review_summary=notice)
-    return _confirm_and_submit(client, submission, policy, console)
-
-
-def _confirm_and_submit(client: GitHubClient, submission: ReviewSubmission, policy: PublishPolicy,
-                        console: Console) -> PublishResult:
-    pr = submission.pr
     kinds = Counter(placement.kind for placement in submission.placements)
     print_info(console, f"PR #{pr.number}: {kinds['inline']} inline, {kinds['file']} file-level, "
                         f"{kinds['body']} folded into body" + (" — will post event: APPROVE"
                                                                 if submission.approve else ""))
-    if policy.confirm is not None and not policy.confirm(
+    if confirm is not None and not confirm(
             "Post an APPROVE review for this clean PR? [y/N]" if submission.approve
             else "Post these as a PR review? [y/N]"):
         print_info(console, "Skipped posting to PR.")
         return NothingToPost()
     try:
-        if policy.revalidate is not None:
-            policy.revalidate()
+        if revalidate is not None:
+            revalidate()
     except GitError as exc:
         print_error(console, "PR Target Changed", str(exc))
         return PublishFailed(reason=str(exc))
@@ -223,14 +206,14 @@ def _confirm_and_submit(client: GitHubClient, submission: ReviewSubmission, poli
     return result
 
 
-def _report(result: PublishResult, console: Console) -> None:
+def _report(result: PostedReview | PublishFailed, console: Console) -> None:
     if isinstance(result, PublishFailed):
         print_error(console, "PR Review Unconfirmed", result.reason)
-    elif isinstance(result, PostedReview):
-        if result.folded:
-            print_warning(console, f"{result.folded} file-level comment(s) could not be confirmed as posted; "
-                                   "folded into the review body.")
-        print_success(console, f"Posted review: {result.review_url}")
+        return
+    if result.folded:
+        print_warning(console, f"{result.folded} file-level comment(s) could not be confirmed as posted; "
+                               "folded into the review body.")
+    print_success(console, f"Posted review: {result.review_url}")
 
 
 def bot_login(explicit: str | None, console: Console) -> str | None:
@@ -271,11 +254,9 @@ class LiveTarget:
     confirm: Callable[[str], bool] | None = None
 
 
-def validate_pinned(target: LiveTarget, client: GitHubClient) -> None:
+def validate_pinned(captured: PRInfo, publication_dir: Path, client: GitHubClient) -> None:
     """Recheck the captured PR's identity and base tip without replacing the reviewed identity."""
-    captured = target.pinned
-    assert captured is not None
-    current = _lookup.find_pr_by_number(target.publication_dir, captured.number, client=client)
+    current = _lookup.find_pr_by_number(publication_dir, captured.number, client=client)
     fields = ("number", "owner", "repo", "head_sha", "base_ref", "head_ref", "head_repo")
     if current is None or any(getattr(current, key) != getattr(captured, key) for key in fields):
         raise GitError("The target PR changed after capture; rerun the committed review before posting.")
@@ -287,7 +268,7 @@ def _resolve_live(target: LiveTarget, client: GitHubClient, console: Console) ->
     if target.pinned is not None:
         if target.snapshot_diff is None:
             raise GitError("Pinned committed publication requires its captured diff.")
-        validate_pinned(target, client)
+        validate_pinned(target.pinned, target.publication_dir, client)
         return target.pinned
     if target.pr_number is not None:
         pr = _lookup.find_pr_by_number(target.publication_dir, target.pr_number, client=client)
@@ -329,10 +310,9 @@ def publish_sealed_review(review: SealedReview, target: LiveTarget, *, auth: Git
         review_summary=review.review_summary,
         approve=review.approve_on_clean and review.complete and not review.review_warnings
         and not any(finding.blocks_approval for finding in findings))
-    policy = PublishPolicy(
-        author=target.author if target.pinned is not None else None,
-        complete=review.complete, has_findings=bool(findings),
-        confirm=target.confirm,
-        revalidate=partial(validate_pinned, target, client) if target.pinned is not None else None)
-    return publish_review(client, submission, policy, console=console)
+    pinned = target.pinned
+    return publish_review(
+        client, submission, console=console, confirm=target.confirm,
+        supersede_as=target.author if pinned is not None and review.complete and not findings else None,
+        revalidate=partial(validate_pinned, pinned, target.publication_dir, client) if pinned is not None else None)
 

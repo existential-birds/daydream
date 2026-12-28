@@ -30,7 +30,7 @@ from daydream.review_publish.models import (
     render_run_info,
     usage_from_documents,
 )
-from daydream.review_publish.publish import PublishPolicy, ReviewSubmission, bot_login, publish_review
+from daydream.review_publish.publish import ReviewSubmission, bot_login, publish_review
 from daydream.run_record.model import StoreError
 from daydream.run_record.stream import materialize_run_directory
 from daydream.ui import create_console, print_error, print_info
@@ -196,8 +196,9 @@ def publish_findings_artifact(artifact_path: Path, event: ArtifactEvent, *,
         review_warnings=artifact.review_warnings,
         review_summary=render_github_review_context(artifact.terminal_result,
                                                     review_warnings=artifact.review_warnings))
-    policy = PublishPolicy(author=login, complete=artifact.analysis_complete, has_findings=bool(artifact.findings))
-    return int(isinstance(publish_review(client, submission, policy, console=console), PublishFailed))
+    supersede_as = login if artifact.analysis_complete and not artifact.findings else None
+    result = publish_review(client, submission, console=console, supersede_as=supersede_as)
+    return int(isinstance(result, PublishFailed))
 
 
 def handle_setup_command(argv: list[str]) -> int:

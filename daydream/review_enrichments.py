@@ -39,7 +39,6 @@ from daydream.redaction import redact_structured_text
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.repo_config import StrictModel
 from daydream.review_budget import BudgetLedger
-from daydream.review_enrichment_models import RequestedOutputs
 from daydream.review_enrichment_packets import cut as _cut, diff_packet as _diff_packet
 from daydream.review_enrichment_warnings import (
     COMPONENT_BY_STAGE as _COMPONENT_BY_STAGE,
@@ -73,7 +72,6 @@ _FRAMING = f"{_TRUST}. Answer directly from the packet by calling structured_out
 _SOURCE_FRAMING = (f"{_TRUST}, as in every repository file. Read the captured head tree in the working directory "
                    "with read-only tools, then submit by calling structured_output")
 _SUMMARY_MARKUP = re.compile(r"--!?>|```|~~~|!\[|\][(:]|<[A-Za-z/!?]")
-__all__ = ["Enrichments", "RequestedOutputs", "SummaryTask", "rated_risk", "scored_confidence"]
 
 
 def scored_confidence(score: int, findings: Sequence[Claim], scorer: em.Scorer) -> em.ScoredConfidence:
@@ -142,9 +140,8 @@ class Enrichments:
         except Exception as exc:  # noqa: BLE001 -- an enrichment never fails the review
             logger.warning("Review %s failed (%s): %s", name, type(exc).__name__,
                            redact_structured_text(str(exc))[:512])
-            if (component := _COMPONENT_BY_STAGE.get(name)) is not None:
-                _emit_warning(DaydreamPhase.CHALLENGE if name == "risk" else DaydreamPhase.REVIEW,
-                              component, "stage_error")
+            _emit_warning(DaydreamPhase.CHALLENGE if name == "risk" else DaydreamPhase.REVIEW,
+                          _COMPONENT_BY_STAGE[name], "stage_error")
 
     async def run(self, *, summary: SummaryTask | None = None) -> None:
         review = self.review
@@ -255,16 +252,12 @@ class Enrichments:
 
     async def _confidence(self) -> em.ScoredConfidence | em.UnscoredConfidence | None:
         review, findings = self.review, self.review.findings()
-        flag = "DAYDREAM_SYSTEM1_SCORE_CONFIDENCE"
-        client = resolve_system1_client(self.env, flag=flag)
         reviewer = self._reviewer
-        clean = all(finding.payload.severity == "low" for finding in findings)
-        if clean and client is not None:
-            return scored_confidence(5, findings, em.Scorer(id="system1", model=client.config.model))
-        if clean and reviewer is not None:
-            if system1_flag_enabled(self.env, flag):
-                _warn_judge("confidence", DaydreamPhase.CHALLENGE, "system1_missing_api_key")
-            return scored_confidence(5, findings, em.Scorer(id="model", model=reviewer.model))
+        if all(finding.payload.severity == "low" for finding in findings):
+            if (client := self._system1_client("confidence", DaydreamPhase.CHALLENGE)) is not None:
+                return scored_confidence(5, findings, em.Scorer(id="system1", model=client.config.model))
+            return None if reviewer is None else scored_confidence(
+                5, findings, em.Scorer(id="model", model=reviewer.model))
         ordered = sorted(findings, key=lambda f: SEVERITY_RANK[f.payload.severity])
         rows: list[JsonValue] = [{"severity": f.payload.severity, "line": f.payload.line, "title": _cut(f.title),
                                   "file": _cut(f.payload.file), "claim": _cut(f.payload.claim),
@@ -295,13 +288,18 @@ class Enrichments:
             selected, stats, self.diff_by_file), lambda a, s: _build_summary(a, s, selected, len(stats)),
             self.summary_backend, phase=DaydreamPhase.REVIEW)
 
+    def _system1_client(self, label: str, phase: DaydreamPhase) -> System1Client | None:
+        """The standalone scorer *label*'s flag enables; a flag without a usable client warns."""
+        flag = f"DAYDREAM_SYSTEM1_SCORE_{label.upper()}"
+        client = resolve_system1_client(self.env, flag=flag)
+        if client is None and system1_flag_enabled(self.env, flag):
+            _warn_judge(label, phase, "system1_missing_api_key")
+        return client
+
     async def _judge[A: StrictModel, T](self, judge: _Judge[A, T], failed: T | None = None, *,
                                         fork: EvidenceRecorder | None = None) -> T | None:
         """System 1 when enabled, else the reviewer model; returns ``failed`` on failure or ``None`` if unavailable."""
-        flag = f"DAYDREAM_SYSTEM1_SCORE_{judge.label.upper()}"
-        client = resolve_system1_client(self.env, flag=flag) if judge.system1_field else None
-        if client is None and judge.system1_field and system1_flag_enabled(self.env, flag):
-            _warn_judge(judge.label, judge.phase, "system1_missing_api_key")
+        client = self._system1_client(judge.label, judge.phase) if judge.system1_field else None
         if client is not None and (scored := await self._system1(judge, client)) is not None:
             return scored
         if judge.backend is None:

@@ -237,9 +237,9 @@ def test_place_findings_against_real_changed_ranges(git_repo: Path) -> None:
         "before outside tolerance", "between outside tolerance", "after outside tolerance"]
     assert [p.finding.title for p in placed if isinstance(p, SummaryOnly)] == ["unchanged", "unreadable at head"]
     assert all(p.finding is f for p, f in zip(placed, findings, strict=True))  # placement never rewrites
-    note = "**Placement:** posted on line 7; reviewer cited line 4."
+    note = "**Placement:** moved to line 7; reviewer cited line 4."
     assert DEFAULT_RENDERERS.comment_body(inline[1]).count(note) == 1
-    assert "posted on line 24; reviewer cited line 2" in DEFAULT_RENDERERS.comment_body(inline[5])
+    assert "moved to line 24; reviewer cited line 2" in DEFAULT_RENDERERS.comment_body(inline[5])
     assert all("**Placement:**" not in DEFAULT_RENDERERS.comment_body(p) for p in inline[-2:])
     # Default anchor ordering feeds persisted fingerprints; rationale prose still crowds `ttl` out of the cap.
     assert extract_anchors(f"{_PROSE_HEAVY.title}\n{_PROSE_HEAVY.body}") == [

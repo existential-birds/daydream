@@ -31,7 +31,7 @@ DAYDREAM_FOOTER_PREFIX = "<sub>🧙 Posted by [daydream v"
 DAYDREAM_FOOTER = f"{DAYDREAM_FOOTER_PREFIX}{daydream.__version__}]({DAYDREAM_REPO_URL})</sub>"
 # Hidden markers in posted bodies let later runs recognise their own findings.
 FINDING_MARKER_RE = re.compile(r"<!-- daydream-finding: ([0-9a-f]{64}) -->")
-_PLACEMENT_NOTE = "**Placement:** posted on line "
+_PLACEMENT_NOTE = "**Placement:** moved to line "
 FALLBACK_RUN_INFO = "*run details unavailable*"
 _ANCHOR_TOKEN = re.compile(r"`([^`\n]{3,80})`|\b([A-Za-z_][A-Za-z0-9_]{4,})\b")
 
@@ -159,38 +159,15 @@ def placed_body(placement: FindingPlacement) -> str:
     return f"{body}\n\n{note}" if body else note
 
 
-class PlacementEntry(StrictModel):
-    """A findings-artifact entry: raw fields, placement and posted line, never rendered comments."""
-    fingerprint: str
-    path: str
-    title: str
-    body: str
-    severity: str | None
-    confidence: str | None
-    placement: Literal["inline", "file", "body"]
-    line: int | None
-    rule_id: RuleId | None = None
-
-
 def placement_entry(placement: FindingPlacement, *, include_rule_id: bool = False) -> dict[str, JsonValue]:
+    """A findings-artifact entry: raw fields, placement and posted line, never rendered comments."""
     finding = placement.finding
-    entry = PlacementEntry(
-        fingerprint=finding.fingerprint, path=finding.path, title=finding.title, body=placed_body(placement),
-        severity=None if finding.severity is None else finding.severity.value, confidence=finding.confidence,
-        placement=placement.kind, line=placement.posted_line if isinstance(placement, InlineComment) else None,
-        rule_id=finding.rule_id if include_rule_id else None,
-    )
-    return entry.model_dump() if include_rule_id else entry.model_dump(exclude={"rule_id"})
-
-
-def placement_from_entry(entry: Mapping[str, object]) -> FindingPlacement:
-    """Rebuild an artifact entry; its body already carries any relocation note."""
-    e = PlacementEntry.model_validate(entry)
-    finding = ReviewFinding(path=e.path, line=e.line, title=e.title, body=e.body, fingerprint=e.fingerprint,
-                            severity=normalize_severity(e.severity), confidence=e.confidence, rule_id=e.rule_id)
-    if e.placement == "inline" and e.line is not None:
-        return InlineComment(finding=finding, posted_line=e.line)
-    return FileComment(finding=finding) if e.placement == "file" else SummaryOnly(finding=finding)
+    entry: dict[str, JsonValue] = {
+        "fingerprint": finding.fingerprint, "path": finding.path, "title": finding.title,
+        "body": placed_body(placement), "severity": finding.severity and finding.severity.value,
+        "confidence": finding.confidence, "placement": placement.kind,
+        "line": placement.posted_line if isinstance(placement, InlineComment) else None}
+    return {**entry, "rule_id": finding.rule_id} if include_rule_id else entry
 
 
 class PostedReview(StrictModel):
@@ -342,9 +319,8 @@ def default_render_finding(finding: ReviewFinding, ctx: FindingRenderContext) ->
     bold = ctx.placement != "inline" or finding.title
     title = (f"{emoji} " if emoji else "") + f"**{finding.title}**" if bold else ""
     header = " | ".join(filter(None, (title, tags)))
-    if ctx.placement == "summary":
-        return header + (f"\n\n{finding.body}\n" if finding.body else "")
-    return "\n\n".join(filter(None, (header, finding.body)))
+    block = "\n\n".join(filter(None, (header, finding.body)))
+    return f"{block}\n" if ctx.placement == "summary" and finding.body else block
 
 
 def _summary_section(label: str, entries: list[SummaryFinding]) -> str:

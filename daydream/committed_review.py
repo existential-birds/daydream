@@ -29,7 +29,7 @@ from daydream.json_utils import canonical_json
 from daydream.observability.config import resolve_observability_config
 from daydream.observability.spans import trace_run
 from daydream.repo_config import PhaseSettings, RepoConfig, load_repo_config
-from daydream.review_enrichments import RequestedOutputs
+from daydream.review_enrichment_models import RequestedOutputs
 from daydream.review_oneshot import ReviewAcceleration, validate_acceleration
 from daydream.review_profile import ResolvedProfile, resolve_profile
 from daydream.review_result import ImmutableReviewInput, analyzed_subject

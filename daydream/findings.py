@@ -23,15 +23,17 @@ from daydream.repo_config import StrictModel
 from daydream.repository_rules import RuleId
 from daydream.review_output import ReviewContext
 from daydream.review_publish.models import (
+    FileComment,
     FindingPlacement,
     InlineComment,
     PRInfo,
     ReviewFinding,
+    SummaryOnly,
     placement_entry,
-    placement_from_entry,
 )
 from daydream.review_publish.placement import place_findings
 from daydream.review_result import TerminalResult, validate_immutable_input, validate_terminal_result
+from daydream.severity import normalize_severity
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -89,6 +91,15 @@ class _Entry(StrictModel):
             raise ValueError("rule_id is not permitted for non-rules schema versions")
         return self
 
+    def placed(self) -> FindingPlacement:
+        """Rebuild the placement; the body already carries any relocation note."""
+        finding = ReviewFinding(path=self.path, line=self.line, title=self.title, body=self.body,
+                                fingerprint=self.fingerprint, severity=normalize_severity(self.severity),
+                                confidence=self.confidence, rule_id=self.rule_id)
+        if self.placement == "inline" and self.line is not None:
+            return InlineComment(finding=finding, posted_line=self.line)
+        return FileComment(finding=finding) if self.placement == "file" else SummaryOnly(finding=finding)
+
 
 _ENTRIES = TypeAdapter(list[_Entry])
 
@@ -124,9 +135,7 @@ class FindingsArtifact(StrictModel):
             return data
         require_rule_id = version in _RULES_VERSIONS
         entries = _ENTRIES.validate_python(data["findings"], context={"require_rule_id": require_rule_id})
-        exclude = set() if require_rule_id else {"rule_id"}
-        parsed = tuple(placement_from_entry(entry.model_dump(exclude=exclude)) for entry in entries)
-        return {**data, "findings": parsed}
+        return {**data, "findings": tuple(entry.placed() for entry in entries)}
 
     @property
     def terminal(self) -> TerminalResult:
