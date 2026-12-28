@@ -1084,7 +1084,7 @@ async def test_immutable_review_uses_only_captured_evidence_and_inert_source(
         result = await run_committed_review(CommittedReviewRequest(
             repo, envelope["materialization"]["requested_base_sha"], immutable_input=ImmutableReviewInput(envelope),
             hosted_policy=operator_policy))
-    assert (marker.exists(), (repo / ".daydream").exists()) == (False, False)
+    assert (marker.exists(), (repo / ".daydream").exists(), fake_gh.records) == (False, False, [])
     value = sealed_of(result)
     assert (value["immutable_input"], value["subject"]["kind"]) == (envelope, "immutable")
     if changed:
