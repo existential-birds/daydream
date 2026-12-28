@@ -92,15 +92,14 @@ selection.
   is deleted or replaced with a faster one.
 - **Overlap is a deletion reason.** If another test already covers the same branches
   of our code, the duplicate goes. Merge a unique assertion into the keeper first.
-- **Architectural fixes only.** Add every assertion at the boundary that owns the
-  contract: renderer/format/prompt/telemetry details belong in their component tests,
-  while end-to-end tests assert wiring and user-visible outcomes. A test that asserts
-  a component-owned contract only because it was convenient in an integration journey
-  should never have been written there; move that contract to its owning test and
-  delete the misplaced assertion. Never drop or weaken a behavior to hit a LOC or
-  test-count target, and keep unique owner-boundary coverage before deleting the old
-  assertion. Test names and docstrings must describe the checks they actually run,
-  and every removed or changed assertion needs a named keeper plus mutation proof.
+- **Architectural fixes only.** Put assertions where the contract is owned: renderer,
+  prompt, and telemetry details normally belong in their component tests; end-to-end
+  tests usually cover wiring and observable outcomes. If an integration test
+  duplicates a component detail whose contract is already proven at its owner, move
+  any unique coverage to the owner and delete the duplicate; keep integration checks
+  for composition that component tests cannot prove. Do not drop unique behavior just
+  to reduce LOC or test count. Test names and docstrings should match what the test
+  actually checks.
 - **No tests of third-party code.** Docker, package managers, Harbor, and SDK or CLI
   behavior are not ours to prove. Test the files we generate and the arguments and
   output we own at that boundary.
