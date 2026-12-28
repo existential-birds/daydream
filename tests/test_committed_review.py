@@ -582,10 +582,11 @@ async def test_requested_diagram_grounds_one_repair_and_seals_host_rendered_merm
         assert value["diagram"] == {"kind": "unavailable", "reason": "ungrounded"}
         return
     assert (value["diagram"]["kind"], value["diagram"]["generator"]["id"]) == ("sequence", "model")
-    mermaid = value["diagram"]["mermaid"]
-    assert (mermaid.startswith("sequenceDiagram"), "P1->>P2: POST /orders" in mermaid,
-            "P3->>P4: save #lt;rows#gt; then commit" in mermaid, "P4-->>P3: record" in mermaid) == (
-        True, True, True, True)
+    assert value["diagram"]["mermaid"] == "\n".join([
+        "sequenceDiagram", "    participant P1 as Client", "    participant P2 as API", "    participant P3 as Orders",
+        "    participant P4 as Store", "    P1->>P2: POST /orders", "    opt valid request",
+        "        P2->>P3: place_order", "        P3->>P4: save #lt;rows#gt; then commit", "        P4-->>P3: record",
+        "    end"])
     report = (operator_policy.output_dir / "review-output.md" if hosted else repo / ".review-output.md").read_text()
     assert f"## Sequence diagram\n\n```mermaid\n{value['diagram']['mermaid']}\n```" in report
 
@@ -730,6 +731,8 @@ async def test_committed_review_completes_through_native_codex_host_tools(
         "discovery": ("codex", "review"), "challenge": ("codex", "arbiter")}
     assert root_trajectory(repo)["session_id"] == value["run_id"]
     assert not evidence_holds(repo, SENTINEL)
+    assert len({host["prompt"] for host in rows if "Admitted by earlier attempts of this work: " in host["prompt"]
+                }) == 1
 
 
 # Hosted and immutable review ------------------------------------------------------------------
@@ -1170,9 +1173,14 @@ def _assert_root_evidence(line: bytes, reviewer: Reviewer, telemetry: RunTelemet
     assert (follow_round["allocations"], follow_round["minimum_per_assignment"],
             follow_round["shared_calls"] >= 4) == ([], 2, True)
     assert len(events["work_dispatch"]) == len(reviewer.calls) - reviewer.kinds().count("summary")
-    assert all(d["queue_wait_ns"] >= 0 and d["trajectory_id"] and d["route"] for d in events["work_dispatch"])
+    assert all(type(d["queue_wait_ns"]) is int and d["queue_wait_ns"] >= 0 and d["trajectory_id"] and d["route"]
+               for d in events["work_dispatch"])
     pooled = [d for d in events["work_dispatch"] if d["kind"] in {"discovery", "follow_up"}]
+    cross = [d for d in events["work_dispatch"] if d["kind"] == "cross_assignment"]
+    chal = [d for d in events["work_dispatch"] if d["kind"] == "challenge"]
     assert all(d["allocation"] is None and d["assignment_id"] == d["attempt_id"] for d in pooled)
+    assert all(type(d["allocation"]) is int and "assignment_id" not in d for d in cross)
+    assert all((d["allocation"] is None or type(d["allocation"]) is int) and "assignment_id" not in d for d in chal)
 
 
 TELEMETRY = RunTelemetryIdentity(
@@ -1236,6 +1244,7 @@ def _assert_decomposed_prompt_hygiene(reviewer: Reviewer, source: Path, *, compl
     discovery_token = _assert_shared_round(discoveries)
     profile = discoveries[0]["work"]["profile"]
     assert {"strategies", "native_contexts", "hosted_policy"}.isdisjoint(profile)
+    assert {"navigation", "limits", "assignment_policy", "historical_context", "operator_instructions"} <= set(profile)
     cross_calls = [call for call in reviewer.calls if call["kind"] == "cross_assignment"]
     cross_token = _assert_shared_round(cross_calls)
     assert cross_token != discovery_token
@@ -1245,8 +1254,16 @@ def _assert_decomposed_prompt_hygiene(reviewer: Reviewer, source: Path, *, compl
     follow_up_tokens = [call["prompt"].split(" ", 1)[0] for call in follow_ups]
     assert (len(follow_ups) >= 2, len(set(follow_up_tokens))) == (True, len(follow_ups))
     challenges = [call for call in reviewer.calls if call["kind"] == "challenge"]
-    challenge_token = _assert_shared_round(challenges)
-    all_tokens = [discovery_token, cross_token, challenge_token, *follow_up_tokens]
+    assert challenges
+    tokens_by_revision: dict[int, set[str]] = {}
+    for call in challenges:
+        revisions = {claim["revision"] for claim in call["work"]["claims"]}
+        assert len(revisions) == 1
+        tokens_by_revision.setdefault(revisions.pop(), set()).add(call["prompt"].split(" ", 1)[0])
+    assert all(len(tokens) == 1 for tokens in tokens_by_revision.values())
+    challenge_tokens = {next(iter(tokens)) for tokens in tokens_by_revision.values()}
+    assert len(challenge_tokens) == len(tokens_by_revision)
+    all_tokens = [discovery_token, cross_token, *challenge_tokens, *follow_up_tokens]
     assert len(set(all_tokens)) == len(all_tokens)
 
 
