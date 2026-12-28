@@ -1,4 +1,4 @@
-"""Link a bounded Git object store into fresh storage while Git's own maintenance may run (#2048).
+"""Link a Git object store into fresh storage while Git's own maintenance may run (#2048).
 
 Only durable object files are read: loose objects and pack data/index pairs. Transient and derivable files
 (``maintenance.lock``, temporary objects and packs, commit-graph, multi-pack index, bitmaps, reverse indexes)
@@ -80,8 +80,8 @@ def _place(source: Path, destination: Path) -> int | None:
 class _Copy:
     objects: Path
     target: Path
-    max_files: int
-    max_bytes: int
+    max_files: float
+    max_bytes: float
     placed: dict[str, int] = field(default_factory=dict)
     total: int = 0
 
@@ -106,8 +106,8 @@ class _Copy:
                 (self.target / name).unlink()
 
 
-def copy_object_store(common: Path, git_dir: Path, *, max_files: int, max_bytes: int) -> None:
-    """Place a bounded object store (and shallow boundary) in *git_dir*; alternates and symlinks are refused."""
+def copy_object_store(common: Path, git_dir: Path, *, max_files: float, max_bytes: float) -> None:
+    """Place an object store (and shallow boundary) in *git_dir*; alternates and symlinks are refused."""
     objects = common / "objects"
     alternates = objects / "info" / "alternates"
     if alternates.exists() and alternates.read_bytes().strip():

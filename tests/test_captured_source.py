@@ -59,10 +59,17 @@ def source(tmp_path: Path) -> tuple[Path, str, str]:
     return repo, base, head
 
 
-def test_capture_uses_working_bytes_of_a_staged_addition(source: tuple[Path, str, str], tmp_path: Path) -> None:
-    """A staged added file is captured from its working bytes and has no old side."""
+def test_capture_uses_working_bytes_of_a_staged_addition(
+    source: tuple[Path, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A staged added file is captured from its working bytes and has no old side, in a repository of any size."""
     repo, base, head = source
+    # The hosted input's bounds never refuse a repository the user already has on disk.
+    for bound, value in (("_MAX_FILES", 1), ("_MAX_OBJECT_BYTES", 1), ("_MAX_SOURCE_BYTES", 8 * 1024 * 1024)):
+        monkeypatch.setattr(f"daydream.git.snapshot.{bound}", value)
     write_and_stage(repo, "added.py", b"value = 2\n")
+    awkward = 'quo"te\\back\nline\r'
+    write_and_stage(repo, awkward, b"named = 1\n")
     write_and_stage(repo, "oversized.bin", bytes(8 * 1024 * 1024 + 1))
     captured = capture_source(repo, tmp_path / "captured", base_sha=base, head_sha=head, local=True)
     # A changed file over the retrieval limit is classified by size, never read back whole.
@@ -72,6 +79,13 @@ def test_capture_uses_working_bytes_of_a_staged_addition(source: tuple[Path, str
         blob_bytes(oversized)
     with pytest.raises(PathAbsentError):
         blob_bytes(captured.read("old", "added.py"))
+    assert (captured.root / awkward).read_bytes() == b"named = 1\n"
+    committed = commit(repo, "oversized")
+    assert set(capture_source(repo, tmp_path / "committed", base_sha=base, head_sha=committed, local=False).files) == {
+        "subject.py", "added.py", "oversized.bin", awkward}
+    monkeypatch.setattr("daydream.git.snapshot._MAX_SOURCE_BYTES", 1)  # The diff alone stays bounded.
+    with pytest.raises(SourceTooLargeError, match="review diff unavailable: output exceeds"):
+        capture_source(repo, tmp_path / "oversized", base_sha=base, head_sha=committed, local=False)
     assert ("added.py" in captured.files, "+value = 2\n" in captured.diff, (captured.root / "added.py").read_bytes(),
             blob_bytes(captured.read("new", "added.py"))[1]) == (True, True, b"value = 2\n", b"value = 2\n")
 
@@ -155,11 +169,11 @@ def test_capture_reads_an_object_store_that_maintenance_repacks_mid_copy(
             ) == (True, ["init", "repack"], set())
 
 
-@pytest.mark.parametrize("persistent", [False, True])
+@pytest.mark.parametrize("change", ["write", "persistent", "removal"])
 def test_capture_retries_working_tree_instability(
-    source: tuple[Path, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, persistent: bool,
+    source: tuple[Path, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
 ) -> None:
-    """A write during capture retries finitely and never accepts torn source."""
+    """A write or removal during capture retries finitely and never accepts torn source."""
     repo, base, head = source
     destination = tmp_path / "captured"
     original = GitRepo.run
@@ -169,20 +183,27 @@ def test_capture_retries_working_tree_instability(
                      timeout: float | None = 30, retries: int = 0, check: str | None = None,
                      ) -> subprocess.CompletedProcess[bytes]:
         nonlocal writes
+        if args[0] == "hash-object" or "checkout-index" in args:  # Each writes every file of the repository.
+            assert timeout is not None
+            assert timeout > 30
+        changing = args[0] == "hash-object" and "--stdin-paths" in args and (change == "persistent" or writes == 0)
+        writes += changing
+        if changing and change == "removal":
+            (repo / "helper.py").unlink()
         result = original(self, *args, input=input, timeout=timeout, retries=retries, check=check)
-        if args[0] == "hash-object" and args[-1] == str(repo / "subject.py") and (persistent or writes == 0):
-            writes += 1
+        if changing and change != "removal":
             (repo / "subject.py").write_bytes(f"value = {writes + 10}\n".encode())
         return result
 
     monkeypatch.setattr(GitRepo, "run", changing_run)
-    if persistent:
+    if change == "persistent":
         with pytest.raises(SnapshotPreparationError, match="stop concurrent writers and rerun"):
             capture_source(repo, destination, base_sha=base, head_sha=head, local=True)
         assert (writes, destination.exists()) == (3, False)
     else:
         captured = capture_source(repo, destination, base_sha=base, head_sha=head, local=True)
-        assert (writes, blob_bytes(captured.read("new", "subject.py"))[1]) == (1, b"value = 11\n")
+        assert (writes, blob_bytes(captured.read("new", "subject.py"))[1], "helper.py" in captured.files) == (
+            (1, b"value = 11\n", False) if change == "write" else (1, b"value = 1\n", True))
 
 
 def _corrupt(root: Path, base: str, corruption: str) -> None:
@@ -850,6 +871,19 @@ def _assert_prepared_commit_and_synthetic_rejections(tmp_path: Path, private_bas
             validate_prepared_immutable_source(synth, synth_tree, synth_identity, private_base=private_base)
 
 
+def _assert_preparation_bounds(
+    repo: Path, identity: ImmutableReviewInput, private_base: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hosted preparation refuses oversized storage and blobs itself, before validation can."""
+    for bound, refused in (("_MAX_FILES", "object population"), ("_MAX_OBJECT_BYTES", "object population"),
+                           ("_MAX_SOURCE_BYTES", "files"), ("MAX_BLOB_BYTES", "files")):
+        with monkeypatch.context() as scoped:
+            scoped.setattr(f"daydream.git.snapshot.{bound}", 1)
+            with (pytest.raises(SourceTooLargeError, match=f"^source {refused} exceed"),
+                  prepare_immutable_source(repo, identity, private_base / "immutable-inputs" / "oversized")):
+                pass
+
+
 def test_validate_prepared_immutable_source(
     source: tuple[Path, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -858,6 +892,7 @@ def test_validate_prepared_immutable_source(
     private_base = tmp_path / "private"
     private_base.mkdir()
     identity = _build_immutable_input(repo, base, head)
+    _assert_preparation_bounds(repo, identity, private_base, monkeypatch)
     with prepare_immutable_source(repo, identity, private_base / "immutable-inputs" / "non-bundle") as prepared:
         validate_prepared_immutable_source(prepared, repo, identity, private_base=private_base)
         _assert_prepared_worker_isolation(prepared, monkeypatch)
