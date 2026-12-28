@@ -253,7 +253,7 @@ class PiStream:
         if self.plan.hosted:
             raise UnsupportedHostedPolicy(
                 "Hosted Pi native readiness failed; required stock tools and packaged helpers must be supported by "
-                f"official Pi {PI_VERSION} / Node 24.18.1")
+                f"official Pi {PI_VERSION} / Node 26.15.1")
         raise PiError("Required native binding is unavailable", category="HOST_TOOLS")
 
     def _observe(self, message: Message) -> None:

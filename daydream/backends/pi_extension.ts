@@ -367,7 +367,7 @@ export default async function (pi: ExtensionAPI) {
         }
       }
       const pinned = packet.allowed_tools && (!isDeepStrictEqual([...active].sort(), packet.allowed_tools)
-        || process.versions.node !== "24.18.1");
+        || process.versions.node !== "26.15.1");
       if (failed || pinned || ("source_root" in packet && !sourceReady)) throw new Error("Unsupported configuration");
       const model = packet.hosted_model;
       if (model && (ctx.model?.provider !== model.provider || ctx.model?.id !== model.id)) {

@@ -1024,7 +1024,7 @@ async def test_version_probe_cache_keys_on_binary_stat_and_never_caches_failures
     async def fake_exec(*argv: str, **_kwargs: object) -> FakeCliProcess:
         probed.append(argv[0])
         if argv[0] == "node":
-            return FakeCliProcess(["v24.18.1"])
+            return FakeCliProcess(["v26.15.1"])
         reply = pi_replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
@@ -1070,7 +1070,7 @@ async def test_an_unanswered_version_probe_is_a_final_timeout_not_an_unsupported
     async def probe(_driver: object, argv: list[str], *_args: object, timeout_s: float,
                     **_kwargs: object) -> tuple[int | None, list[str]]:
         waits.append((argv[0], timeout_s))
-        return (0, ["v24.18.1"]) if argv[0] == "node" else (None, [])
+        return (0, ["v26.15.1"]) if argv[0] == "node" else (None, [])
 
     monkeypatch.setattr(SubprocessJsonlDriver, "probe", probe)
     with pytest.raises(PiError, match="`pi --version` did not answer in time") as unanswered:
