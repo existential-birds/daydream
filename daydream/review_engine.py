@@ -19,6 +19,7 @@ from daydream.committed_review_model import (
     INVESTIGATION_KINDS,
     LOOKUP_TOOL,
     MAX_REFS,
+    TEXT_MAX_CHARS,
     AssignedRef,
     AttemptKind,
     AttemptRecord,
@@ -33,6 +34,7 @@ from daydream.committed_review_model import (
     SourceRef,
     System1SkippedDecision,
     TargetDecision,
+    head_line,
 )
 from daydream.findings import MAX_ARTIFACT_BYTES
 from daydream.first_message_context import Navigator
@@ -270,8 +272,9 @@ class Review(ReviewTables):
         self._export.release(uid)
         return True
 
-    def mark_confirmed_duplicate(self, uid: str, *, duplicate_of: str, grounds: str) -> None:
-        """Mark a confirmed claim as a duplicate of another confirmed claim during confirmed-set dedup."""
+    def mark_confirmed_duplicate(self, uid: str, *, duplicate_of: str, grounds: str,
+                                 name_line: bool = False) -> None:
+        """Settle a confirmed claim as a duplicate of another; *name_line* adds its line to the kept grounds."""
         claim, keeper = self.claims.get(uid), self.claims.get(duplicate_of)
         if (self.sealed or claim is None or keeper is None or duplicate_of == uid
                 or claim.disposition != "confirmed" or keeper.disposition != "confirmed"):
@@ -280,6 +283,12 @@ class Review(ReviewTables):
                                    attempt_id=HOST_DEDUP_ATTEMPT, evidence_refs=claim.payload.evidence_refs)
         self.claims[uid] = claim.model_copy(update={"disposition": "duplicate", "verdicts": [*claim.verdicts, verdict]})
         self._export.release(uid)
+        line = head_line(claim) if name_line else None
+        note = f" Also affects line {line}."
+        if line not in (None, head_line(keeper)) and note not in keeper.payload.grounds:
+            noted = keeper.payload.grounds[:TEXT_MAX_CHARS - len(note)] + note
+            self.claims[duplicate_of] = keeper.model_copy(update={
+                "payload": keeper.payload.model_copy(update={"grounds": noted})})
 
     def record_cross_noop(self, meta: JsonObject) -> None:
         """Nothing spans unseen work, so ``cross_assignment`` is complete without a dispatch."""

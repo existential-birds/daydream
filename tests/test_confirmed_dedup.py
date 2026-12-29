@@ -156,14 +156,17 @@ async def test_confirmed_dedup_system1_semantic_cap_and_fail_closed(tmp_path: Pa
                 review.claims[c1].disposition, review.claims[c2].disposition) == (1, ["new"], "confirmed", "duplicate")
         assert review.claims[c2].verdicts[-1].attempt_id == HOST_DEDUP_ATTEMPT
         assert "semantic duplicate" in review.claims[c2].verdicts[-1].grounds
-        # Lazy cap: 7 distinct-attempt claims yield 21 pairs, capped at MAX_DUPLICATE_PAIRS (16) S1 calls.
+        # Lazy cap: 7 distinct-attempt claims yield 21 pairs, capped at MAX_DUPLICATE_PAIRS (16) S1 calls; the only
+        # nearby pair (alpha and golf, last in severity order) is among them.
         seen.clear()
         review.claims.clear()
         for idx, tag in enumerate(("alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf"), start=1):
-            _add_confirmed(review, idx, attempt_id=f"attempt:{20 + idx}", claim=f"Unrelated {tag} parser failure.",
+            _add_confirmed(review, idx, line=10 * (idx % 7 or 1), attempt_id=f"attempt:{20 + idx}",
+                           claim=f"Unrelated {tag} parser failure.",
                            trigger=f"Send {tag} frame.", consequence=f"Corrupts {tag} state.")
         await s1_hooks.dedup_confirmed_claims(review, live)
         assert len(seen) == tri.MAX_DUPLICATE_PAIRS
+        assert ("Bug 1", "Bug 7") in {(state["claim_a"]["title"], state["claim_b"]["title"]) for state in seen}
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
@@ -309,6 +312,7 @@ async def test_semantic_dedup_ignores_distance_and_interleaves_cross_wave_pairs(
         await hooks.System1Hooks(client=client).dedup_confirmed_claims(review, BudgetLedger("root", limit=10))
         assert seen_pairs == [("Bug 1", "Bug 2")]
         assert [c.disposition for c in review.claims.values()] == ["confirmed", "duplicate"]
+        assert [c.payload.grounds for c in review.findings()] == ["Diff. Also affects line 50."]
         seen_pairs.clear()
 
         # 7 current-wave claims (21 intra combos) + 2 prior claims: cross-wave pairs are interleaved within cap 16.

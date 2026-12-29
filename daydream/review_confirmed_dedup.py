@@ -9,7 +9,7 @@ from daydream.evidence.models import DaydreamPhase
 from daydream.severity import SEVERITY_RANK
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterator, Mapping, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from daydream.committed_review_model import Claim
     from daydream.review_budget import BudgetLedger
@@ -66,10 +66,12 @@ def _confirmed_attempt(claim: Claim) -> str:
 
 def _same_group_pairs(
     group: Sequence[Claim], paths: Collection[str], attempts: Mapping[str, set[str]],
-) -> Iterator[tuple[Claim, Claim]]:
-    return ((group[i], group[i + gap]) for gap in range(1, len(group)) for i in range(len(group) - gap)
-            if (_sides_compatible(group[i], group[i + gap], paths)
-                and not (attempts[group[i].uid] & attempts[group[i + gap].uid])))
+) -> list[tuple[Claim, Claim]]:
+    """Every comparable pair of one file and rule, nearby pairs first so the pair cap cannot drop them."""
+    pairs = ((group[i], group[i + gap]) for gap in range(1, len(group)) for i in range(len(group) - gap)
+             if (_sides_compatible(group[i], group[i + gap], paths)
+                 and not (attempts[group[i].uid] & attempts[group[i + gap].uid])))
+    return sorted(pairs, key=lambda pair: not _ranges_overlap(pair[0], pair[1], paths))
 
 
 def _cross_attempt_same_file_pairs(
@@ -124,7 +126,7 @@ def _apply_semantic_dedup(
         if ((canonical := _uf_root(parent, claim.uid)) != claim.uid
                 and _pair_sides_compatible(by_uid[canonical], claim, file_paths)):
             review.mark_confirmed_duplicate(
-                claim.uid, duplicate_of=canonical,
+                claim.uid, duplicate_of=canonical, name_line=True,
                 grounds=f"confirmed_set_dedup: semantic duplicate of {canonical} (p={probs[claim.uid]:.3f})")
 
 

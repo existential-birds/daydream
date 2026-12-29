@@ -20,7 +20,8 @@ from daydream.review_diagram import DiagramResult
 from daydream.review_enrichment_models import ChangeSummaryResult, ConfidenceResult, RiskResult
 from daydream.review_result import AnalyzedSubject, JsonObject, Sha256, TerminalResult
 
-type Text = Annotated[str, Field(min_length=1, max_length=4096)]
+TEXT_MAX_CHARS = 4096
+type Text = Annotated[str, Field(min_length=1, max_length=TEXT_MAX_CHARS)]
 type Identifier = Annotated[str, Field(max_length=512)]
 type Reason = Annotated[str, Field(max_length=1024)]
 type Probability = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
