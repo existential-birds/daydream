@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A review that the model provider refuses because a spending limit or credit balance is used up stops
   with the new `provider_spending_limit` reason instead of `authentication_failure`
-  (`daydream/retry.py`, `daydream/review_budget.py`).
+  (`daydream/retry.py`, `daydream/review_budget.py`). `daydream improve` marks a plan it blocks as `SPENDING_LIMIT`.
 
 ## [0.64.0] - 2026-12-28
 
