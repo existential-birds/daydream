@@ -362,7 +362,7 @@ string in it is a bound code. Its fields are:
 | `system1.latency_s` | `median` and `max` observed call latency in seconds, rounded to milliseconds, over decided calls and attempted fallbacks (unattempted shortcuts omit `latency_s`); each is `null` when no latency was observed |
 | `system1.triage_skips` | Count of sealed `system1_skipped` decisions (always available from the sealed result) |
 | `system1.prefetch`, `system1.cross_gate`, `system1.challenge_triage` | Counts of `system1_call` events by purpose; `0` with a recorder that made none, `null` without a recorder |
-| `warnings` | Bounded `diagnostic_warning` phase-event counts keyed by component (`change_summary`, `diagram`, `risk`, `confidence`, `system1`) and code (`stage_error`, `judge_failed`, `no_usable_answer`, `budget_exhausted`, `system1_<fallback_reason>`); `{}` with a recorder when none, `null` without a recorder |
+| `warnings` | Bounded `diagnostic_warning` phase-event counts keyed by component (`change_summary`, `diagram`, `risk`, `system1`) and code (`stage_error`, `judge_failed`, `no_usable_answer`, `budget_exhausted`, `system1_<fallback_reason>`); `{}` with a recorder when none, `null` without a recorder |
 
 `System1Client.evaluate*` emits one `system1_call` event per evaluated item (with `scope_id`, so
 the summary retains it) and the matching `daydream.system1.call` trace event, carrying bounded
@@ -381,40 +381,22 @@ Every sealed result carries a `confidence` union: `{"kind": "scored", "score", "
 
 | Score | Meaning |
 |---|---|
-| `5` | Production ready: the review covered the whole change and found nothing to resolve; `low` advisory notes may remain |
-| `4` | Minor polish |
-| `3` | Implementation issues |
-| `2` | Significant bugs |
-| `0`–`1` | Critical problems |
+| `5` | The review covered the whole change and found nothing to resolve; `low` advisory notes may remain |
+| `3` | The most severe finding is `medium` |
+| `1` | The most severe finding is `high` |
 
-The reason is `incomplete_coverage` when `analysis_state` is not `complete`;
+The reason is `incomplete_coverage` when `analysis_state` is not `complete`, or
 `nothing_reviewed` when there is no diff or every target was host-decided, so no
-investigation ran; otherwise the scorer's result, `scorer_unavailable` when no scorer can
-run, or `scorer_failed` when a scorer ran (or was cancelled) without a usable answer. A judge never fails
-the review or adds a stop.
+investigation ran. Every other review is scored from its most severe finding, without a
+model call ([`review_enrichments.py`](../daydream/review_enrichments.py)). The scorer is
+`{"id": "rules", "version": 1, "model": null}`; results from earlier versions may name `system1` or
+`model`, or give the reasons `scorer_unavailable` or `scorer_failed`.
 
-A complete review with no findings above `low` scores `5` without a judge when a scorer is
-available, naming the scorer that would have judged. With blocking findings, one judge reads a bounded packet (change counts, at most 20
-severity-ordered findings with fields cut to 512 bytes, and `omitted_findings`, treated as
-untrusted data) and chooses `0`–`4`. Scorers (`scorer`: `id`, `version: 1`, `model`)
-resolve in order ([`review_enrichments.py`](../daydream/review_enrichments.py)):
-
-1. **System 1 (`system1`)** when standalone `DAYDREAM_SYSTEM1_SCORE_CONFIDENCE` is enabled
-   and `OPENROUTER_API_KEY` is set; it needs no other System 1 flag. Its raw response
-   metadata, including usage charged under the challenge phase, is kept in
-   `settings.system1_confidence`.
-2. **Reviewer model (`model`)**, on non-hosted reviews and when System 1 yields nothing
-   usable: one fresh read-only `run_agent` call on the `challenge` backend on a ledger
-   carved from the review's (four calls, at most 120 s), answering through
-   `structured_output`.
-3. **Hosted reviews** (`HostedReviewPolicy`) have no reviewer-model fallback and score
-   only with System 1.
-
-The host composes `rationale` (1–240 characters, no model-written or repository prose) from
-the score and the findings' severities: `Complete review with no findings.` (or `... to resolve
-(<n> low advisory).`) for `5`, else `<Level label>: <n> finding(s) to resolve (<counts by severity,
-highest first>).`, where `<n>` leaves out `low` advisory notes. The
-score appears on the console outcome line and in the report's "Review outcome" section.
+The host composes `rationale` (1–240 characters, no repository prose) from the findings'
+severities: `Complete review with no findings.` (or `... to resolve (<n> low advisory).`) for
+`5`, else `Medium-severity problems` or `High-severity problems`, then `: <n> finding(s) to
+resolve (<counts by severity, highest first>).`, where `<n>` leaves out `low` advisory notes.
+The score appears on the console outcome line and in the report's "Review outcome" section.
 
 ### Review risk
 
@@ -431,9 +413,11 @@ When requested on a complete review where investigation ran, the host rates risk
 confidence, from a bounded untrusted diff packet only: up to 32 non-binary files by
 descending churn with excerpts water-filled within 24 KiB, change totals and a sample of
 up to 50 other paths. It never sees findings, the change summary or author context.
-Scorers follow the confidence ladder: System 1 under standalone `DAYDREAM_SYSTEM1_SCORE_RISK`
-(metadata in `settings.system1_risk`), else the non-hosted reviewer model on the `challenge`
-backend with the same allowance. The host composes `rationale` from the level's criterion
+Scorers (`scorer`: `id`, `version: 1`, `model`) resolve in order: System 1 under standalone
+`DAYDREAM_SYSTEM1_SCORE_RISK` with `OPENROUTER_API_KEY` set (metadata in `settings.system1_risk`),
+else the non-hosted reviewer model on the `challenge` backend, in one fresh read-only call on a
+ledger carved from the review's (four calls, at most 120 s). Hosted reviews (`HostedReviewPolicy`)
+rate only with System 1. The host composes `rationale` from the level's criterion
 and the diff's file and line totals. Unrated reasons take precedence in order:
 `not_requested`, `incomplete_coverage`, `nothing_reviewed`, then the result,
 `scorer_unavailable` when no scorer can run, or `scorer_failed` when one ran (or was cancelled)
@@ -855,8 +839,7 @@ judges every remaining claim. Only three opt-in gates let the host act on its ow
   and `p_cross_needed` is below its threshold. Otherwise the coupled batch pairs and
   bounded excerpts focus the cross-assignment.
 
-Standalone `DAYDREAM_SYSTEM1_SCORE_CONFIDENCE` and `DAYDREAM_SYSTEM1_SCORE_RISK` are
-described under [review confidence](#review-confidence) and [review risk](#review-risk).
+Standalone `DAYDREAM_SYSTEM1_SCORE_RISK` is described under [review risk](#review-risk).
 
 ### Captured local source
 
@@ -1075,7 +1058,7 @@ When present, every review dispatch (`discovery`, `follow_up`, `cross_assignment
 `Operator guidance (JSON string): <instruction_json(text)>` (the JSON string is at most 16,002
 UTF-8 bytes; the full line with its prefix is at most 16,035 bytes) to its system instructions,
 after the profile strategy and before the host token line. Operator instructions are
-never sent in a user message, and confidence, risk, and change-summary judges as well as all
+never sent in a user message, and risk and change-summary judges as well as all
 System 1 calls never receive them.
 
 Precedence: the host contract and profile strategy outrank operator guidance; operator guidance

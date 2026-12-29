@@ -687,8 +687,8 @@ async def test_accumulator_retains_ttft_compaction_and_cost_source(tmp_path: Pat
 
 _ENRICHMENT_LABELS = (
     ("summary", "change_summary", DaydreamPhase.REVIEW), ("risk", "risk", DaydreamPhase.CHALLENGE),
-    ("confidence", "confidence", DaydreamPhase.CHALLENGE), ("diagram", "diagram", DaydreamPhase.REVIEW),
-    ("diagram-oneshot", "diagram", DaydreamPhase.REVIEW), ("diagram-repair", "diagram", DaydreamPhase.REVIEW))
+    ("diagram", "diagram", DaydreamPhase.REVIEW), ("diagram-oneshot", "diagram", DaydreamPhase.REVIEW),
+    ("diagram-repair", "diagram", DaydreamPhase.REVIEW))
 
 
 def _judge(
@@ -711,7 +711,7 @@ def _assert_enrichment_warnings(
                       if " failed (" in message and "judge failed (" not in message]
     judge_failures = [message for message in messages if "judge failed (" in message]
     no_usable = [message for message in messages if "returned no usable answer" in message]
-    assert (len(messages), len(stage_failures), len(judge_failures), len(no_usable)) == (11, 3, 6, 2)
+    assert (len(messages), len(stage_failures), len(judge_failures), len(no_usable)) == (10, 3, 5, 2)
     assert all("enrichment failed TOKEN=[REDACTED_ENV_VAR]" in message for message in stage_failures)
     assert all("judge failed TOKEN=[REDACTED_ENV_VAR]" in message for message in judge_failures)
     assert all(len(message) < 600 for message in stage_failures + judge_failures)

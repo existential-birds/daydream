@@ -254,13 +254,13 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     assert (result.complete, result.capture_state, value["decisions"]["logo.bin"]["status"]) == (
         True, "complete", "host_binary")
     assert ([k for k in reviewer.kinds() if k != "summary"], reviewer.kinds().count("summary")) == (
-        ["discovery", "challenge", "confidence", "risk"], 1)
+        ["discovery", "challenge", "risk"], 1)
     assert [outcome(e) for e in value["attempts"]] == [("discovery", True, None), ("challenge", True, None)]
     (finding,) = value["findings"]
     assert (finding["title"], finding["disposition"], finding["item_uid"]) == (
         "Zero in api.py", "confirmed", f"{value['run_id']}:item:1")
     assert (finding["verdicts"][0]["attempt_id"] != finding["revised_by"], value["confidence"]["score"],
-            value["confidence"]["scorer"]["id"]) == (True, 3, "model")
+            value["confidence"]["scorer"]) == (True, 1, {"id": "rules", "version": 1, "model": None})
     assert (value["risk"]["level"], value["change_summary"]["total_files"]) == ("low", 3)
     # Two root-module files are below the diagram's eligibility thresholds: no diagram call runs.
     assert value["diagram"] == {"kind": "unavailable", "reason": "not_eligible"}
@@ -392,7 +392,7 @@ async def test_concurrent_change_summary_orders_cancellation_cleanup_and_serial_
     install(monkeypatch, serial_reviewer)
     serial_res = await run_committed_review(request_for(repo, change_summary=True, risk=True))
     assert (serial_res.complete, serial_reviewer.kinds()) == (
-        True, ["discovery", "challenge", "confidence", "risk", "summary"])
+        True, ["discovery", "challenge", "risk", "summary"])
 
 
 def test_enrichment_packets_waterfill_excerpts_and_cut_utf8_fields() -> None:
@@ -465,7 +465,7 @@ async def test_the_host_ledger_refuses_work_past_its_deadline_and_credits_backof
     if backoff:  # the credited wait moved every later deadline: challenge, the judges and finalization still fit
         assert (reviewer.kinds(), value["host_stops"], value["terminal_result"]["analysis_state"],
                 result.output_installed, result.output_error) == (
-            ["discovery", "challenge", "confidence", "risk"], [], "complete", True, None)
+            ["discovery", "challenge", "risk"], [], "complete", True, None)
         return
     assert reviewer.kinds() == ["discovery"]
     assert [(s["kind"], s["stop"]["code"], s["stop"]["bound"], s["stop"]["limit"])
@@ -622,12 +622,12 @@ async def test_a_failed_diagram_never_changes_the_review(
     result = await run_committed_review(request_for(repo, risk=True, diagram=True))
     value = sealed_of(result)
     kinds = reviewer.kinds()
-    assert (result.complete, kinds[:3], set(kinds[3:]), len(value["findings"]),
+    assert (result.complete, kinds[:2], set(kinds[2:]), len(value["findings"]),
             value["risk"]["kind"], value["diagram"]) == (
-        True, ["discovery", "challenge", "confidence"], {"risk", "diagram"}, 1, "rated",
+        True, ["discovery", "challenge"], {"risk", "diagram"}, 1, "rated",
         {"kind": "unavailable", "reason": "generation_failed"})
     if failure == "unanswered":
-        # DAYDREAM_FANOUT_CONCURRENCY=1 serializes concurrent post-confidence enrichments through PriorityLimiter.
+        # DAYDREAM_FANOUT_CONCURRENCY=1 serializes concurrent enrichments through PriorityLimiter.
         monkeypatch.setenv("DAYDREAM_FANOUT_CONCURRENCY", "1")
         active = peak = 0
 
@@ -1325,9 +1325,9 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     assert (value["settings"]["hosted_policy"]["phases"], result.summary["hosted_phases"],
             {call["backend"].reasoning_effort for call in reviewer.calls}) == (
         expected_phases, expected_phases, {"high"})
-    # Hosted reviews have no reviewer-model fallback for confidence or risk; the summary judge runs on Pi.
-    assert (value["confidence"], value["risk"]) == (
-        {"kind": "unscored", "reason": "scorer_unavailable"}, {"kind": "unrated", "reason": "scorer_unavailable"})
+    # Hosted reviews have no reviewer-model fallback for risk; the summary judge runs on Pi.
+    assert (value["confidence"]["score"], value["risk"]) == (
+        1, {"kind": "unrated", "reason": "scorer_unavailable"})
     assert (value["change_summary"]["kind"], reviewer.kinds().count("summary"), _tree_state(parent) == before) == (
         "built", 1, True)
     lines = (output / "run-record.jsonl").read_bytes().splitlines()
@@ -1689,7 +1689,7 @@ async def test_committed_review_precompiled_prior_and_one_shot_end_to_end(
             mixed_sealed["terminal_result"]["targets"]["host_cached_unchanged"],
             mixed_sealed["terminal_result"]["targets"]["reviewed"], len(mixed_sealed["findings"])) == (
         "complete", 1, 1, 1)
-    assert ([c["kind"] for c in reviewer.calls], len(seen_prompts)) == (["confidence"], 2)
+    assert (reviewer.calls, len(seen_prompts)) == ([], 2)
     for prompt in seen_prompts:
         assert (PRECOMPILED_CONTEXT_LABEL in prompt, "def ok() -> int:" in prompt,
                 "FORGED-UNTRUSTED-LINE" in prompt) == (True, True, False)

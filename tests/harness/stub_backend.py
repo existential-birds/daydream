@@ -68,8 +68,6 @@ def judge_packet(prompt: str) -> tuple[str, dict[str, Any]] | None:
 
 def judge_answer(label: str, packet: dict[str, Any]) -> dict[str, Any]:
     """A valid answer for each enrichment judge."""
-    if label == "confidence":
-        return {"score": 3}
     if label == "risk":
         return {"level": "low"}
     if label.startswith("diagram"):  # Tests script the proposal through a Reviewer hook.

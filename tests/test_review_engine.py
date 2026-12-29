@@ -680,7 +680,7 @@ async def test_seal_derives_truthful_coverage_from_typed_evidence(
     uid = (await _discover(review, _claim(review)))[0] if outcome != "host-only" else ""
     if outcome == "complete":
         await _challenge(review, [_verdict(review.claims[uid])])
-        review.confidence = scored_confidence(3, review.findings(), Scorer(id="model", model="m"))
+        review.confidence = scored_confidence(review.findings())
     elif outcome == "incomplete":
         # The challenge stopped before judging: its claim stays pending, the decided targets stay decided.
         (attempt_id,) = review.plan("challenge", claims=[{uid: 1}])
@@ -704,6 +704,26 @@ async def test_seal_derives_truthful_coverage_from_typed_evidence(
         # Truthful incomplete coverage: the admitted claim and decisions survive the stopped challenge.
         assert ([c.disposition for c in sealed.claims], terminal.targets["reviewed"]) == (["unresolved"], 2)
         assert (terminal.phases["discovery"].status, terminal.cause is not None) == ("complete", True)
+
+
+@pytest.mark.parametrize(("severities", "score", "rationale"), [
+    ([], 5, "Complete review with no findings."),
+    (["low", "low"], 5, "Complete review with no findings to resolve (2 low advisory)."),
+    (["low", "medium", "medium"], 3, "Medium-severity problems: 2 findings to resolve (2 medium, 1 low advisory)."),
+    (["medium", "high"], 1, "High-severity problems: 2 findings to resolve (1 high, 1 medium)."),
+], ids=["none", "low", "medium", "high"])
+async def test_confidence_follows_the_most_severe_finding(
+    review: Review, severities: list[str], score: int, rationale: str,
+) -> None:
+    uids = await _discover(review, *(_claim(review, claim=f"Bug {i}.", severity=severity)
+                                     for i, severity in enumerate(severities)))
+    if uids:
+        await _challenge(review, [_verdict(review.claims[uid]) for uid in uids])
+    await Enrichments(review, {}, {}, BudgetLedger("spent", limit=0), {}, frozenset(), {}, {}).run()
+    assert review.confidence is not None
+    assert review.confidence.model_dump() == {
+        "kind": "scored", "score": score, "rationale": rationale,
+        "scorer": {"id": "rules", "version": 1, "model": None}}
 
 
 async def test_seal_requires_an_accepted_cross_assignment_and_a_valid_projection(review: Review) -> None:

@@ -431,14 +431,6 @@ def build_dispatch_instructions(kind: str, strategy_text: str, token: str, optio
         f"\n{HOST_TOKEN_FRAMING_PREFIX}{token}\n"])
 
 
-REVIEW_CONFIDENCE_CRITERIA: tuple[str, ...] = (
-    "Critical problems: the change is broken or unsafe on a main path "
-    "(data loss, a security hole, or a crash) and needs rework before merge.",
-    "Critical problems: at least one confirmed finding is a severe defect that must be fixed before merge.",
-    "Significant bugs: the confirmed findings are real bugs in behaviour that users or callers depend on.",
-    "Implementation issues: the confirmed findings are real but contained problems with limited impact.",
-    "Minor polish: the confirmed findings are small, low-risk improvements.",
-)
 REVIEW_RISK_INSTRUCTION = (
     "Classify the inherent operational and security risk level of this code change "
     "based strictly on what the changed code does, not on file names or paths."

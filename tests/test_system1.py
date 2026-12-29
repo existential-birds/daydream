@@ -318,8 +318,8 @@ async def test_review_system1_emits_bounded_fallback_warnings_and_purposes(tmp_p
                 client=_s1_client(_s1_503), target_diffs={"t": ("pkg/core.py", "+x\n")}, session_id="run")
             assert (triages, pending) == ({}, ())
             flagged = _s1_client(lambda _r: _s1_response({
-                "merge_readiness": _score(3), "prompt_injection_attempt": _noul(0.95)}))
-            assert await rs1.score_review_confidence(
+                "change_risk": _choice("low"), "prompt_injection_attempt": _noul(0.95)}))
+            assert await rs1.score_review_risk(
                 client=flagged, packet={}, session_id="run", remaining_s=10.0) is None
             assert await rs1.score_review_risk(
                 client=_s1_client(_s1_503), packet={}, session_id="run", remaining_s=10.0) is None
@@ -389,15 +389,15 @@ async def test_review_system1_score_skips_classify_disabled_keyless_and_budget(
 
     def counting(request: httpx.Request) -> httpx.Response:
         calls.append(request)
-        return _s1_response({"merge_readiness": _score(3), "change_risk": _choice("low"), **_GUARD_OK})
+        return _s1_response({"change_risk": _choice("low"), **_GUARD_OK})
 
     with caplog.at_level("WARNING", logger="daydream.review_system1"):
         async with recorder:
-            assert await rs1.score_review_confidence(
+            assert await rs1.score_review_risk(
                 client=_s1_client(counting, enabled=False), packet={}, session_id="run") is None
             assert await rs1.score_review_risk(
                 client=_s1_client(counting, api_key=None), packet={}, session_id="run") is None
-            assert await rs1.score_review_confidence(
+            assert await rs1.score_review_risk(
                 client=_s1_client(counting), packet={}, session_id="run", remaining_s=0.0) is None
     assert calls == []
     events = [cast("dict[str, Any]", event) for event in recorder.phase_event_summaries()]
@@ -409,9 +409,9 @@ async def test_review_system1_score_skips_classify_disabled_keyless_and_budget(
     ]
     assert not any(event["event"] == "system1_call" for event in events)
     assert [record.getMessage() for record in caplog.records] == [
-        "daydream system1: merge_readiness skipped (disabled)",
+        "daydream system1: change_risk skipped (disabled)",
         "daydream system1: change_risk skipped (missing API key)",
-        "daydream system1: merge_readiness skipped (remaining budget exhausted)",
+        "daydream system1: change_risk skipped (remaining budget exhausted)",
     ]
 
 
@@ -1332,24 +1332,20 @@ async def test_committed_review_records_target_triage_fallback_evidence_and_summ
         {"http_error": 1}, {"system1": {"system1_http_error": 1}})
 
 
-async def test_committed_review_system1_standalone_scorers_and_reviewer_fallback(
+async def test_committed_review_system1_standalone_risk_scorer_and_reviewer_fallback(
     single_repo: tuple[Path, str, str], monkeypatch: pytest.MonkeyPatch, workspaces_root: Path,
 ) -> None:
-    """Standalone scorers seal calibration and fall back to the reviewer model when System 1 is unusable."""
+    """The standalone risk scorer seals calibration and falls back to the reviewer model when unusable."""
     repo, base_sha, _ = single_repo
-    _setenv(monkeypatch, OPENROUTER_API_KEY="sk-or-test", SCORE_CONFIDENCE="1", SCORE_RISK="1",
-            MODEL="custom/unpriced-s1")
+    _setenv(monkeypatch, OPENROUTER_API_KEY="sk-or-test", SCORE_RISK="1", MODEL="custom/unpriced-s1")
     requests: list[dict[str, Any]] = []
 
     async def review(injection: float, **judges: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         def handle(request: httpx.Request) -> httpx.Response:
             requests.append(json.loads(request.content.decode("utf-8")))
-            guard = {"prompt_injection_attempt": _noul(injection)}
-            if _request(request)[0] == set(rs1.REVIEW_CONFIDENCE_QUESTIONS):
-                return _s1_response({"merge_readiness": {"type": "score", "score": 2.5, "probabilities": {
-                    "2": 0.5, "3": 0.5}}, **guard}, tokens=60, output_tokens=4, cached_tokens=15, cost=0.0000025,
-                    model="typesafe/jev-resp")
-            return _s1_response({"change_risk": _choice("high"), **guard}, tokens=90, model="custom/s1-resp")
+            return _s1_response({"change_risk": {**_choice("high"), "probabilities": {"high": 0.75, "medium": 0.25}},
+                                 "prompt_injection_attempt": _noul(injection)},
+                                tokens=60, output_tokens=4, cached_tokens=15, cost=0.0000025, model="custom/s1-resp")
 
         requests.clear()
         _patch_s1(monkeypatch, handle)
@@ -1358,56 +1354,33 @@ async def test_committed_review_system1_standalone_scorers_and_reviewer_fallback
         complete, sealed = await _sealed(CommittedReviewRequest(
             repo, base_sha, spec=RunSpec(models=ModelChoice(backend="pi", model="pi-full")), risk=True, diagram=True))
         assert complete
-        return sealed, [kind for kind in reviewer.kinds() if kind in {"confidence", "risk"}]
+        return sealed, [kind for kind in reviewer.kinds() if kind == "risk"]
 
-    # System 1 answers both: half-up rounding, choice classification, sealed calibration and billed usage.
+    # System 1 answers: choice classification, sealed calibration and billed usage.
     sealed, judged = await review(0.02)
-    assert (judged, len(requests), [f["severity"] for f in requests[0]["state"]["findings"]]) == (
-        [], 2, ["high", "low"])
-    s1_scorer = {"id": "system1", "version": 1, "model": "custom/unpriced-s1"}
-    assert (sealed["confidence"]["score"], sealed["confidence"]["scorer"], sealed["risk"]["level"],
-            sealed["risk"]["scorer"]) == (3, s1_scorer, "high", s1_scorer)
-    assert sealed["settings"]["system1_confidence"] == {
-        "model": "typesafe/jev-resp", "score": 2.5, "probabilities": {"2": 0.5, "3": 0.5},
+    assert (judged, len(requests), sealed["risk"]["level"], sealed["risk"]["scorer"]) == (
+        [], 1, "high", {"id": "system1", "version": 1, "model": "custom/unpriced-s1"})
+    assert sealed["settings"]["system1_risk"] == {
+        "model": "custom/s1-resp", "choice": "high", "probabilities": {"high": 0.75, "medium": 0.25},
         "injection_probability": 0.02,
         "usage": {"prompt_tokens": 60, "completion_tokens": 4, "cached_tokens": 15, "cost_usd": 0.0000025}}
-    assert sealed["settings"]["system1_risk"]["usage"] == {
-        "prompt_tokens": 90, "completion_tokens": 0, "cached_tokens": None, "cost_usd": None}
-    assert _trajectory(workspaces_root, sealed["run_id"])["final_metrics"]["total_prompt_tokens"] == 150
+    assert _trajectory(workspaces_root, sealed["run_id"])["final_metrics"]["total_prompt_tokens"] == 60
     # An injection-flagged answer is unusable: the reviewer model scores instead and is recorded as the scorer.
-    sealed, judged = await review(0.95, confidence={"score": 1}, risk={"level": "critical"})
+    sealed, judged = await review(0.95, risk={"level": "critical"})
     model_scorer = {"id": "model", "version": 1, "model": "pi-full"}
-    assert (judged, len(requests), sealed["confidence"]["score"], sealed["confidence"]["scorer"],
-            sealed["risk"]["level"], sealed["risk"]["scorer"]) == (
-        ["confidence", "risk"], 2, 1, model_scorer, "critical", model_scorer)
-    assert not {"system1_confidence", "system1_risk"} & sealed["settings"].keys()
-    # Enabled standalone scorers without a key warn once per scorer and still fall back to the reviewer model.
+    assert (judged, len(requests), sealed["risk"]["level"], sealed["risk"]["scorer"]) == (
+        ["risk"], 1, "critical", model_scorer)
+    assert "system1_risk" not in sealed["settings"]
+    # An enabled standalone scorer without a key warns once and still falls back to the reviewer model.
     monkeypatch.delenv("OPENROUTER_API_KEY")
-    sealed, judged = await review(0.02, confidence={"score": 1}, risk={"level": "high"})
-    assert (judged, requests, sealed["confidence"]["score"], sealed["confidence"]["scorer"],
-            sealed["risk"]["level"], sealed["risk"]["scorer"]) == (
-        ["confidence", "risk"], [], 1, model_scorer, "high", model_scorer)
+    sealed, judged = await review(0.02, risk={"level": "high"})
+    assert (judged, requests, sealed["risk"]["level"], sealed["risk"]["scorer"]) == (
+        ["risk"], [], "high", model_scorer)
     events = _trajectory(workspaces_root, sealed["run_id"])["extra"]["phase_events"]
     assert [(event["phase"], event["metadata"]) for event in events
             if event["event"] == "diagnostic_warning"
             and event["metadata"].get("code") == "system1_missing_api_key"] == [
-        ("challenge", {"component": "confidence", "code": "system1_missing_api_key"}),
         ("challenge", {"component": "risk", "code": "system1_missing_api_key"})]
-    # A clean no-findings review still warns once when the enabled standalone confidence scorer has no key.
-    requests.clear()
-    _review_agent(monkeypatch)
-    clean = await run_committed_review(CommittedReviewRequest(
-        repo, base_sha, spec=RunSpec(models=ModelChoice(backend="pi", model="pi-full"))))
-    clean_sealed = cast("dict[str, Any]", clean.to_dict())
-    assert (clean.complete, clean_sealed["findings"], clean_sealed["confidence"]["score"],
-            clean_sealed["confidence"]["scorer"], requests) == (True, [], 5, model_scorer, [])
-    clean_events = _trajectory(workspaces_root, clean_sealed["run_id"])["extra"]["phase_events"]
-    assert [(event["phase"], event["metadata"]) for event in clean_events
-            if event["event"] == "diagnostic_warning"
-            and event["metadata"].get("component") == "confidence"] == [
-        ("challenge", {"component": "confidence", "code": "system1_missing_api_key"})]
-    assert cast("dict[str, Any]", clean.summary)["runtime_telemetry"]["warnings"] == {
-        "confidence": {"system1_missing_api_key": 1}}
 
 
 _DECOMPOSED_TARGETS = {
