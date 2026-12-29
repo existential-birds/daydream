@@ -7,12 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Every complete review scores its confidence from its most severe finding, without a model call: `5` for
+  none or `low`, `3` for `medium`, `1` for `high`. The sealed scorer is the new id `rules` with a null
+  `model`, so consumers that check `confidence.scorer.id` must accept it. The rationale names the
+  severity instead of a readiness label (`daydream/review_enrichments.py`, #2323).
+
+### Removed
+
+- The confidence judge, its rubric, its System 1 question and `DAYDREAM_SYSTEM1_SCORE_CONFIDENCE`
+  (`daydream/review_system1.py`, `daydream/committed_review_prompts.py`, #2323).
+
 ### Fixed
 
 - One cause is reported once. Discovery and challenge ask for one claim that names every place a cause
   affects, instead of one claim per place, and the final System 1 duplicate check compares confirmed
   claims anywhere in a file rather than only within 2 lines of each other. The kept finding names the
-  line of each claim merged into it. The default profile's digest changes, so prior decisions from earlier versions are not reused (`daydream/review_profile.py`,
+  line of each claim merged into it. The default profile's digest changes, so prior decisions
+  from earlier versions are not reused (`daydream/review_profile.py`,
   `daydream/review_confirmed_dedup.py`, #2322).
 
 ## [0.65.0] - 2026-12-28

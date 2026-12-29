@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from daydream.review_budget import StopRecord
 
 COMPONENT_BY_LABEL: dict[str, WarningComponent] = {
-    "summary": "change_summary", "risk": "risk", "confidence": "confidence",
+    "summary": "change_summary", "risk": "risk",
     "diagram": "diagram", "diagram-oneshot": "diagram", "diagram-repair": "diagram"}
 COMPONENT_BY_STAGE: dict[str, WarningComponent] = {"risk": "risk", "summary": "change_summary", "diagram": "diagram"}
 

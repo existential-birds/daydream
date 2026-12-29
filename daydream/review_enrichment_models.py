@@ -22,7 +22,7 @@ type Overview = Annotated[str, Field(min_length=1, max_length=CHANGE_SUMMARY_MAX
 
 
 class Scorer(StrictModel):
-    id: Literal["system1", "model"]
+    id: Literal["system1", "model", "rules"]
     version: Literal[1] = 1
     model: str | None
 
@@ -87,10 +87,6 @@ class UnavailableChangeSummary(StrictModel):
 type ConfidenceResult = Annotated[ScoredConfidence | UnscoredConfidence, Field(discriminator="kind")]
 type RiskResult = Annotated[RatedRisk | UnratedRisk, Field(discriminator="kind")]
 type ChangeSummaryResult = Annotated[BuiltChangeSummary | UnavailableChangeSummary, Field(discriminator="kind")]
-
-
-class ConfidenceScoreAnswer(StrictModel):
-    score: Annotated[int, Field(ge=0, le=4)]
 
 
 class RiskAnswer(StrictModel):

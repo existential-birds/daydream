@@ -8,7 +8,6 @@ with a fresh shadow calibration (``daydream-research calibrate-system1``).
 from __future__ import annotations
 
 import logging
-import math
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
@@ -16,7 +15,7 @@ from typing import TYPE_CHECKING, Literal
 import anyio
 from pydantic import JsonValue
 
-from daydream.committed_review_prompts import REVIEW_CONFIDENCE_CRITERIA, REVIEW_RISK_CRITERIA, REVIEW_RISK_INSTRUCTION
+from daydream.committed_review_prompts import REVIEW_RISK_CRITERIA, REVIEW_RISK_INSTRUCTION
 from daydream.evidence.models import DaydreamPhase, WarningCode
 from daydream.evidence.recorder import get_current_recorder
 from daydream.first_message_context import conventional_test_paths, read_confined_utf8
@@ -34,7 +33,6 @@ from daydream.system1 import (
     FallbackError,
     FallbackReason,
     NoulQuestion,
-    ScoreAnswer,
     ScoreQuestion,
     System1Client,
     System1Config,
@@ -106,10 +104,6 @@ SUPPORTING_FILE_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guard({
         "Directly defines, calls, or tests modified interfaces or invariants",
     ], "Rate how useful reading this supporting file is for verifying the changed diff."),
 })
-REVIEW_CONFIDENCE_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guard({"merge_readiness": ScoreQuestion(
-    REVIEW_CONFIDENCE_CRITERIA, "Rate how ready this reviewed change is to merge, given the review's confirmed "
-    "findings.",
-)})
 REVIEW_RISK_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guard({
     "change_risk": ChoiceQuestion(REVIEW_RISK_CRITERIA, REVIEW_RISK_INSTRUCTION),
 })
@@ -382,7 +376,7 @@ def _score_skip_warning(client: System1Client) -> tuple[WarningCode, str]:
 
 async def _score_review(client: System1Client, packet: Mapping[str, object], questions: Mapping[str, DecisionQuestion],
                         *, session_id: str | None, remaining_s: float | None) -> tuple[
-                            ScoreAnswer | ChoiceAnswer, dict[str, JsonValue]] | None:
+                            ChoiceAnswer, dict[str, JsonValue]] | None:
     """One standalone review-level scorer: ``(answer, sealed_meta)`` or ``None`` when skipped or unusable."""
     label = next(iter(questions))
     if (ready := client.with_remaining_budget(remaining_s)) is None:
@@ -393,7 +387,7 @@ async def _score_review(client: System1Client, packet: Mapping[str, object], que
     outcome = await ready.evaluate(packet, questions, phase=DaydreamPhase.CHALLENGE, session_id=session_id,
                                    purpose="score")
     decided = usable(outcome)
-    answer = None if decided is None else decided.choice(label) or decided.score(label)
+    answer = None if decided is None else decided.choice(label)
     if decided is None or answer is None:
         log_reason = outcome.reason if isinstance(outcome, FallbackError) else "refused, injection-flagged or missing"
         logger.warning("daydream system1: %s unusable (%s)", label, log_reason)
@@ -407,21 +401,11 @@ async def _score_review(client: System1Client, packet: Mapping[str, object], que
     return answer, meta
 
 
-async def score_review_confidence(*, client: System1Client, packet: Mapping[str, object],
-                                  session_id: str | None = None,
-                                  remaining_s: float | None = None) -> tuple[int, dict[str, JsonValue]] | None:
-    """Merge readiness (0-4, half-up) and its calibration metadata, or ``None``."""
-    scored = await _score_review(client, packet, REVIEW_CONFIDENCE_QUESTIONS, session_id=session_id,
-                                 remaining_s=remaining_s)
-    if scored is None or not isinstance(answer := scored[0], ScoreAnswer):
-        return None
-    return max(0, min(4, math.floor(answer.score + 0.5))), {**scored[1], "score": answer.score}
-
-
 async def score_review_risk(*, client: System1Client, packet: Mapping[str, object], session_id: str | None = None,
                             remaining_s: float | None = None) -> tuple[str, dict[str, JsonValue]] | None:
     """Inherent change risk level and its calibration metadata, or ``None``."""
     scored = await _score_review(client, packet, REVIEW_RISK_QUESTIONS, session_id=session_id, remaining_s=remaining_s)
-    if scored is None or not isinstance(answer := scored[0], ChoiceAnswer):
+    if scored is None:
         return None
-    return answer.choice, {**scored[1], "choice": answer.choice}
+    answer, meta = scored
+    return answer.choice, {**meta, "choice": answer.choice}

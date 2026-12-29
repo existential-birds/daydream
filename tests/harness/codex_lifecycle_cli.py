@@ -69,8 +69,8 @@ def _emit_pair(item: dict[str, Any], completed: dict[str, Any]) -> None:
 def _judge_answer(prompt: str) -> dict[str, Any]:
     token, _, rest = prompt.partition(" ")
     label = rest.removeprefix("Review ").split(" packet", 1)[0]
-    if label in {"confidence", "risk"}:
-        return {"score": 3} if label == "confidence" else {"level": "low"}
+    if label == "risk":
+        return {"level": "low"}
     packet = json.loads(prompt.splitlines()[1].removeprefix(f"{token} "))
     return {"overview": "Updates files.", "key_changes": ["Updated files."],
             "files": [{"path": row["path"], "description": "Updates the file."} for row in packet["selected_files"]]}

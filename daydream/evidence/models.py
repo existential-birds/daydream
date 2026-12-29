@@ -131,7 +131,7 @@ class ModelRecord(_Record):
 
 type NonNegInt = Annotated[int, Field(ge=0, le=MAX_NONNEG_INT)]
 type NonNegFloat = Annotated[float, Field(ge=0, allow_inf_nan=False)]
-type WarningComponent = Literal["change_summary", "diagram", "risk", "confidence", "system1"]
+type WarningComponent = Literal["change_summary", "diagram", "risk", "system1"]
 type WarningCode = Literal[
     "stage_error", "judge_failed", "no_usable_answer", "budget_exhausted",
     "system1_disabled", "system1_missing_api_key", "system1_context_limit",
