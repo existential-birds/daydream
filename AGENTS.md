@@ -16,11 +16,11 @@ Keep each documented rule in one authoritative home and link to it elsewhere. Si
 
 ### Fix causes, not consequences of earlier fixes
 
-Root-cause fixes are mandatory; patches, workarounds, and defensive hacks are never acceptable. When a failure, edge case, or review finding traces back to a guard, limit, budget, retry, lock, wrapper, or check that an earlier change added, ask first whether that mechanism still needs to exist and delete or simplify it before adding anything else. A new mechanism whose only purpose is to protect, predict, or work around another one—or a speculative cross-module wrapper, precedence layer, or extra helper invented to satisfy a file line cap or silence a review comment—is a pileup: remove the root cause instead. Check each constraint once, where it is actually observed, give each fact one owner, and prove each contract with a minimal test that fails when the root-cause fix is reverted rather than layering redundant or masked test scaffolding.
+Root-cause fixes are mandatory; patches, workarounds, and defensive hacks are never acceptable. When a failure, edge case, or review finding traces back to a guard, limit, budget, retry, lock, wrapper, or check that an earlier change added, ask first whether that mechanism still needs to exist and delete or simplify it before adding anything else. A new mechanism whose only purpose is to protect, predict, or work around another one—or a speculative cross-module wrapper, precedence layer, or extra helper invented to satisfy a file line cap or silence a review comment—is a pileup: remove the root cause instead. Check each constraint once, where it is actually observed, and give each fact one owner.
 
 ### Enforceable contracts only
 
-Every contract and invariant—including cross-service boundaries, rolling-deploy compatibility, and concurrency or lock ordering—must be mechanically enforced by types, database constraints, shared versioned schemas, static/CI guards, or deterministic tests. Never rely on comments, docstrings, ADRs, or prose docs as the sole enforcement mechanism for a contract or invariant: where module docstrings or reference docs (such as the subsystem references below) summarize architecture for orientation, live code, schemas, guards, and tests remain authoritative and must enforce the rule directly. Do not write comments solely to guard an invariant or restate code, and do not author new ADRs or amend existing ADRs unless explicitly requested by the user.
+Every contract and invariant—including cross-service boundaries, rolling-deploy compatibility, and concurrency or lock ordering—must be mechanically enforced by types, database constraints, shared versioned schemas, or static/CI guards. Never rely on comments, docstrings, ADRs, or prose docs as the sole enforcement mechanism for a contract or invariant: where module docstrings or reference docs (such as the subsystem references below) summarize architecture for orientation, live code, schemas, guards, and tests remain authoritative and must enforce the rule directly. Do not write comments solely to guard an invariant or restate code, and do not author new ADRs or amend existing ADRs unless explicitly requested by the user.
 
 ## Validation
 
@@ -40,9 +40,9 @@ There is one suite and one gate. `make check`, as the pre-push hook runs it, has
 - **Architectural fixes only.** Put assertions where the contract is owned: renderer, prompt, and telemetry details normally belong in their component tests; end-to-end tests usually cover wiring and observable outcomes. If an integration test duplicates a component detail, verify that the owner test actually covers the same failure, then move any unique coverage to it and delete the duplicate; keep integration checks for composition component tests cannot prove. Do not drop unique behavior to reduce LOC or test count. Recheck each review finding against current HEAD before editing; fix valid gaps at the owning boundary and rebut stale findings with evidence instead of churning tests. Test names and docstrings should match what the test actually checks.
 - **No tests of third-party code.** Docker, package managers, Harbor, and SDK or CLI behavior are not ours to prove. Test the files we generate and the arguments and output we own at that boundary.
 - **Test doubles are observation seams.** Before removing or weakening an assertion that inspects a fake, spy, recorder, or harness patch, trace every production boundary that double replaces and confirm a surviving assertion still observes each one. Blocking one seam (for example HTTP transport) does not prove another patched seam (for example a `gh` subprocess fake) is unused.
-- **Additions must earn their place.** A new test must show that no existing test can be extended to cover the behavior. Changes are net-neutral or negative in test count unless they add a new contract.
+- **Additions must earn their place.** Follow [Writing tests](#writing-tests). Changes are net-neutral or negative in test count unless they add a new contract.
 
-Choose the test boundary that owns the observable behavior or independent contract. Each new or changed test must identify a credible regression. Unit, integration, and end-to-end tests are valid choices according to the behavior and risk. Real filesystem, Git, and event-loop behavior belong in the one proof of a contract that depends on them, not in every variant of that contract. Use the [test-audit skill](.agents/skills/test-audit/SKILL.md) for test changes and address its findings; its [retention bar](.agents/skills/test-audit/SKILL.md#retention-bar) names the contracts to prove once. This section is authoritative when a skill repeats conflicting or older testing requirements.
+Choose the test boundary that owns the observable behavior or independent contract. Unit, integration, and end-to-end tests are valid choices according to the behavior and risk. Real filesystem, Git, and event-loop behavior belong in the one proof of a contract that depends on them, not in every variant of that contract. Use the [test-audit skill](.agents/skills/test-audit/SKILL.md) for test changes and address its findings; its [retention bar](.agents/skills/test-audit/SKILL.md#retention-bar) names the contracts to prove once. This section is authoritative when a skill repeats conflicting or older testing requirements.
 
 ## Architecture
 
@@ -114,3 +114,19 @@ Read the protocols in [backends/__init__.py](daydream/backends/__init__.py) and 
 | Improve audit/plans | [Improve implementation](packages/daydream-improve/src/daydream_improve/), [Improve flow](docs/extensions.md#improve); `daydream_improve/services.py` owns service discovery |
 | Capture, harvest, adjudication, dataset publication, corpus projection | [Research](README.md#research), [record dataset workflow](docs/runbooks/record-dataset.md); preserve immutable evidence, repository provenance, and C5 benchmark isolation |
 | Bot/workflow publication or CI policy | [Packaged workflows](daydream/templates/workflows/README.md), [self-hosted bot](docs/self-hosted-bot-setup.md), [pull request checks](.github/workflows/README.md#pull-request-checks) |
+
+## Writing tests
+
+Write a test only when it passes every step:
+
+1. **Name the bug.** It must be realistic, hurt a user or operator, and slip past
+   every type, guard and existing test. If you can't name one, don't write the test.
+2. **Take the expected result from the requirement,** never from reading the code.
+3. **Go in through the public entry point** and check what the caller or other
+   system receives. Fake only what we don't control, such as the network or clock.
+4. **Break the exact branch it covers.** The test must fail on its own assertion.
+   Then restore the code and see it pass.
+5. **Refactor-proof it.** A change that keeps behavior must not break the test.
+
+Extend an existing test before adding one. Never add a test to satisfy or pre-empt
+a review comment. For each new test, give the bug and the step 4 failure in the PR.
