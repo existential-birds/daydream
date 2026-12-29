@@ -437,9 +437,12 @@ export default async function (pi: ExtensionAPI) {
   });
   pi.on("before_provider_headers", ({ headers }, ctx) => {
     // Pi credits OpenRouter usage to itself unless these are overridden.
-    if (ctx.model?.provider === "openrouter" || ctx.model?.baseUrl.includes("openrouter.ai")) {
-      Object.assign(headers, packet.openrouter_headers);
-    }
+    const host = URL.parse(ctx.model?.baseUrl ?? "")?.hostname;
+    if (ctx.model?.provider !== "openrouter" && !`.${host}`.endsWith(".openrouter.ai")) return;
+    const app: Record<string, string> = packet.openrouter_headers ?? {};
+    const names = new Set(Object.keys(app).map(name => name.toLowerCase()));
+    for (const name of Object.keys(headers)) if (names.has(name.toLowerCase())) delete headers[name];
+    Object.assign(headers, app);
   });
   pi.on("before_provider_request", async ({ payload }) => {
     resetStreamMeta();
