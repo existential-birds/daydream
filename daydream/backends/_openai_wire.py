@@ -326,6 +326,11 @@ def unresolved_reason(diag: core.DiagnosticEvent | None, need: ContextNeed | Non
     return "need_more_context" if need is not None else None
 
 
+def is_openrouter(provider: str, endpoint_url: str) -> bool:
+    host = (urlsplit(endpoint_url).hostname or "").casefold()
+    return provider.casefold() == "openrouter" or host == "openrouter.ai" or host.endswith(".openrouter.ai")
+
+
 def apply_reasoning_effort(
     body: dict[str, object], *, provider: str, endpoint_url: str, effort: str | None,
 ) -> None:
@@ -333,8 +338,7 @@ def apply_reasoning_effort(
     if effort is None:
         return
     mapped = _REASONING_EFFORT_WIRE.get(effort, effort)
-    host = (urlsplit(endpoint_url).hostname or "").casefold()
-    if provider.casefold() == "openrouter" or host == "openrouter.ai" or host.endswith(".openrouter.ai"):
+    if is_openrouter(provider, endpoint_url):
         body["reasoning"] = {"effort": mapped}
     else:
         body["reasoning_effort"] = mapped

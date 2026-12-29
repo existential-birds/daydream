@@ -1140,6 +1140,8 @@ async def test_host_tool_packet_marks_only_read_only_tools_parallel(
     limits = [call.args[0] or 0.0 for call in timeout.call_args_list]
     assert limits[0] == 60.0
     assert any(60.0 < limit <= 62.0 for limit in limits)
+    assert packets[0]["openrouter_headers"] == {
+        "HTTP-Referer": "https://daydream.tools", "X-OpenRouter-Title": "Daydream"}
     assert packets[0]["parallel_tools"] == ["review_source"]
     assert set(packets[0]["schemas"]) == {"review_source", "review_admit", "structured_output"}
     assert packets[1]["parallel_tools"] == []

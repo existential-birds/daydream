@@ -18,6 +18,7 @@ import httpx
 from pydantic import AliasPath, BaseModel, ConfigDict, Field, StringConstraints
 
 from daydream import clock
+from daydream.config import OPENROUTER_APP_HEADERS
 from daydream.evidence.lifecycle import TRACE_EVENT
 from daydream.evidence.models import (
     DaydreamPhase,
@@ -377,7 +378,8 @@ class System1Client:
             with anyio.fail_after(timeout_s):
                 response = await http.post(
                     client.endpoint, json=self._body(state, questions, session_id), timeout=timeout_s,
-                    headers={"Authorization": f"Bearer {client.api_key}", "Content-Type": "application/json"},
+                    headers={"Authorization": f"Bearer {client.api_key}", "Content-Type": "application/json",
+                             **OPENROUTER_APP_HEADERS},
                 )
             response.raise_for_status()
             parsed = parse_decisions_response(

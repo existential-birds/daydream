@@ -435,6 +435,12 @@ export default async function (pi: ExtensionAPI) {
     const context = changedContext(prompt, tools);
     if (context) await emit({ type: "daydream_system_prompt", ...context });
   });
+  pi.on("before_provider_headers", ({ headers }, ctx) => {
+    // Pi credits OpenRouter usage to itself unless these are overridden.
+    if (ctx.model?.provider === "openrouter" || ctx.model?.baseUrl.includes("openrouter.ai")) {
+      Object.assign(headers, packet.openrouter_headers);
+    }
+  });
   pi.on("before_provider_request", async ({ payload }) => {
     resetStreamMeta();
     // Always emit on each provider attempt so the host clears stale per-attempt wire metadata.

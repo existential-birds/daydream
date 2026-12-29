@@ -55,7 +55,7 @@ from daydream.backends.pi_hosted import (
     check_hosted_resources,
     hosted_agent_dir,
 )
-from daydream.config import DEFAULT_PI_MODEL
+from daydream.config import DEFAULT_PI_MODEL, OPENROUTER_APP_HEADERS
 from daydream.host_tool_state import PI_VERSION
 from daydream.host_tools import SETUP_TIMEOUT_S, UnsubmittedTurn
 from daydream.prompts.grounding import READ_ONLY_PI_SEARCH_GUIDANCE
@@ -320,7 +320,7 @@ class PiBackend:
     def _packet(self, cwd: Path, request: AgentRequest, endpoint: McpHostEndpoint | None,
                 provider: str | None) -> dict[str, object]:
         """The extension's private packet: served schemas, host transport and source/hosted policy."""
-        packet: dict[str, object] = {}
+        packet: dict[str, object] = {"openrouter_headers": OPENROUTER_APP_HEADERS}
         if endpoint is not None:
             schemas, allowed = endpoint.schemas(), endpoint.binding.allowed_tools
             parallel = sorted(name for name, tool in endpoint.binding.host_tools.items() if not tool.mutating)

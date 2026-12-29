@@ -15,6 +15,9 @@ if TYPE_CHECKING:
 # Installed distribution name (PyPI project name; import package and CLI stay `daydream`).
 DISTRIBUTION_NAME = "daydream-review"
 
+# OpenRouter files usage under the app at HTTP-Referer; pi_extension.ts gets these through its packet.
+OPENROUTER_APP_HEADERS = {"HTTP-Referer": "https://daydream.tools", "X-OpenRouter-Title": "Daydream"}
+
 # Default model ids, resolved by ``create_backend`` only when no override is supplied.
 DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
 DEFAULT_CODEX_MODEL = "gpt-6.1-sol"

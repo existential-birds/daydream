@@ -1071,9 +1071,11 @@ def test_fulfill_context_need_enforces_total_byte_cap_and_fails_closed(
 
 async def test_reasoning_effort_wire_mapping_and_empty_context_need(tmp_path: Path) -> None:
     seen: list[dict[str, Any]] = []
+    apps: list[tuple[str | None, str | None]] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
         seen.append(json.loads(req.content))
+        apps.append((req.headers.get("http-referer"), req.headers.get("x-openrouter-title")))
         if len(seen) == 1:
             return _chat_response({
                 "targets": [], "claims": [],
@@ -1102,6 +1104,7 @@ async def test_reasoning_effort_wire_mapping_and_empty_context_need(tmp_path: Pa
             await backend.cancel()
         assert seen[-1][expected_key] == expected_val
         assert absent_key not in seen[-1]
+        assert apps[-1] == (("https://daydream.tools", "Daydream") if expected_key == "reasoning" else (None, None))
 
 
 async def test_one_shot_emits_usage_on_fatal_admit_and_records_replaced_system_prompt(tmp_path: Path) -> None:
