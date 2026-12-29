@@ -1071,11 +1071,11 @@ def test_fulfill_context_need_enforces_total_byte_cap_and_fails_closed(
 
 async def test_reasoning_effort_wire_mapping_and_empty_context_need(tmp_path: Path) -> None:
     seen: list[dict[str, Any]] = []
-    apps: list[tuple[str | None, str | None]] = []
+    apps: list[tuple[list[str], list[str]]] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
         seen.append(json.loads(req.content))
-        apps.append((req.headers.get("http-referer"), req.headers.get("x-openrouter-title")))
+        apps.append((req.headers.get_list("http-referer"), req.headers.get_list("x-openrouter-title")))
         if len(seen) == 1:
             return _chat_response({
                 "targets": [], "claims": [],
@@ -1083,16 +1083,18 @@ async def test_reasoning_effort_wire_mapping_and_empty_context_need(tmp_path: Pa
             })
         return _chat_response({"targets": [], "claims": [], "need_more_context": None})
 
-    cases = (
-        ("openrouter", "https://api.example.com/v1", "off", "reasoning", "reasoning_effort", {"effort": "none"}),
+    cases: tuple[tuple[str, str, str, str, str, object, dict[str, str], tuple[list[str], list[str]]], ...] = (
+        ("openrouter", "https://api.example.com/v1", "off", "reasoning", "reasoning_effort", {"effort": "none"},
+         {"http-referer": "https://own.example"}, (["https://own.example"], ["Daydream"])),
         ("openai-compatible", "https://openrouter.ai/api/v1", "medium", "reasoning", "reasoning_effort",
-         {"effort": "medium"}),
-        ("openai-compatible", "https://api.openai.com/v1", "max", "reasoning_effort", "reasoning", "xhigh"),
+         {"effort": "medium"}, {}, (["https://daydream.tools"], ["Daydream"])),
+        ("openai-compatible", "https://api.openai.com/v1", "max", "reasoning_effort", "reasoning", "xhigh",
+         {}, ([], [])),
     )
-    for provider, url, effort, expected_key, absent_key, expected_val in cases:
+    for provider, url, effort, expected_key, absent_key, expected_val, headers, expected_app in cases:
         cfg = OneShotConfig(
             endpoint_url=url, model=_MODEL, provider=provider,
-            reasoning_effort=effort, transport=httpx.MockTransport(handler),
+            reasoning_effort=effort, headers=headers, transport=httpx.MockTransport(handler),
         )
         backend = OneShotHttpBackend(cfg)
         binding = HostToolBinding(accept=lambda v: v, deadline=clock.monotonic() + 30.0)
@@ -1104,7 +1106,7 @@ async def test_reasoning_effort_wire_mapping_and_empty_context_need(tmp_path: Pa
             await backend.cancel()
         assert seen[-1][expected_key] == expected_val
         assert absent_key not in seen[-1]
-        assert apps[-1] == (("https://daydream.tools", "Daydream") if expected_key == "reasoning" else (None, None))
+        assert apps[-1] == expected_app
 
 
 async def test_one_shot_emits_usage_on_fatal_admit_and_records_replaced_system_prompt(tmp_path: Path) -> None:

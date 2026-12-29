@@ -164,11 +164,13 @@ class OneShotHttpBackend:
         return binding.fail(HostToolFatal(
             "Host-tool absolute deadline expired", code="deadline_expired", preacceptance=True))
 
-    def _request_headers(self, api_key: str | None) -> dict[str, str]:
+    def _request_headers(self, api_key: str | None) -> httpx.Headers:
+        import httpx  # noqa: PLC0415 -- keep httpx lazy until one-shot execution
+
         app = OPENROUTER_APP_HEADERS if is_openrouter(self._config.provider, self._config.endpoint_url) else {}
-        headers = {"Content-Type": "application/json", **app, **self._config.headers}
+        headers = httpx.Headers({"Content-Type": "application/json", **app})
+        headers.update(self._config.headers)
         if api_key is not None:
-            headers = {key: value for key, value in headers.items() if key.casefold() != "authorization"}
             headers["Authorization"] = f"Bearer {api_key}"
         return headers
 

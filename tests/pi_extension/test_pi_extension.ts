@@ -220,7 +220,7 @@ test("pi_extension confines stock read-only tools, scrubs roots and oversized no
     const okRes = { content: [{ type: "text", text: `literal ${root}` }], structuredContent: `literal ${root}` };
     assert.equal(scrubToolResult(okRes, root, rawRoot), okRes);
 
-    // OpenRouter requests carry the packet's app headers over Pi's own; other providers' requests don't.
+    // OpenRouter requests carry the packet's app headers; other providers' requests don't.
     const app = { "HTTP-Referer": "https://app.example", "X-OpenRouter-Title": "App" };
     const attributed = await mountExtension({ openrouter_headers: app }, packetDir);
     for (const [model, expected] of [
