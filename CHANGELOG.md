@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- OpenRouter lists Pi, System 1 and one-shot requests under one app, `Daydream` (`https://daydream.tools`).
+  Pi runs were listed as `pi` and the rest as `Unknown` (`daydream/config.py`,
+  `daydream/backends/pi_extension.ts`).
+
 ## [0.66.0] - 2026-12-28
 
 ### Changed

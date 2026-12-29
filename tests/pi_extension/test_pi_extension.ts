@@ -220,6 +220,19 @@ test("pi_extension confines stock read-only tools, scrubs roots and oversized no
     const okRes = { content: [{ type: "text", text: `literal ${root}` }], structuredContent: `literal ${root}` };
     assert.equal(scrubToolResult(okRes, root, rawRoot), okRes);
 
+    // On OpenRouter the packet's app headers replace any already set, in any casing; other hosts are untouched.
+    const app = { "HTTP-Referer": "https://app.example", "X-OpenRouter-Title": "App" };
+    const attributed = await mountExtension({ openrouter_headers: app }, packetDir);
+    for (const [model, expected] of [
+      [{ provider: "openrouter", baseUrl: "https://gateway.example/v1" }, app],
+      [{ provider: "custom", baseUrl: "https://OpenRouter.ai/api/v1" }, app],
+      [{ provider: "zai", baseUrl: "https://notopenrouter.ai/v1" }, { "http-referer": "https://own.example" }],
+    ] as const) {
+      const event = { headers: { "x-kept": "1", "http-referer": "https://own.example" } };
+      await attributed.fire("before_provider_headers", event, { model });
+      assert.deepEqual(event.headers, { "x-kept": "1", ...expected });
+    }
+
     // Host tool bridge returns terminate:true with structured details when host endpoint is absent.
     const submitted = await structured.execute("s1", { ok: true });
     assert.equal(submitted.terminate, true);

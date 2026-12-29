@@ -236,6 +236,8 @@ async def test_openrouter_decisions_wire_roundtrip_and_recorder_billing(tmp_path
     sent = json.loads(captured[0].content)
     assert (str(captured[0].url), captured[0].headers["authorization"]) == (
         "https://openrouter.ai/api/alpha/decisions", "Bearer sk-or-test-key")
+    assert (captured[0].headers["http-referer"], captured[0].headers["x-openrouter-title"]) == (
+        "https://daydream.tools", "Daydream")
     assert (sent["model"], sent["provider"], sent["session_id"]) == (
         DEFAULT_SYSTEM1_MODEL, {"zdr": True, "data_collection": "deny"}, "session-1234")
     assert (sent["questions"]["is_bug"], sent["questions"]["urgency"]) == (

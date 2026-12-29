@@ -38,6 +38,7 @@ from daydream.backends._openai_wire import (
     extract_dispatch_token,
     has_http2,
     http_status_reason,
+    is_openrouter,
     prompts_for_schema,
     read_bounded_body,
     response_generation,
@@ -46,6 +47,7 @@ from daydream.backends._openai_wire import (
     usage_event_from_payload,
 )
 from daydream.backends.driver import current_lifecycle
+from daydream.config import OPENROUTER_APP_HEADERS
 from daydream.host_tools import NATIVE_SUBMIT, HostToolBinding, HostToolEndpoint, HostToolFatal, HostToolRejected
 from daydream.json_utils import canonical_json
 from daydream.redaction import redact_text, scrub_literals
@@ -162,10 +164,13 @@ class OneShotHttpBackend:
         return binding.fail(HostToolFatal(
             "Host-tool absolute deadline expired", code="deadline_expired", preacceptance=True))
 
-    def _request_headers(self, api_key: str | None) -> dict[str, str]:
-        headers = {"Content-Type": "application/json", **self._config.headers}
+    def _request_headers(self, api_key: str | None) -> httpx.Headers:
+        import httpx  # noqa: PLC0415 -- keep httpx lazy until one-shot execution
+
+        app = OPENROUTER_APP_HEADERS if is_openrouter(self._config.provider, self._config.endpoint_url) else {}
+        headers = httpx.Headers({"Content-Type": "application/json", **app})
+        headers.update(self._config.headers)
         if api_key is not None:
-            headers = {key: value for key, value in headers.items() if key.casefold() != "authorization"}
             headers["Authorization"] = f"Bearer {api_key}"
         return headers
 
