@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   profile's digest changes, so prior decisions from earlier versions are not reused
   (`daydream/review_profile.py`, `daydream/review_dispatch_prompt.py`).
 
+### Fixed
+
+- A review that the model provider refuses because a spending limit or credit balance is used up stops
+  with the new `provider_spending_limit` reason instead of `authentication_failure`
+  (`daydream/retry.py`, `daydream/review_budget.py`).
+
 ## [0.64.0] - 2026-12-28
 
 ### Added

@@ -32,6 +32,7 @@ class FailureClass(StrEnum):
     TRANSPORT = "TRANSPORT"
     MISSING_OUTPUT = "MISSING_OUTPUT"
     AUTH_CONFIG = "AUTH_CONFIG"
+    SPENDING_LIMIT = "SPENDING_LIMIT"
     SCHEMA = "SCHEMA"
     TOOL_POLICY = "TOOL_POLICY"
     PERMANENT = "PERMANENT"
@@ -51,6 +52,9 @@ _RETRY_HINT = re.compile(r"retry[- ]after[:\s]+([+-]?\d+(?:\.\d+)?)", re.IGNOREC
 _MESSAGE_CATEGORIES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     # DOTALL: a multi-line native message is classified as a whole, never by its first line.
     (category, re.compile(pattern, re.DOTALL)) for category, pattern in (
+        # OpenRouter's limit_source, or its message without one. Its "api_key" scope would read as AUTH_CONFIG.
+        ("SPENDING_LIMIT", r"openrouter_(?:key_limit|guardrail_budget|workspace_budget|credits)\b"
+                           r"|insufficient credits|(?:key|budget) limit exceeded"),
         ("AUTH_CONFIG", r"auth|credential|api[ _]key|configuration|not configured|model not found"),
         ("SCHEMA", r"schema validation|additionalproperties|structured output"),
         ("RATE_LIMIT", r"\b429\b|rate[ _]limit|too many requests"),
@@ -114,7 +118,7 @@ def _failure_class(exc: BaseException) -> FailureClass:
         return declared
     raw = getattr(exc, "category", None)
     category = raw.upper() if isinstance(raw, str) else ""
-    if category in {FailureClass.AUTH_CONFIG, FailureClass.SCHEMA}:
+    if category in {FailureClass.AUTH_CONFIG, FailureClass.SPENDING_LIMIT, FailureClass.SCHEMA}:
         return FailureClass(category)
     if _PERMANENT_MESSAGE.search(exception_text(exc) or ""):
         return FailureClass.PERMANENT

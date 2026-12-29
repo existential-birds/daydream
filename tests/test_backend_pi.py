@@ -48,7 +48,7 @@ from daydream.json_utils import canonical_json
 from daydream.prompts.grounding import READ_ONLY_PI_SEARCH_GUIDANCE
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.retry import classify_failure, message_category
-from daydream.review_budget import AttemptLifecycle, BudgetExhausted, BudgetLedger
+from daydream.review_budget import AttemptLifecycle, BudgetExhausted, BudgetLedger, ReasonCode, reason_for_exception
 from tests.harness.fake_cli_process import (
     FakeCliProcess,
     collect,
@@ -252,6 +252,23 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints() -> No
     result = _first(events, ResultEvent)
     assert events.index(total) < events.index(result)
     assert (result.model_name, result.session_id, result.continuation) == ("native-model", "pi_ses_err", None)
+
+
+@pytest.mark.parametrize(("status", "body", "reason"), [
+    (403, '{"message":"Budget limit exceeded (weekly limit).","code":403,"metadata":{"limit_source":'
+          '"openrouter_guardrail_budget","scope":"api_key"}}', ReasonCode.PROVIDER_SPENDING_LIMIT),
+    (403, '{"message":"Limit reached for this API key.","code":403,"metadata":{"limit_source":"openrouter_key_limit"}}',
+     ReasonCode.PROVIDER_SPENDING_LIMIT),
+    (402, "Insufficient credits. Add more to continue.", ReasonCode.PROVIDER_SPENDING_LIMIT),
+    (401, '{"message":"Missing Authentication header","code":401}', ReasonCode.AUTHENTICATION_FAILURE),
+])
+async def test_a_spent_provider_limit_is_not_reported_as_a_login_failure(
+        status: int, body: str, reason: ReasonCode) -> None:
+    lines = ["{}", *_turn("error", errorMessage=f"{status}: {body}"), _row("agent_end")]
+    with pytest.raises(PiError) as refused:
+        await _run(PiBackend(model="m"), lines)
+    assert reason_for_exception(refused.value) == reason
+    assert classify_failure(refused.value).retries_allowed is False
 
 
 async def test_pi_rules_on_a_failed_turn_and_a_resent_request_stays_in_its_invocation() -> None:
