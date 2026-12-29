@@ -282,8 +282,8 @@ async def test_scheduler_runs_confirmed_dedup_after_challenge(
     assert by_title["Full bug"]["verdicts"][-1]["attempt_id"] == HOST_DEDUP_ATTEMPT
 
 
-async def test_semantic_dedup_range_guard_and_interleaved_cross_wave_pairs(tmp_path: Path) -> None:
-    """Semantic confirmed dedup enforces range overlap, and cross-wave pairs never starve behind intra-wave pairs."""
+async def test_semantic_dedup_ignores_distance_and_interleaves_cross_wave_pairs(tmp_path: Path) -> None:
+    """Semantic confirmed dedup merges distant claims, and cross-wave pairs never starve behind intra-wave pairs."""
     seed_feature_branch(repo := tmp_path / "guards",
                         base={"a.py": "\n".join(f"x_{i} = {i}" for i in range(1, 60)) + "\n"},
                         feature={"a.py": "x_1 = 99\n" + "\n".join(f"x_{i} = {i}" for i in range(2, 60)) + "\n"})
@@ -307,8 +307,9 @@ async def test_semantic_dedup_range_guard_and_interleaved_cross_wave_pairs(tmp_p
 
         client = _s1_client(_handler)
         await hooks.System1Hooks(client=client).dedup_confirmed_claims(review, BudgetLedger("root", limit=10))
-        assert seen_pairs == []
-        assert [c.disposition for c in review.claims.values()] == ["confirmed", "confirmed"]
+        assert seen_pairs == [("Bug 1", "Bug 2")]
+        assert [c.disposition for c in review.claims.values()] == ["confirmed", "duplicate"]
+        seen_pairs.clear()
 
         # 7 current-wave claims (21 intra combos) + 2 prior claims: cross-wave pairs are interleaved within cap 16.
         cur = [{"uid": f"n{i}", "revision": 1, "title": f"N{i}",
