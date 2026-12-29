@@ -130,3 +130,22 @@ Write a test only when it passes every step:
 
 Extend an existing test before adding one. Never add a test to satisfy or pre-empt
 a review comment. For each new test, give the bug and the step 4 failure in the PR.
+
+## Before opening a PR
+
+This section wins where another rule or skill disagrees.
+
+1. **Agree what it must do** in a few plain lines, then pick the smallest design.
+   Use existing tools and libraries before writing your own.
+2. **Run the real thing** and put the result in the PR. Tests alone don't count.
+3. **Review it locally until it's clean,** on a subscription, not paid tokens:
+   `env -u OPENROUTER_API_KEY -u ANTHROPIC_API_KEY -u OPENAI_API_KEY DAYDREAM_SYSTEM1_ENABLED=0 daydream review --backend claude --base origin/main --non-interactive`.
+   Check each finding against the code. Fix its cause and every other place with
+   the same mistake, then run it again.
+4. **Redesign when fixes cause new findings.** Shrink or delete code. Never add a
+   guard or a test to quiet a finding.
+5. **Open the PR only when a local run has no real findings left.** The hosted
+   review costs money and should only confirm the result.
+
+**Changes that only touch `.md` files** skip steps 1 and 2, test gates and push
+hooks (`--no-verify` is allowed for these alone). Never touch code to get one through.
