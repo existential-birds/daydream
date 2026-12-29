@@ -24,6 +24,7 @@ class ReasonCode(StrEnum):
 
     BACKEND_FAILURE = "backend_failure"
     AUTHENTICATION_FAILURE = "authentication_failure"
+    PROVIDER_SPENDING_LIMIT = "provider_spending_limit"
     MALFORMED_OUTPUT = "malformed_output"
     MISSING_OUTPUT = "missing_output"
     MALFORMED_ARTIFACT = "malformed_artifact"
@@ -41,7 +42,8 @@ class ReasonCode(StrEnum):
 
 BUDGET_REASON_CODES = frozenset({ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION})
 _FAILURE_CODES = {
-    FailureClass.AUTH_CONFIG: ReasonCode.AUTHENTICATION_FAILURE, FailureClass.SCHEMA: ReasonCode.MALFORMED_OUTPUT,
+    FailureClass.AUTH_CONFIG: ReasonCode.AUTHENTICATION_FAILURE,
+    FailureClass.SPENDING_LIMIT: ReasonCode.PROVIDER_SPENDING_LIMIT, FailureClass.SCHEMA: ReasonCode.MALFORMED_OUTPUT,
     FailureClass.MISSING_OUTPUT: ReasonCode.MISSING_OUTPUT, FailureClass.TOOL_POLICY: ReasonCode.POLICY_VETO}
 
 

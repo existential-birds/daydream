@@ -12,6 +12,7 @@ from conftest import ImproveBackend, authored_plan, candidates, finding, improve
 from daydream_improve import audit
 from daydream_improve.orchestrator import ImproveAuditMode, ImprovePlanMode, command, open_audit_workspace
 
+from daydream.backends.pi import PiError
 from daydream.git.models import GitError, SnapshotPreparationError
 from daydream.git.repo import GitRepo
 from daydream.run_spec import PinnedRepo, RunSpec, Unattended
@@ -144,6 +145,17 @@ async def test_plan_repairs_once_then_blocks_and_a_retry_reuses_the_number(
     assert await run(_spec(make_spec, improve_repo, member.mode)) == 0
     [entry] = json.loads((improve_repo / "daydream_plans" / ".index.json").read_text())["plans"]
     assert (entry["number"], entry["status"]) == (1, "TODO")
+
+
+async def test_a_plan_writer_refused_for_a_spent_provider_limit_blocks_with_that_reason(
+    improve_repo: Path, backend: ImproveBackend, make_spec: Callable[..., RunSpec],
+) -> None:
+    member = command(["plan", "name the billing constant", str(improve_repo)])
+    backend.responders["plan"] = lambda _prompt: PiError(
+        "403: limit_source: openrouter_key_limit", category="SPENDING_LIMIT", status=403, retryable=False)
+    assert await run(_spec(make_spec, improve_repo, member.mode)) == 1
+    [entry] = json.loads((improve_repo / "daydream_plans" / ".index.json").read_text())["plans"]
+    assert entry["status"] == "BLOCKED (PLAN_WRITER_FAILED: SPENDING_LIMIT)"
 
 
 async def test_isolation_preflight_and_unborn_anchors_fail_before_any_model_turn(
