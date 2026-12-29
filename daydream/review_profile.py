@@ -112,9 +112,10 @@ _DEFAULT_STRATEGIES: dict[str, tuple[str, str]] = {
         "- Unexplained additions: dependency, build or CI changes, new network calls, relaxed "
         "checks, disabled tests or changed defaults the stated purpose does not need.\n"
         "Report every concrete problem you can support, not only the most serious. Low-severity "
-        "claims are wanted when a maintainer would act on them. Keep genuinely independent defects "
-        "separate (the same defect at two places is two claims, and two problems on the same lines "
-        "are two claims), but when many edge-case symptoms stem from one flawed or over-engineered "
+        "claims are wanted when a maintainer would act on them. One cause is one claim that names "
+        "every place it affects. Keep genuinely independent defects separate (two problems on the "
+        "same lines are two claims), but when many edge-case symptoms stem from one flawed or "
+        "over-engineered "
         "mechanism in the change, group them into one design-level claim recommending simplifying "
         "or removing that mechanism instead of filing N separate symptom claims. On re-review, read "
         "prior review context or author replies in historical context before filing claims and "
@@ -142,7 +143,8 @@ _DEFAULT_STRATEGIES: dict[str, tuple[str, str]] = {
         "on a guess about how a library behaves, or when the AGENTS.md the host supplied says "
         "not to fix it. Weigh edge cases "
         "confined to local developer tooling or test-harness scripts below equivalent product-code "
-        "issues. The same defect at two places is two claims, not duplicates.",
+        "issues. One cause is one claim that names every place it affects, so claims that share a cause "
+        "are duplicates. Two problems on the same lines are two claims.",
         "authored: #1845 committed review challenge",
     ),
     "verification": (

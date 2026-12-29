@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Annotated, Literal, Self
 
 from pydantic import Field, JsonValue, TypeAdapter, ValidationError, ValidationInfo, model_validator
 
-from daydream.committed_review_model import head_line
+from daydream.committed_review_model import head_line, merged_lines_note
 from daydream.git.models import RepoId
 from daydream.json_utils import atomic_write_bytes
 from daydream.repo_config import StrictModel
@@ -36,7 +36,7 @@ from daydream.review_result import TerminalResult, validate_immutable_input, val
 from daydream.severity import normalize_severity
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Collection, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from daydream.committed_review_model import Claim, SealedReview
@@ -242,13 +242,13 @@ def _ordered(placements: Sequence[FindingPlacement]) -> list[FindingPlacement]:
     return sorted(placements, key=lambda placement: _PLACEMENT_ORDER.index(placement.kind))
 
 
-def committed_finding_item(claim: Claim) -> dict[str, object]:
-    """Project one confirmed claim onto a canonical item at its head line, inventing no confidence or lens.
+def committed_finding_item(claim: Claim, claims: Collection[Claim] = ()) -> dict[str, object]:
+    """Project one confirmed claim, with the lines *claims* merged into it, onto a canonical item at its head line.
 
     Every consumer reads the line as a head line, so a location only the old side has carries none."""
     payload = claim.payload
     rationale = (f"{payload.claim}\n\n**Trigger:** {payload.trigger}\n\n**Consequence:** {payload.consequence}"
-                 f"\n\n**Supporting grounds:** {payload.grounds}")
+                 f"\n\n**Supporting grounds:** {payload.grounds}{merged_lines_note(claim, claims)}")
     item: dict[str, object] = {
         "id": claim.id, "uid": claim.uid, "item_uid": claim.item_uid, "source_uids": [claim.uid],
         "file": payload.file, "line": head_line(claim), "description": claim.title, "rationale": rationale,
@@ -269,7 +269,7 @@ def findings_from_items(items: Sequence[Mapping[str, object]]) -> list[ReviewFin
 
 
 def _committed_findings(sealed: SealedReview) -> list[ReviewFinding]:
-    return findings_from_items([committed_finding_item(claim) for claim in sealed.findings])
+    return findings_from_items([committed_finding_item(claim, sealed.claims) for claim in sealed.findings])
 
 
 def build_committed_findings_artifact(git: GitRepo, sealed: SealedReview, *, snapshot_diff: str) -> Artifact:

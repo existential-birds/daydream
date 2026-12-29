@@ -17,6 +17,7 @@ from daydream.committed_review_model import (
     ConfirmedVerdict,
     LineRange,
 )
+from daydream.findings import committed_finding_item
 from daydream.host_tools import HostToolEndpoint, HostToolRejected
 from daydream.review_budget import BudgetLedger
 from daydream.review_dispatch_prompt import compose_first_message
@@ -156,14 +157,17 @@ async def test_confirmed_dedup_system1_semantic_cap_and_fail_closed(tmp_path: Pa
                 review.claims[c1].disposition, review.claims[c2].disposition) == (1, ["new"], "confirmed", "duplicate")
         assert review.claims[c2].verdicts[-1].attempt_id == HOST_DEDUP_ATTEMPT
         assert "semantic duplicate" in review.claims[c2].verdicts[-1].grounds
-        # Lazy cap: 7 distinct-attempt claims yield 21 pairs, capped at MAX_DUPLICATE_PAIRS (16) S1 calls.
+        # Lazy cap: 7 distinct-attempt claims yield 21 pairs, capped at MAX_DUPLICATE_PAIRS (16) S1 calls; the only
+        # nearby pair (alpha and golf, last in severity order) is among them.
         seen.clear()
         review.claims.clear()
         for idx, tag in enumerate(("alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf"), start=1):
-            _add_confirmed(review, idx, attempt_id=f"attempt:{20 + idx}", claim=f"Unrelated {tag} parser failure.",
+            _add_confirmed(review, idx, line=10 * (idx % 7 or 1), attempt_id=f"attempt:{20 + idx}",
+                           claim=f"Unrelated {tag} parser failure.",
                            trigger=f"Send {tag} frame.", consequence=f"Corrupts {tag} state.")
         await s1_hooks.dedup_confirmed_claims(review, live)
         assert len(seen) == tri.MAX_DUPLICATE_PAIRS
+        assert ("Bug 1", "Bug 7") in {(state["claim_a"]["title"], state["claim_b"]["title"]) for state in seen}
     finally:
         if review.inputs.captured is not None:
             review.inputs.captured.close()
@@ -282,8 +286,8 @@ async def test_scheduler_runs_confirmed_dedup_after_challenge(
     assert by_title["Full bug"]["verdicts"][-1]["attempt_id"] == HOST_DEDUP_ATTEMPT
 
 
-async def test_semantic_dedup_range_guard_and_interleaved_cross_wave_pairs(tmp_path: Path) -> None:
-    """Semantic confirmed dedup enforces range overlap, and cross-wave pairs never starve behind intra-wave pairs."""
+async def test_semantic_dedup_ignores_distance_and_interleaves_cross_wave_pairs(tmp_path: Path) -> None:
+    """Semantic confirmed dedup merges distant claims, and cross-wave pairs never starve behind intra-wave pairs."""
     seed_feature_branch(repo := tmp_path / "guards",
                         base={"a.py": "\n".join(f"x_{i} = {i}" for i in range(1, 60)) + "\n"},
                         feature={"a.py": "x_1 = 99\n" + "\n".join(f"x_{i} = {i}" for i in range(2, 60)) + "\n"})
@@ -307,8 +311,12 @@ async def test_semantic_dedup_range_guard_and_interleaved_cross_wave_pairs(tmp_p
 
         client = _s1_client(_handler)
         await hooks.System1Hooks(client=client).dedup_confirmed_claims(review, BudgetLedger("root", limit=10))
-        assert seen_pairs == []
-        assert [c.disposition for c in review.claims.values()] == ["confirmed", "confirmed"]
+        assert seen_pairs == [("Bug 1", "Bug 2")]
+        assert [c.disposition for c in review.claims.values()] == ["confirmed", "duplicate"]
+        [kept] = review.findings()
+        assert str(committed_finding_item(kept, review.claims.values())["rationale"]).endswith(
+            "Diff. Also affects line 50.")
+        seen_pairs.clear()
 
         # 7 current-wave claims (21 intra combos) + 2 prior claims: cross-wave pairs are interleaved within cap 16.
         cur = [{"uid": f"n{i}", "revision": 1, "title": f"N{i}",

@@ -1,7 +1,8 @@
 """Post-challenge deduplication over confirmed claims from distinct challenge attempts."""
 from __future__ import annotations
 
-from itertools import islice, zip_longest
+from heapq import nsmallest
+from itertools import zip_longest
 from typing import TYPE_CHECKING
 
 from daydream.evidence.lifecycle import phase_scope
@@ -68,7 +69,7 @@ def _same_group_pairs(
     group: Sequence[Claim], paths: Collection[str], attempts: Mapping[str, set[str]],
 ) -> Iterator[tuple[Claim, Claim]]:
     return ((group[i], group[i + gap]) for gap in range(1, len(group)) for i in range(len(group) - gap)
-            if (_ranges_overlap(group[i], group[i + gap], paths)
+            if (_sides_compatible(group[i], group[i + gap], paths)
                 and not (attempts[group[i].uid] & attempts[group[i + gap].uid])))
 
 
@@ -79,9 +80,15 @@ def _cross_attempt_same_file_pairs(
     groups: dict[tuple[str, str | None], list[Claim]] = {}
     for claim in keepers:
         groups.setdefault((claim.payload.file, claim.payload.rule_id), []).append(claim)
+
+    def distant(pair: tuple[Claim, Claim]) -> bool:
+        file = pair[0].payload.file
+        return not _ranges_overlap(pair[0], pair[1], file_paths.get(file, frozenset({file})))
+
     streams = [_same_group_pairs(g, file_paths.get(file, frozenset({file})), attempts)
                for (file, _), g in groups.items() if len(g) >= 2]
-    return list(islice((p for slot in zip_longest(*streams) for p in slot if p is not None), limit))
+    interleaved = (p for slot in zip_longest(*streams) for p in slot if p is not None)
+    return nsmallest(limit, interleaved, key=distant)  # Distant pairs never take a nearby pair's place under the cap.
 
 
 def _uf_root(parent: dict[str, str], uid: str) -> str:
@@ -91,8 +98,8 @@ def _uf_root(parent: dict[str, str], uid: str) -> str:
     return uid
 
 
-def _pair_overlaps(left: Claim, right: Claim, file_paths: Mapping[str, frozenset[str]]) -> bool:
-    return _ranges_overlap(left, right, file_paths.get(left.payload.file, frozenset({left.payload.file})))
+def _pair_sides_compatible(left: Claim, right: Claim, file_paths: Mapping[str, frozenset[str]]) -> bool:
+    return _sides_compatible(left, right, file_paths.get(left.payload.file, frozenset({left.payload.file})))
 
 
 def _dup_prob(outcome: DecisionOutcome) -> float | None:
@@ -117,12 +124,12 @@ def _apply_semantic_dedup(
         rk, rc = _uf_root(parent, keeper.uid), _uf_root(parent, candidate.uid)
         winner, loser = (rk, rc) if rank[rk] < rank[rc] else (rc, rk)
         if (rk != rc and not (comp_attempts[winner] & comp_attempts[loser])
-                and _pair_overlaps(by_uid[winner], by_uid[loser], file_paths)):
+                and _pair_sides_compatible(by_uid[winner], by_uid[loser], file_paths)):
             parent[loser], probs[loser] = winner, max(probs.get(loser, 0.0), prob)
             comp_attempts[winner] |= comp_attempts[loser]
     for claim in keepers:
         if ((canonical := _uf_root(parent, claim.uid)) != claim.uid
-                and _pair_overlaps(by_uid[canonical], claim, file_paths)):
+                and _pair_sides_compatible(by_uid[canonical], claim, file_paths)):
             review.mark_confirmed_duplicate(
                 claim.uid, duplicate_of=canonical,
                 grounds=f"confirmed_set_dedup: semantic duplicate of {canonical} (p={probs[claim.uid]:.3f})")
