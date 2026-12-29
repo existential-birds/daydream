@@ -15,6 +15,7 @@ from pydantic import Field
 import daydream
 from daydream import clock
 from daydream.backends.pi_hosted import HostedPhase
+from daydream.committed_review_model import merged_lines_note
 from daydream.evidence.models import DaydreamPhase, PhaseBoundary, parse_phase_record
 from daydream.json_utils import atomic_write_bytes, atomic_write_json
 from daydream.redaction import redact_structured_text
@@ -42,7 +43,7 @@ from daydream.review_telemetry import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Collection, Iterable, Mapping
     from datetime import datetime
     from pathlib import Path
 
@@ -121,13 +122,13 @@ def render_diagram_section(diagram: DiagramResult) -> str:
     return "\n".join(["## Sequence diagram", "", "```mermaid", diagram.mermaid, "```"])
 
 
-def _claim_lines(claim: Claim) -> list[str]:
+def _claim_lines(claim: Claim, claims: Collection[Claim]) -> list[str]:
     payload = claim.payload
     location = ":".join(_code(value) for value in (payload.file, payload.line) if value is not None)
     lines = [f"### {claim.id}. {claim.title}", "", f"Location: {location}.", "", f"**Severity:** {payload.severity}",
              *([] if payload.rule_id is None else ["", f"**Rule:** {_code(payload.rule_id)}"]),
              "", payload.claim, "", f"**Trigger:** {payload.trigger}", "", f"**Consequence:** {payload.consequence}",
-             "", f"**Supporting grounds:** {payload.grounds}"]
+             "", f"**Supporting grounds:** {payload.grounds}{merged_lines_note(claim, claims)}"]
     for verdict in claim.verdicts:
         lines.extend(["", f"Challenge {_code(verdict.verdict)} for revision {_code(verdict.revision)}:", "",
                       verdict.grounds])
@@ -158,12 +159,12 @@ def render_committed_review(sealed: SealedReview) -> str:
         lines.extend(["", section])
     lines.extend(["", "## Findings", "", *([] if sealed.findings else ["No confirmed findings."])])
     for claim in sealed.findings:
-        lines.extend(_claim_lines(claim))
+        lines.extend(_claim_lines(claim, sealed.claims))
     for heading, disposition in (("Unresolved concerns", "unresolved"), ("Rejected concerns", "rejected")):
         concerns = [claim for claim in sealed.claims if claim.disposition == disposition]
         lines.extend(["", f"## {heading}", ""] if concerns else [])
         for claim in concerns:
-            lines.extend(_claim_lines(claim))
+            lines.extend(_claim_lines(claim, sealed.claims))
     return "\n".join(lines) + "\n"
 
 

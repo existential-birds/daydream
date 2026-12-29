@@ -1,6 +1,7 @@
 """Post-challenge deduplication over confirmed claims from distinct challenge attempts."""
 from __future__ import annotations
 
+from heapq import nsmallest
 from itertools import zip_longest
 from typing import TYPE_CHECKING
 
@@ -87,7 +88,7 @@ def _cross_attempt_same_file_pairs(
     streams = [_same_group_pairs(g, file_paths.get(file, frozenset({file})), attempts)
                for (file, _), g in groups.items() if len(g) >= 2]
     interleaved = (p for slot in zip_longest(*streams) for p in slot if p is not None)
-    return sorted(interleaved, key=distant)[:limit]  # Distant pairs never take a nearby pair's place under the cap.
+    return nsmallest(limit, interleaved, key=distant)  # Distant pairs never take a nearby pair's place under the cap.
 
 
 def _uf_root(parent: dict[str, str], uid: str) -> str:

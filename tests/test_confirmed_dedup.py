@@ -17,6 +17,7 @@ from daydream.committed_review_model import (
     ConfirmedVerdict,
     LineRange,
 )
+from daydream.findings import committed_finding_item
 from daydream.host_tools import HostToolEndpoint, HostToolRejected
 from daydream.review_budget import BudgetLedger
 from daydream.review_dispatch_prompt import compose_first_message
@@ -312,7 +313,9 @@ async def test_semantic_dedup_ignores_distance_and_interleaves_cross_wave_pairs(
         await hooks.System1Hooks(client=client).dedup_confirmed_claims(review, BudgetLedger("root", limit=10))
         assert seen_pairs == [("Bug 1", "Bug 2")]
         assert [c.disposition for c in review.claims.values()] == ["confirmed", "duplicate"]
-        assert [c.payload.grounds for c in review.findings()] == ["Diff. Also affects line 50."]
+        [kept] = review.findings()
+        assert str(committed_finding_item(kept, review.claims.values())["rationale"]).endswith(
+            "Diff. Also affects line 50.")
         seen_pairs.clear()
 
         # 7 current-wave claims (21 intra combos) + 2 prior claims: cross-wave pairs are interleaved within cap 16.

@@ -11,9 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - One cause is reported once. Discovery and challenge ask for one claim that names every place a cause
   affects, instead of one claim per place, and the final System 1 duplicate check compares confirmed
-  claims anywhere in a file rather than only within 2 lines of each other; the kept finding names the
-  line of each claim merged into it. The default profile's digest
-  changes, so prior decisions from earlier versions are not reused (`daydream/review_profile.py`,
+  claims anywhere in a file rather than only within 2 lines of each other. The kept finding names the
+  line of each claim merged into it. The default profile's digest changes, so prior decisions from earlier versions are not reused (`daydream/review_profile.py`,
   `daydream/review_confirmed_dedup.py`, #2322).
 
 ## [0.65.0] - 2026-12-28

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Annotated, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 
 from pydantic import Field, JsonValue, ValidationInfo, model_validator
 
@@ -20,8 +20,10 @@ from daydream.review_diagram import DiagramResult
 from daydream.review_enrichment_models import ChangeSummaryResult, ConfidenceResult, RiskResult
 from daydream.review_result import AnalyzedSubject, JsonObject, Sha256, TerminalResult
 
-TEXT_MAX_CHARS = 4096
-type Text = Annotated[str, Field(min_length=1, max_length=TEXT_MAX_CHARS)]
+if TYPE_CHECKING:
+    from collections.abc import Collection, Iterator
+
+type Text = Annotated[str, Field(min_length=1, max_length=4096)]
 type Identifier = Annotated[str, Field(max_length=512)]
 type Reason = Annotated[str, Field(max_length=1024)]
 type Probability = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
@@ -428,3 +430,17 @@ def head_line(claim: Claim) -> int | None:
         ref.side == "new" and ref.path == claim.payload.file and ref.source_range is not None
         and ref.source_range.covers(line) for ref in claim.payload.evidence_refs)
     return line if covered else None
+
+
+def _merged_into(claim: Claim, claims: Collection[Claim]) -> Iterator[Claim]:
+    for other in claims:
+        if any(isinstance(verdict, DuplicateVerdict) and verdict.attempt_id == HOST_DEDUP_ATTEMPT
+               and verdict.duplicate_of == claim.uid for verdict in other.verdicts):
+            yield other
+            yield from _merged_into(other, claims)
+
+
+def merged_lines_note(claim: Claim, claims: Collection[Claim]) -> str:
+    """A sentence naming the other lines of the claims host dedup merged into *claim*, or nothing."""
+    lines = {line for other in _merged_into(claim, claims) if (line := head_line(other)) is not None}
+    return "".join(f" Also affects line {line}." for line in sorted(lines - {head_line(claim)}))

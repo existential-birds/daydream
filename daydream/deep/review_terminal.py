@@ -242,7 +242,8 @@ async def step_committed_review(ctx: DeepRun) -> None:
     filter_findings = resolve_run_context().hooks.filter_findings
 
     def project_items() -> None:
-        items = [committed_finding_item(finding) for finding in program.review.findings()]
+        claims = program.review.claims.values()
+        items = [committed_finding_item(finding, claims) for finding in program.review.findings()]
         ctx.review.projected_items = items if filter_findings is None else filter_findings(items)
 
     await review_planning.execute_committed_review(program, get_current_recorder(), on_interrupted=project_items)
